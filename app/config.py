@@ -11,6 +11,8 @@ class Settings(BaseSettings):
     worker_heartbeat_interval_seconds: float = 5.0
     worker_heartbeat_stale_after_seconds: float = 15.0
     worker_runtime_component_name: str = "temporal-worker"
+    verify_command: str = "python -m pytest"
+    verify_timeout_seconds: float = 120.0
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

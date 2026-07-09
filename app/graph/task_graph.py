@@ -3,6 +3,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, StateGraph
 
 from app.graph.schemas import GraphArtifact, GraphResult
+from app.graph.verify_command import run_verification_command
 
 
 class TaskGraphState(TypedDict):
@@ -80,31 +81,31 @@ def plan(state: TaskGraphState) -> TaskGraphState:
 
 
 def verify(state: TaskGraphState) -> TaskGraphState:
-    return _append_artifact(
+    payload = run_verification_command()
+    next_state = _append_artifact(
         state,
         step="VERIFY",
         artifact_type="VERIFY_RESULT",
         name="Verification result",
-        payload={
-            "passed": True,
-            "checks": ["stub-check"],
-            "notes": "No external verification command executed in MVP.",
-        },
+        payload=payload,
     )
+    status = "SUCCEEDED" if payload["passed"] else "FAILED"
+    return {**next_state, "status": status}
 
 
 def deliver(state: TaskGraphState) -> TaskGraphState:
+    status = state["status"]
     next_state = _append_artifact(
         state,
         step="DELIVER",
         artifact_type="DELIVERY_REPORT",
         name="Delivery report",
         payload={
-            "summary": "Task graph completed successfully.",
-            "status": "SUCCEEDED",
+            "summary": f"Task graph completed with status {status}.",
+            "status": status,
         },
     )
-    return {**next_state, "status": "SUCCEEDED"}
+    return {**next_state, "status": status}
 
 
 def build_task_graph():

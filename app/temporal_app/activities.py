@@ -48,12 +48,25 @@ async def run_task_graph(task_id: str) -> dict:
             f"Graph produced artifact: {artifact.type}",
             {"step": step, "artifact_type": artifact.type},
         )
-        repository.create_artifact(
+        persisted_artifact = repository.create_artifact(
             task_id,
             artifact.type,
             artifact.name,
             artifact.payload,
         )
+        if artifact.type == "VERIFY_RESULT":
+            passed = bool(artifact.payload.get("passed"))
+            repository.append_event(
+                task_id,
+                "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
+                "Verification command completed" if passed else "Verification command failed",
+                {
+                    "artifact_id": persisted_artifact.id,
+                    "passed": passed,
+                    "exit_code": artifact.payload.get("exit_code"),
+                    "command": artifact.payload.get("command"),
+                },
+            )
 
     return asdict(
         TaskWorkflowResult(
