@@ -258,6 +258,17 @@ def ui() -> str:
       margin-bottom: 1rem;
       padding: 0.8rem 1rem;
     }
+    .callout {
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      margin: 0.8rem 0;
+      padding: 0.8rem 1rem;
+    }
+    .callout.bad {
+      background: var(--soft-bad);
+      border-color: #fecaca;
+      color: var(--bad);
+    }
     .hidden { display: none; }
     .status-filter {
       display: flex;
@@ -322,6 +333,12 @@ def ui() -> str:
       padding: 0.75rem;
     }
     .event { border-left: 4px solid var(--primary); }
+    .stage-card { background: #fbfdff; }
+    .stage-card.pending { border-style: dashed; color: var(--muted); }
+    .heartbeat-details, .event-summary, .verify-output { display: grid; gap: 0.35rem; }
+    .heartbeat-details { margin-top: 0.35rem; }
+    .verify-output { margin-top: 0.7rem; }
+    .output-block pre { max-height: 18rem; }
     details { margin-top: 0.5rem; }
     pre {
       background: #0f172a;
@@ -405,6 +422,10 @@ def ui() -> str:
       VERIFY_RESULT: 'VERIFY',
       DELIVERY_REPORT: 'DELIVER',
     };
+    const STAGE_ORDER = ['INTAKE', 'EXPLORE', 'PLAN', 'VERIFY', 'DELIVER'];
+    const STAGE_ARTIFACT_TYPE_BY_STAGE = Object.fromEntries(
+      Object.entries(ARTIFACT_STAGE_BY_TYPE).map(([type, stage]) => [stage, type])
+    );
     const state = {
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
@@ -425,9 +446,12 @@ def ui() -> str:
     }
 
     function badgeClass(status) {
-      if (['ok', 'ready', 'SUCCEEDED'].includes(status)) return 'ok';
+      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED'].includes(status)) return 'ok';
       if (['unavailable', 'not_ready', 'failed', 'FAILED'].includes(status)) return 'bad';
-      if (['stale', 'QUEUED', 'RUNNING', 'CREATED'].includes(status)) return 'warn';
+      if ([
+        'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
+      ].includes(status)) return 'warn';
+      if (['PENDING'].includes(status)) return 'neutral';
       return 'neutral';
     }
 
@@ -476,15 +500,50 @@ def ui() -> str:
       return { status: response.status, body };
     }
 
-    function renderReadinessCard(name, status, detail = '') {
+    function renderReadinessCard(name, status, detail = '', detailsHtml = '') {
       const label = status || 'unknown';
       return `
         <article class="panel status-card">
           <span class="muted">${escapeHtml(name)}</span>
           <strong class="badge ${badgeClass(label)}">${escapeHtml(label)}</strong>
           ${detail ? `<small class="muted">${escapeHtml(detail)}</small>` : ''}
+          ${detailsHtml}
         </article>
       `;
+    }
+
+    function renderWorkerReadinessCard(worker) {
+      const metadata = worker.metadata && typeof worker.metadata === 'object'
+        ? worker.metadata
+        : {};
+      const rows = [
+        ['Runtime', worker.name],
+        ['Last heartbeat', worker.last_seen_at],
+        ['Heartbeat age', worker.age_seconds === undefined ? undefined : `${worker.age_seconds}s`],
+        ['Reported status', worker.reported_status],
+      ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+      const details = rows.length ? `
+        <div class="heartbeat-details">
+          ${rows.map(([label, value]) => `
+            <small><span class="muted">${escapeHtml(label)}:</span> ${escapeHtml(value)}</small>
+          `).join('')}
+        </div>
+      ` : '';
+      const error = metadata.error ? `
+        <div class="callout bad"><strong>Worker error:</strong> ${escapeHtml(metadata.error)}</div>
+      ` : '';
+      const metadataJson = Object.keys(metadata).length ? `
+        <details>
+          <summary>Worker metadata</summary>
+          <pre>${escapeHtml(formatPayload(metadata))}</pre>
+        </details>
+      ` : '';
+      return renderReadinessCard(
+        'Worker',
+        worker.status,
+        worker.detail,
+        `${details}${error}${metadataJson}`,
+      );
     }
 
     async function loadReadiness() {
@@ -506,7 +565,7 @@ def ui() -> str:
         renderReadinessCard('/ready', readyBody.status || ready.status),
         renderReadinessCard('SQLite', checks.sqlite?.status, checks.sqlite?.detail),
         renderReadinessCard('Temporal', temporal.status, temporalHint),
-        renderReadinessCard('Worker', worker.status, workerHint),
+        renderWorkerReadinessCard({ ...worker, detail: workerHint }),
       ];
       document.querySelector('#readiness-panel').innerHTML = cards.join('');
     }
@@ -658,10 +717,92 @@ def ui() -> str:
       return artifact.payload?.stage_status || 'COMPLETED';
     }
 
+    function eventStage(event) {
+      return event.payload?.stage || event.payload?.graph_stage || event.payload?.step || null;
+    }
+
+    function artifactForStage(stage, artifacts) {
+      return artifacts.find((artifact) => artifactStage(artifact) === stage) || null;
+    }
+
+    function eventsForStage(stage, events) {
+      return events.filter((event) => eventStage(event) === stage);
+    }
+
+    function stageStatusFromDetail(stage, artifacts, events) {
+      const artifact = artifactForStage(stage, artifacts);
+      if (artifact) return artifactStageStatus(artifact);
+      const stageEvents = eventsForStage(stage, events);
+      if (stageEvents.some((event) => event.type === 'GRAPH_STEP_FAILED')) return 'FAILED';
+      if (stageEvents.some((event) => event.type === 'GRAPH_STEP_COMPLETED')) return 'COMPLETED';
+      if (stageEvents.some((event) => event.type === 'GRAPH_STEP_STARTED')) return 'STARTED';
+      return 'PENDING';
+    }
+
+    function failureReasonFromDetail(detail) {
+      const events = [...(detail.events || [])].reverse();
+      for (const event of events) {
+        const payload = event.payload || {};
+        if (event.type === 'TASK_FAILED' && payload.reason) {
+          return `Task failed: ${payload.reason}`;
+        }
+        if (event.type === 'GRAPH_STEP_FAILED') {
+          const prefix = payload.error_type ? `${payload.error_type}: ` : '';
+          const message = payload.error || event.message;
+          return `${eventStage(event) || 'Graph step'} failed: ${prefix}${message}`;
+        }
+        if (event.type === 'VERIFY_FAILED') {
+          const command = payload.command || 'verify command';
+          const exitCode = payload.exit_code ?? 'unknown';
+          return `Verification failed: ${command} exited with ${exitCode}`;
+        }
+      }
+      return '';
+    }
+
+    function eventSummary(event) {
+      const payload = event.payload || {};
+      if (event.type === 'TASK_FAILED' && payload.reason) {
+        return `
+          <div class="event-summary">
+            <strong>Failure reason:</strong> ${escapeHtml(payload.reason)}
+          </div>
+        `;
+      }
+      if (event.type === 'GRAPH_STEP_FAILED') {
+        const error = [payload.error_type, payload.error || event.message]
+          .filter(Boolean)
+          .join(': ');
+        const stage = eventStage(event) || 'UNKNOWN';
+        return `
+          <div class="event-summary">
+            <strong>Step failure:</strong> ${escapeHtml(stage)} · ${escapeHtml(error)}
+          </div>
+        `;
+      }
+      if (event.type === 'VERIFY_FAILED') {
+        const command = payload.command || 'verify command';
+        const exitCode = payload.exit_code ?? 'unknown';
+        return `
+          <div class="event-summary">
+            <strong>Verify failed:</strong> ${escapeHtml(command)} · exit ${escapeHtml(exitCode)}
+          </div>
+        `;
+      }
+      return '';
+    }
+
     function stageSummary(payload) {
       if (!payload || typeof payload !== 'object' || !payload.stage) return '';
       const status = payload.stage_status ? ` · ${payload.stage_status}` : '';
-      return `<p><span class="badge ${badgeClass(payload.stage_status || payload.stage)}">${escapeHtml(payload.stage)}${escapeHtml(status)}</span></p>`;
+      const badge = badgeClass(payload.stage_status || payload.stage);
+      return `
+        <p>
+          <span class="badge ${badge}">
+            ${escapeHtml(payload.stage)}${escapeHtml(status)}
+          </span>
+        </p>
+      `;
     }
 
     function renderEvent(event) {
@@ -674,6 +815,7 @@ def ui() -> str:
           </div>
           ${stageSummary(event.payload)}
           <p>${escapeHtml(event.message)}</p>
+          ${eventSummary(event)}
           ${payload ? `
             <details>
               <summary>Payload</summary>
@@ -681,6 +823,47 @@ def ui() -> str:
             </details>
           ` : ''}
         </article>
+      `;
+    }
+
+    function renderOutputBlock(label, output, open = false) {
+      if (!output) return '';
+      return `
+        <details class="output-block" ${open ? 'open' : ''}>
+          <summary>${escapeHtml(label)}</summary>
+          <pre>${escapeHtml(output)}</pre>
+        </details>
+      `;
+    }
+
+    function renderVerifyOutput(payload) {
+      if (!payload || typeof payload !== 'object') return '';
+      const rows = [
+        ['Passed', payload.passed],
+        ['Exit code', payload.exit_code],
+        ['Command', payload.command],
+        ['CWD', payload.cwd],
+        [
+          'Duration',
+          payload.duration_ms === undefined ? undefined : `${payload.duration_ms}ms`,
+        ],
+        ['Timed out', payload.timed_out],
+      ].filter(([, value]) => value !== undefined && value !== null && value !== '');
+      const output = [
+        renderOutputBlock('stdout', payload.stdout),
+        renderOutputBlock('stderr', payload.stderr, Boolean(payload.stderr)),
+      ].join('');
+      return `
+        <section class="verify-output" aria-label="Verification output">
+          <h4>验证输出</h4>
+          ${rows.length ? `<div class="detail-grid">${rows.map(([label, value]) => `
+            <div class="detail-item">
+              <small class="muted">${escapeHtml(label)}</small>
+              <div>${escapeHtml(previewValue(value))}</div>
+            </div>
+          `).join('')}</div>` : ''}
+          ${output || '<p class="muted">无验证输出。</p>'}
+        </section>
       `;
     }
 
@@ -698,12 +881,33 @@ def ui() -> str:
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
           ${payloadPreview(artifact.payload)}
+          ${artifact.type === 'VERIFY_RESULT' ? renderVerifyOutput(artifact.payload) : ''}
           <details>
             <summary>Raw artifact JSON</summary>
             <pre>${escapeHtml(payload)}</pre>
           </details>
         </article>
       `;
+    }
+
+    function renderStageArtifact(stage, artifact, artifacts, events) {
+      const status = stageStatusFromDetail(stage, artifacts, events);
+      if (!artifact) {
+        return `
+          <article class="artifact stage-card pending">
+            <div class="row">
+              <div>
+                <strong>${escapeHtml(stage)} · ${escapeHtml(status)}</strong>
+                <p class="muted">
+                  ${escapeHtml(STAGE_ARTIFACT_TYPE_BY_STAGE[stage] || 'artifact')} 尚未生成。
+                </p>
+              </div>
+              <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
+            </div>
+          </article>
+        `;
+      }
+      return renderArtifact(artifact).replace('class="artifact"', 'class="artifact stage-card"');
     }
 
     function renderDetail(detail) {
@@ -718,12 +922,16 @@ def ui() -> str:
           ? '该任务可以启动 Temporal workflow。'
           : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
       const startDisabled = canStart ? '' : 'disabled';
+      const failureReason = failureReasonFromDetail(detail);
+      const failureHtml = failureReason ? `
+        <div class="callout bad"><strong>失败原因：</strong>${escapeHtml(failureReason)}</div>
+      ` : '';
       const eventsHtml = events.length
         ? events.map(renderEvent).join('')
         : '<p class="muted">暂无事件。</p>';
-      const artifactsHtml = artifacts.length
-        ? artifacts.map(renderArtifact).join('')
-        : '<p class="muted">暂无产物。</p>';
+      const artifactsHtml = STAGE_ORDER.map((stage) => (
+        renderStageArtifact(stage, artifactForStage(stage, artifacts), artifacts, events)
+      )).join('');
       document.querySelector('#task-detail').innerHTML = `
         <div class="row">
           <div>
@@ -733,6 +941,7 @@ def ui() -> str:
           <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
         </div>
         <p>${escapeHtml(task.description)}</p>
+        ${failureHtml}
         <div class="detail-grid">
           <div class="detail-item">
             <small class="muted">Created</small>
@@ -759,7 +968,7 @@ def ui() -> str:
         <div class="timeline">
           ${eventsHtml}
         </div>
-        <h3>产物</h3>
+        <h3>步骤产物</h3>
         <div class="artifact-list">
           ${artifactsHtml}
         </div>

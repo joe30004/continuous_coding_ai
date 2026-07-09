@@ -129,8 +129,18 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/ready" in response.text
     assert "/tasks?status=" in response.text
     assert "ARTIFACT_STAGE_BY_TYPE" in response.text
+    assert "STAGE_ORDER" in response.text
+    assert "stageStatusFromDetail" in response.text
+    assert "failureReasonFromDetail" in response.text
+    assert "renderVerifyOutput" in response.text
     assert "preview_fields" in response.text
     assert "stage_status" in response.text
+    assert "last_seen_at" in response.text
+    assert "age_seconds" in response.text
+    assert "reported_status" in response.text
+    assert "stdout" in response.text
+    assert "stderr" in response.text
+    assert "Raw artifact JSON" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
