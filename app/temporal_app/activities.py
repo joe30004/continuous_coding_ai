@@ -2,6 +2,7 @@ from dataclasses import asdict, dataclass
 
 from temporalio import activity
 
+from app.config import get_settings
 from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
@@ -115,15 +116,27 @@ async def mark_task_running(task_id: str) -> None:
 @activity.defn
 async def run_task_graph(task_id: str) -> dict:
     repository = TaskRepository()
-    task = repository.get_task(task_id)
-    if task is None:
+    context = repository.get_task_execution_context(task_id)
+    if context is None:
         raise ValueError(f"Task not found: {task_id}")
 
+    settings = get_settings()
+    task = context.task
+    project = context.project
+    project_context = {
+        "id": project.id,
+        "name": project.name,
+        "repo_path": project.repo_path,
+        "default_branch": project.default_branch,
+        "verify_command": settings.verify_command,
+        "verify_timeout_seconds": settings.verify_timeout_seconds,
+    }
     recorder = GraphProgressRecorder(repository, task_id)
     result = run_langgraph_task(
         task_id=task.id,
         title=task.title,
         description=task.description,
+        project=project_context,
         callbacks=GraphCallbacks(
             on_step_started=recorder.record_step_started,
             on_artifact_completed=recorder.record_artifact_completed,

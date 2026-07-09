@@ -31,13 +31,34 @@ FAILURE_PAYLOAD = {
 }
 
 
+PROJECT_CONTEXT = {
+    "id": "project-1",
+    "name": "Task Manager",
+    "repo_path": "/repo/project",
+    "default_branch": "main",
+    "verify_command": "python -m pytest",
+    "verify_timeout_seconds": 120.0,
+}
+
+
 def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):
-    monkeypatch.setattr(task_graph, "run_verification_command", lambda: SUCCESS_PAYLOAD)
+    captured = {}
+
+    def fake_verify(command=None, *, cwd=None, timeout_seconds=None):
+        captured.update({
+            "command": command,
+            "cwd": cwd,
+            "timeout_seconds": timeout_seconds,
+        })
+        return SUCCESS_PAYLOAD
+
+    monkeypatch.setattr(task_graph, "run_verification_command", fake_verify)
 
     result = run_task_graph(
         task_id="task-1",
         title="Demo task",
         description="Run the graph",
+        project=PROJECT_CONTEXT,
     )
 
     assert result.status == "SUCCEEDED"
@@ -56,6 +77,17 @@ def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):
         "DELIVER",
     ]
     assert [artifact.sequence for artifact in result.artifacts] == [1, 2, 3, 4, 5]
+    assert captured == {
+        "command": "python -m pytest",
+        "cwd": "/repo/project",
+        "timeout_seconds": 120.0,
+    }
+    assert result.artifacts[0].payload["project"] == {
+        "id": "project-1",
+        "name": "Task Manager",
+        "repo_path": "/repo/project",
+        "default_branch": "main",
+    }
     verify_artifact = result.artifacts[3]
     for key, value in SUCCESS_PAYLOAD.items():
         assert verify_artifact.payload[key] == value
@@ -72,7 +104,11 @@ def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):
 
 
 def test_graph_returns_failed_when_verify_fails(monkeypatch):
-    monkeypatch.setattr(task_graph, "run_verification_command", lambda: FAILURE_PAYLOAD)
+    monkeypatch.setattr(
+        task_graph,
+        "run_verification_command",
+        lambda *args, **kwargs: FAILURE_PAYLOAD,
+    )
 
     result = run_task_graph(
         task_id="task-1",
@@ -95,7 +131,11 @@ def test_graph_returns_failed_when_verify_fails(monkeypatch):
 
 
 def test_graph_invokes_callbacks_for_each_node_in_order(monkeypatch):
-    monkeypatch.setattr(task_graph, "run_verification_command", lambda: SUCCESS_PAYLOAD)
+    monkeypatch.setattr(
+        task_graph,
+        "run_verification_command",
+        lambda *args, **kwargs: SUCCESS_PAYLOAD,
+    )
     events = []
 
     def record_started(event: GraphStepEvent) -> None:
@@ -130,7 +170,11 @@ def test_graph_invokes_callbacks_for_each_node_in_order(monkeypatch):
 
 
 def test_graph_callback_reports_verify_failed_artifact(monkeypatch):
-    monkeypatch.setattr(task_graph, "run_verification_command", lambda: FAILURE_PAYLOAD)
+    monkeypatch.setattr(
+        task_graph,
+        "run_verification_command",
+        lambda *args, **kwargs: FAILURE_PAYLOAD,
+    )
     completed = []
 
     result = run_task_graph(
@@ -141,7 +185,9 @@ def test_graph_callback_reports_verify_failed_artifact(monkeypatch):
     )
 
     assert result.status == "FAILED"
-    verify_artifact = next(artifact for artifact in completed if artifact.type == "VERIFY_RESULT")
+    verify_artifact = next(
+        artifact for artifact in completed if artifact.type == "VERIFY_RESULT"
+    )
     assert verify_artifact.stage == "VERIFY"
     assert verify_artifact.stage_status == "FAILED"
 

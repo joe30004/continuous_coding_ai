@@ -3,6 +3,23 @@ from typing import Any
 from pydantic import BaseModel, Field
 
 
+class CreateProjectRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    repo_path: str = Field(min_length=1)
+    description: str | None = None
+    default_branch: str = Field(default="main", min_length=1, max_length=100)
+
+
+class ProjectResponse(BaseModel):
+    id: str
+    name: str
+    repo_path: str
+    description: str | None
+    default_branch: str
+    created_at: str
+    updated_at: str
+
+
 class CreateTaskRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1)
@@ -10,6 +27,7 @@ class CreateTaskRequest(BaseModel):
 
 class TaskResponse(BaseModel):
     id: str
+    project_id: str | None
     title: str
     description: str
     status: str
@@ -21,6 +39,7 @@ class TaskResponse(BaseModel):
 
 class TaskSummary(BaseModel):
     id: str
+    project_id: str | None
     title: str
     status: str
     workflow_id: str | None

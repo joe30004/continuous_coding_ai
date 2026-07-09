@@ -6,7 +6,7 @@
 
 ```text
 FastAPI API
-  -> SQLite: tasks / events / artifacts
+  -> SQLite: projects / tasks / events / artifacts
   -> Temporal Client: start TaskWorkflow
 Temporal Worker
   -> TaskWorkflow: deterministic orchestration only
@@ -69,15 +69,17 @@ http://localhost:8000/ui
 这是一个无构建步骤的可视化原型，直接调用现有 FastAPI 接口。它可以：
 
 - 展示 `/health`、`/ready`、SQLite、Temporal、Worker 的运行状态
-- 按状态展示任务看板并筛选任务
-- 创建任务并刷新任务列表
+- 创建和选择 Project，使用项目 `repo_path` 作为 worker 执行目录
+- 按项目和状态展示任务看板并筛选任务
+- 在选中项目下创建任务并刷新任务列表
 - 查看任务详情、events 和 artifacts
 - 调用 `POST /tasks/{task_id}/start` 启动任务
 - 在 Temporal 未启动时显示 degraded readiness 和受控的 `503` 错误
 - 在 worker 未运行或 heartbeat 过期时提示任务可能停留在 `QUEUED`
 
-创建和查询任务只需要 SQLite；成功启动任务需要 Temporal dev server，完整执行到 `SUCCEEDED` 还需要 worker。
+创建 Project、创建和查询任务只需要 SQLite；成功启动任务需要 Temporal dev server，完整执行到 `SUCCEEDED` 还需要 worker。
 Temporal server 可用只表示任务可以被提交到 Temporal；Worker 状态来自 SQLite 中的 heartbeat，用于判断是否有执行器正在消费任务。
+Worker 执行任务时会读取任务所属 Project，并把 Project 的 `repo_path` 作为验证命令的工作目录。
 
 ## Smoke test
 
@@ -107,7 +109,8 @@ python scripts/smoke_check.py --expect degraded
 
 - `/health` 返回 `200`
 - `/ready` 返回 `503`，其中 SQLite 为 `ok`，Temporal 为 `unavailable`，Worker 状态会单独展示
-- `POST /tasks` 创建任务成功
+- `POST /projects` 创建或复用 smoke check 项目成功
+- `POST /projects/{project_id}/tasks` 创建任务成功
 - `POST /tasks/{task_id}/start` 返回受控的 `503`
 
 ### 只启动 Temporal server
@@ -130,7 +133,8 @@ python scripts/smoke_check.py --expect temporal
 - `/ready` 返回 `200`
 - SQLite 和 Temporal 为 `ok`
 - Worker 可能为 `unavailable` 或 `stale`，表示尚未检测到可用执行器
-- 任务创建成功
+- Project 创建或复用成功
+- Project 下任务创建成功
 - 任务启动成功，状态进入 `QUEUED`
 - 如果 worker 未启动，任务可能保持 `QUEUED`
 
@@ -162,7 +166,10 @@ python scripts/smoke_check.py --expect worker
 ```bash
 curl http://localhost:8000/health
 curl http://localhost:8000/ready
-curl -X POST http://localhost:8000/tasks \
+curl -X POST http://localhost:8000/projects \
+  -H "Content-Type: application/json" \
+  -d '{"name":"Demo project","repo_path":"D:/work/prj_task_manager","default_branch":"main"}'
+curl -X POST http://localhost:8000/projects/{project_id}/tasks \
   -H "Content-Type: application/json" \
   -d '{"title":"Demo task","description":"Run the stub task graph."}'
 curl -X POST http://localhost:8000/tasks/{task_id}/start

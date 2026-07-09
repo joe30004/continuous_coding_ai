@@ -20,6 +20,7 @@ class TaskGraphState(TypedDict):
     task_id: str
     title: str
     description: str
+    project: dict[str, Any]
     current_stage: str
     artifacts: list[dict[str, Any]]
     status: str
@@ -103,6 +104,7 @@ def _append_artifact(
 
 def intake(state: TaskGraphState) -> TaskGraphState:
     normalized_request = state["description"].strip()
+    project = state["project"]
     return _append_artifact(
         state,
         stage="INTAKE",
@@ -116,10 +118,18 @@ def intake(state: TaskGraphState) -> TaskGraphState:
             values={
                 "normalized_request": normalized_request,
                 "title": state["title"],
+                "project": {
+                    "id": project.get("id"),
+                    "name": project.get("name"),
+                    "repo_path": project.get("repo_path"),
+                    "default_branch": project.get("default_branch"),
+                },
             },
             preview_fields=[
                 preview_field("Title", state["title"]),
                 preview_field("Request", normalized_request),
+                preview_field("Project", project.get("name")),
+                preview_field("Repo path", project.get("repo_path")),
             ],
         ),
     )
@@ -178,7 +188,15 @@ def plan(state: TaskGraphState) -> TaskGraphState:
 
 
 def verify(state: TaskGraphState) -> TaskGraphState:
-    verification_payload = run_verification_command()
+    project = state["project"]
+    if project.get("repo_path"):
+        verification_payload = run_verification_command(
+            project.get("verify_command"),
+            cwd=project.get("repo_path"),
+            timeout_seconds=project.get("verify_timeout_seconds"),
+        )
+    else:
+        verification_payload = run_verification_command()
     passed = bool(verification_payload["passed"])
     stage_status = STAGE_STATUS_COMPLETED if passed else STAGE_STATUS_FAILED
     summary = "Verification passed." if passed else "Verification failed."
@@ -320,12 +338,14 @@ def run_task_graph(
     task_id: str,
     title: str,
     description: str,
+    project: dict[str, Any] | None = None,
     callbacks: GraphCallbacks | None = None,
 ) -> GraphResult:
     initial_state: TaskGraphState = {
         "task_id": task_id,
         "title": title,
         "description": description,
+        "project": project or {},
         "current_stage": "START",
         "artifacts": [],
         "status": "RUNNING",

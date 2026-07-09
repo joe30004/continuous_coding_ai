@@ -37,28 +37,53 @@ def _stringify_output(value: Any) -> str:
     return str(value)
 
 
+def _failed_payload(
+    *,
+    command: str,
+    argv: list[str],
+    cwd: Path,
+    stderr: str,
+    duration_ms: float = 0.0,
+    timed_out: bool = False,
+) -> dict[str, Any]:
+    return {
+        "command": command,
+        "argv": argv,
+        "cwd": str(cwd),
+        "stdout": "",
+        "stderr": stderr,
+        "exit_code": None,
+        "passed": False,
+        "duration_ms": duration_ms,
+        "timed_out": timed_out,
+    }
+
+
 def run_verification_command(
     command: str | None = None,
     *,
+    cwd: str | Path | None = None,
     timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
     settings = get_settings()
     command_text = settings.verify_command if command is None else command
     timeout = timeout_seconds if timeout_seconds is not None else settings.verify_timeout_seconds
     argv = command_to_argv(command_text)
-    cwd = find_project_root()
+    working_directory = Path(cwd).resolve() if cwd is not None else find_project_root()
+    if not working_directory.exists() or not working_directory.is_dir():
+        return _failed_payload(
+            command=command_text,
+            argv=argv,
+            cwd=working_directory,
+            stderr=f"Verification cwd is not a directory: {working_directory}",
+        )
     if not argv:
-        return {
-            "command": command_text,
-            "argv": argv,
-            "cwd": str(cwd),
-            "stdout": "",
-            "stderr": "Verification command is empty",
-            "exit_code": None,
-            "passed": False,
-            "duration_ms": 0.0,
-            "timed_out": False,
-        }
+        return _failed_payload(
+            command=command_text,
+            argv=argv,
+            cwd=working_directory,
+            stderr="Verification command is empty",
+        )
 
     started = perf_counter()
     env = {**os.environ, VERIFY_ACTIVE_ENV: "1"}
@@ -66,7 +91,7 @@ def run_verification_command(
     try:
         completed = subprocess.run(
             argv,
-            cwd=str(cwd),
+            cwd=str(working_directory),
             env=env,
             text=True,
             capture_output=True,
@@ -78,7 +103,7 @@ def run_verification_command(
         return {
             "command": command_text,
             "argv": argv,
-            "cwd": str(cwd),
+            "cwd": str(working_directory),
             "stdout": completed.stdout,
             "stderr": completed.stderr,
             "exit_code": completed.returncode,
@@ -91,7 +116,7 @@ def run_verification_command(
         return {
             "command": command_text,
             "argv": argv,
-            "cwd": str(cwd),
+            "cwd": str(working_directory),
             "stdout": _stringify_output(exc.stdout),
             "stderr": _stringify_output(exc.stderr),
             "exit_code": None,

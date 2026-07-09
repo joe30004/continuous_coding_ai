@@ -7,7 +7,9 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from app.api.schemas import (
     ArtifactResponse,
+    CreateProjectRequest,
     CreateTaskRequest,
+    ProjectResponse,
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
@@ -37,6 +39,10 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 TemporalClientDep = Annotated[object, Depends(get_temporal_client)]
 
 
+def to_project_response(project) -> ProjectResponse:
+    return ProjectResponse(**project.__dict__)
+
+
 def to_task_response(task) -> TaskResponse:
     return TaskResponse(**task.__dict__)
 
@@ -44,6 +50,7 @@ def to_task_response(task) -> TaskResponse:
 def to_task_summary(task) -> TaskSummary:
     return TaskSummary(
         id=task.id,
+        project_id=task.project_id,
         title=task.title,
         status=task.status,
         workflow_id=task.workflow_id,
@@ -377,6 +384,32 @@ def ui() -> str:
     <div id="message-area" class="message hidden" aria-live="polite"></div>
     <section id="readiness-panel" class="status-grid"></section>
     <section id="summary-panel" class="summary-grid"></section>
+    <section class="panel">
+      <div class="row">
+        <div>
+          <h2>项目</h2>
+          <p class="muted">选择任务所属项目；worker 会使用项目 repo path 作为执行目录。</p>
+        </div>
+        <label>当前项目
+          <select id="project-select"></select>
+        </label>
+      </div>
+      <form id="project-form" class="stack">
+        <label>项目名称
+          <input id="project-name" maxlength="200" required placeholder="例如：prj_task_manager">
+        </label>
+        <label>Repo Path
+          <input id="project-repo-path" required placeholder="例如：D:/work/prj_task_manager">
+        </label>
+        <label>描述
+          <input id="project-description" placeholder="项目说明（可选）">
+        </label>
+        <label>默认分支
+          <input id="project-default-branch" maxlength="100" value="main" required>
+        </label>
+        <button type="submit">创建项目</button>
+      </form>
+    </section>
     <div class="grid">
       <section class="stack">
         <section class="panel">
@@ -427,6 +460,8 @@ def ui() -> str:
       Object.entries(ARTIFACT_STAGE_BY_TYPE).map(([type, stage]) => [stage, type])
     );
     const state = {
+      projects: [],
+      selectedProjectId: null,
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedFilter: 'ALL',
@@ -472,6 +507,10 @@ def ui() -> str:
 
     function allTasks() {
       return STATUSES.flatMap((status) => state.tasksByStatus[status] || []);
+    }
+
+    function selectedProject() {
+      return state.projects.find((project) => project.id === state.selectedProjectId) || null;
     }
 
     async function api(path, options = {}) {
@@ -570,6 +609,35 @@ def ui() -> str:
       document.querySelector('#readiness-panel').innerHTML = cards.join('');
     }
 
+    function renderProjects() {
+      const select = document.querySelector('#project-select');
+      const options = state.projects.length
+        ? state.projects.map((project) => `
+          <option
+            value="${escapeHtml(project.id)}"
+            ${project.id === state.selectedProjectId ? 'selected' : ''}
+          >
+            ${escapeHtml(project.name)} · ${escapeHtml(project.repo_path)}
+          </option>
+        `).join('')
+        : '<option value="">暂无项目</option>';
+      select.innerHTML = options;
+      const taskSubmitButton = document.querySelector('#task-form button[type="submit"]');
+      taskSubmitButton.disabled = !state.selectedProjectId;
+    }
+
+    async function loadProjects() {
+      state.projects = await api('/projects');
+      const selectedProjectExists = state.projects.some(
+        (project) => project.id === state.selectedProjectId
+      );
+      if (!state.selectedProjectId || !selectedProjectExists) {
+        state.selectedProjectId = state.projects[0]?.id || null;
+        state.selectedTaskId = null;
+      }
+      renderProjects();
+    }
+
     function renderSummary() {
       const counts = Object.fromEntries(
         STATUSES.map((status) => [status, state.tasksByStatus[status].length])
@@ -654,8 +722,17 @@ def ui() -> str:
     }
 
     async function loadBoard() {
+      if (!state.selectedProjectId) {
+        state.tasksByStatus = Object.fromEntries(STATUSES.map((status) => [status, []]));
+        renderSummary();
+        renderFilters();
+        renderBoard();
+        document.querySelector('#last-refresh').textContent = '请先创建或选择项目';
+        return;
+      }
       const entries = await Promise.all(STATUSES.map(async (status) => {
-        const tasks = await api(`/tasks?status=${status}&limit=50`);
+        const path = `/projects/${state.selectedProjectId}/tasks?status=${status}&limit=50`;
+        const tasks = await api(path);
         return [status, tasks];
       }));
       state.tasksByStatus = Object.fromEntries(entries);
@@ -944,6 +1021,10 @@ def ui() -> str:
         ${failureHtml}
         <div class="detail-grid">
           <div class="detail-item">
+            <small class="muted">Project</small>
+            <div>${escapeHtml(selectedProject()?.name || task.project_id || '未设置')}</div>
+          </div>
+          <div class="detail-item">
             <small class="muted">Created</small>
             <div>${escapeHtml(task.created_at)}</div>
           </div>
@@ -986,10 +1067,14 @@ def ui() -> str:
     async function createTask(event) {
       event.preventDefault();
       clearMessage();
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
       const title = document.querySelector('#task-title').value.trim();
       const description = document.querySelector('#task-description').value.trim();
       try {
-        const task = await api('/tasks', {
+        const task = await api(`/projects/${state.selectedProjectId}/tasks`, {
           method: 'POST',
           body: JSON.stringify({ title, description }),
         });
@@ -999,6 +1084,36 @@ def ui() -> str:
         await selectTask(task.id);
       } catch (error) {
         showMessage(`创建失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function createProject(event) {
+      event.preventDefault();
+      clearMessage();
+      const name = document.querySelector('#project-name').value.trim();
+      const repoPath = document.querySelector('#project-repo-path').value.trim();
+      const description = document.querySelector('#project-description').value.trim() || null;
+      const defaultBranch = (
+        document.querySelector('#project-default-branch').value.trim() || 'main'
+      );
+      try {
+        const project = await api('/projects', {
+          method: 'POST',
+          body: JSON.stringify({
+            name,
+            repo_path: repoPath,
+            description,
+            default_branch: defaultBranch,
+          }),
+        });
+        event.target.reset();
+        document.querySelector('#project-default-branch').value = 'main';
+        state.selectedProjectId = project.id;
+        showMessage(`已创建项目：${project.name}`, 'ok');
+        await loadProjects();
+        await loadBoard();
+      } catch (error) {
+        showMessage(`项目创建失败：${error.message}`, 'bad');
       }
     }
 
@@ -1023,6 +1138,7 @@ def ui() -> str:
       if (!keepMessage) clearMessage();
       try {
         await loadReadiness();
+        await loadProjects();
         await loadBoard();
         if (state.selectedTaskId) await selectTask(state.selectedTaskId);
       } catch (error) {
@@ -1040,6 +1156,16 @@ def ui() -> str:
       }
     }
 
+    document.querySelector('#project-form').addEventListener('submit', createProject);
+    document.querySelector('#project-select').addEventListener('change', async (event) => {
+      state.selectedProjectId = event.target.value || null;
+      state.selectedTaskId = null;
+      await loadBoard();
+      document.querySelector('#task-detail').innerHTML = `
+        <h2>任务详情</h2>
+        <p class="muted">选择或创建一个任务后查看事件、产物和启动状态。</p>
+      `;
+    });
     document.querySelector('#task-form').addEventListener('submit', createTask);
     document.querySelector('#refresh-button').addEventListener('click', () => refreshAll());
     document.querySelector('#auto-refresh').addEventListener('change', (event) => {
@@ -1052,6 +1178,64 @@ def ui() -> str:
 """
 
 
+@router.post("/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+def create_project(request: CreateProjectRequest, repository: RepositoryDep) -> ProjectResponse:
+    project = repository.create_project(
+        request.name,
+        request.repo_path,
+        request.description,
+        request.default_branch,
+    )
+    return to_project_response(project)
+
+
+@router.get("/projects", response_model=list[ProjectResponse])
+def list_projects(
+    repository: RepositoryDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> list[ProjectResponse]:
+    return [to_project_response(project) for project in repository.list_projects(limit=limit)]
+
+
+@router.get("/projects/{project_id}", response_model=ProjectResponse)
+def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
+    project = repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return to_project_response(project)
+
+
+@router.post(
+    "/projects/{project_id}/tasks",
+    response_model=TaskResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_task(
+    project_id: str,
+    request: CreateTaskRequest,
+    repository: RepositoryDep,
+) -> TaskResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    task = repository.create_task(request.title, request.description, project_id=project_id)
+    return to_task_response(task)
+
+
+@router.get("/projects/{project_id}/tasks", response_model=list[TaskSummary])
+def list_project_tasks(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[TaskSummary]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_task_summary(task)
+        for task in repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    ]
+
+
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 def create_task(request: CreateTaskRequest, repository: RepositoryDep) -> TaskResponse:
     task = repository.create_task(request.title, request.description)
@@ -1061,12 +1245,15 @@ def create_task(request: CreateTaskRequest, repository: RepositoryDep) -> TaskRe
 @router.get("/tasks", response_model=list[TaskSummary])
 def list_tasks(
     repository: RepositoryDep,
+    project_id: str | None = None,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[TaskSummary]:
+    if project_id is not None and repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return [
         to_task_summary(task)
-        for task in repository.list_tasks(status=status_filter, limit=limit)
+        for task in repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
     ]
 
 

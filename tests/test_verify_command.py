@@ -29,6 +29,29 @@ def test_run_verification_command_captures_success():
     assert result["cwd"]
 
 
+def test_run_verification_command_uses_explicit_cwd(tmp_path):
+    result = run_verification_command(
+        "python -c \"import pathlib; print(pathlib.Path.cwd())\"",
+        cwd=tmp_path,
+        timeout_seconds=5,
+    )
+
+    assert result["passed"] is True
+    assert result["cwd"] == str(tmp_path.resolve())
+    assert result["stdout"].strip() == str(tmp_path.resolve())
+
+
+def test_run_verification_command_reports_invalid_cwd(tmp_path):
+    missing = tmp_path / "missing"
+
+    result = run_verification_command("python -c \"print('ok')\"", cwd=missing)
+
+    assert result["passed"] is False
+    assert result["cwd"] == str(missing.resolve())
+    assert result["stderr"] == f"Verification cwd is not a directory: {missing.resolve()}"
+    assert result["exit_code"] is None
+
+
 def test_run_verification_command_captures_failure():
     result = run_verification_command(
         "python -c \"import sys; print('bad', file=sys.stderr); sys.exit(7)\"",

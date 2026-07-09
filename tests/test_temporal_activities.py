@@ -1,5 +1,6 @@
 import pytest
 
+from app.db.connection import open_connection
 from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
@@ -132,11 +133,67 @@ async def test_run_task_graph_missing_task_raises_value_error(sqlite_path, monke
         await activities.run_task_graph("missing")
 
 
+async def test_run_task_graph_passes_project_context(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project(
+        "Task Manager",
+        "D:/work/prj_task_manager",
+        default_branch="master",
+    )
+    task = repository.create_task("Demo", "Run verification", project_id=project.id)
+    captured_project = None
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
+        nonlocal captured_project
+        captured_project = project
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    result = await activities.run_task_graph(task.id)
+
+    assert result == {"task_id": task.id, "status": "SUCCEEDED", "artifact_count": 0}
+    assert captured_project == {
+        "id": project.id,
+        "name": "Task Manager",
+        "repo_path": "D:/work/prj_task_manager",
+        "default_branch": "master",
+        "verify_command": "python -m pytest",
+        "verify_timeout_seconds": 120.0,
+    }
+
+
+async def test_run_task_graph_missing_project_raises_value_error(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run verification")
+    with open_connection(sqlite_path) as connection:
+        connection.execute("UPDATE tasks SET project_id = ? WHERE id = ?", ("missing", task.id))
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Project not found: missing"):
+        await activities.run_task_graph(task.id)
+
+
 async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run verification")
 
-    def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
         artifact = graph_artifact(
             artifact_type="VERIFY_RESULT",
             name="Verification result",
@@ -198,7 +255,14 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run verification")
 
-    def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
         artifact = graph_artifact(
             artifact_type="VERIFY_RESULT",
             name="Verification result",
@@ -253,7 +317,14 @@ async def test_run_task_graph_uses_explicit_plan_and_deliver_stages(sqlite_path,
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Check stages")
 
-    def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
         artifacts = [
             graph_artifact(
                 artifact_type="IMPLEMENT_PLAN",
@@ -293,7 +364,14 @@ async def test_run_task_graph_persists_progress_before_graph_returns(sqlite_path
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Check live progress")
 
-    def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
         artifact = graph_artifact(
             artifact_type="IMPLEMENT_PLAN",
             name="Implementation plan",
@@ -325,7 +403,14 @@ async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatc
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Fail graph")
 
-    def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
         event = GraphStepEvent(
             task_id=task_id,
             stage="EXPLORE",

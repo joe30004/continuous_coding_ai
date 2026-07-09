@@ -10,6 +10,7 @@ from app.db.repository import (
     TaskRepository,
     current_timestamp,
 )
+from app.db.schema import DEFAULT_PROJECT_ID, init_db
 
 
 def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
@@ -19,6 +20,95 @@ def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
     assert timestamp.endswith("+08:00")
     assert parsed.utcoffset() == timedelta(hours=8)
     assert parsed.microsecond == 0
+
+
+def test_repository_creates_and_reads_project(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    project = repository.create_project(
+        "Task Manager",
+        "D:/work/prj_task_manager",
+        "Development project",
+        "master",
+    )
+
+    assert project.name == "Task Manager"
+    assert project.repo_path == "D:/work/prj_task_manager"
+    assert project.description == "Development project"
+    assert project.default_branch == "master"
+    assert repository.get_project(project.id) == project
+    assert project in repository.list_projects()
+
+
+def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    first_project = repository.create_project("First", "/repo/first")
+    second_project = repository.create_project("Second", "/repo/second")
+
+    first_task = repository.create_task("First task", "Run first", project_id=first_project.id)
+    second_task = repository.create_task("Second task", "Run second", project_id=second_project.id)
+
+    assert first_task.project_id == first_project.id
+    assert second_task.project_id == second_project.id
+    first_project_tasks = repository.list_tasks(project_id=first_project.id)
+    second_project_tasks = repository.list_tasks(project_id=second_project.id)
+    assert [task.id for task in first_project_tasks] == [first_task.id]
+    assert [task.id for task in second_project_tasks] == [second_task.id]
+
+
+def test_repository_legacy_task_creation_uses_default_project(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    task = repository.create_task("Legacy", "Use default project")
+
+    assert task.project_id == DEFAULT_PROJECT_ID
+    default_project = repository.get_project(DEFAULT_PROJECT_ID)
+    assert default_project is not None
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[0].payload == {"title": "Legacy", "project_id": DEFAULT_PROJECT_ID}
+
+
+def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
+    path = tmp_path / "legacy.db"
+    with open_connection(str(path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE tasks (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              description TEXT NOT NULL,
+              status TEXT NOT NULL,
+              workflow_id TEXT,
+              workflow_run_id TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO tasks (id, title, description, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "task-1",
+                "Legacy",
+                "Old row",
+                "CREATED",
+                "2026-07-09T18:00:00+08:00",
+                "2026-07-09T18:00:00+08:00",
+            ),
+        )
+
+    init_db(str(path))
+    init_db(str(path))
+
+    repository = TaskRepository(str(path))
+    task = repository.get_task("task-1")
+    assert task is not None
+    assert task.project_id == DEFAULT_PROJECT_ID
+    assert repository.get_project(DEFAULT_PROJECT_ID) is not None
 
 
 def test_repository_normalizes_stored_utc_timestamps_to_shanghai_seconds(sqlite_path):

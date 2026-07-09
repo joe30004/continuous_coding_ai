@@ -205,6 +205,52 @@ def test_ready_reports_both_failures_without_short_circuit(sqlite_path, monkeypa
     }
 
 
+def test_project_api_create_list_get_and_scoped_tasks(sqlite_path):
+    client = build_client(sqlite_path)
+
+    create_project = client.post(
+        "/projects",
+        json={
+            "name": "Task Manager",
+            "repo_path": "D:/work/prj_task_manager",
+            "description": "Development project",
+            "default_branch": "master",
+        },
+    )
+    assert create_project.status_code == 201
+    project = create_project.json()
+    assert project["name"] == "Task Manager"
+    assert project["repo_path"] == "D:/work/prj_task_manager"
+    assert project["default_branch"] == "master"
+
+    assert client.get(f"/projects/{project['id']}").json() == project
+    assert project["id"] in [item["id"] for item in client.get("/projects").json()]
+
+    task_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Project task", "description": "Run in project"},
+    )
+    assert task_response.status_code == 201
+    task = task_response.json()
+    assert task["project_id"] == project["id"]
+
+    scoped_response = client.get(f"/projects/{project['id']}/tasks")
+    assert scoped_response.status_code == 200
+    assert [item["id"] for item in scoped_response.json()] == [task["id"]]
+
+
+def test_project_api_missing_project_returns_404(sqlite_path):
+    client = build_client(sqlite_path)
+
+    assert client.get("/projects/missing").status_code == 404
+    assert client.get("/projects/missing/tasks").status_code == 404
+    response = client.post(
+        "/projects/missing/tasks",
+        json={"title": "Missing", "description": "No project"},
+    )
+    assert response.status_code == 404
+
+
 def test_task_api_create_list_get_and_start(sqlite_path):
     temporal_client = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
@@ -216,6 +262,7 @@ def test_task_api_create_list_get_and_start(sqlite_path):
     assert create_response.status_code == 201
     task = create_response.json()
     assert task["status"] == "CREATED"
+    assert task["project_id"]
 
     list_response = client.get("/tasks")
     assert list_response.status_code == 200

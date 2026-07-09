@@ -119,17 +119,58 @@ def check_ready_ok(base_url: str) -> None:
     log_ok("/ready reported SQLite ok, Temporal ok, and worker status")
 
 
-def create_task(base_url: str, title: str, description: str) -> str:
+def get_or_create_project(args) -> str:
+    status_code, body = request_json(args.base_url, "GET", "/projects")
+    assert_status("GET /projects", status_code, 200, body)
+    require(isinstance(body, list), f"GET /projects returned non-list body: {body}")
+    for project in body:
+        if not isinstance(project, dict):
+            continue
+        project_id = project.get("id")
+        if project.get("name") == args.project_name and isinstance(project_id, str):
+            log_ok(f"using existing project {project_id}")
+            return project_id
+
+    status_code, body = request_json(
+        args.base_url,
+        "POST",
+        "/projects",
+        {
+            "name": args.project_name,
+            "repo_path": args.project_repo_path,
+            "description": "Smoke check project",
+            "default_branch": args.project_default_branch,
+        },
+    )
+    assert_status("POST /projects", status_code, 201, body)
+    require(isinstance(body, dict), f"POST /projects returned non-object body: {body}")
+    project_id = body.get("id")
+    require(isinstance(project_id, str) and project_id, f"POST /projects did not return id: {body}")
+    log_ok(f"created project {project_id}")
+    return project_id
+
+
+def create_task(base_url: str, project_id: str, title: str, description: str) -> str:
     status_code, body = request_json(
         base_url,
         "POST",
-        "/tasks",
+        f"/projects/{project_id}/tasks",
         {"title": title, "description": description},
     )
-    assert_status("POST /tasks", status_code, 201, body)
-    require(isinstance(body, dict), f"POST /tasks returned non-object body: {body}")
+    assert_status(f"POST /projects/{project_id}/tasks", status_code, 201, body)
+    require(
+        isinstance(body, dict),
+        f"POST /projects/{{project_id}}/tasks returned non-object body: {body}",
+    )
     task_id = body.get("id")
-    require(isinstance(task_id, str) and task_id, f"POST /tasks did not return task id: {body}")
+    require(
+        isinstance(task_id, str) and task_id,
+        f"POST /projects/{{project_id}}/tasks did not return task id: {body}",
+    )
+    require(
+        body.get("project_id") == project_id,
+        f"New task was not project-scoped: {body}",
+    )
     require(body.get("status") == "CREATED", f"New task was not CREATED: {body}")
     log_ok(f"created task {task_id}")
     return task_id
@@ -234,14 +275,16 @@ def check_expected_artifacts(detail: dict[str, Any]) -> None:
 def run_degraded(args) -> None:
     check_health(args.base_url)
     check_ready_degraded(args.base_url)
-    task_id = create_task(args.base_url, args.title, args.description)
+    project_id = get_or_create_project(args)
+    task_id = create_task(args.base_url, project_id, args.title, args.description)
     start_task_degraded(args.base_url, task_id)
 
 
 def run_temporal(args) -> str:
     check_health(args.base_url)
     check_ready_ok(args.base_url)
-    task_id = create_task(args.base_url, args.title, args.description)
+    project_id = get_or_create_project(args)
+    task_id = create_task(args.base_url, project_id, args.title, args.description)
     start_task_temporal(args.base_url, task_id)
     detail = get_task_detail(args.base_url, task_id)
     task = detail.get("task", {})
@@ -270,7 +313,8 @@ def run_auto(args) -> None:
     ready_status, ready_body = request_json(args.base_url, "GET", "/ready")
     if ready_status == 503 and ready_temporal_unavailable(ready_body):
         log_ok("auto mode detected degraded API with Temporal unavailable")
-        task_id = create_task(args.base_url, args.title, args.description)
+        project_id = get_or_create_project(args)
+        task_id = create_task(args.base_url, project_id, args.title, args.description)
         start_task_degraded(args.base_url, task_id)
         return
 
@@ -278,7 +322,8 @@ def run_auto(args) -> None:
     require(isinstance(ready_body, dict), f"GET /ready returned non-object body: {ready_body}")
     require(ready_body.get("status") == "ready", f"GET /ready was not ready: {ready_body}")
     log_ok("auto mode detected Temporal-ready API")
-    task_id = create_task(args.base_url, args.title, args.description)
+    project_id = get_or_create_project(args)
+    task_id = create_task(args.base_url, project_id, args.title, args.description)
     start_task_temporal(args.base_url, task_id)
     detail = maybe_poll_for_worker(args.base_url, task_id, args.timeout, args.interval)
     if detail is not None:
@@ -297,6 +342,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--interval", type=float, default=1.0)
     parser.add_argument("--title", default="Smoke task")
     parser.add_argument("--description", default="Run smoke check through the local MVP.")
+    parser.add_argument("--project-name", default="Smoke Project")
+    parser.add_argument("--project-repo-path", default=".")
+    parser.add_argument("--project-default-branch", default="main")
     return parser.parse_args()
 
 

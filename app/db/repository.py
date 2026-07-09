@@ -8,6 +8,12 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.db.connection import open_connection
+from app.db.schema import (
+    DEFAULT_PROJECT_BRANCH,
+    DEFAULT_PROJECT_DESCRIPTION,
+    DEFAULT_PROJECT_ID,
+    DEFAULT_PROJECT_NAME,
+)
 
 TASK_STATUS_CREATED = "CREATED"
 TASK_STATUS_QUEUED = "QUEUED"
@@ -27,8 +33,20 @@ SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
+class ProjectRecord:
+    id: str
+    name: str
+    repo_path: str
+    description: str | None
+    default_branch: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class TaskRecord:
     id: str
+    project_id: str | None
     title: str
     description: str
     status: str
@@ -63,6 +81,12 @@ class TaskDetail:
     task: TaskRecord
     events: list[EventRecord]
     artifacts: list[ArtifactRecord]
+
+
+@dataclass(frozen=True)
+class TaskExecutionContext:
+    task: TaskRecord
+    project: ProjectRecord
 
 
 @dataclass(frozen=True)
@@ -106,9 +130,22 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
     return decoded
 
 
+def _project_from_row(row: Any) -> ProjectRecord:
+    return ProjectRecord(
+        id=row["id"],
+        name=row["name"],
+        repo_path=row["repo_path"],
+        description=row["description"],
+        default_branch=row["default_branch"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
 def _task_from_row(row: Any) -> TaskRecord:
     return TaskRecord(
         id=row["id"],
+        project_id=row["project_id"],
         title=row["title"],
         description=row["description"],
         status=row["status"],
@@ -156,23 +193,126 @@ class TaskRepository:
     def __init__(self, sqlite_path: str | None = None) -> None:
         self.sqlite_path = sqlite_path
 
-    def create_task(self, title: str, description: str) -> TaskRecord:
+    def ensure_default_project(self) -> ProjectRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO projects (
+                  id,
+                  name,
+                  repo_path,
+                  description,
+                  default_branch,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO NOTHING
+                """,
+                (
+                    DEFAULT_PROJECT_ID,
+                    DEFAULT_PROJECT_NAME,
+                    ".",
+                    DEFAULT_PROJECT_DESCRIPTION,
+                    DEFAULT_PROJECT_BRANCH,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (DEFAULT_PROJECT_ID,),
+            ).fetchone()
+        return _project_from_row(row)
+
+    def create_project(
+        self,
+        name: str,
+        repo_path: str,
+        description: str | None = None,
+        default_branch: str = DEFAULT_PROJECT_BRANCH,
+    ) -> ProjectRecord:
+        project_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO projects (
+                  id,
+                  name,
+                  repo_path,
+                  description,
+                  default_branch,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (project_id, name, repo_path, description, default_branch, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        return _project_from_row(row)
+
+    def get_project(self, project_id: str) -> ProjectRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+        return _project_from_row(row) if row else None
+
+    def list_projects(self, *, limit: int = 100) -> list[ProjectRecord]:
+        limit = max(1, min(limit, 200))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM projects
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [_project_from_row(row) for row in rows]
+
+    def create_task(
+        self,
+        title: str,
+        description: str,
+        project_id: str | None = None,
+    ) -> TaskRecord:
+        if project_id is None:
+            project_id = self.ensure_default_project().id
+        elif self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+
         task_id = str(uuid4())
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
-                INSERT INTO tasks (id, title, description, status, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO tasks (
+                  id,
+                  project_id,
+                  title,
+                  description,
+                  status,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, title, description, TASK_STATUS_CREATED, now, now),
+                (task_id, project_id, title, description, TASK_STATUS_CREATED, now, now),
             )
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "TASK_CREATED",
                 "Task created",
-                {"title": title},
+                {"title": title, "project_id": project_id},
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row)
@@ -182,33 +322,45 @@ class TaskRepository:
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
 
+    def get_task_execution_context(self, task_id: str) -> TaskExecutionContext | None:
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        if task.project_id is None:
+            raise ValueError(f"Task has no project_id: {task_id}")
+        project = self.get_project(task.project_id)
+        if project is None:
+            raise ValueError(f"Project not found: {task.project_id}")
+        return TaskExecutionContext(task=task, project=project)
+
     def list_tasks(
         self,
         *,
+        project_id: str | None = None,
         status: str | None = None,
         limit: int = 50,
     ) -> list[TaskRecord]:
         limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if status:
+            clauses.append("status = ?")
+            parameters.append(status)
+
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with open_connection(self.sqlite_path) as connection:
-            if status:
-                rows = connection.execute(
-                    """
-                    SELECT * FROM tasks
-                    WHERE status = ?
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = connection.execute(
-                    """
-                    SELECT * FROM tasks
-                    ORDER BY created_at DESC
-                    LIMIT ?
-                    """,
-                    (limit,),
-                ).fetchall()
+            rows = connection.execute(
+                f"""
+                SELECT * FROM tasks
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
         return [_task_from_row(row) for row in rows]
 
     def update_task_status(self, task_id: str, status: str) -> TaskRecord | None:
