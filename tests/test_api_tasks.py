@@ -1,8 +1,11 @@
 from dataclasses import dataclass
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
+from app.api import routes as api_routes
 from app.api.routes import get_repository, get_temporal_client
+from app.config import Settings, get_settings
 from app.db.repository import TaskRepository
 from app.db.schema import init_db
 from app.main import create_app
@@ -19,13 +22,96 @@ class FakeTemporalClient:
         return FakeWorkflowHandle()
 
 
-def build_client(sqlite_path: str, override_temporal: bool = True) -> TestClient:
+def build_client(
+    sqlite_path: str,
+    override_temporal: bool = True,
+    temporal_dependency=None,
+) -> TestClient:
     init_db(sqlite_path)
     app = create_app()
+    app.dependency_overrides[get_settings] = lambda: Settings(sqlite_path=sqlite_path)
     app.dependency_overrides[get_repository] = lambda: TaskRepository(sqlite_path)
     if override_temporal:
-        app.dependency_overrides[get_temporal_client] = lambda: FakeTemporalClient()
+        app.dependency_overrides[get_temporal_client] = temporal_dependency or (
+            lambda: FakeTemporalClient()
+        )
     return TestClient(app)
+
+
+def test_health_remains_ok(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "ok"}
+
+
+def test_ready_reports_sqlite_and_temporal_ok(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/ready")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ready",
+        "checks": {
+            "sqlite": {"status": "ok"},
+            "temporal": {"status": "ok"},
+        },
+    }
+
+
+def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
+    async def fail_temporal():
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to connect to Temporal server: Temporal unavailable",
+        )
+
+    client = build_client(sqlite_path, temporal_dependency=fail_temporal)
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {
+            "sqlite": {"status": "ok"},
+            "temporal": {
+                "status": "unavailable",
+                "detail": "Failed to connect to Temporal server: Temporal unavailable",
+            },
+        },
+    }
+
+
+def test_ready_reports_both_failures_without_short_circuit(sqlite_path, monkeypatch):
+    def fail_sqlite(sqlite_path):
+        raise RuntimeError("SQLite unavailable")
+
+    async def fail_temporal():
+        raise HTTPException(
+            status_code=503,
+            detail="Failed to connect to Temporal server: Temporal unavailable",
+        )
+
+    monkeypatch.setattr(api_routes, "check_connection", fail_sqlite)
+    client = build_client(sqlite_path, temporal_dependency=fail_temporal)
+
+    response = client.get("/ready")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "status": "not_ready",
+        "checks": {
+            "sqlite": {"status": "unavailable", "detail": "SQLite unavailable"},
+            "temporal": {
+                "status": "unavailable",
+                "detail": "Failed to connect to Temporal server: Temporal unavailable",
+            },
+        },
+    }
 
 
 def test_task_api_create_list_get_and_start(sqlite_path):

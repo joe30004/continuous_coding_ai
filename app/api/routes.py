@@ -1,6 +1,7 @@
-from typing import Annotated
+from inspect import isawaitable
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from app.api.schemas import (
@@ -45,15 +46,49 @@ def to_task_summary(task) -> TaskSummary:
     )
 
 
+async def resolve_temporal_client_for_ready(request: Request) -> object:
+    dependency = request.app.dependency_overrides.get(get_temporal_client, get_temporal_client)
+    result = dependency()
+    if isawaitable(result):
+        return await result
+    return result
+
+
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @router.get("/ready")
-def ready(settings: SettingsDep) -> dict[str, str]:
-    check_connection(settings.sqlite_path)
-    return {"status": "ready"}
+async def ready(
+    request: Request,
+    response: Response,
+    settings: SettingsDep,
+) -> dict[str, Any]:
+    checks: dict[str, dict[str, str]] = {}
+
+    try:
+        check_connection(settings.sqlite_path)
+        checks["sqlite"] = {"status": "ok"}
+    except Exception as exc:
+        checks["sqlite"] = {"status": "unavailable", "detail": str(exc)}
+
+    try:
+        await resolve_temporal_client_for_ready(request)
+        checks["temporal"] = {"status": "ok"}
+    except HTTPException as exc:
+        checks["temporal"] = {"status": "unavailable", "detail": str(exc.detail)}
+    except Exception as exc:
+        checks["temporal"] = {"status": "unavailable", "detail": str(exc)}
+
+    is_ready = all(check["status"] == "ok" for check in checks.values())
+    if not is_ready:
+        response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+
+    return {
+        "status": "ready" if is_ready else "not_ready",
+        "checks": checks,
+    }
 
 
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
