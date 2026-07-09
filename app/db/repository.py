@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from app.db.connection import open_connection
 
@@ -21,6 +22,8 @@ RUNTIME_COMPONENT_STOPPED = "stopped"
 RUNTIME_COMPONENT_FAILED = "failed"
 RUNTIME_COMPONENT_STALE = "stale"
 RUNTIME_COMPONENT_UNAVAILABLE = "unavailable"
+
+SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
 
 
 @dataclass(frozen=True)
@@ -82,12 +85,16 @@ class RuntimeComponentHealth:
     metadata: dict[str, Any] | None = None
 
 
-def utc_now() -> str:
-    return datetime.now(UTC).isoformat()
+def current_timestamp() -> str:
+    return datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
 
 
-def _parse_utc(value: str) -> datetime:
+def _parse_timestamp(value: str) -> datetime:
     return datetime.fromisoformat(value)
+
+
+def _format_timestamp(value: str) -> str:
+    return _parse_timestamp(value).astimezone(SHANGHAI_TZ).isoformat(timespec="seconds")
 
 
 def _decode_json(value: str | None) -> dict[str, Any] | None:
@@ -107,8 +114,8 @@ def _task_from_row(row: Any) -> TaskRecord:
         status=row["status"],
         workflow_id=row["workflow_id"],
         workflow_run_id=row["workflow_run_id"],
-        created_at=row["created_at"],
-        updated_at=row["updated_at"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -119,7 +126,7 @@ def _event_from_row(row: Any) -> EventRecord:
         type=row["type"],
         message=row["message"],
         payload=_decode_json(row["payload_json"]),
-        created_at=row["created_at"],
+        created_at=_format_timestamp(row["created_at"]),
     )
 
 
@@ -131,7 +138,7 @@ def _artifact_from_row(row: Any) -> ArtifactRecord:
         type=row["type"],
         name=row["name"],
         payload=payload or {},
-        created_at=row["created_at"],
+        created_at=_format_timestamp(row["created_at"]),
     )
 
 
@@ -139,9 +146,9 @@ def _runtime_component_from_row(row: Any) -> RuntimeComponentRecord:
     return RuntimeComponentRecord(
         name=row["name"],
         status=row["status"],
-        last_seen_at=row["last_seen_at"],
+        last_seen_at=_format_timestamp(row["last_seen_at"]),
         detail=_decode_json(row["detail_json"]),
-        updated_at=row["updated_at"],
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -151,7 +158,7 @@ class TaskRepository:
 
     def create_task(self, title: str, description: str) -> TaskRecord:
         task_id = str(uuid4())
-        now = utc_now()
+        now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -205,7 +212,7 @@ class TaskRepository:
         return [_task_from_row(row) for row in rows]
 
     def update_task_status(self, task_id: str, status: str) -> TaskRecord | None:
-        now = utc_now()
+        now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
@@ -222,7 +229,7 @@ class TaskRepository:
         workflow_run_id: str | None = None,
         status: str = TASK_STATUS_QUEUED,
     ) -> TaskRecord | None:
-        now = utc_now()
+        now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -263,7 +270,7 @@ class TaskRepository:
         name: str,
         payload: dict[str, Any],
     ) -> ArtifactRecord:
-        now = utc_now()
+        now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             cursor = connection.execute(
                 """
@@ -321,7 +328,7 @@ class TaskRepository:
         detail: dict[str, Any] | None = None,
         now: str | None = None,
     ) -> RuntimeComponentRecord:
-        timestamp = now or utc_now()
+        timestamp = now or current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -376,8 +383,8 @@ class TaskRepository:
                 detail="No worker heartbeat has been recorded",
             )
 
-        current_time = _parse_utc(now or utc_now())
-        last_seen_at = _parse_utc(record.last_seen_at)
+        current_time = _parse_timestamp(now or current_timestamp())
+        last_seen_at = _parse_timestamp(record.last_seen_at)
         age_seconds = max(0.0, (current_time - last_seen_at).total_seconds())
         if record.status == RUNTIME_COMPONENT_FAILED:
             return RuntimeComponentHealth(
@@ -427,7 +434,7 @@ class TaskRepository:
         message: str,
         payload: dict[str, Any] | None,
     ) -> int:
-        now = utc_now()
+        now = current_timestamp()
         cursor = connection.execute(
             """
             INSERT INTO task_events (task_id, type, message, payload_json, created_at)
