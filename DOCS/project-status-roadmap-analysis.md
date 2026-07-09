@@ -113,7 +113,7 @@ VERIFY_RESULT
 DELIVERY_REPORT
 ```
 
-### 原型 UI
+### 原型 UI 与 Worker 可观测性
 
 项目已经有无构建步骤的原型 UI：
 
@@ -124,29 +124,17 @@ GET /ui
 它直接由 FastAPI 返回 inline HTML/CSS/JavaScript，调用现有 API，可以：
 
 - 展示 `/health` 和 `/ready`。
-- 展示 SQLite 和 Temporal 状态。
+- 展示 SQLite、Temporal 和 Worker 状态。
+- 按状态展示任务看板。
 - 创建任务。
-- 查看任务列表。
 - 查看任务详情、events 和 artifacts。
 - 调用 `/tasks/{task_id}/start`。
 - 在 Temporal 未启动时显示 degraded readiness 和受控 `503` 错误。
+- 在 worker 未运行或 heartbeat 过期时提示任务可能停留在 `QUEUED`。
 
 ## 当前主要缺口
 
-### 1. UI 仍然是原型级列表
-
-后端已经有任务状态、事件、产物和 readiness 信息，但 UI 目前还没有充分把这些信息组织成一个直观的长任务看板。
-
-当前最明显的缺口不是 API 能力，而是可视化表达：
-
-- 缺少按状态分组的任务看板。
-- 缺少任务数量概览。
-- 缺少状态筛选。
-- 缺少自动刷新。
-- 长任务从 `QUEUED` 到 `RUNNING` 到 `SUCCEEDED` 的变化不够直观。
-- events 和 artifacts 还可以更像时间线和产物卡片。
-
-### 2. 完整 Temporal + Worker 链路仍需在可用环境中验证
+### 1. 完整 Temporal + Worker 链路仍需在可用环境中验证
 
 在没有 Temporal dev server 的环境中，当前只能验证 degraded 模式。项目已经支持完整链路，但仍需要在 Temporal server 和 worker 都可用的环境中运行：
 
@@ -166,7 +154,7 @@ python scripts/smoke_check.py --expect worker
 - 最终状态为 `SUCCEEDED`。
 - artifacts 包含五个预期阶段产物。
 
-### 3. 失败、重试和取消语义仍然较弱
+### 2. 失败、重试和取消语义仍然较弱
 
 当前有 `FAILED` 状态，但产品语义还不完整：
 
@@ -176,7 +164,7 @@ python scripts/smoke_check.py --expect worker
 - 尚未支持取消任务。
 - 尚未支持 `CANCELLED`、`NEEDS_HUMAN` 等更完整状态。
 
-### 4. LangGraph 仍是 stub 执行图
+### 3. LangGraph 仍是 stub 执行图
 
 当前 LangGraph 流程是 MVP stub：
 
@@ -194,38 +182,36 @@ INTAKE -> EXPLORE -> PLAN -> VERIFY -> DELIVER
 
 ## 推荐下一步
 
-当前最值得做的下一步是：把 `/ui` 从简单原型升级为可演示的任务看板。
+当前最值得做的下一步是：验证完整 Temporal + Worker 链路，并围绕失败、重试和取消补齐产品语义。
 
 原因：
 
-- 不需要新增后端 API。
-- 不需要新增前端依赖。
-- 可以直接复用已有 `GET /tasks?status=...`。
-- 可以马上提升 demo 效果。
-- 可以让任务状态、Temporal readiness、events、artifacts 更直观。
-- 也能暴露后续产品需求，例如 retry、cancel、worker observability。
+- `/ui` 已经具备任务看板、状态筛选、自动刷新、事件时间线和产物卡片。
+- `/ready` 已经能区分 SQLite、Temporal server 和 Worker heartbeat。
+- 现在最关键的未知点是完整链路在 Temporal server + worker 都可用时是否能稳定跑到 `SUCCEEDED`。
+- 任务卡住、失败、重试和取消是长任务系统进入真实使用前必须补齐的能力。
 
-推荐 UI 增强范围：
+推荐近期增强范围：
 
-1. 按状态展示任务栏位：
-   - `CREATED`
-   - `QUEUED`
-   - `RUNNING`
-   - `SUCCEEDED`
-   - `FAILED`
-2. 增加任务数量概览：
-   - total
-   - created
-   - in progress
-   - succeeded
-   - failed
-3. 增加状态筛选 tabs。
-4. 增加可选自动刷新。
-5. 优化任务详情面板。
-6. 把 events 展示成时间线。
-7. 把 artifacts 展示成产物卡片。
-8. 在 Temporal 不可用时明确说明：创建和查询任务仍可用，启动任务会返回受控 `503`。
-9. 在浏览器端对 API 返回文本做 HTML escaping，避免原型 UI 直接插入未转义文本。
+1. 在可用环境中运行完整链路 smoke check：
+   - `temporal server start-dev`
+   - `python -m app.temporal_app.worker`
+   - `uvicorn app.main:app --reload`
+   - `python scripts/smoke_check.py --expect worker`
+2. 增强失败原因展示：
+   - 失败阶段
+   - 错误类型
+   - 错误信息
+   - 相关 event/artifact
+3. 设计 retry 语义：
+   - 复用原 task 还是创建新 task
+   - workflow id 如何处理
+   - 失败任务能否保留历史 artifacts
+4. 设计 cancel 语义：
+   - 新增 `CANCELLED` 状态
+   - API 取消 Temporal workflow
+   - UI 显示取消原因和时间
+5. 后续再考虑把 inline UI 拆分到 `app/static/`。
 
 ## 近中期路线图
 

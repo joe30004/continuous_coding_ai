@@ -1,8 +1,15 @@
 import asyncio
+from contextlib import suppress
 
 from temporalio.worker import Worker
 
-from app.config import get_settings
+from app.config import Settings, get_settings
+from app.db.repository import (
+    RUNTIME_COMPONENT_FAILED,
+    RUNTIME_COMPONENT_OK,
+    RUNTIME_COMPONENT_STOPPED,
+    TaskRepository,
+)
 from app.db.schema import init_db
 from app.temporal_app.activities import (
     finalize_task,
@@ -14,9 +21,24 @@ from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
 
 
+async def record_worker_heartbeats(
+    repository: TaskRepository,
+    settings: Settings,
+) -> None:
+    detail = {"task_queue": settings.temporal_task_queue}
+    while True:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=RUNTIME_COMPONENT_OK,
+            detail=detail,
+        )
+        await asyncio.sleep(settings.worker_heartbeat_interval_seconds)
+
+
 async def main() -> None:
     settings = get_settings()
     init_db(settings.sqlite_path)
+    repository = TaskRepository(settings.sqlite_path)
     client = await get_temporal_client()
     worker = Worker(
         client,
@@ -24,7 +46,38 @@ async def main() -> None:
         workflows=[TaskWorkflow],
         activities=[mark_task_running, run_task_graph, finalize_task, mark_task_failed],
     )
-    await worker.run()
+    repository.record_runtime_component_heartbeat(
+        settings.worker_runtime_component_name,
+        status=RUNTIME_COMPONENT_OK,
+        detail={"task_queue": settings.temporal_task_queue},
+    )
+    heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings))
+    try:
+        await worker.run()
+    except asyncio.CancelledError:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=RUNTIME_COMPONENT_STOPPED,
+            detail={"task_queue": settings.temporal_task_queue, "reason": "cancelled"},
+        )
+        raise
+    except Exception as exc:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=RUNTIME_COMPONENT_FAILED,
+            detail={"task_queue": settings.temporal_task_queue, "error": str(exc)},
+        )
+        raise
+    else:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=RUNTIME_COMPONENT_STOPPED,
+            detail={"task_queue": settings.temporal_task_queue, "reason": "worker stopped"},
+        )
+    finally:
+        heartbeat_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await heartbeat_task
 
 
 if __name__ == "__main__":

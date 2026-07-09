@@ -1,4 +1,11 @@
-from app.db.repository import TASK_STATUS_RUNNING, TaskRepository
+from app.db.repository import (
+    RUNTIME_COMPONENT_FAILED,
+    RUNTIME_COMPONENT_OK,
+    RUNTIME_COMPONENT_STALE,
+    RUNTIME_COMPONENT_UNAVAILABLE,
+    TASK_STATUS_RUNNING,
+    TaskRepository,
+)
 
 
 def test_repository_creates_and_reads_task_detail(sqlite_path):
@@ -54,3 +61,75 @@ def test_repository_sets_workflow_metadata(sqlite_path):
     assert updated.workflow_id == f"task-{task.id}"
     assert updated.workflow_run_id == "run-id"
     assert updated.status == "QUEUED"
+
+
+def test_repository_records_runtime_component_heartbeat(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    created = repository.record_runtime_component_heartbeat(
+        "temporal-worker",
+        detail={"task_queue": "task-manager"},
+        now="2026-07-09T10:00:00+00:00",
+    )
+    updated = repository.record_runtime_component_heartbeat(
+        "temporal-worker",
+        detail={"task_queue": "task-manager", "pid": 123},
+        now="2026-07-09T10:00:05+00:00",
+    )
+
+    assert created.name == "temporal-worker"
+    assert created.status == RUNTIME_COMPONENT_OK
+    assert created.detail == {"task_queue": "task-manager"}
+    assert updated.last_seen_at == "2026-07-09T10:00:05+00:00"
+    assert updated.detail == {"task_queue": "task-manager", "pid": 123}
+
+
+def test_repository_reports_runtime_component_health(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    unavailable = repository.get_runtime_component_health(
+        "temporal-worker",
+        stale_after_seconds=15,
+        now="2026-07-09T10:00:00+00:00",
+    )
+    assert unavailable.status == RUNTIME_COMPONENT_UNAVAILABLE
+
+    repository.record_runtime_component_heartbeat(
+        "temporal-worker",
+        now="2026-07-09T10:00:00+00:00",
+    )
+    fresh = repository.get_runtime_component_health(
+        "temporal-worker",
+        stale_after_seconds=15,
+        now="2026-07-09T10:00:05+00:00",
+    )
+    stale = repository.get_runtime_component_health(
+        "temporal-worker",
+        stale_after_seconds=15,
+        now="2026-07-09T10:00:20+00:00",
+    )
+
+    assert fresh.status == RUNTIME_COMPONENT_OK
+    assert fresh.age_seconds == 5
+    assert stale.status == RUNTIME_COMPONENT_STALE
+    assert stale.age_seconds == 20
+
+
+def test_repository_reports_failed_runtime_component(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    repository.record_runtime_component_heartbeat(
+        "temporal-worker",
+        status=RUNTIME_COMPONENT_FAILED,
+        detail={"error": "worker crashed"},
+        now="2026-07-09T10:00:00+00:00",
+    )
+
+    health = repository.get_runtime_component_health(
+        "temporal-worker",
+        stale_after_seconds=15,
+        now="2026-07-09T10:00:01+00:00",
+    )
+
+    assert health.status == RUNTIME_COMPONENT_FAILED
+    assert health.metadata == {"error": "worker crashed"}

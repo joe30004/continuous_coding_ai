@@ -32,9 +32,20 @@ CREATE TABLE IF NOT EXISTS artifacts (
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS runtime_components (
+  name TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL,
+  detail_json TEXT,
+  updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
+CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
+CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
+  ON runtime_components(last_seen_at);
 """
 
 

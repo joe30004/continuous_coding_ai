@@ -68,13 +68,16 @@ http://localhost:8000/ui
 
 这是一个无构建步骤的可视化原型，直接调用现有 FastAPI 接口。它可以：
 
-- 展示 `/health`、`/ready`、SQLite、Temporal 的运行状态
+- 展示 `/health`、`/ready`、SQLite、Temporal、Worker 的运行状态
+- 按状态展示任务看板并筛选任务
 - 创建任务并刷新任务列表
 - 查看任务详情、events 和 artifacts
 - 调用 `POST /tasks/{task_id}/start` 启动任务
 - 在 Temporal 未启动时显示 degraded readiness 和受控的 `503` 错误
+- 在 worker 未运行或 heartbeat 过期时提示任务可能停留在 `QUEUED`
 
 创建和查询任务只需要 SQLite；成功启动任务需要 Temporal dev server，完整执行到 `SUCCEEDED` 还需要 worker。
+Temporal server 可用只表示任务可以被提交到 Temporal；Worker 状态来自 SQLite 中的 heartbeat，用于判断是否有执行器正在消费任务。
 
 ## Smoke test
 
@@ -103,7 +106,7 @@ python scripts/smoke_check.py --expect degraded
 预期结果：
 
 - `/health` 返回 `200`
-- `/ready` 返回 `503`，其中 SQLite 为 `ok`，Temporal 为 `unavailable`
+- `/ready` 返回 `503`，其中 SQLite 为 `ok`，Temporal 为 `unavailable`，Worker 状态会单独展示
 - `POST /tasks` 创建任务成功
 - `POST /tasks/{task_id}/start` 返回受控的 `503`
 
@@ -125,6 +128,8 @@ python scripts/smoke_check.py --expect temporal
 预期结果：
 
 - `/ready` 返回 `200`
+- SQLite 和 Temporal 为 `ok`
+- Worker 可能为 `unavailable` 或 `stale`，表示尚未检测到可用执行器
 - 任务创建成功
 - 任务启动成功，状态进入 `QUEUED`
 - 如果 worker 未启动，任务可能保持 `QUEUED`
@@ -147,6 +152,7 @@ python scripts/smoke_check.py --expect worker
 
 预期最终结果：
 
+- `/ready` 中 Worker 为 `ok`
 - task status 为 `SUCCEEDED`
 - events 包含创建、启动、graph step、成功事件
 - artifacts 包含 `INTAKE_SUMMARY`、`EXPLORE_REPORT`、`IMPLEMENT_PLAN`、`VERIFY_RESULT`、`DELIVERY_REPORT`

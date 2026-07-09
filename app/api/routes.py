@@ -16,7 +16,12 @@ from app.api.schemas import (
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
-from app.db.repository import STARTABLE_STATUSES, TASK_STATUS_QUEUED, TaskRepository
+from app.db.repository import (
+    STARTABLE_STATUSES,
+    TASK_STATUS_QUEUED,
+    RuntimeComponentHealth,
+    TaskRepository,
+)
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
 
@@ -55,6 +60,23 @@ async def resolve_temporal_client_for_ready(request: Request) -> object:
     return result
 
 
+def runtime_health_to_check(health: RuntimeComponentHealth) -> dict[str, Any]:
+    check: dict[str, Any] = {
+        "status": health.status,
+        "detail": health.detail,
+        "name": health.name,
+    }
+    if health.last_seen_at is not None:
+        check["last_seen_at"] = health.last_seen_at
+    if health.age_seconds is not None:
+        check["age_seconds"] = round(health.age_seconds, 3)
+    if health.reported_status is not None:
+        check["reported_status"] = health.reported_status
+    if health.metadata is not None:
+        check["metadata"] = health.metadata
+    return check
+
+
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -65,8 +87,9 @@ async def ready(
     request: Request,
     response: Response,
     settings: SettingsDep,
+    repository: RepositoryDep,
 ) -> dict[str, Any]:
-    checks: dict[str, dict[str, str]] = {}
+    checks: dict[str, dict[str, Any]] = {}
 
     try:
         check_connection(settings.sqlite_path)
@@ -82,12 +105,25 @@ async def ready(
     except Exception as exc:
         checks["temporal"] = {"status": "unavailable", "detail": str(exc)}
 
-    is_ready = all(check["status"] == "ok" for check in checks.values())
-    if not is_ready:
+    try:
+        worker_health = repository.get_runtime_component_health(
+            settings.worker_runtime_component_name,
+            stale_after_seconds=settings.worker_heartbeat_stale_after_seconds,
+        )
+        checks["worker"] = runtime_health_to_check(worker_health)
+    except Exception as exc:
+        checks["worker"] = {"status": "unavailable", "detail": str(exc)}
+
+    hard_checks_ok = all(
+        checks[name]["status"] == "ok"
+        for name in ("sqlite", "temporal")
+        if name in checks
+    )
+    if not hard_checks_ok:
         response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
     return {
-        "status": "ready" if is_ready else "not_ready",
+        "status": "ready" if hard_checks_ok else "not_ready",
         "checks": checks,
     }
 
@@ -198,7 +234,7 @@ def ui() -> str:
       gap: 0.75rem;
       margin-bottom: 1rem;
     }
-    .status-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .status-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .summary-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .status-card, .summary-card { display: grid; gap: 0.3rem; }
     .summary-card strong { font-size: 1.6rem; }
@@ -366,6 +402,7 @@ def ui() -> str:
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedFilter: 'ALL',
+      workerStatus: 'unknown',
       autoRefreshTimer: null,
     };
     const messageArea = document.querySelector('#message-area');
@@ -382,8 +419,8 @@ def ui() -> str:
 
     function badgeClass(status) {
       if (['ok', 'ready', 'SUCCEEDED'].includes(status)) return 'ok';
-      if (['unavailable', 'not_ready', 'FAILED'].includes(status)) return 'bad';
-      if (['QUEUED', 'RUNNING', 'CREATED'].includes(status)) return 'warn';
+      if (['unavailable', 'not_ready', 'failed', 'FAILED'].includes(status)) return 'bad';
+      if (['stale', 'QUEUED', 'RUNNING', 'CREATED'].includes(status)) return 'warn';
       return 'neutral';
     }
 
@@ -449,14 +486,20 @@ def ui() -> str:
       const readyBody = ready.body || {};
       const checks = readyBody.checks || {};
       const temporal = checks.temporal || {};
+      const worker = checks.worker || {};
+      state.workerStatus = worker.status || 'unknown';
       const temporalHint = temporal.status === 'unavailable'
         ? 'Temporal 不可用：可创建/查看任务，启动任务会返回受控 503。'
         : temporal.detail;
+      const workerHint = worker.status === 'ok'
+        ? 'Worker heartbeat 正常，任务应会被消费。'
+        : worker.detail || '未检测到 worker，QUEUED 任务可能不会继续执行。';
       const cards = [
         renderReadinessCard('/health', health.body?.status || health.status),
         renderReadinessCard('/ready', readyBody.status || ready.status),
         renderReadinessCard('SQLite', checks.sqlite?.status, checks.sqlite?.detail),
         renderReadinessCard('Temporal', temporal.status, temporalHint),
+        renderReadinessCard('Worker', worker.status, workerHint),
       ];
       document.querySelector('#readiness-panel').innerHTML = cards.join('');
     }
@@ -624,9 +667,12 @@ def ui() -> str:
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
       const canStart = task.status === 'CREATED' && !task.workflow_id;
-      const helper = canStart
-        ? '该任务可以启动 Temporal workflow。'
-        : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
+      const workerBlocked = task.status === 'QUEUED' && state.workerStatus !== 'ok';
+      const helper = workerBlocked
+        ? '任务已排队，但未检测到可用 worker，可能会停留在 QUEUED。'
+        : canStart
+          ? '该任务可以启动 Temporal workflow。'
+          : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
       const startDisabled = canStart ? '' : 'disabled';
       const eventsHtml = events.length
         ? events.map(renderEvent).join('')

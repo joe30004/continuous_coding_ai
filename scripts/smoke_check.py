@@ -82,6 +82,19 @@ def ready_temporal_unavailable(body: Any) -> bool:
     return temporal.get("status") == "unavailable"
 
 
+def worker_status(body: Any) -> str | None:
+    if not isinstance(body, dict):
+        return None
+    checks = body.get("checks")
+    if not isinstance(checks, dict):
+        return None
+    worker = checks.get("worker")
+    if not isinstance(worker, dict):
+        return None
+    status = worker.get("status")
+    return status if isinstance(status, str) else None
+
+
 def check_ready_degraded(base_url: str) -> None:
     status_code, body = request_json(base_url, "GET", "/ready")
     assert_status("GET /ready", status_code, 503, body)
@@ -90,7 +103,8 @@ def check_ready_degraded(base_url: str) -> None:
     checks = body.get("checks", {})
     require(checks.get("sqlite", {}).get("status") == "ok", f"SQLite is not ok: {body}")
     require(ready_temporal_unavailable(body), f"Temporal is not unavailable: {body}")
-    log_ok("/ready reported SQLite ok and Temporal unavailable")
+    require(worker_status(body) in {"unavailable", "stale", "ok"}, f"Worker check missing: {body}")
+    log_ok("/ready reported SQLite ok, Temporal unavailable, and worker status")
 
 
 def check_ready_ok(base_url: str) -> None:
@@ -101,7 +115,8 @@ def check_ready_ok(base_url: str) -> None:
     checks = body.get("checks", {})
     require(checks.get("sqlite", {}).get("status") == "ok", f"SQLite is not ok: {body}")
     require(checks.get("temporal", {}).get("status") == "ok", f"Temporal is not ok: {body}")
-    log_ok("/ready reported SQLite ok and Temporal ok")
+    require(worker_status(body) in {"unavailable", "stale", "ok"}, f"Worker check missing: {body}")
+    log_ok("/ready reported SQLite ok, Temporal ok, and worker status")
 
 
 def create_task(base_url: str, title: str, description: str) -> str:
@@ -236,7 +251,15 @@ def run_temporal(args) -> str:
     return task_id
 
 
+def check_worker_ready(base_url: str) -> None:
+    status_code, body = request_json(base_url, "GET", "/ready")
+    assert_status("GET /ready", status_code, 200, body)
+    require(worker_status(body) == "ok", f"Worker is not reporting ok: {body}")
+    log_ok("/ready reported worker ok")
+
+
 def run_worker(args) -> None:
+    check_worker_ready(args.base_url)
     task_id = run_temporal(args)
     detail = poll_for_success(args.base_url, task_id, args.timeout, args.interval)
     check_expected_artifacts(detail)

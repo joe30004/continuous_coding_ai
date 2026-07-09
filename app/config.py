@@ -8,6 +8,9 @@ class Settings(BaseSettings):
     temporal_address: str = "localhost:7233"
     temporal_namespace: str = "default"
     temporal_task_queue: str = "task-manager"
+    worker_heartbeat_interval_seconds: float = 5.0
+    worker_heartbeat_stale_after_seconds: float = 15.0
+    worker_runtime_component_name: str = "temporal-worker"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

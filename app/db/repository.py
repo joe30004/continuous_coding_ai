@@ -16,6 +16,12 @@ TASK_STATUS_FAILED = "FAILED"
 
 STARTABLE_STATUSES = {TASK_STATUS_CREATED, TASK_STATUS_FAILED}
 
+RUNTIME_COMPONENT_OK = "ok"
+RUNTIME_COMPONENT_STOPPED = "stopped"
+RUNTIME_COMPONENT_FAILED = "failed"
+RUNTIME_COMPONENT_STALE = "stale"
+RUNTIME_COMPONENT_UNAVAILABLE = "unavailable"
+
 
 @dataclass(frozen=True)
 class TaskRecord:
@@ -56,8 +62,32 @@ class TaskDetail:
     artifacts: list[ArtifactRecord]
 
 
+@dataclass(frozen=True)
+class RuntimeComponentRecord:
+    name: str
+    status: str
+    last_seen_at: str
+    detail: dict[str, Any] | None
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class RuntimeComponentHealth:
+    name: str
+    status: str
+    detail: str
+    last_seen_at: str | None = None
+    age_seconds: float | None = None
+    reported_status: str | None = None
+    metadata: dict[str, Any] | None = None
+
+
 def utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _parse_utc(value: str) -> datetime:
+    return datetime.fromisoformat(value)
 
 
 def _decode_json(value: str | None) -> dict[str, Any] | None:
@@ -102,6 +132,16 @@ def _artifact_from_row(row: Any) -> ArtifactRecord:
         name=row["name"],
         payload=payload or {},
         created_at=row["created_at"],
+    )
+
+
+def _runtime_component_from_row(row: Any) -> RuntimeComponentRecord:
+    return RuntimeComponentRecord(
+        name=row["name"],
+        status=row["status"],
+        last_seen_at=row["last_seen_at"],
+        detail=_decode_json(row["detail_json"]),
+        updated_at=row["updated_at"],
     )
 
 
@@ -263,6 +303,112 @@ class TaskRepository:
             task=_task_from_row(task_row),
             events=[_event_from_row(row) for row in event_rows],
             artifacts=[_artifact_from_row(row) for row in artifact_rows],
+        )
+
+    def record_runtime_component_heartbeat(
+        self,
+        name: str,
+        *,
+        status: str = RUNTIME_COMPONENT_OK,
+        detail: dict[str, Any] | None = None,
+        now: str | None = None,
+    ) -> RuntimeComponentRecord:
+        timestamp = now or utc_now()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO runtime_components (
+                  name,
+                  status,
+                  last_seen_at,
+                  detail_json,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(name) DO UPDATE SET
+                  status = excluded.status,
+                  last_seen_at = excluded.last_seen_at,
+                  detail_json = excluded.detail_json,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    name,
+                    status,
+                    timestamp,
+                    json.dumps(detail) if detail is not None else None,
+                    timestamp,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM runtime_components WHERE name = ?",
+                (name,),
+            ).fetchone()
+        return _runtime_component_from_row(row)
+
+    def get_runtime_component(self, name: str) -> RuntimeComponentRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM runtime_components WHERE name = ?",
+                (name,),
+            ).fetchone()
+        return _runtime_component_from_row(row) if row else None
+
+    def get_runtime_component_health(
+        self,
+        name: str,
+        *,
+        stale_after_seconds: float,
+        now: str | None = None,
+    ) -> RuntimeComponentHealth:
+        record = self.get_runtime_component(name)
+        if record is None:
+            return RuntimeComponentHealth(
+                name=name,
+                status=RUNTIME_COMPONENT_UNAVAILABLE,
+                detail="No worker heartbeat has been recorded",
+            )
+
+        current_time = _parse_utc(now or utc_now())
+        last_seen_at = _parse_utc(record.last_seen_at)
+        age_seconds = max(0.0, (current_time - last_seen_at).total_seconds())
+        if record.status == RUNTIME_COMPONENT_FAILED:
+            return RuntimeComponentHealth(
+                name=name,
+                status=RUNTIME_COMPONENT_FAILED,
+                detail="Worker reported a failure",
+                last_seen_at=record.last_seen_at,
+                age_seconds=age_seconds,
+                reported_status=record.status,
+                metadata=record.detail,
+            )
+        if record.status != RUNTIME_COMPONENT_OK:
+            return RuntimeComponentHealth(
+                name=name,
+                status=RUNTIME_COMPONENT_UNAVAILABLE,
+                detail=f"Worker last reported {record.status}",
+                last_seen_at=record.last_seen_at,
+                age_seconds=age_seconds,
+                reported_status=record.status,
+                metadata=record.detail,
+            )
+        if age_seconds > stale_after_seconds:
+            return RuntimeComponentHealth(
+                name=name,
+                status=RUNTIME_COMPONENT_STALE,
+                detail="Worker heartbeat is stale",
+                last_seen_at=record.last_seen_at,
+                age_seconds=age_seconds,
+                reported_status=record.status,
+                metadata=record.detail,
+            )
+        return RuntimeComponentHealth(
+            name=name,
+            status=RUNTIME_COMPONENT_OK,
+            detail="Worker heartbeat is fresh",
+            last_seen_at=record.last_seen_at,
+            age_seconds=age_seconds,
+            reported_status=record.status,
+            metadata=record.detail,
         )
 
     def _append_event_in_connection(

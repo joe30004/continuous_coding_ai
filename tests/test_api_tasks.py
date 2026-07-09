@@ -47,7 +47,7 @@ def test_health_remains_ok(sqlite_path):
     assert response.json() == {"status": "ok"}
 
 
-def test_ready_reports_sqlite_and_temporal_ok(sqlite_path):
+def test_ready_reports_sqlite_temporal_and_worker_status(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/ready")
@@ -58,8 +58,28 @@ def test_ready_reports_sqlite_and_temporal_ok(sqlite_path):
         "checks": {
             "sqlite": {"status": "ok"},
             "temporal": {"status": "ok"},
+            "worker": {
+                "status": "unavailable",
+                "detail": "No worker heartbeat has been recorded",
+                "name": "temporal-worker",
+            },
         },
     }
+
+
+def test_ready_reports_fresh_worker(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    repository.record_runtime_component_heartbeat("temporal-worker")
+    client = build_client(sqlite_path)
+
+    response = client.get("/ready")
+    body = response.json()
+
+    assert response.status_code == 200
+    assert body["status"] == "ready"
+    assert body["checks"]["worker"]["status"] == "ok"
+    assert body["checks"]["worker"]["name"] == "temporal-worker"
+    assert body["checks"]["worker"]["last_seen_at"]
 
 
 def test_ui_prototype_renders(sqlite_path):
@@ -79,6 +99,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert "RUNNING" in response.text
     assert "SUCCEEDED" in response.text
     assert "FAILED" in response.text
+    assert "Worker" in response.text
     assert "/ready" in response.text
     assert "/tasks?status=" in response.text
 
@@ -102,6 +123,11 @@ def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
             "temporal": {
                 "status": "unavailable",
                 "detail": "Failed to connect to Temporal server: Temporal unavailable",
+            },
+            "worker": {
+                "status": "unavailable",
+                "detail": "No worker heartbeat has been recorded",
+                "name": "temporal-worker",
             },
         },
     }
@@ -130,6 +156,11 @@ def test_ready_reports_both_failures_without_short_circuit(sqlite_path, monkeypa
             "temporal": {
                 "status": "unavailable",
                 "detail": "Failed to connect to Temporal server: Temporal unavailable",
+            },
+            "worker": {
+                "status": "unavailable",
+                "detail": "No worker heartbeat has been recorded",
+                "name": "temporal-worker",
             },
         },
     }
