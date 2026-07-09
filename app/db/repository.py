@@ -273,12 +273,20 @@ class TaskRepository:
                 (task_id, artifact_type, name, json.dumps(payload), now),
             )
             artifact_id = int(cursor.lastrowid)
+            event_payload: dict[str, Any] = {
+                "artifact_id": artifact_id,
+                "type": artifact_type,
+                "name": name,
+            }
+            for key in ("schema_version", "stage", "stage_status"):
+                if key in payload:
+                    event_payload[key] = payload[key]
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "ARTIFACT_CREATED",
                 f"Artifact created: {artifact_type}",
-                {"artifact_id": artifact_id, "type": artifact_type, "name": name},
+                event_payload,
             )
             row = connection.execute(
                 "SELECT * FROM artifacts WHERE id = ?",

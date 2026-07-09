@@ -8,6 +8,7 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     TaskRepository,
 )
+from app.graph.schemas import GRAPH_SCHEMA_VERSION, STAGE_STATUS_FAILED, STAGE_STATUS_STARTED
 from app.graph.task_graph import run_task_graph as run_langgraph_task
 
 
@@ -32,21 +33,20 @@ async def run_task_graph(task_id: str) -> dict:
     if task is None:
         raise ValueError(f"Task not found: {task_id}")
 
-    repository.append_event(task_id, "GRAPH_STEP_STARTED", "Task graph started", {"step": "START"})
     result = run_langgraph_task(task_id=task.id, title=task.title, description=task.description)
 
     for artifact in result.artifacts:
-        step = (
-            artifact.type.removesuffix("_SUMMARY")
-            .removesuffix("_REPORT")
-            .removesuffix("_PLAN")
-            .removesuffix("_RESULT")
-        )
         repository.append_event(
             task_id,
-            "GRAPH_STEP_COMPLETED",
-            f"Graph produced artifact: {artifact.type}",
-            {"step": step, "artifact_type": artifact.type},
+            "GRAPH_STEP_STARTED",
+            f"Graph step started: {artifact.stage}",
+            {
+                "schema_version": GRAPH_SCHEMA_VERSION,
+                "stage": artifact.stage,
+                "stage_status": STAGE_STATUS_STARTED,
+                "sequence": artifact.sequence,
+                "artifact_type": artifact.type,
+            },
         )
         persisted_artifact = repository.create_artifact(
             task_id,
@@ -54,13 +54,31 @@ async def run_task_graph(task_id: str) -> dict:
             artifact.name,
             artifact.payload,
         )
+        repository.append_event(
+            task_id,
+            "GRAPH_STEP_COMPLETED",
+            f"Graph produced artifact: {artifact.type}",
+            {
+                "schema_version": GRAPH_SCHEMA_VERSION,
+                "stage": artifact.stage,
+                "stage_status": artifact.stage_status,
+                "sequence": artifact.sequence,
+                "artifact_id": persisted_artifact.id,
+                "artifact_type": artifact.type,
+                "artifact_name": artifact.name,
+            },
+        )
         if artifact.type == "VERIFY_RESULT":
             passed = bool(artifact.payload.get("passed"))
+            stage_status = artifact.stage_status if passed else STAGE_STATUS_FAILED
             repository.append_event(
                 task_id,
                 "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
                 "Verification command completed" if passed else "Verification command failed",
                 {
+                    "schema_version": GRAPH_SCHEMA_VERSION,
+                    "stage": artifact.stage,
+                    "stage_status": stage_status,
                     "artifact_id": persisted_artifact.id,
                     "passed": passed,
                     "exit_code": artifact.payload.get("exit_code"),

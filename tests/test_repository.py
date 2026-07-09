@@ -34,6 +34,38 @@ def test_repository_creates_and_reads_task_detail(sqlite_path):
     assert detail.artifacts == [artifact]
 
 
+def test_repository_copies_artifact_stage_metadata_to_event(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Persist artifact metadata")
+
+    repository.create_artifact(
+        task.id,
+        "EXPLORE_REPORT",
+        "Explore report",
+        {
+            "schema_version": 1,
+            "stage": "EXPLORE",
+            "stage_status": "COMPLETED",
+            "summary": "Explored the task",
+        },
+    )
+
+    detail = repository.get_task_detail(task.id)
+
+    assert detail is not None
+    artifact_event = detail.events[-1]
+    assert artifact_event.type == "ARTIFACT_CREATED"
+    assert artifact_event.payload == {
+        "artifact_id": detail.artifacts[0].id,
+        "type": "EXPLORE_REPORT",
+        "name": "Explore report",
+        "schema_version": 1,
+        "stage": "EXPLORE",
+        "stage_status": "COMPLETED",
+    }
+
+
+
 def test_repository_lists_and_filters_tasks(sqlite_path):
     repository = TaskRepository(sqlite_path)
     first = repository.create_task("First", "First task")

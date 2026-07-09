@@ -398,6 +398,13 @@ def ui() -> str:
   <script>
     const STATUSES = ['CREATED', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'];
     const FILTERS = ['ALL', ...STATUSES];
+    const ARTIFACT_STAGE_BY_TYPE = {
+      INTAKE_SUMMARY: 'INTAKE',
+      EXPLORE_REPORT: 'EXPLORE',
+      IMPLEMENT_PLAN: 'PLAN',
+      VERIFY_RESULT: 'VERIFY',
+      DELIVERY_REPORT: 'DELIVER',
+    };
     const state = {
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
@@ -600,8 +607,26 @@ def ui() -> str:
       document.querySelector('#last-refresh').textContent = `刷新于 ${refreshTime}`;
     }
 
+    function previewValue(value) {
+      if (Array.isArray(value)) return value.join(', ');
+      if (value && typeof value === 'object') return JSON.stringify(value);
+      return value;
+    }
+
+    function previewRowsFromFields(fields) {
+      if (!Array.isArray(fields)) return [];
+      return fields.map((field) => `
+        <div class="detail-item">
+          <small class="muted">${escapeHtml(field.label || field.key || 'value')}</small>
+          <div>${escapeHtml(previewValue(field.value))}</div>
+        </div>
+      `);
+    }
+
     function payloadPreview(payload) {
       if (!payload || typeof payload !== 'object') return '';
+      const uiRows = previewRowsFromFields(payload.ui?.preview_fields);
+      if (uiRows.length) return `<div class="detail-grid">${uiRows.join('')}</div>`;
       const keys = [
         'summary',
         'normalized_request',
@@ -614,7 +639,7 @@ def ui() -> str:
         'status',
       ];
       const rows = keys.filter((key) => key in payload).map((key) => {
-        const value = Array.isArray(payload[key]) ? payload[key].join(', ') : payload[key];
+        const value = previewValue(payload[key]);
         return `
           <div class="detail-item">
             <small class="muted">${escapeHtml(key)}</small>
@@ -625,6 +650,20 @@ def ui() -> str:
       return rows.length ? `<div class="detail-grid">${rows.join('')}</div>` : '';
     }
 
+    function artifactStage(artifact) {
+      return artifact.payload?.stage || ARTIFACT_STAGE_BY_TYPE[artifact.type] || 'UNKNOWN';
+    }
+
+    function artifactStageStatus(artifact) {
+      return artifact.payload?.stage_status || 'COMPLETED';
+    }
+
+    function stageSummary(payload) {
+      if (!payload || typeof payload !== 'object' || !payload.stage) return '';
+      const status = payload.stage_status ? ` · ${payload.stage_status}` : '';
+      return `<p><span class="badge ${badgeClass(payload.stage_status || payload.stage)}">${escapeHtml(payload.stage)}${escapeHtml(status)}</span></p>`;
+    }
+
     function renderEvent(event) {
       const payload = event.payload ? formatPayload(event.payload) : '';
       return `
@@ -633,6 +672,7 @@ def ui() -> str:
             <strong>${escapeHtml(event.type)}</strong>
             <small class="muted">${escapeHtml(event.created_at)}</small>
           </div>
+          ${stageSummary(event.payload)}
           <p>${escapeHtml(event.message)}</p>
           ${payload ? `
             <details>
@@ -646,13 +686,17 @@ def ui() -> str:
 
     function renderArtifact(artifact) {
       const payload = formatPayload(artifact.payload);
+      const stage = artifactStage(artifact);
+      const stageStatus = artifactStageStatus(artifact);
       return `
         <article class="artifact">
           <div class="row">
-            <strong>${escapeHtml(artifact.type)}</strong>
+            <div>
+              <strong>${escapeHtml(stage)} · ${escapeHtml(stageStatus)}</strong>
+              <p class="muted">${escapeHtml(artifact.type)} · ${escapeHtml(artifact.name)}</p>
+            </div>
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
-          <p>${escapeHtml(artifact.name)}</p>
           ${payloadPreview(artifact.payload)}
           <details>
             <summary>Raw artifact JSON</summary>

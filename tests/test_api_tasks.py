@@ -102,6 +102,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "Worker" in response.text
     assert "/ready" in response.text
     assert "/tasks?status=" in response.text
+    assert "ARTIFACT_STAGE_BY_TYPE" in response.text
+    assert "preview_fields" in response.text
+    assert "stage_status" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
