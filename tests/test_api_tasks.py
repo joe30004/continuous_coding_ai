@@ -62,6 +62,19 @@ def test_ready_reports_sqlite_and_temporal_ok(sqlite_path):
     }
 
 
+def test_ui_prototype_renders(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    assert "text/html" in response.headers["content-type"]
+    assert "Task Manager" in response.text
+    assert "task-form" in response.text
+    assert "/ready" in response.text
+    assert "/tasks" in response.text
+
+
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
     async def fail_temporal():
         raise HTTPException(

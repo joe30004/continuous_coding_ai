@@ -58,6 +58,24 @@ python -m app.temporal_app.worker
 uvicorn app.main:app --reload
 ```
 
+## Prototype UI
+
+启动 API 后打开：
+
+```text
+http://localhost:8000/ui
+```
+
+这是一个无构建步骤的可视化原型，直接调用现有 FastAPI 接口。它可以：
+
+- 展示 `/health`、`/ready`、SQLite、Temporal 的运行状态
+- 创建任务并刷新任务列表
+- 查看任务详情、events 和 artifacts
+- 调用 `POST /tasks/{task_id}/start` 启动任务
+- 在 Temporal 未启动时显示 degraded readiness 和受控的 `503` 错误
+
+创建和查询任务只需要 SQLite；成功启动任务需要 Temporal dev server，完整执行到 `SUCCEEDED` 还需要 worker。
+
 ## Smoke test
 
 推荐使用脚本化 smoke check：
