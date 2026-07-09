@@ -1,0 +1,67 @@
+import pytest
+from pydantic import ValidationError
+
+from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.workflows.loader import load_default_workflow
+from app.workflows.validator import WorkflowValidationError, validate_workflow
+
+
+def test_default_workflow_yaml_matches_current_builtin_flow():
+    workflow = load_default_workflow()
+
+    assert workflow.api_version == "task-manager/v1"
+    assert workflow.kind == "Workflow"
+    assert workflow.metadata.id == "default_builtin"
+    assert workflow.metadata.version == 1
+    assert workflow.spec.entrypoint == "intake"
+    assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == [
+        ("intake", "builtin:intake", []),
+        ("explore", "builtin:explore", ["intake"]),
+        ("plan", "builtin:plan", ["explore"]),
+        ("verify", "builtin:verify", ["plan"]),
+        ("deliver", "builtin:deliver", ["verify"]),
+    ]
+
+
+def test_default_workflow_validates_against_builtin_registry():
+    validate_workflow(load_default_workflow(), build_default_registry())
+
+
+def test_workflow_validation_rejects_unknown_node_type():
+    workflow = load_default_workflow().model_copy(deep=True)
+    workflow.spec.nodes[0].uses = "builtin:missing"
+
+    with pytest.raises(WorkflowValidationError, match="Unknown node type"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_missing_dependency():
+    workflow = load_default_workflow().model_copy(deep=True)
+    workflow.spec.nodes[1].needs = ["missing"]
+
+    with pytest.raises(WorkflowValidationError, match="depends on missing nodes"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_cycles():
+    workflow = load_default_workflow().model_copy(deep=True)
+    workflow.spec.nodes[0].needs = ["deliver"]
+
+    with pytest.raises(WorkflowValidationError, match="acyclic"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_branching_until_parallel_runtime_exists():
+    workflow = load_default_workflow().model_copy(deep=True)
+    workflow.spec.nodes[2].needs = ["intake"]
+
+    with pytest.raises(WorkflowValidationError, match="serial node chains"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_node_rejects_executable_yaml_fields():
+    workflow = load_default_workflow().model_dump(by_alias=True)
+    workflow["spec"]["nodes"][0]["python"] = "print('nope')"
+
+    with pytest.raises(ValidationError):
+        load_default_workflow().model_validate(workflow)

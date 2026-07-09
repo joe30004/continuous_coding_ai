@@ -15,6 +15,7 @@ dependencies = [
   "langgraph>=0.2",
   "pydantic>=2.7",
   "pydantic-settings>=2.3",
+  "PyYAML>=6.0",
 ]
 
 [project.optional-dependencies]
@@ -27,6 +28,9 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+
+[tool.setuptools.package-data]
+"app.workflows" = ["defaults/*.yaml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

@@ -1,0 +1,30 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: default_builtin
+  version: 1
+  name: 默认任务流程
+
+spec:
+  entrypoint: intake
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: explore
+      uses: builtin:explore
+      needs: [intake]
+
+    - id: plan
+      uses: builtin:plan
+      needs: [explore]
+
+    - id: verify
+      uses: builtin:verify
+      needs: [plan]
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [verify]

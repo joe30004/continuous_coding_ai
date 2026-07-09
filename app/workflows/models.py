@@ -1,0 +1,39 @@
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class WorkflowMetadata(BaseModel):
+    id: str
+    version: int | str
+    name: str
+    description: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkflowNodeSpec(BaseModel):
+    id: str
+    uses: str
+    needs: list[str] = Field(default_factory=list)
+    config: dict[str, Any] = Field(default_factory=dict, alias="with")
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class WorkflowSpec(BaseModel):
+    entrypoint: str
+    nodes: list[WorkflowNodeSpec]
+    inputs: dict[str, Any] = Field(default_factory=dict)
+    permissions: dict[str, Any] = Field(default_factory=dict)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkflowDefinition(BaseModel):
+    api_version: Literal["task-manager/v1"] = Field(alias="apiVersion")
+    kind: Literal["Workflow"]
+    metadata: WorkflowMetadata
+    spec: WorkflowSpec
+
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)

@@ -1,0 +1,107 @@
+from collections import defaultdict, deque
+
+from pydantic import ValidationError
+
+from app.platform_nodes.registry import NodeRegistry
+from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
+
+
+class WorkflowValidationError(ValueError):
+    pass
+
+
+def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> None:
+    nodes = workflow.spec.nodes
+    if not nodes:
+        raise WorkflowValidationError("Workflow must define at least one node")
+
+    by_id: dict[str, WorkflowNodeSpec] = {}
+    for node in nodes:
+        if node.id in by_id:
+            raise WorkflowValidationError(f"Duplicate workflow node id: {node.id}")
+        by_id[node.id] = node
+
+    if workflow.spec.entrypoint not in by_id:
+        raise WorkflowValidationError(f"Workflow entrypoint not found: {workflow.spec.entrypoint}")
+
+    for node in nodes:
+        if not registry.has(node.uses):
+            raise WorkflowValidationError(f"Unknown node type for {node.id}: {node.uses}")
+        missing_needs = [need for need in node.needs if need not in by_id]
+        if missing_needs:
+            raise WorkflowValidationError(
+                f"Node {node.id} depends on missing nodes: {', '.join(missing_needs)}"
+            )
+        registration = registry.get(node.uses)
+        try:
+            registration.config_schema.model_validate(node.config)
+        except ValidationError as exc:
+            raise WorkflowValidationError(f"Invalid config for node {node.id}: {exc}") from exc
+
+    _ensure_acyclic(nodes)
+    _ensure_serial(nodes)
+    _ensure_reachable_from_entrypoint(workflow.spec.entrypoint, nodes)
+
+
+def _ensure_acyclic(nodes: list[WorkflowNodeSpec]) -> None:
+    dependency_count = {node.id: len(node.needs) for node in nodes}
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        for need in node.needs:
+            dependents[need].append(node.id)
+
+    ready = deque(node_id for node_id, count in dependency_count.items() if count == 0)
+    visited = 0
+    while ready:
+        node_id = ready.popleft()
+        visited += 1
+        for dependent in dependents[node_id]:
+            dependency_count[dependent] -= 1
+            if dependency_count[dependent] == 0:
+                ready.append(dependent)
+
+    if visited != len(nodes):
+        raise WorkflowValidationError("Workflow graph must be acyclic")
+
+
+def _ensure_serial(nodes: list[WorkflowNodeSpec]) -> None:
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        for need in node.needs:
+            dependents[need].append(node.id)
+
+    branching_nodes = sorted(
+        node_id for node_id, node_dependents in dependents.items() if len(node_dependents) > 1
+    )
+    fan_in_nodes = sorted(node.id for node in nodes if len(node.needs) > 1)
+    if branching_nodes or fan_in_nodes:
+        details = []
+        if branching_nodes:
+            details.append(f"branching nodes: {', '.join(branching_nodes)}")
+        if fan_in_nodes:
+            details.append(f"fan-in nodes: {', '.join(fan_in_nodes)}")
+        raise WorkflowValidationError(
+            "MVP workflow execution only supports serial node chains; " + "; ".join(details)
+        )
+
+
+def _ensure_reachable_from_entrypoint(entrypoint: str, nodes: list[WorkflowNodeSpec]) -> None:
+    dependents: dict[str, list[str]] = defaultdict(list)
+    for node in nodes:
+        for need in node.needs:
+            dependents[need].append(node.id)
+
+    reachable: set[str] = set()
+    stack = [entrypoint]
+    while stack:
+        node_id = stack.pop()
+        if node_id in reachable:
+            continue
+        reachable.add(node_id)
+        stack.extend(dependents[node_id])
+
+    unreachable = sorted(node.id for node in nodes if node.id not in reachable)
+    if unreachable:
+        raise WorkflowValidationError(
+            f"Workflow nodes are not reachable from entrypoint: {', '.join(unreachable)}"
+        )

@@ -316,7 +316,25 @@ def _wrap_node(
     return wrapped
 
 
+DEFAULT_NODE_DEFINITIONS = NODE_DEFINITIONS
+
+
 def build_task_graph(callbacks: GraphCallbacks | None = None):
+    if NODE_DEFINITIONS != DEFAULT_NODE_DEFINITIONS:
+        return _build_legacy_task_graph(callbacks=callbacks)
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+    from app.workflows.compiler import compile_workflow
+    from app.workflows.loader import load_default_workflow
+
+    return compile_workflow(
+        load_default_workflow(),
+        build_default_registry(),
+        callbacks=callbacks,
+    )
+
+
+def _build_legacy_task_graph(callbacks: GraphCallbacks | None = None):
     graph = StateGraph(TaskGraphState)
     for node_name, stage, artifact_type, node_fn in NODE_DEFINITIONS:
         graph.add_node(

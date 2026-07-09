@@ -1,0 +1,108 @@
+from collections import defaultdict
+
+from langgraph.graph import END, StateGraph
+
+from app.graph.schemas import GraphArtifact
+from app.graph.task_graph import GraphCallbacks, GraphStepEvent, TaskGraphState
+from app.platform_nodes.registry import NodeRegistry
+from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
+from app.workflows.validator import validate_workflow
+
+
+def compile_workflow(
+    workflow: WorkflowDefinition,
+    registry: NodeRegistry,
+    callbacks: GraphCallbacks | None = None,
+):
+    validate_workflow(workflow, registry)
+
+    graph = StateGraph(TaskGraphState)
+    for node in workflow.spec.nodes:
+        registration = registry.get(node.uses)
+        graph.add_node(
+            node.id,
+            _wrap_registered_node(
+                registration.node_fn,
+                stage=registration.stage,
+                artifact_type=registration.artifact_type,
+                callbacks=callbacks,
+            ),
+        )
+
+    graph.set_entry_point(workflow.spec.entrypoint)
+    dependents = _dependents(workflow.spec.nodes)
+    for node in workflow.spec.nodes:
+        for dependent in dependents[node.id]:
+            graph.add_edge(node.id, dependent)
+        if not dependents[node.id]:
+            graph.add_edge(node.id, END)
+
+    return graph.compile()
+
+
+def _dependents(nodes: list[WorkflowNodeSpec]) -> dict[str, list[str]]:
+    dependents: dict[str, list[str]] = defaultdict(list)
+    node_positions = {node.id: index for index, node in enumerate(nodes)}
+    for node in nodes:
+        dependents.setdefault(node.id, [])
+        for need in node.needs:
+            dependents[need].append(node.id)
+    for node_id in dependents:
+        dependents[node_id].sort(key=node_positions.__getitem__)
+    return dependents
+
+
+def _step_event(
+    state: TaskGraphState,
+    *,
+    stage: str,
+    stage_status: str,
+    artifact_type: str,
+) -> GraphStepEvent:
+    return GraphStepEvent(
+        task_id=state["task_id"],
+        stage=stage,
+        stage_status=stage_status,
+        sequence=len(state["artifacts"]) + 1,
+        artifact_type=artifact_type,
+    )
+
+
+def _wrap_registered_node(
+    node_fn,
+    *,
+    stage: str,
+    artifact_type: str,
+    callbacks: GraphCallbacks | None,
+):
+    def wrapped(state: TaskGraphState) -> TaskGraphState:
+        started_event = _step_event(
+            state,
+            stage=stage,
+            stage_status="STARTED",
+            artifact_type=artifact_type,
+        )
+        if callbacks and callbacks.on_step_started:
+            callbacks.on_step_started(started_event)
+
+        artifact_count = len(state["artifacts"])
+        try:
+            next_state = node_fn(state)
+        except BaseException as exc:
+            failed_event = GraphStepEvent(
+                task_id=started_event.task_id,
+                stage=started_event.stage,
+                stage_status="FAILED",
+                sequence=started_event.sequence,
+                artifact_type=started_event.artifact_type,
+            )
+            if callbacks and callbacks.on_step_failed:
+                callbacks.on_step_failed(failed_event, exc)
+            raise
+
+        if callbacks and callbacks.on_artifact_completed:
+            for artifact in next_state["artifacts"][artifact_count:]:
+                callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
+        return next_state
+
+    return wrapped
