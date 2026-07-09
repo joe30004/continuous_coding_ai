@@ -60,24 +60,71 @@ uvicorn app.main:app --reload
 
 ## Smoke test
 
-创建任务：
+推荐使用脚本化 smoke check：
 
 ```bash
-curl -X POST http://localhost:8000/tasks \
-  -H "Content-Type: application/json" \
-  -d '{"title":"Demo task","description":"Run the stub task graph."}'
+python scripts/smoke_check.py
 ```
 
-启动任务：
+脚本会通过真实 HTTP API 检查 `/health`、`/ready`、任务创建、任务启动，以及在 worker 可用时检查任务最终产物。
+
+### Temporal 未启动
+
+只启动 API：
 
 ```bash
-curl -X POST http://localhost:8000/tasks/{task_id}/start
+uvicorn app.main:app --reload
 ```
 
-查看任务详情：
+运行 degraded smoke check：
 
 ```bash
-curl http://localhost:8000/tasks/{task_id}
+python scripts/smoke_check.py --expect degraded
+```
+
+预期结果：
+
+- `/health` 返回 `200`
+- `/ready` 返回 `503`，其中 SQLite 为 `ok`，Temporal 为 `unavailable`
+- `POST /tasks` 创建任务成功
+- `POST /tasks/{task_id}/start` 返回受控的 `503`
+
+### 只启动 Temporal server
+
+启动 Temporal dev server 和 API：
+
+```bash
+temporal server start-dev
+uvicorn app.main:app --reload
+```
+
+运行 Temporal smoke check：
+
+```bash
+python scripts/smoke_check.py --expect temporal
+```
+
+预期结果：
+
+- `/ready` 返回 `200`
+- 任务创建成功
+- 任务启动成功，状态进入 `QUEUED`
+- 如果 worker 未启动，任务可能保持 `QUEUED`
+
+### 启动完整链路
+
+启动 Temporal dev server、worker 和 API：
+
+```bash
+temporal server start-dev
+python -m app.temporal_app.worker
+uvicorn app.main:app --reload
+```
+
+运行 worker smoke check：
+
+```bash
+python scripts/smoke_check.py --expect worker
 ```
 
 预期最终结果：
@@ -85,3 +132,15 @@ curl http://localhost:8000/tasks/{task_id}
 - task status 为 `SUCCEEDED`
 - events 包含创建、启动、graph step、成功事件
 - artifacts 包含 `INTAKE_SUMMARY`、`EXPLORE_REPORT`、`IMPLEMENT_PLAN`、`VERIFY_RESULT`、`DELIVERY_REPORT`
+
+仍可手动使用 curl 检查 API：
+
+```bash
+curl http://localhost:8000/health
+curl http://localhost:8000/ready
+curl -X POST http://localhost:8000/tasks \
+  -H "Content-Type: application/json" \
+  -d '{"title":"Demo task","description":"Run the stub task graph."}'
+curl -X POST http://localhost:8000/tasks/{task_id}/start
+curl http://localhost:8000/tasks/{task_id}
+```
