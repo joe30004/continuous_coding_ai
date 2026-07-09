@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict
 
 GRAPH_SCHEMA_VERSION = 1
 
-GraphStage = Literal["INTAKE", "EXPLORE", "PLAN", "VERIFY", "DELIVER"]
+GraphStage = Literal["INTAKE", "EXPLORE", "PLAN", "IMPLEMENT", "VERIFY", "DELIVER"]
 GraphStageStatus = Literal["STARTED", "COMPLETED", "FAILED", "SKIPPED"]
 GraphRunStatus = Literal["SUCCEEDED", "FAILED"]
 
@@ -17,6 +17,9 @@ ARTIFACT_STAGE_BY_TYPE: dict[str, GraphStage] = {
     "INTAKE_SUMMARY": "INTAKE",
     "EXPLORE_REPORT": "EXPLORE",
     "IMPLEMENT_PLAN": "PLAN",
+    "DIFF_PREVIEW": "IMPLEMENT",
+    "IMPLEMENT_RESULT": "IMPLEMENT",
+    "COMMAND_OUTPUT": "VERIFY",
     "VERIFY_RESULT": "VERIFY",
     "DELIVERY_REPORT": "DELIVER",
 }

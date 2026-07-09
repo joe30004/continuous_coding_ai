@@ -2,7 +2,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.platform_nodes.builtins.current_graph import build_default_registry
-from app.workflows.loader import load_default_workflow
+from app.workflows.loader import DEFAULT_WORKFLOW_PATH, load_default_workflow, load_workflow_yaml
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
 
@@ -25,6 +25,50 @@ def test_default_workflow_yaml_matches_current_builtin_flow():
 
 def test_default_workflow_validates_against_builtin_registry():
     validate_workflow(load_default_workflow(), build_default_registry())
+
+
+def test_default_registry_includes_generic_stage_2_nodes():
+    registry = build_default_registry()
+
+    assert "builtin:write_files" in registry.keys()
+    assert "builtin:apply_patch" in registry.keys()
+    assert "builtin:run_command" in registry.keys()
+    assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
+    assert registry.get("builtin:run_command").capabilities == ("process.exec",)
+
+
+def test_static_file_generation_workflow_validates_against_builtin_registry():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("static_file_generation_v1.yaml"))
+
+    validate_workflow(workflow, build_default_registry())
+    assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == [
+        ("intake", "builtin:intake", []),
+        ("implement", "builtin:write_files", ["intake"]),
+        ("verify", "builtin:run_command", ["implement"]),
+        ("deliver", "builtin:deliver", ["verify"]),
+    ]
+
+
+def test_workflow_validation_rejects_invalid_generic_node_config():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("static_file_generation_v1.yaml"))
+    workflow.spec.nodes[1].config = {"files": [{"path": "index.html"}]}
+
+    with pytest.raises(WorkflowValidationError, match="Invalid config"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_requires_permissions_for_side_effect_nodes():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("static_file_generation_v1.yaml"))
+    workflow.spec.permissions = {"commands": {"allow": [{"argv": ["python"]}]}}
+
+    with pytest.raises(WorkflowValidationError, match="filesystem.write"):
+        validate_workflow(workflow, build_default_registry())
+
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("static_file_generation_v1.yaml"))
+    workflow.spec.permissions = {"filesystem": {"write": ["index.html"]}}
+
+    with pytest.raises(WorkflowValidationError, match="commands.allow"):
+        validate_workflow(workflow, build_default_registry())
 
 
 def test_workflow_validation_rejects_unknown_node_type():

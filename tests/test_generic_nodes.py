@@ -1,0 +1,212 @@
+import sys
+
+import pytest
+
+from app.platform_nodes.builtins import generic
+from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.workflows.compiler import compile_workflow
+from app.workflows.models import WorkflowDefinition
+
+
+def make_state(tmp_path):
+    return {
+        "task_id": "task-1",
+        "title": "Demo",
+        "description": "Generate files",
+        "project": {
+            "id": "project-1",
+            "name": "Demo Project",
+            "repo_path": str(tmp_path),
+        },
+        "current_stage": "START",
+        "artifacts": [],
+        "status": "RUNNING",
+    }
+
+
+def make_workflow(nodes, permissions):
+    return WorkflowDefinition.model_validate(
+        {
+            "apiVersion": "task-manager/v1",
+            "kind": "Workflow",
+            "metadata": {"id": "test", "version": 1, "name": "Test"},
+            "spec": {
+                "entrypoint": nodes[0]["id"],
+                "permissions": permissions,
+                "nodes": nodes,
+            },
+        }
+    )
+
+
+def test_write_files_writes_allowed_file_and_emits_diff(tmp_path):
+    state = make_state(tmp_path)
+    config = generic.WriteFilesConfig.model_validate(
+        {
+            "overwrite": True,
+            "files": [{"path": "index.html", "content": "hello\n"}],
+        }
+    )
+
+    result = generic.write_files(
+        state,
+        config,
+        {"permissions": {"filesystem": {"write": ["index.html"]}}},
+    )
+
+    assert (tmp_path / "index.html").read_text(encoding="utf-8") == "hello\n"
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == [
+        "DIFF_PREVIEW",
+        "IMPLEMENT_RESULT",
+    ]
+    assert "+++ b/index.html" in result["artifacts"][0]["payload"]["diff"]
+
+
+def test_write_files_rejects_path_outside_permissions(tmp_path):
+    state = make_state(tmp_path)
+    config = generic.WriteFilesConfig.model_validate(
+        {"files": [{"path": "secrets.txt", "content": "nope"}]}
+    )
+
+    with pytest.raises(generic.PermissionError, match="not allowed"):
+        generic.write_files(
+            state,
+            config,
+            {"permissions": {"filesystem": {"write": ["index.html"]}}},
+        )
+
+
+@pytest.mark.parametrize("path", ["../escape.txt", ".git/config"])
+def test_write_files_rejects_unsafe_paths(tmp_path, path):
+    state = make_state(tmp_path)
+    config = generic.WriteFilesConfig.model_validate(
+        {"files": [{"path": path, "content": "nope"}]}
+    )
+
+    with pytest.raises(generic.PermissionError):
+        generic.write_files(
+            state,
+            config,
+            {"permissions": {"filesystem": {"write": ["**/*"]}}},
+        )
+
+
+def test_write_files_rejects_overwrite_by_default(tmp_path):
+    (tmp_path / "index.html").write_text("old\n", encoding="utf-8")
+    state = make_state(tmp_path)
+    config = generic.WriteFilesConfig.model_validate(
+        {"files": [{"path": "index.html", "content": "new\n"}]}
+    )
+
+    with pytest.raises(generic.PermissionError, match="overwrite=true"):
+        generic.write_files(
+            state,
+            config,
+            {"permissions": {"filesystem": {"write": ["index.html"]}}},
+        )
+
+
+def test_apply_patch_applies_unified_diff(tmp_path):
+    (tmp_path / "hello.txt").write_text("old\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"
+    state = make_state(tmp_path)
+
+    result = generic.apply_patch(
+        state,
+        generic.ApplyPatchConfig(patch=patch),
+        {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+    )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "new\n"
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == [
+        "DIFF_PREVIEW",
+        "IMPLEMENT_RESULT",
+    ]
+
+
+def test_apply_patch_rejects_conflicting_context(tmp_path):
+    (tmp_path / "hello.txt").write_text("actual\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"
+
+    with pytest.raises(ValueError, match="does not match"):
+        generic.apply_patch(
+            make_state(tmp_path),
+            generic.ApplyPatchConfig(patch=patch),
+            {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+        )
+
+
+def test_run_command_captures_success(tmp_path):
+    result = generic.run_command(
+        make_state(tmp_path),
+        generic.RunCommandConfig(
+            argv=["python", "-c", "print('ok')"],
+            cwd="{{ project.repo_path }}",
+            timeout_seconds=5,
+        ),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    artifact = result["artifacts"][0]
+    assert result["status"] == "SUCCEEDED"
+    assert artifact["type"] == "COMMAND_OUTPUT"
+    assert artifact["payload"]["argv"] == ["python", "-c", "print('ok')"]
+    assert artifact["payload"]["stdout"] == "ok\n"
+    assert artifact["payload"]["passed"] is True
+
+
+def test_run_command_rejects_disallowed_command(tmp_path):
+    with pytest.raises(generic.PermissionError, match="not allowed"):
+        generic.run_command(
+            make_state(tmp_path),
+            generic.RunCommandConfig(argv=["python", "-c", "print('ok')"]),
+            {"permissions": {"commands": {"allow": [{"argv": ["pytest"]}]}}},
+        )
+
+
+def test_run_command_reports_timeout(tmp_path):
+    result = generic.run_command(
+        make_state(tmp_path),
+        generic.RunCommandConfig(
+            argv=["python", "-c", "import time; time.sleep(2)"],
+            timeout_seconds=0.1,
+        ),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "FAILED"
+    assert payload["timed_out"] is True
+    assert payload["exit_code"] is None
+    assert payload["passed"] is False
+
+
+def test_generic_nodes_run_from_compiled_workflow(tmp_path):
+    workflow = make_workflow(
+        [
+            {"id": "write", "uses": "builtin:write_files", "with": {"files": [{"path": "index.html", "content": "ok\n"}]}},
+            {
+                "id": "verify",
+                "uses": "builtin:run_command",
+                "needs": ["write"],
+                "with": {"argv": ["python", "-c", "from pathlib import Path; assert Path('index.html').exists()"]},
+            },
+        ],
+        {
+            "filesystem": {"write": ["index.html"]},
+            "commands": {"allow": [{"argv": ["python"]}]},
+        },
+    )
+
+    result = compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
+
+    assert result["status"] == "SUCCEEDED"
+    assert (tmp_path / "index.html").exists()
+    assert [artifact["type"] for artifact in result["artifacts"]] == [
+        "DIFF_PREVIEW",
+        "IMPLEMENT_RESULT",
+        "COMMAND_OUTPUT",
+    ]
+    assert sys.executable

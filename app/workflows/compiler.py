@@ -1,4 +1,5 @@
 from collections import defaultdict
+from typing import Any
 
 from langgraph.graph import END, StateGraph
 
@@ -17,12 +18,16 @@ def compile_workflow(
     validate_workflow(workflow, registry)
 
     graph = StateGraph(TaskGraphState)
+    runtime = {"permissions": workflow.spec.permissions}
     for node in workflow.spec.nodes:
         registration = registry.get(node.uses)
+        config = registration.config_schema.model_validate(node.config)
         graph.add_node(
             node.id,
             _wrap_registered_node(
                 registration.node_fn,
+                config=config,
+                runtime=runtime,
                 stage=registration.stage,
                 artifact_type=registration.artifact_type,
                 callbacks=callbacks,
@@ -71,6 +76,8 @@ def _step_event(
 def _wrap_registered_node(
     node_fn,
     *,
+    config,
+    runtime: dict[str, Any],
     stage: str,
     artifact_type: str,
     callbacks: GraphCallbacks | None,
@@ -87,7 +94,7 @@ def _wrap_registered_node(
 
         artifact_count = len(state["artifacts"])
         try:
-            next_state = node_fn(state)
+            next_state = node_fn(state, config, runtime)
         except BaseException as exc:
             failed_event = GraphStepEvent(
                 task_id=started_event.task_id,

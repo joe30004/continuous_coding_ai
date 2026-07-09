@@ -1,0 +1,47 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: static_file_generation
+  version: 1
+  name: 静态文件生成
+  description: 使用通用写文件和命令节点生成简单文件
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    filesystem:
+      write:
+        - "index.html"
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: implement
+      uses: builtin:write_files
+      needs: [intake]
+      with:
+        overwrite: true
+        files:
+          - path: "index.html"
+            content: "<!doctype html>\n<title>Generated</title>\n<h1>Hello from workflow</h1>\n"
+
+    - id: verify
+      uses: builtin:run_command
+      needs: [implement]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; assert Path('index.html').exists()"
+        timeout_seconds: 30
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [verify]

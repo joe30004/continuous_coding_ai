@@ -37,10 +37,28 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
             registration.config_schema.model_validate(node.config)
         except ValidationError as exc:
             raise WorkflowValidationError(f"Invalid config for node {node.id}: {exc}") from exc
+        _ensure_capability_permissions(node, registration.capabilities, workflow.spec.permissions)
 
     _ensure_acyclic(nodes)
     _ensure_serial(nodes)
     _ensure_reachable_from_entrypoint(workflow.spec.entrypoint, nodes)
+
+
+def _ensure_capability_permissions(
+    node: WorkflowNodeSpec,
+    capabilities: tuple[str, ...],
+    permissions: dict,
+) -> None:
+    filesystem_permissions = permissions.get("filesystem", {})
+    command_permissions = permissions.get("commands", {})
+    if "filesystem.write" in capabilities and not filesystem_permissions.get("write"):
+        raise WorkflowValidationError(
+            f"Node {node.id} requires spec.permissions.filesystem.write"
+        )
+    if "process.exec" in capabilities and not command_permissions.get("allow"):
+        raise WorkflowValidationError(
+            f"Node {node.id} requires spec.permissions.commands.allow"
+        )
 
 
 def _ensure_acyclic(nodes: list[WorkflowNodeSpec]) -> None:

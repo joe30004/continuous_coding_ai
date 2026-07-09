@@ -1,0 +1,463 @@
+import difflib
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+from time import perf_counter
+from typing import Any
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from app.graph.schemas import STAGE_STATUS_COMPLETED, STAGE_STATUS_FAILED
+from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
+from app.graph.verify_command import VERIFY_ACTIVE_ENV
+
+
+class WriteFileConfig(BaseModel):
+    path: str
+    content: str | None = None
+    content_ref: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def require_one_content_source(self) -> "WriteFileConfig":
+        if (self.content is None) == (self.content_ref is None):
+            raise ValueError("Exactly one of content or content_ref is required")
+        return self
+
+
+class WriteFilesConfig(BaseModel):
+    files: list[WriteFileConfig] = Field(min_length=1)
+    overwrite: bool = False
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class ApplyPatchConfig(BaseModel):
+    patch: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class RunCommandConfig(BaseModel):
+    argv: list[str] = Field(min_length=1)
+    cwd: str | None = None
+    timeout_seconds: float = Field(default=30, gt=0, le=600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PermissionError(ValueError):
+    pass
+
+
+def write_files(
+    state: TaskGraphState,
+    config: WriteFilesConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = _project_root(state)
+    permissions = runtime.get("permissions", {})
+    prepared_files = []
+
+    for file_config in config.files:
+        relative_path, target_path = _resolve_project_path(repo_root, file_config.path)
+        _ensure_write_allowed(relative_path, permissions)
+        if target_path.exists() and not config.overwrite:
+            raise PermissionError(f"Refusing to overwrite existing file without overwrite=true: {relative_path}")
+        content = _resolve_content(file_config)
+        old_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        prepared_files.append((relative_path, target_path, old_content, content))
+
+    diff_text = "".join(
+        _diff_text(relative_path, old_content, new_content)
+        for relative_path, _target_path, old_content, new_content in prepared_files
+    )
+    diff_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="DIFF_PREVIEW",
+        name="Diff preview",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Prepared changes for {len(prepared_files)} file(s).",
+            ui_title="Diff preview",
+            values={
+                "diff": diff_text,
+                "files": [relative_path for relative_path, *_ in prepared_files],
+            },
+            preview_fields=[
+                preview_field("Files", len(prepared_files)),
+                preview_field("Diff lines", len(diff_text.splitlines())),
+            ],
+        ),
+    )
+
+    for _relative_path, target_path, _old_content, new_content in prepared_files:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(new_content, encoding="utf-8")
+
+    result_state = _append_artifact(
+        diff_state,
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        name="Write files result",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Wrote {len(prepared_files)} file(s).",
+            ui_title="Write files result",
+            values={
+                "written_files": [relative_path for relative_path, *_ in prepared_files],
+            },
+            preview_fields=[preview_field("Written files", len(prepared_files))],
+        ),
+    )
+    return {**result_state, "status": "SUCCEEDED"}
+
+
+def apply_patch(
+    state: TaskGraphState,
+    config: ApplyPatchConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = _project_root(state)
+    permissions = runtime.get("permissions", {})
+    patched_files = _parse_unified_patch(config.patch, repo_root)
+
+    prepared_files = []
+    for relative_path, patched_content in patched_files.items():
+        _ensure_write_allowed(relative_path, permissions)
+        _relative_path, target_path = _resolve_project_path(repo_root, relative_path)
+        old_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        prepared_files.append((relative_path, target_path, old_content, patched_content))
+
+    for _relative_path, target_path, _old_content, patched_content in prepared_files:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(patched_content, encoding="utf-8")
+
+    diff_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="DIFF_PREVIEW",
+        name="Patch preview",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Applied patch to {len(prepared_files)} file(s).",
+            ui_title="Patch preview",
+            values={
+                "diff": config.patch,
+                "files": [relative_path for relative_path, *_ in prepared_files],
+            },
+            preview_fields=[preview_field("Patched files", len(prepared_files))],
+        ),
+    )
+    result_state = _append_artifact(
+        diff_state,
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        name="Apply patch result",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Applied patch to {len(prepared_files)} file(s).",
+            ui_title="Apply patch result",
+            values={
+                "patched_files": [relative_path for relative_path, *_ in prepared_files],
+            },
+            preview_fields=[preview_field("Patched files", len(prepared_files))],
+        ),
+    )
+    return {**result_state, "status": "SUCCEEDED"}
+
+
+def run_command(
+    state: TaskGraphState,
+    config: RunCommandConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = _project_root(state)
+    permissions = runtime.get("permissions", {})
+    rendered_argv = [_render_template(value, state) for value in config.argv]
+    cwd_text = _render_template(config.cwd, state) if config.cwd is not None else str(repo_root)
+    cwd = _resolve_cwd(repo_root, cwd_text)
+    _ensure_command_allowed(rendered_argv, permissions)
+
+    executable_argv = _normalize_executable(rendered_argv)
+    started = perf_counter()
+    env = {**os.environ, VERIFY_ACTIVE_ENV: "1"}
+    timed_out = False
+    try:
+        completed = subprocess.run(
+            executable_argv,
+            cwd=str(cwd),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=config.timeout_seconds,
+            shell=False,
+            check=False,
+        )
+        stdout = completed.stdout
+        stderr = completed.stderr
+        exit_code = completed.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout = _stringify_output(exc.stdout)
+        stderr = _stringify_output(exc.stderr)
+        exit_code = None
+
+    duration_ms = round((perf_counter() - started) * 1000, 3)
+    passed = exit_code == 0 and not timed_out
+    stage_status = STAGE_STATUS_COMPLETED if passed else STAGE_STATUS_FAILED
+    payload = _artifact_payload(
+        stage="VERIFY",
+        stage_status=stage_status,
+        summary="Command completed successfully." if passed else "Command failed.",
+        ui_title="Command output",
+        values={
+            "command": " ".join(rendered_argv),
+            "argv": rendered_argv,
+            "cwd": str(cwd),
+            "stdout": stdout,
+            "stderr": stderr,
+            "exit_code": exit_code,
+            "passed": passed,
+            "duration_ms": duration_ms,
+            "timed_out": timed_out,
+        },
+        preview_fields=[
+            preview_field("Passed", passed),
+            preview_field("Exit code", exit_code),
+            preview_field("Command", " ".join(rendered_argv)),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="VERIFY",
+        stage_status=stage_status,
+        artifact_type="COMMAND_OUTPUT",
+        name="Command output",
+        payload=payload,
+    )
+    return {**next_state, "status": "SUCCEEDED" if passed else "FAILED"}
+
+
+def _project_root(state: TaskGraphState) -> Path:
+    repo_path = state["project"].get("repo_path")
+    if not repo_path:
+        raise PermissionError("Project repo_path is required for filesystem and command nodes")
+    root = Path(repo_path).resolve()
+    if not root.exists() or not root.is_dir():
+        raise PermissionError(f"Project repo_path is not a directory: {root}")
+    return root
+
+
+def _resolve_project_path(repo_root: Path, raw_path: str) -> tuple[str, Path]:
+    if not raw_path or Path(raw_path).is_absolute():
+        raise PermissionError(f"Project path must be relative: {raw_path}")
+    if raw_path.startswith("/"):
+        raise PermissionError(f"Project path must be relative: {raw_path}")
+    normalized = PurePosixPath(raw_path.replace("\\", "/"))
+    if ".." in normalized.parts:
+        raise PermissionError(f"Project path cannot contain '..': {raw_path}")
+    relative_path = normalized.as_posix()
+    target = (repo_root / Path(*normalized.parts)).resolve()
+    if not _is_relative_to(target, repo_root):
+        raise PermissionError(f"Project path escapes repo_path: {raw_path}")
+    if ".git" in normalized.parts:
+        raise PermissionError(f"Refusing to modify .git path: {raw_path}")
+    return relative_path, target
+
+
+def _resolve_cwd(repo_root: Path, raw_cwd: str) -> Path:
+    cwd = Path(raw_cwd).resolve() if Path(raw_cwd).is_absolute() else (repo_root / raw_cwd).resolve()
+    if not _is_relative_to(cwd, repo_root):
+        raise PermissionError(f"Command cwd escapes repo_path: {raw_cwd}")
+    if not cwd.exists() or not cwd.is_dir():
+        raise PermissionError(f"Command cwd is not a directory: {cwd}")
+    return cwd
+
+
+def _ensure_write_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
+    write_patterns = permissions.get("filesystem", {}).get("write", [])
+    if not write_patterns:
+        raise PermissionError("Workflow does not allow filesystem writes")
+    if not _matches_any(relative_path, write_patterns):
+        raise PermissionError(f"Path is not allowed by workflow filesystem.write permissions: {relative_path}")
+
+
+def _ensure_command_allowed(argv: list[str], permissions: dict[str, Any]) -> None:
+    command_allows = permissions.get("commands", {}).get("allow", [])
+    if not command_allows:
+        raise PermissionError("Workflow does not allow command execution")
+    command = argv[0]
+    normalized_command = _normalize_executable([command])[0]
+    allowed = False
+    for entry in command_allows:
+        allowed_argv = entry.get("argv") if isinstance(entry, dict) else None
+        if not allowed_argv:
+            continue
+        allowed_command = str(allowed_argv[0])
+        normalized_allowed = _normalize_executable([allowed_command])[0]
+        if command == allowed_command or normalized_command == normalized_allowed:
+            allowed = True
+            break
+    if not allowed:
+        raise PermissionError(f"Command is not allowed by workflow permissions: {command}")
+
+
+def _matches_any(relative_path: str, patterns: list[str]) -> bool:
+    path = relative_path.replace("\\", "/")
+    for pattern in patterns:
+        normalized = str(pattern).replace("\\", "/")
+        if normalized == "**/*":
+            return True
+        if fnmatch.fnmatchcase(path, normalized):
+            return True
+        if normalized.endswith("/**") and path.startswith(normalized[:-3].rstrip("/") + "/"):
+            return True
+    return False
+
+
+def _resolve_content(file_config: WriteFileConfig) -> str:
+    if file_config.content is not None:
+        return file_config.content
+    assert file_config.content_ref is not None
+    content_ref = PurePosixPath(file_config.content_ref.replace("\\", "/"))
+    if content_ref.is_absolute() or ".." in content_ref.parts:
+        raise PermissionError(f"content_ref must be a relative platform template path: {file_config.content_ref}")
+    root = Path(__file__).resolve().parents[2] / "workflows"
+    template_path = (root / Path(*content_ref.parts)).resolve()
+    if not _is_relative_to(template_path, root) or not template_path.is_file():
+        raise PermissionError(f"content_ref template not found: {file_config.content_ref}")
+    return template_path.read_text(encoding="utf-8")
+
+
+def _diff_text(relative_path: str, old_content: str, new_content: str) -> str:
+    return "".join(
+        difflib.unified_diff(
+            old_content.splitlines(keepends=True),
+            new_content.splitlines(keepends=True),
+            fromfile=f"a/{relative_path}",
+            tofile=f"b/{relative_path}",
+        )
+    )
+
+
+def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
+    lines = patch_text.splitlines(keepends=True)
+    index = 0
+    patched: dict[str, str] = {}
+    while index < len(lines):
+        if not lines[index].startswith("--- "):
+            index += 1
+            continue
+        old_header = lines[index]
+        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
+            raise ValueError("Invalid unified diff: missing +++ header")
+        new_header = lines[index + 1]
+        relative_path = _patch_path(new_header[4:].strip())
+        if relative_path == "/dev/null":
+            relative_path = _patch_path(old_header[4:].strip())
+        _safe_relative_path, target_path = _resolve_project_path(repo_root, relative_path)
+        original_lines = target_path.read_text(encoding="utf-8").splitlines(keepends=True) if target_path.exists() else []
+        output_lines: list[str] = []
+        source_position = 0
+        index += 2
+        while index < len(lines) and not lines[index].startswith("--- "):
+            if not lines[index].startswith("@@"):
+                index += 1
+                continue
+            match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
+            if match is None:
+                raise ValueError(f"Invalid unified diff hunk header: {lines[index].strip()}")
+            old_start = int(match.group(1))
+            hunk_start = max(old_start - 1, 0)
+            if hunk_start < source_position:
+                raise ValueError(f"Overlapping patch hunk for {relative_path}")
+            output_lines.extend(original_lines[source_position:hunk_start])
+            source_position = hunk_start
+            index += 1
+            while index < len(lines) and not lines[index].startswith("@@") and not lines[index].startswith("--- "):
+                line = lines[index]
+                if line.startswith(" "):
+                    expected = line[1:]
+                    if source_position >= len(original_lines) or original_lines[source_position] != expected:
+                        raise ValueError(f"Patch context does not match for {relative_path}")
+                    output_lines.append(original_lines[source_position])
+                    source_position += 1
+                elif line.startswith("-"):
+                    expected = line[1:]
+                    if source_position >= len(original_lines) or original_lines[source_position] != expected:
+                        raise ValueError(f"Patch removal does not match for {relative_path}")
+                    source_position += 1
+                elif line.startswith("+"):
+                    output_lines.append(line[1:])
+                elif line.startswith("\\ No newline at end of file"):
+                    pass
+                else:
+                    raise ValueError(f"Unsupported patch line for {relative_path}: {line!r}")
+                index += 1
+        output_lines.extend(original_lines[source_position:])
+        patched[relative_path] = "".join(output_lines)
+    if not patched:
+        raise ValueError("Patch did not contain any file changes")
+    return patched
+
+
+def _patch_path(raw_path: str) -> str:
+    path = raw_path.split("\t", 1)[0].strip()
+    if path in {"/dev/null", "dev/null"}:
+        return "/dev/null"
+    if path.startswith("a/") or path.startswith("b/"):
+        path = path[2:]
+    return PurePosixPath(path.replace("\\", "/")).as_posix()
+
+
+def _render_template(value: str | None, state: TaskGraphState) -> str:
+    if value is None:
+        return ""
+    replacements = {
+        "task.id": state["task_id"],
+        "task.title": state["title"],
+        "task.description": state["description"],
+        "project.repo_path": state["project"].get("repo_path", ""),
+        "project.id": state["project"].get("id", ""),
+        "project.name": state["project"].get("name", ""),
+    }
+
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1).strip()
+        if key not in replacements:
+            raise ValueError(f"Unsupported template variable: {key}")
+        return str(replacements[key])
+
+    return re.sub(r"\{\{\s*([^}]+?)\s*\}\}", replace, value)
+
+
+def _normalize_executable(argv: list[str]) -> list[str]:
+    if argv and argv[0] in {"python", "python3"}:
+        return [sys.executable, *argv[1:]]
+    return argv
+
+
+def _stringify_output(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return str(value)
+
+
+def _is_relative_to(path: Path, root: Path) -> bool:
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False

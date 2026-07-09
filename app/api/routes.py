@@ -452,10 +452,13 @@ def ui() -> str:
       INTAKE_SUMMARY: 'INTAKE',
       EXPLORE_REPORT: 'EXPLORE',
       IMPLEMENT_PLAN: 'PLAN',
+      DIFF_PREVIEW: 'IMPLEMENT',
+      IMPLEMENT_RESULT: 'IMPLEMENT',
+      COMMAND_OUTPUT: 'VERIFY',
       VERIFY_RESULT: 'VERIFY',
       DELIVERY_REPORT: 'DELIVER',
     };
-    const STAGE_ORDER = ['INTAKE', 'EXPLORE', 'PLAN', 'VERIFY', 'DELIVER'];
+    const STAGE_ORDER = ['INTAKE', 'EXPLORE', 'PLAN', 'IMPLEMENT', 'VERIFY', 'DELIVER'];
     const STAGE_ARTIFACT_TYPE_BY_STAGE = Object.fromEntries(
       Object.entries(ARTIFACT_STAGE_BY_TYPE).map(([type, stage]) => [stage, type])
     );
@@ -958,7 +961,7 @@ def ui() -> str:
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
           ${payloadPreview(artifact.payload)}
-          ${artifact.type === 'VERIFY_RESULT' ? renderVerifyOutput(artifact.payload) : ''}
+          ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type) ? renderVerifyOutput(artifact.payload) : ''}
           <details>
             <summary>Raw artifact JSON</summary>
             <pre>${escapeHtml(payload)}</pre>

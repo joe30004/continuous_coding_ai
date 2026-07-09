@@ -11,7 +11,7 @@ class EmptyNodeConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
-NodeFunction = Callable[[dict[str, Any]], dict[str, Any]]
+NodeFunction = Callable[..., dict[str, Any]]
 
 
 @dataclass(frozen=True)
