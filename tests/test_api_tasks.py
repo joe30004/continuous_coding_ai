@@ -71,8 +71,16 @@ def test_ui_prototype_renders(sqlite_path):
     assert "text/html" in response.headers["content-type"]
     assert "Task Manager" in response.text
     assert "task-form" in response.text
+    assert "task-board" in response.text
+    assert "status-filter" in response.text
+    assert "auto-refresh" in response.text
+    assert "CREATED" in response.text
+    assert "QUEUED" in response.text
+    assert "RUNNING" in response.text
+    assert "SUCCEEDED" in response.text
+    assert "FAILED" in response.text
     assert "/ready" in response.text
-    assert "/tasks" in response.text
+    assert "/tasks?status=" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
@@ -156,6 +164,29 @@ def test_task_api_create_list_get_and_start(sqlite_path):
 
     second_start_response = client.post(f"/tasks/{task['id']}/start")
     assert second_start_response.status_code == 409
+
+
+def test_task_api_status_filter(sqlite_path):
+    client = build_client(sqlite_path)
+
+    queued_task = client.post(
+        "/tasks",
+        json={"title": "Queued", "description": "Start this task"},
+    ).json()
+    created_task = client.post(
+        "/tasks",
+        json={"title": "Created", "description": "Keep this task created"},
+    ).json()
+    start_response = client.post(f"/tasks/{queued_task['id']}/start")
+    assert start_response.status_code == 200
+
+    queued_response = client.get("/tasks?status=QUEUED")
+    created_response = client.get("/tasks?status=CREATED")
+
+    assert queued_response.status_code == 200
+    assert created_response.status_code == 200
+    assert [task["id"] for task in queued_response.json()] == [queued_task["id"]]
+    assert [task["id"] for task in created_response.json()] == [created_task["id"]]
 
 
 def test_task_api_missing_task_returns_404(sqlite_path):

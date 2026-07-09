@@ -117,6 +117,7 @@ def ui() -> str:
       --soft-ok: #dcfce7;
       --soft-warn: #fef3c7;
       --soft-bad: #fee2e2;
+      --soft-primary: #dbeafe;
     }
     * { box-sizing: border-box; }
     body {
@@ -147,7 +148,15 @@ def ui() -> str:
       font-weight: 700;
       padding: 0.7rem 1rem;
     }
-    button:disabled { cursor: wait; opacity: 0.65; }
+    button:disabled { cursor: not-allowed; opacity: 0.55; }
+    button.secondary {
+      background: #e2e8f0;
+      color: #334155;
+    }
+    button:focus-visible, input:focus-visible, textarea:focus-visible {
+      outline: 3px solid #93c5fd;
+      outline-offset: 2px;
+    }
     input, textarea {
       width: 100%;
       border: 1px solid var(--border);
@@ -155,9 +164,28 @@ def ui() -> str:
       font: inherit;
       padding: 0.7rem 0.8rem;
     }
+    input[type="checkbox"] { width: auto; }
     textarea { min-height: 7rem; resize: vertical; }
     label { display: grid; gap: 0.4rem; font-weight: 700; }
-    .grid { display: grid; grid-template-columns: 360px 1fr; gap: 1rem; }
+    .toolbar {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      justify-content: flex-end;
+    }
+    .auto-refresh {
+      align-items: center;
+      color: #cbd5e1;
+      display: inline-flex;
+      font-weight: 700;
+      gap: 0.45rem;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 420px;
+      gap: 1rem;
+    }
     .panel {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -165,23 +193,17 @@ def ui() -> str:
       box-shadow: 0 10px 30px rgb(15 23 42 / 0.06);
       padding: 1rem;
     }
-    .status-grid {
+    .status-grid, .summary-grid {
       display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
       gap: 0.75rem;
       margin-bottom: 1rem;
     }
-    .status-card { display: grid; gap: 0.3rem; }
+    .status-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .summary-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+    .status-card, .summary-card { display: grid; gap: 0.3rem; }
+    .summary-card strong { font-size: 1.6rem; }
     .muted { color: var(--muted); }
     .stack { display: grid; gap: 1rem; }
-    .task-list { display: grid; gap: 0.6rem; margin-top: 0.8rem; }
-    .task-item {
-      border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      cursor: pointer;
-      padding: 0.75rem;
-    }
-    .task-item:hover, .task-item.selected { border-color: var(--primary); }
     .row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
     .badge {
       border-radius: 999px;
@@ -194,18 +216,77 @@ def ui() -> str:
     .warn { background: var(--soft-warn); color: var(--warn); }
     .bad { background: var(--soft-bad); color: var(--bad); }
     .neutral { background: #e2e8f0; color: #334155; }
+    .primary-soft { background: var(--soft-primary); color: #1d4ed8; }
     .message {
       border-radius: 0.75rem;
       margin-bottom: 1rem;
       padding: 0.8rem 1rem;
     }
     .hidden { display: none; }
+    .status-filter {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      margin-bottom: 1rem;
+    }
+    .filter-button {
+      background: #e2e8f0;
+      color: #334155;
+      padding: 0.5rem 0.8rem;
+    }
+    .filter-button.active {
+      background: var(--primary);
+      color: white;
+    }
+    .task-board {
+      display: grid;
+      gap: 0.75rem;
+      grid-template-columns: repeat(5, minmax(180px, 1fr));
+      overflow-x: auto;
+      padding-bottom: 0.25rem;
+    }
+    .lane {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      min-width: 180px;
+      padding: 0.75rem;
+    }
+    .lane-header { margin-bottom: 0.7rem; }
+    .task-stack { display: grid; gap: 0.6rem; }
+    .task-card {
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      cursor: pointer;
+      padding: 0.75rem;
+      text-align: left;
+      width: 100%;
+    }
+    .task-card:hover, .task-card.selected { border-color: var(--primary); }
+    .task-card strong { display: block; margin-bottom: 0.4rem; }
+    .task-meta { display: grid; gap: 0.2rem; margin-top: 0.55rem; }
+    .detail-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 0.6rem;
+      margin: 0.75rem 0;
+    }
+    .detail-item {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 0.65rem;
+      padding: 0.6rem;
+      word-break: break-word;
+    }
     .timeline, .artifact-list { display: grid; gap: 0.6rem; margin-top: 0.75rem; }
     .event, .artifact {
       border: 1px solid var(--border);
       border-radius: 0.75rem;
       padding: 0.75rem;
     }
+    .event { border-left: 4px solid var(--primary); }
+    details { margin-top: 0.5rem; }
     pre {
       background: #0f172a;
       border-radius: 0.6rem;
@@ -214,10 +295,14 @@ def ui() -> str:
       padding: 0.75rem;
       white-space: pre-wrap;
     }
+    @media (max-width: 1100px) {
+      .grid { grid-template-columns: 1fr; }
+      .task-board { grid-template-columns: repeat(5, minmax(220px, 1fr)); }
+    }
     @media (max-width: 900px) {
       header { align-items: flex-start; flex-direction: column; }
       main { padding: 1rem; }
-      .grid, .status-grid { grid-template-columns: 1fr; }
+      .status-grid, .summary-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -225,14 +310,34 @@ def ui() -> str:
   <header>
     <div>
       <h1>Task Manager</h1>
-      <p>可视化原型：通过当前 FastAPI 接口管理长时间任务。</p>
+      <p>可视化任务看板：观察 readiness、任务状态、事件和产物。</p>
     </div>
-    <button id="refresh-button" type="button">刷新</button>
+    <div class="toolbar">
+      <label class="auto-refresh">
+        <input id="auto-refresh" type="checkbox">
+        自动刷新 5s
+      </label>
+      <button id="refresh-button" type="button">刷新</button>
+    </div>
   </header>
   <main>
-    <div id="message-area" class="message hidden"></div>
+    <div id="message-area" class="message hidden" aria-live="polite"></div>
     <section id="readiness-panel" class="status-grid"></section>
+    <section id="summary-panel" class="summary-grid"></section>
     <div class="grid">
+      <section class="stack">
+        <section class="panel">
+          <div class="row">
+            <div>
+              <h2>任务看板</h2>
+              <p class="muted">按状态分组展示任务；点击卡片查看详情。</p>
+            </div>
+            <span id="last-refresh" class="muted">尚未刷新</span>
+          </div>
+          <div id="status-filter" class="status-filter"></div>
+          <div id="task-board" class="task-board"></div>
+        </section>
+      </section>
       <aside class="stack">
         <section class="panel">
           <h2>创建任务</h2>
@@ -247,23 +352,33 @@ def ui() -> str:
             <button type="submit">创建任务</button>
           </form>
         </section>
-        <section class="panel">
-          <div class="row">
-            <h2>任务列表</h2>
-            <span id="task-count" class="muted">0</span>
-          </div>
-          <div id="task-list" class="task-list"></div>
+        <section id="task-detail" class="panel">
+          <h2>任务详情</h2>
+          <p class="muted">选择或创建一个任务后查看事件、产物和启动状态。</p>
         </section>
       </aside>
-      <section id="task-detail" class="panel">
-        <h2>任务详情</h2>
-        <p class="muted">选择或创建一个任务后查看事件、产物和启动状态。</p>
-      </section>
     </div>
   </main>
   <script>
-    const state = { tasks: [], selectedTaskId: null };
+    const STATUSES = ['CREATED', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'];
+    const FILTERS = ['ALL', ...STATUSES];
+    const state = {
+      tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
+      selectedTaskId: null,
+      selectedFilter: 'ALL',
+      autoRefreshTimer: null,
+    };
     const messageArea = document.querySelector('#message-area');
+
+    function escapeHtml(value) {
+      return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;',
+      }[char]));
+    }
 
     function badgeClass(status) {
       if (['ok', 'ready', 'SUCCEEDED'].includes(status)) return 'ok';
@@ -285,6 +400,10 @@ def ui() -> str:
     function formatPayload(value) {
       if (value === null || value === undefined) return '';
       return JSON.stringify(value, null, 2);
+    }
+
+    function allTasks() {
+      return STATUSES.flatMap((status) => state.tasksByStatus[status] || []);
     }
 
     async function api(path, options = {}) {
@@ -317,9 +436,9 @@ def ui() -> str:
       const label = status || 'unknown';
       return `
         <article class="panel status-card">
-          <span class="muted">${name}</span>
-          <strong class="badge ${badgeClass(label)}">${label}</strong>
-          ${detail ? `<small class="muted">${detail}</small>` : ''}
+          <span class="muted">${escapeHtml(name)}</span>
+          <strong class="badge ${badgeClass(label)}">${escapeHtml(label)}</strong>
+          ${detail ? `<small class="muted">${escapeHtml(detail)}</small>` : ''}
         </article>
       `;
     }
@@ -329,82 +448,230 @@ def ui() -> str:
       const ready = await requestAllowingError('/ready');
       const readyBody = ready.body || {};
       const checks = readyBody.checks || {};
+      const temporal = checks.temporal || {};
+      const temporalHint = temporal.status === 'unavailable'
+        ? 'Temporal 不可用：可创建/查看任务，启动任务会返回受控 503。'
+        : temporal.detail;
       const cards = [
         renderReadinessCard('/health', health.body?.status || health.status),
         renderReadinessCard('/ready', readyBody.status || ready.status),
         renderReadinessCard('SQLite', checks.sqlite?.status, checks.sqlite?.detail),
-        renderReadinessCard('Temporal', checks.temporal?.status, checks.temporal?.detail),
+        renderReadinessCard('Temporal', temporal.status, temporalHint),
       ];
       document.querySelector('#readiness-panel').innerHTML = cards.join('');
     }
 
-    function renderTaskList() {
-      const list = document.querySelector('#task-list');
-      document.querySelector('#task-count').textContent = `${state.tasks.length} 个任务`;
-      if (!state.tasks.length) {
-        list.innerHTML = '<p class="muted">暂无任务。先创建一个任务。</p>';
-        return;
-      }
-      list.innerHTML = state.tasks.map((task) => `
-        <article class="task-item ${task.id === state.selectedTaskId ? 'selected' : ''}"
-          data-task-id="${task.id}">
-          <div class="row">
-            <strong>${task.title}</strong>
-            <span class="badge ${badgeClass(task.status)}">${task.status}</span>
-          </div>
-          <small class="muted">${task.created_at}</small>
-          <br>
-          <small class="muted">${task.workflow_id ? 'workflow 已创建' : '尚未启动'}</small>
+    function renderSummary() {
+      const counts = Object.fromEntries(
+        STATUSES.map((status) => [status, state.tasksByStatus[status].length])
+      );
+      const total = allTasks().length;
+      const items = [
+        ['Total', total, '全部任务'],
+        ['Created', counts.CREATED, '尚未启动'],
+        ['In progress', counts.QUEUED + counts.RUNNING, '排队或运行中'],
+        ['Succeeded', counts.SUCCEEDED, '已完成'],
+        ['Failed', counts.FAILED, '失败'],
+      ];
+      document.querySelector('#summary-panel').innerHTML = items.map(([label, value, note]) => `
+        <article class="panel summary-card">
+          <span class="muted">${escapeHtml(label)}</span>
+          <strong>${escapeHtml(value)}</strong>
+          <small class="muted">${escapeHtml(note)}</small>
         </article>
       `).join('');
-      list.querySelectorAll('[data-task-id]').forEach((item) => {
+    }
+
+    function renderFilters() {
+      document.querySelector('#status-filter').innerHTML = FILTERS.map((filter) => {
+        const active = filter === state.selectedFilter ? 'active' : '';
+        return `
+          <button type="button" class="filter-button ${active}"
+            data-filter="${escapeHtml(filter)}">
+            ${escapeHtml(filter)}
+          </button>
+        `;
+      }).join('');
+      document.querySelectorAll('[data-filter]').forEach((button) => {
+        button.addEventListener('click', () => {
+          state.selectedFilter = button.dataset.filter;
+          renderFilters();
+          renderBoard();
+        });
+      });
+    }
+
+    function taskCard(task) {
+      const selected = task.id === state.selectedTaskId ? 'selected' : '';
+      const workflowText = task.workflow_id ? 'workflow 已创建' : '尚未启动';
+      return `
+        <button type="button" class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}">
+          <strong>${escapeHtml(task.title)}</strong>
+          <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
+          <div class="task-meta">
+            <small class="muted">创建：${escapeHtml(task.created_at)}</small>
+            <small class="muted">更新：${escapeHtml(task.updated_at)}</small>
+            <small class="muted">${escapeHtml(workflowText)}</small>
+            <small class="muted">${escapeHtml(task.id.slice(0, 8))}</small>
+          </div>
+        </button>
+      `;
+    }
+
+    function renderLane(status) {
+      const tasks = state.tasksByStatus[status] || [];
+      const visible = state.selectedFilter === 'ALL' || state.selectedFilter === status;
+      if (!visible) return '';
+      const empty = `<p class="muted">暂无 ${escapeHtml(status)} 任务。</p>`;
+      const content = tasks.length ? tasks.map(taskCard).join('') : empty;
+      return `
+        <section class="lane" aria-label="${escapeHtml(status)} tasks">
+          <div class="row lane-header">
+            <h3>${escapeHtml(status)}</h3>
+            <span class="badge ${badgeClass(status)}">${tasks.length}</span>
+          </div>
+          <div class="task-stack">
+            ${content}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderBoard() {
+      document.querySelector('#task-board').innerHTML = STATUSES.map(renderLane).join('');
+      document.querySelectorAll('[data-task-id]').forEach((item) => {
         item.addEventListener('click', () => selectTask(item.dataset.taskId));
       });
     }
 
-    async function loadTasks() {
-      state.tasks = await api('/tasks?limit=50');
-      renderTaskList();
+    async function loadBoard() {
+      const entries = await Promise.all(STATUSES.map(async (status) => {
+        const tasks = await api(`/tasks?status=${status}&limit=50`);
+        return [status, tasks];
+      }));
+      state.tasksByStatus = Object.fromEntries(entries);
+      renderSummary();
+      renderFilters();
+      renderBoard();
+      const refreshTime = new Date().toLocaleTimeString();
+      document.querySelector('#last-refresh').textContent = `刷新于 ${refreshTime}`;
+    }
+
+    function payloadPreview(payload) {
+      if (!payload || typeof payload !== 'object') return '';
+      const keys = [
+        'summary',
+        'normalized_request',
+        'title',
+        'risks',
+        'steps',
+        'passed',
+        'checks',
+        'notes',
+        'status',
+      ];
+      const rows = keys.filter((key) => key in payload).map((key) => {
+        const value = Array.isArray(payload[key]) ? payload[key].join(', ') : payload[key];
+        return `
+          <div class="detail-item">
+            <small class="muted">${escapeHtml(key)}</small>
+            <div>${escapeHtml(value)}</div>
+          </div>
+        `;
+      });
+      return rows.length ? `<div class="detail-grid">${rows.join('')}</div>` : '';
+    }
+
+    function renderEvent(event) {
+      const payload = event.payload ? formatPayload(event.payload) : '';
+      return `
+        <article class="event">
+          <div class="row">
+            <strong>${escapeHtml(event.type)}</strong>
+            <small class="muted">${escapeHtml(event.created_at)}</small>
+          </div>
+          <p>${escapeHtml(event.message)}</p>
+          ${payload ? `
+            <details>
+              <summary>Payload</summary>
+              <pre>${escapeHtml(payload)}</pre>
+            </details>
+          ` : ''}
+        </article>
+      `;
+    }
+
+    function renderArtifact(artifact) {
+      const payload = formatPayload(artifact.payload);
+      return `
+        <article class="artifact">
+          <div class="row">
+            <strong>${escapeHtml(artifact.type)}</strong>
+            <small class="muted">${escapeHtml(artifact.created_at)}</small>
+          </div>
+          <p>${escapeHtml(artifact.name)}</p>
+          ${payloadPreview(artifact.payload)}
+          <details>
+            <summary>Raw artifact JSON</summary>
+            <pre>${escapeHtml(payload)}</pre>
+          </details>
+        </article>
+      `;
     }
 
     function renderDetail(detail) {
       const task = detail.task;
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
+      const canStart = task.status === 'CREATED' && !task.workflow_id;
+      const helper = canStart
+        ? '该任务可以启动 Temporal workflow。'
+        : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
+      const startDisabled = canStart ? '' : 'disabled';
+      const eventsHtml = events.length
+        ? events.map(renderEvent).join('')
+        : '<p class="muted">暂无事件。</p>';
+      const artifactsHtml = artifacts.length
+        ? artifacts.map(renderArtifact).join('')
+        : '<p class="muted">暂无产物。</p>';
       document.querySelector('#task-detail').innerHTML = `
         <div class="row">
           <div>
-            <h2>${task.title}</h2>
-            <p class="muted">${task.id}</p>
+            <h2>${escapeHtml(task.title)}</h2>
+            <p class="muted">${escapeHtml(task.id)}</p>
           </div>
-          <span class="badge ${badgeClass(task.status)}">${task.status}</span>
+          <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
         </div>
-        <p>${task.description}</p>
+        <p>${escapeHtml(task.description)}</p>
+        <div class="detail-grid">
+          <div class="detail-item">
+            <small class="muted">Created</small>
+            <div>${escapeHtml(task.created_at)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Updated</small>
+            <div>${escapeHtml(task.updated_at)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Workflow ID</small>
+            <div>${escapeHtml(task.workflow_id || '未创建')}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Run ID</small>
+            <div>${escapeHtml(task.workflow_run_id || '未创建')}</div>
+          </div>
+        </div>
         <div class="row">
-          <small class="muted">更新于 ${task.updated_at}</small>
-          <button id="start-task-button" type="button">启动任务</button>
+          <small class="muted">${escapeHtml(helper)}</small>
+          <button id="start-task-button" type="button" ${startDisabled}>启动任务</button>
         </div>
-        <h3>事件</h3>
+        <h3>事件时间线</h3>
         <div class="timeline">
-          ${events.length ? events.map((event) => `
-            <article class="event">
-              <strong>${event.type}</strong>
-              <p>${event.message}</p>
-              <small class="muted">${event.created_at}</small>
-              ${event.payload ? `<pre>${formatPayload(event.payload)}</pre>` : ''}
-            </article>
-          `).join('') : '<p class="muted">暂无事件。</p>'}
+          ${eventsHtml}
         </div>
         <h3>产物</h3>
         <div class="artifact-list">
-          ${artifacts.length ? artifacts.map((artifact) => `
-            <article class="artifact">
-              <strong>${artifact.type}</strong>
-              <p>${artifact.name}</p>
-              <small class="muted">${artifact.created_at}</small>
-              <pre>${formatPayload(artifact.payload)}</pre>
-            </article>
-          `).join('') : '<p class="muted">暂无产物。</p>'}
+          ${artifactsHtml}
         </div>
       `;
       document.querySelector('#start-task-button').addEventListener('click', startSelectedTask);
@@ -412,7 +679,7 @@ def ui() -> str:
 
     async function selectTask(taskId) {
       state.selectedTaskId = taskId;
-      renderTaskList();
+      renderBoard();
       const detail = await api(`/tasks/${taskId}`);
       renderDetail(detail);
     }
@@ -429,7 +696,7 @@ def ui() -> str:
         });
         event.target.reset();
         showMessage(`已创建任务：${task.title}`, 'ok');
-        await loadTasks();
+        await loadBoard();
         await selectTask(task.id);
       } catch (error) {
         showMessage(`创建失败：${error.message}`, 'bad');
@@ -444,7 +711,7 @@ def ui() -> str:
       try {
         const result = await api(`/tasks/${state.selectedTaskId}/start`, { method: 'POST' });
         showMessage(`任务已启动：${result.workflow_id}`, 'ok');
-        await loadTasks();
+        await loadBoard();
         await selectTask(state.selectedTaskId);
       } catch (error) {
         showMessage(`启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
@@ -453,19 +720,32 @@ def ui() -> str:
       }
     }
 
-    async function refreshAll() {
-      clearMessage();
+    async function refreshAll({ keepMessage = false } = {}) {
+      if (!keepMessage) clearMessage();
       try {
         await loadReadiness();
-        await loadTasks();
+        await loadBoard();
         if (state.selectedTaskId) await selectTask(state.selectedTaskId);
       } catch (error) {
         showMessage(`刷新失败：${error.message}`, 'bad');
       }
     }
 
+    function setAutoRefresh(enabled) {
+      if (state.autoRefreshTimer) {
+        clearInterval(state.autoRefreshTimer);
+        state.autoRefreshTimer = null;
+      }
+      if (enabled) {
+        state.autoRefreshTimer = setInterval(() => refreshAll({ keepMessage: true }), 5000);
+      }
+    }
+
     document.querySelector('#task-form').addEventListener('submit', createTask);
-    document.querySelector('#refresh-button').addEventListener('click', refreshAll);
+    document.querySelector('#refresh-button').addEventListener('click', () => refreshAll());
+    document.querySelector('#auto-refresh').addEventListener('change', (event) => {
+      setAutoRefresh(event.target.checked);
+    });
     refreshAll();
   </script>
 </body>
