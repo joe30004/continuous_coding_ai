@@ -1,3 +1,5 @@
+import hashlib
+import json
 from pathlib import Path
 from typing import Any
 
@@ -6,6 +8,11 @@ import yaml
 from app.workflows.models import WorkflowDefinition
 
 DEFAULT_WORKFLOW_PATH = Path(__file__).parent / "defaults" / "default_builtin_v1.yaml"
+DEFAULT_WORKFLOW_DIR = Path(__file__).parent / "defaults"
+BUILTIN_WORKFLOW_PATHS = (
+    DEFAULT_WORKFLOW_PATH,
+    DEFAULT_WORKFLOW_DIR / "static_file_generation_v1.yaml",
+)
 
 
 def load_workflow_yaml(path: str | Path = DEFAULT_WORKFLOW_PATH) -> WorkflowDefinition:
@@ -16,12 +23,34 @@ def load_workflow_yaml(path: str | Path = DEFAULT_WORKFLOW_PATH) -> WorkflowDefi
     return WorkflowDefinition.model_validate(raw)
 
 
+def load_workflow_yaml_text(yaml_text: str) -> WorkflowDefinition:
+    raw = yaml.safe_load(yaml_text)
+    if not isinstance(raw, dict):
+        raise ValueError("Workflow YAML must contain an object")
+    return WorkflowDefinition.model_validate(raw)
+
+
 def load_default_workflow() -> WorkflowDefinition:
     return load_workflow_yaml(DEFAULT_WORKFLOW_PATH)
+
+
+def workflow_normalized_json(workflow: WorkflowDefinition) -> str:
+    return json.dumps(
+        workflow.model_dump(by_alias=True, mode="json"),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def workflow_sha256(workflow: WorkflowDefinition) -> str:
+    digest = hashlib.sha256(workflow_normalized_json(workflow).encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
 
 
 def workflow_identity(workflow: WorkflowDefinition) -> dict[str, Any]:
     return {
         "workflow_id": workflow.metadata.id,
-        "workflow_version": workflow.metadata.version,
+        "workflow_version": str(workflow.metadata.version),
+        "workflow_hash": workflow_sha256(workflow),
     }

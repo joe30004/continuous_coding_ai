@@ -28,6 +28,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   status TEXT NOT NULL,
   workflow_id TEXT,
   workflow_run_id TEXT,
+  workflow_definition_id TEXT,
+  workflow_definition_version TEXT,
+  workflow_definition_sha256 TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -48,8 +51,63 @@ CREATE TABLE IF NOT EXISTS artifacts (
   type TEXT NOT NULL,
   name TEXT NOT NULL,
   payload_json TEXT NOT NULL,
+  workflow_run_id TEXT,
+  node_run_id TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS workflow_definitions (
+  id TEXT NOT NULL,
+  version TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT,
+  yaml_text TEXT NOT NULL,
+  normalized_json TEXT NOT NULL,
+  sha256 TEXT NOT NULL,
+  is_active INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (id, version)
+);
+
+CREATE TABLE IF NOT EXISTS workflow_runs (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  workflow_version TEXT NOT NULL,
+  workflow_sha256 TEXT NOT NULL,
+  temporal_workflow_id TEXT,
+  temporal_run_id TEXT,
+  status TEXT NOT NULL,
+  input_json TEXT,
+  output_json TEXT,
+  error_json TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY(workflow_id, workflow_version)
+    REFERENCES workflow_definitions(id, version)
+);
+
+CREATE TABLE IF NOT EXISTS workflow_node_runs (
+  id TEXT PRIMARY KEY,
+  workflow_run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  node_type TEXT NOT NULL,
+  status TEXT NOT NULL,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  config_json TEXT,
+  input_json TEXT,
+  output_json TEXT,
+  error_json TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS runtime_components (
@@ -64,15 +122,30 @@ CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_definitions_active
+  ON workflow_definitions(id, is_active);
+CREATE INDEX IF NOT EXISTS idx_workflow_definitions_sha256
+  ON workflow_definitions(sha256);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_id ON workflow_runs(task_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
+CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_workflow_run_id
+  ON workflow_node_runs(workflow_run_id);
+CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_status ON workflow_node_runs(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_node_runs_unique_attempt
+  ON workflow_node_runs(workflow_run_id, node_id, attempt);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
   ON runtime_components(last_seen_at);
 """
 
 
+def _table_has_column(connection, table_name: str, column_name: str) -> bool:
+    columns = connection.execute(f"PRAGMA table_info({table_name})").fetchall()
+    return any(column["name"] == column_name for column in columns)
+
+
 def _tasks_has_project_id(connection) -> bool:
-    columns = connection.execute("PRAGMA table_info(tasks)").fetchall()
-    return any(column["name"] == "project_id" for column in columns)
+    return _table_has_column(connection, "tasks", "project_id")
 
 
 def _current_timestamp() -> str:
@@ -125,7 +198,37 @@ def _migrate_tasks_project_id(connection) -> None:
     )
 
 
+def _migrate_tasks_workflow_definition_columns(connection) -> None:
+    for column_name in (
+        "workflow_definition_id",
+        "workflow_definition_version",
+        "workflow_definition_sha256",
+    ):
+        if not _table_has_column(connection, "tasks", column_name):
+            connection.execute(f"ALTER TABLE tasks ADD COLUMN {column_name} TEXT")
+    connection.execute(
+        """
+        CREATE INDEX IF NOT EXISTS idx_tasks_workflow_definition
+          ON tasks(workflow_definition_id, workflow_definition_version)
+        """
+    )
+
+
+def _migrate_artifact_workflow_columns(connection) -> None:
+    for column_name in ("workflow_run_id", "node_run_id"):
+        if not _table_has_column(connection, "artifacts", column_name):
+            connection.execute(f"ALTER TABLE artifacts ADD COLUMN {column_name} TEXT")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_artifacts_workflow_run_id ON artifacts(workflow_run_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_artifacts_node_run_id ON artifacts(node_run_id)"
+    )
+
+
 def init_db(sqlite_path: str | None = None) -> None:
     with open_connection(sqlite_path) as connection:
         connection.executescript(SCHEMA_SQL)
         _migrate_tasks_project_id(connection)
+        _migrate_tasks_workflow_definition_columns(connection)
+        _migrate_artifact_workflow_columns(connection)

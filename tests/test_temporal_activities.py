@@ -171,6 +171,42 @@ async def test_run_task_graph_passes_project_context(sqlite_path, monkeypatch):
     }
 
 
+async def test_run_task_graph_passes_selected_workflow_definition(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Static files",
+        "Use selected workflow",
+        workflow_id="static_file_generation",
+        workflow_version=1,
+    )
+    captured_workflow = None
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        workflow=None,
+        callbacks=None,
+    ):
+        nonlocal captured_workflow
+        captured_workflow = workflow
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    await activities.run_task_graph(task.id)
+
+    assert captured_workflow is not None
+    assert captured_workflow.metadata.id == "static_file_generation"
+    workflow_run = repository.get_latest_workflow_run_for_task(task.id)
+    assert workflow_run is not None
+    assert workflow_run.workflow_id == "static_file_generation"
+
+
 async def test_run_task_graph_missing_project_raises_value_error(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run verification")
@@ -180,6 +216,30 @@ async def test_run_task_graph_missing_project_raises_value_error(sqlite_path, mo
 
     with pytest.raises(ValueError, match="Project not found: missing"):
         await activities.run_task_graph(task.id)
+
+
+async def test_run_task_graph_records_node_runs_for_yaml_node_identity(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run real graph")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.run_task_graph(task.id)
+
+    workflow_run = repository.get_latest_workflow_run_for_task(task.id)
+    assert workflow_run is not None
+    with open_connection(sqlite_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT node_id, node_type, status
+            FROM workflow_node_runs
+            WHERE workflow_run_id = ?
+            ORDER BY created_at ASC
+            """,
+            (workflow_run.id,),
+        ).fetchall()
+    assert [row["node_id"] for row in rows] == ["intake", "explore", "plan", "verify", "deliver"]
+    assert rows[0]["node_type"] == "builtin:intake"
+    assert {row["status"] for row in rows} == {"SUCCEEDED"}
 
 
 async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monkeypatch):

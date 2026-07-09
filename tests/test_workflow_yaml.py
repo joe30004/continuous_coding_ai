@@ -2,8 +2,27 @@ import pytest
 from pydantic import ValidationError
 
 from app.platform_nodes.builtins.current_graph import build_default_registry
-from app.workflows.loader import DEFAULT_WORKFLOW_PATH, load_default_workflow, load_workflow_yaml
+from app.workflows.loader import (
+    DEFAULT_WORKFLOW_PATH,
+    load_default_workflow,
+    load_workflow_yaml,
+    load_workflow_yaml_text,
+    workflow_normalized_json,
+    workflow_sha256,
+)
 from app.workflows.validator import WorkflowValidationError, validate_workflow
+
+
+def test_load_workflow_yaml_text_and_hash_helpers_match_file_loader():
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+
+    from_text = load_workflow_yaml_text(yaml_text)
+    from_file = load_default_workflow()
+
+    assert from_text == from_file
+    assert workflow_normalized_json(from_text) == workflow_normalized_json(from_file)
+    assert workflow_sha256(from_text).startswith("sha256:")
+    assert workflow_sha256(from_text) == workflow_sha256(from_file)
 
 
 def test_default_workflow_yaml_matches_current_builtin_flow():

@@ -14,6 +14,7 @@ from app.graph.schemas import (
     GraphStageStatus,
 )
 from app.graph.verify_command import run_verification_command
+from app.workflows.models import WorkflowDefinition
 
 
 class TaskGraphState(TypedDict):
@@ -33,6 +34,8 @@ class GraphStepEvent:
     stage_status: GraphStageStatus
     sequence: int
     artifact_type: str
+    node_id: str | None = None
+    node_type: str | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +43,7 @@ class GraphCallbacks:
     on_step_started: Callable[[GraphStepEvent], None] | None = None
     on_artifact_completed: Callable[[GraphArtifact], None] | None = None
     on_step_failed: Callable[[GraphStepEvent, BaseException], None] | None = None
+    on_step_completed: Callable[[GraphStepEvent], None] | None = None
 
 
 def preview_field(label: str, value: Any) -> dict[str, Any]:
@@ -266,6 +270,8 @@ def _step_event(
     stage: GraphStage,
     stage_status: GraphStageStatus,
     artifact_type: str,
+    node_id: str | None = None,
+    node_type: str | None = None,
 ) -> GraphStepEvent:
     return GraphStepEvent(
         task_id=state["task_id"],
@@ -273,6 +279,8 @@ def _step_event(
         stage_status=stage_status,
         sequence=len(state["artifacts"]) + 1,
         artifact_type=artifact_type,
+        node_id=node_id,
+        node_type=node_type,
     )
 
 
@@ -303,6 +311,8 @@ def _wrap_node(
                 stage_status="FAILED",
                 sequence=started_event.sequence,
                 artifact_type=started_event.artifact_type,
+                node_id=started_event.node_id,
+                node_type=started_event.node_type,
             )
             if callbacks and callbacks.on_step_failed:
                 callbacks.on_step_failed(failed_event, exc)
@@ -311,6 +321,18 @@ def _wrap_node(
         if callbacks and callbacks.on_artifact_completed:
             for artifact in next_state["artifacts"][artifact_count:]:
                 callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
+        if callbacks and callbacks.on_step_completed:
+            callbacks.on_step_completed(
+                GraphStepEvent(
+                    task_id=started_event.task_id,
+                    stage=started_event.stage,
+                    stage_status="COMPLETED",
+                    sequence=started_event.sequence,
+                    artifact_type=started_event.artifact_type,
+                    node_id=started_event.node_id,
+                    node_type=started_event.node_type,
+                )
+            )
         return next_state
 
     return wrapped
@@ -319,8 +341,11 @@ def _wrap_node(
 DEFAULT_NODE_DEFINITIONS = NODE_DEFINITIONS
 
 
-def build_task_graph(callbacks: GraphCallbacks | None = None):
-    if NODE_DEFINITIONS != DEFAULT_NODE_DEFINITIONS:
+def build_task_graph(
+    callbacks: GraphCallbacks | None = None,
+    workflow: WorkflowDefinition | None = None,
+):
+    if workflow is None and NODE_DEFINITIONS != DEFAULT_NODE_DEFINITIONS:
         return _build_legacy_task_graph(callbacks=callbacks)
 
     from app.platform_nodes.builtins.current_graph import build_default_registry
@@ -328,7 +353,7 @@ def build_task_graph(callbacks: GraphCallbacks | None = None):
     from app.workflows.loader import load_default_workflow
 
     return compile_workflow(
-        load_default_workflow(),
+        workflow or load_default_workflow(),
         build_default_registry(),
         callbacks=callbacks,
     )
@@ -357,6 +382,7 @@ def run_task_graph(
     title: str,
     description: str,
     project: dict[str, Any] | None = None,
+    workflow: WorkflowDefinition | None = None,
     callbacks: GraphCallbacks | None = None,
 ) -> GraphResult:
     initial_state: TaskGraphState = {
@@ -368,7 +394,7 @@ def run_task_graph(
         "artifacts": [],
         "status": "RUNNING",
     }
-    result = build_task_graph(callbacks=callbacks).invoke(initial_state)
+    result = build_task_graph(callbacks=callbacks, workflow=workflow).invoke(initial_state)
     return GraphResult(
         task_id=task_id,
         status=result["status"],

@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -14,6 +15,14 @@ from app.db.schema import (
     DEFAULT_PROJECT_ID,
     DEFAULT_PROJECT_NAME,
 )
+from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.workflows.loader import (
+    BUILTIN_WORKFLOW_PATHS,
+    load_workflow_yaml_text,
+    workflow_normalized_json,
+    workflow_sha256,
+)
+from app.workflows.validator import validate_workflow
 
 TASK_STATUS_CREATED = "CREATED"
 TASK_STATUS_QUEUED = "QUEUED"
@@ -22,6 +31,20 @@ TASK_STATUS_SUCCEEDED = "SUCCEEDED"
 TASK_STATUS_FAILED = "FAILED"
 
 STARTABLE_STATUSES = {TASK_STATUS_CREATED, TASK_STATUS_FAILED}
+
+WORKFLOW_RUN_CREATED = "CREATED"
+WORKFLOW_RUN_QUEUED = "QUEUED"
+WORKFLOW_RUN_RUNNING = "RUNNING"
+WORKFLOW_RUN_SUCCEEDED = "SUCCEEDED"
+WORKFLOW_RUN_FAILED = "FAILED"
+
+NODE_RUN_PENDING = "PENDING"
+NODE_RUN_RUNNING = "RUNNING"
+NODE_RUN_SUCCEEDED = "SUCCEEDED"
+NODE_RUN_FAILED = "FAILED"
+NODE_RUN_SKIPPED = "SKIPPED"
+
+DEFAULT_WORKFLOW_DEFINITION_ID = "default_builtin"
 
 RUNTIME_COMPONENT_OK = "ok"
 RUNTIME_COMPONENT_STOPPED = "stopped"
@@ -52,6 +75,9 @@ class TaskRecord:
     status: str
     workflow_id: str | None
     workflow_run_id: str | None
+    workflow_definition_id: str | None
+    workflow_definition_version: str | None
+    workflow_definition_sha256: str | None
     created_at: str
     updated_at: str
 
@@ -73,6 +99,8 @@ class ArtifactRecord:
     type: str
     name: str
     payload: dict[str, Any]
+    workflow_run_id: str | None
+    node_run_id: str | None
     created_at: str
 
 
@@ -87,6 +115,57 @@ class TaskDetail:
 class TaskExecutionContext:
     task: TaskRecord
     project: ProjectRecord
+
+
+@dataclass(frozen=True)
+class WorkflowDefinitionRecord:
+    id: str
+    version: str
+    name: str
+    description: str | None
+    yaml_text: str
+    normalized_json: dict[str, Any]
+    sha256: str
+    is_active: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkflowRunRecord:
+    id: str
+    task_id: str
+    workflow_id: str
+    workflow_version: str
+    workflow_sha256: str
+    temporal_workflow_id: str | None
+    temporal_run_id: str | None
+    status: str
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkflowNodeRunRecord:
+    id: str
+    workflow_run_id: str
+    node_id: str
+    node_type: str
+    status: str
+    attempt: int
+    config: dict[str, Any] | None
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -109,6 +188,14 @@ class RuntimeComponentHealth:
     metadata: dict[str, Any] | None = None
 
 
+class WorkflowDefinitionConflictError(ValueError):
+    pass
+
+
+class WorkflowDefinitionNotFoundError(ValueError):
+    pass
+
+
 def current_timestamp() -> str:
     return datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
 
@@ -124,6 +211,10 @@ def _format_timestamp(value: str) -> str:
     return f"{timestamp.year}/{timestamp.month}/{timestamp.day} {timestamp:%H:%M:%S}"
 
 
+def _format_optional_timestamp(value: str | None) -> str | None:
+    return _format_timestamp(value) if value else None
+
+
 def _decode_json(value: str | None) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -131,6 +222,10 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
     if not isinstance(decoded, dict):
         raise ValueError("stored JSON payload must be an object")
     return decoded
+
+
+def _json_dumps(value: dict[str, Any] | None) -> str | None:
+    return json.dumps(value, ensure_ascii=False) if value is not None else None
 
 
 def _project_from_row(row: Any) -> ProjectRecord:
@@ -154,6 +249,9 @@ def _task_from_row(row: Any) -> TaskRecord:
         status=row["status"],
         workflow_id=row["workflow_id"],
         workflow_run_id=row["workflow_run_id"],
+        workflow_definition_id=row["workflow_definition_id"],
+        workflow_definition_version=row["workflow_definition_version"],
+        workflow_definition_sha256=row["workflow_definition_sha256"],
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -178,7 +276,64 @@ def _artifact_from_row(row: Any) -> ArtifactRecord:
         type=row["type"],
         name=row["name"],
         payload=payload or {},
+        workflow_run_id=row["workflow_run_id"],
+        node_run_id=row["node_run_id"],
         created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _workflow_definition_from_row(row: Any) -> WorkflowDefinitionRecord:
+    normalized_json = _decode_json(row["normalized_json"])
+    return WorkflowDefinitionRecord(
+        id=row["id"],
+        version=row["version"],
+        name=row["name"],
+        description=row["description"],
+        yaml_text=row["yaml_text"],
+        normalized_json=normalized_json or {},
+        sha256=row["sha256"],
+        is_active=bool(row["is_active"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _workflow_run_from_row(row: Any) -> WorkflowRunRecord:
+    return WorkflowRunRecord(
+        id=row["id"],
+        task_id=row["task_id"],
+        workflow_id=row["workflow_id"],
+        workflow_version=row["workflow_version"],
+        workflow_sha256=row["workflow_sha256"],
+        temporal_workflow_id=row["temporal_workflow_id"],
+        temporal_run_id=row["temporal_run_id"],
+        status=row["status"],
+        input=_decode_json(row["input_json"]),
+        output=_decode_json(row["output_json"]),
+        error=_decode_json(row["error_json"]),
+        started_at=_format_optional_timestamp(row["started_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _workflow_node_run_from_row(row: Any) -> WorkflowNodeRunRecord:
+    return WorkflowNodeRunRecord(
+        id=row["id"],
+        workflow_run_id=row["workflow_run_id"],
+        node_id=row["node_id"],
+        node_type=row["node_type"],
+        status=row["status"],
+        attempt=row["attempt"],
+        config=_decode_json(row["config_json"]),
+        input=_decode_json(row["input_json"]),
+        output=_decode_json(row["output_json"]),
+        error=_decode_json(row["error_json"]),
+        started_at=_format_optional_timestamp(row["started_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -281,19 +436,193 @@ class TaskRepository:
             ).fetchall()
         return [_project_from_row(row) for row in rows]
 
+    def create_workflow_definition(
+        self,
+        yaml_text: str,
+        *,
+        is_active: bool = False,
+    ) -> WorkflowDefinitionRecord:
+        workflow = load_workflow_yaml_text(yaml_text)
+        validate_workflow(workflow, build_default_registry())
+        workflow_id = workflow.metadata.id
+        version = str(workflow.metadata.version)
+        normalized_json = workflow_normalized_json(workflow)
+        sha256 = workflow_sha256(workflow)
+        now = current_timestamp()
+
+        with open_connection(self.sqlite_path) as connection:
+            existing = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, version),
+            ).fetchone()
+            if existing:
+                existing_record = _workflow_definition_from_row(existing)
+                if existing_record.sha256 != sha256:
+                    raise WorkflowDefinitionConflictError(
+                        f"Workflow definition already exists with different content: "
+                        f"{workflow_id}@{version}"
+                    )
+                if is_active and not existing_record.is_active:
+                    self._activate_workflow_definition_in_connection(
+                        connection,
+                        workflow_id,
+                        version,
+                        now,
+                    )
+                    existing = connection.execute(
+                        "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                        (workflow_id, version),
+                    ).fetchone()
+                return _workflow_definition_from_row(existing)
+
+            if is_active:
+                connection.execute(
+                    "UPDATE workflow_definitions SET is_active = 0, updated_at = ? WHERE id = ?",
+                    (now, workflow_id),
+                )
+            connection.execute(
+                """
+                INSERT INTO workflow_definitions (
+                  id,
+                  version,
+                  name,
+                  description,
+                  yaml_text,
+                  normalized_json,
+                  sha256,
+                  is_active,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    workflow_id,
+                    version,
+                    workflow.metadata.name,
+                    workflow.metadata.description,
+                    yaml_text,
+                    normalized_json,
+                    sha256,
+                    1 if is_active else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, version),
+            ).fetchone()
+        return _workflow_definition_from_row(row)
+
+    def ensure_builtin_workflow_definitions(self) -> list[WorkflowDefinitionRecord]:
+        records: list[WorkflowDefinitionRecord] = []
+        for path in BUILTIN_WORKFLOW_PATHS:
+            workflow_path = Path(path)
+            if workflow_path.exists():
+                records.append(
+                    self.create_workflow_definition(
+                        workflow_path.read_text(encoding="utf-8"),
+                        is_active=True,
+                    )
+                )
+        return records
+
+    def get_workflow_definition(
+        self,
+        workflow_id: str,
+        version: str | int,
+    ) -> WorkflowDefinitionRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, str(version)),
+            ).fetchone()
+        return _workflow_definition_from_row(row) if row else None
+
+    def get_active_workflow_definition(self, workflow_id: str) -> WorkflowDefinitionRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_definitions
+                WHERE id = ? AND is_active = 1
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (workflow_id,),
+            ).fetchone()
+        return _workflow_definition_from_row(row) if row else None
+
+    def list_workflow_definitions(
+        self,
+        *,
+        workflow_id: str | None = None,
+        active_only: bool = False,
+        limit: int = 100,
+    ) -> list[WorkflowDefinitionRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if workflow_id:
+            clauses.append("id = ?")
+            parameters.append(workflow_id)
+        if active_only:
+            clauses.append("is_active = 1")
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM workflow_definitions
+                {where_clause}
+                ORDER BY id ASC, version ASC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_workflow_definition_from_row(row) for row in rows]
+
+    def activate_workflow_definition(
+        self,
+        workflow_id: str,
+        version: str | int,
+    ) -> WorkflowDefinitionRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            existing = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, str(version)),
+            ).fetchone()
+            if not existing:
+                return None
+            self._activate_workflow_definition_in_connection(
+                connection,
+                workflow_id,
+                str(version),
+                now,
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, str(version)),
+            ).fetchone()
+        return _workflow_definition_from_row(row)
+
     def create_task(
         self,
         title: str,
         description: str,
         project_id: str | None = None,
+        workflow_id: str | None = None,
+        workflow_version: str | int | None = None,
     ) -> TaskRecord:
         if project_id is None:
             project_id = self.ensure_default_project().id
         elif self.get_project(project_id) is None:
             raise ValueError(f"Project not found: {project_id}")
 
+        workflow_definition = self._resolve_workflow_definition(workflow_id, workflow_version)
         task_id = str(uuid4())
         now = current_timestamp()
+        event_payload = {"title": title, "project_id": project_id}
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -303,19 +632,33 @@ class TaskRepository:
                   title,
                   description,
                   status,
+                  workflow_definition_id,
+                  workflow_definition_version,
+                  workflow_definition_sha256,
                   created_at,
                   updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, project_id, title, description, TASK_STATUS_CREATED, now, now),
+                (
+                    task_id,
+                    project_id,
+                    title,
+                    description,
+                    TASK_STATUS_CREATED,
+                    workflow_definition.id,
+                    workflow_definition.version,
+                    workflow_definition.sha256,
+                    now,
+                    now,
+                ),
             )
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "TASK_CREATED",
                 "Task created",
-                {"title": title, "project_id": project_id},
+                event_payload,
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row)
@@ -397,6 +740,302 @@ class TaskRepository:
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
 
+    def ensure_task_workflow_definition(self, task_id: str) -> TaskRecord:
+        task = self.get_task(task_id)
+        if task is None:
+            raise ValueError(f"Task not found: {task_id}")
+        if (
+            task.workflow_definition_id
+            and task.workflow_definition_version
+            and task.workflow_definition_sha256
+        ):
+            return task
+        workflow_definition = self._resolve_workflow_definition(None, None)
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE tasks
+                SET workflow_definition_id = ?,
+                    workflow_definition_version = ?,
+                    workflow_definition_sha256 = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    workflow_definition.id,
+                    workflow_definition.version,
+                    workflow_definition.sha256,
+                    now,
+                    task_id,
+                ),
+            )
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row)
+
+    def create_workflow_run(
+        self,
+        *,
+        task_id: str,
+        temporal_workflow_id: str | None = None,
+        temporal_run_id: str | None = None,
+        input: dict[str, Any] | None = None,
+        status: str = WORKFLOW_RUN_QUEUED,
+    ) -> WorkflowRunRecord:
+        task = self.ensure_task_workflow_definition(task_id)
+        if not (
+            task.workflow_definition_id
+            and task.workflow_definition_version
+            and task.workflow_definition_sha256
+        ):
+            raise ValueError(f"Task has no workflow definition: {task_id}")
+        run_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO workflow_runs (
+                  id,
+                  task_id,
+                  workflow_id,
+                  workflow_version,
+                  workflow_sha256,
+                  temporal_workflow_id,
+                  temporal_run_id,
+                  status,
+                  input_json,
+                  started_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    task_id,
+                    task.workflow_definition_id,
+                    task.workflow_definition_version,
+                    task.workflow_definition_sha256,
+                    temporal_workflow_id,
+                    temporal_run_id,
+                    status,
+                    _json_dumps(input),
+                    now if status == WORKFLOW_RUN_RUNNING else None,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row)
+
+    def get_workflow_run(self, workflow_run_id: str) -> WorkflowRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM workflow_runs WHERE id = ?",
+                (workflow_run_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row) if row else None
+
+    def get_latest_workflow_run_for_task(self, task_id: str) -> WorkflowRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row) if row else None
+
+    def get_or_create_workflow_run_for_task(
+        self,
+        *,
+        task_id: str,
+        temporal_workflow_id: str | None = None,
+        temporal_run_id: str | None = None,
+        input: dict[str, Any] | None = None,
+        status: str = WORKFLOW_RUN_QUEUED,
+    ) -> WorkflowRunRecord:
+        existing = self.get_latest_workflow_run_for_task(task_id)
+        if existing and existing.status not in {WORKFLOW_RUN_SUCCEEDED, WORKFLOW_RUN_FAILED}:
+            if temporal_workflow_id or temporal_run_id:
+                return self.set_workflow_run_temporal_metadata(
+                    existing.id,
+                    temporal_workflow_id=temporal_workflow_id,
+                    temporal_run_id=temporal_run_id,
+                )
+            return existing
+        return self.create_workflow_run(
+            task_id=task_id,
+            temporal_workflow_id=temporal_workflow_id,
+            temporal_run_id=temporal_run_id,
+            input=input,
+            status=status,
+        )
+
+    def set_workflow_run_temporal_metadata(
+        self,
+        workflow_run_id: str,
+        *,
+        temporal_workflow_id: str | None,
+        temporal_run_id: str | None,
+    ) -> WorkflowRunRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE workflow_runs
+                SET temporal_workflow_id = COALESCE(?, temporal_workflow_id),
+                    temporal_run_id = COALESCE(?, temporal_run_id),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (temporal_workflow_id, temporal_run_id, now, workflow_run_id),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_runs WHERE id = ?",
+                (workflow_run_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row)
+
+    def mark_workflow_run_running(self, workflow_run_id: str) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_RUNNING,
+            started_at=current_timestamp(),
+        )
+
+    def complete_workflow_run(
+        self,
+        workflow_run_id: str,
+        output: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_SUCCEEDED,
+            output=output,
+            completed_at=current_timestamp(),
+        )
+
+    def fail_workflow_run(
+        self,
+        workflow_run_id: str,
+        error: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_FAILED,
+            error=error,
+            completed_at=current_timestamp(),
+        )
+
+    def start_workflow_node_run(
+        self,
+        *,
+        workflow_run_id: str,
+        node_id: str,
+        node_type: str,
+        config: dict[str, Any] | None = None,
+        input: dict[str, Any] | None = None,
+    ) -> WorkflowNodeRunRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            existing = connection.execute(
+                """
+                SELECT * FROM workflow_node_runs
+                WHERE workflow_run_id = ? AND node_id = ? AND attempt = 1
+                """,
+                (workflow_run_id, node_id),
+            ).fetchone()
+            if existing:
+                connection.execute(
+                    """
+                    UPDATE workflow_node_runs
+                    SET status = CASE WHEN status = ? THEN status ELSE ? END,
+                        started_at = COALESCE(started_at, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (NODE_RUN_SUCCEEDED, NODE_RUN_RUNNING, now, now, existing["id"]),
+                )
+                row = connection.execute(
+                    "SELECT * FROM workflow_node_runs WHERE id = ?",
+                    (existing["id"],),
+                ).fetchone()
+                return _workflow_node_run_from_row(row)
+
+            node_run_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO workflow_node_runs (
+                  id,
+                  workflow_run_id,
+                  node_id,
+                  node_type,
+                  status,
+                  attempt,
+                  config_json,
+                  input_json,
+                  started_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                """,
+                (
+                    node_run_id,
+                    workflow_run_id,
+                    node_id,
+                    node_type,
+                    NODE_RUN_RUNNING,
+                    _json_dumps(config),
+                    _json_dumps(input),
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_node_runs WHERE id = ?",
+                (node_run_id,),
+            ).fetchone()
+        return _workflow_node_run_from_row(row)
+
+    def complete_workflow_node_run(
+        self,
+        workflow_run_id: str,
+        node_id: str,
+        *,
+        output: dict[str, Any] | None = None,
+    ) -> WorkflowNodeRunRecord | None:
+        return self._update_workflow_node_run(
+            workflow_run_id,
+            node_id,
+            status=NODE_RUN_SUCCEEDED,
+            output=output,
+            completed_at=current_timestamp(),
+        )
+
+    def fail_workflow_node_run(
+        self,
+        workflow_run_id: str,
+        node_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> WorkflowNodeRunRecord | None:
+        return self._update_workflow_node_run(
+            workflow_run_id,
+            node_id,
+            status=NODE_RUN_FAILED,
+            error=error,
+            completed_at=current_timestamp(),
+        )
+
     def append_event(
         self,
         task_id: str,
@@ -424,15 +1063,34 @@ class TaskRepository:
         artifact_type: str,
         name: str,
         payload: dict[str, Any],
+        *,
+        workflow_run_id: str | None = None,
+        node_run_id: str | None = None,
     ) -> ArtifactRecord:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             cursor = connection.execute(
                 """
-                INSERT INTO artifacts (task_id, type, name, payload_json, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO artifacts (
+                  task_id,
+                  type,
+                  name,
+                  payload_json,
+                  workflow_run_id,
+                  node_run_id,
+                  created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (task_id, artifact_type, name, json.dumps(payload), now),
+                (
+                    task_id,
+                    artifact_type,
+                    name,
+                    json.dumps(payload, ensure_ascii=False),
+                    workflow_run_id,
+                    node_run_id,
+                    now,
+                ),
             )
             artifact_id = int(cursor.lastrowid)
             event_payload: dict[str, Any] = {
@@ -440,7 +1098,11 @@ class TaskRepository:
                 "type": artifact_type,
                 "name": name,
             }
-            for key in ("schema_version", "stage", "stage_status"):
+            if workflow_run_id:
+                event_payload["workflow_run_id"] = workflow_run_id
+            if node_run_id:
+                event_payload["node_run_id"] = node_run_id
+            for key in ("schema_version", "stage", "stage_status", "node_id", "node_type"):
                 if key in payload:
                     event_payload[key] = payload[key]
             self._append_event_in_connection(
@@ -505,7 +1167,7 @@ class TaskRepository:
                     name,
                     status,
                     timestamp,
-                    json.dumps(detail) if detail is not None else None,
+                    json.dumps(detail, ensure_ascii=False) if detail is not None else None,
                     timestamp,
                 ),
             )
@@ -581,6 +1243,135 @@ class TaskRepository:
             metadata=record.detail,
         )
 
+    def _resolve_workflow_definition(
+        self,
+        workflow_id: str | None,
+        workflow_version: str | int | None,
+    ) -> WorkflowDefinitionRecord:
+        self.ensure_builtin_workflow_definitions()
+        resolved_workflow_id = workflow_id or DEFAULT_WORKFLOW_DEFINITION_ID
+        if workflow_version is None:
+            workflow_definition = self.get_active_workflow_definition(resolved_workflow_id)
+        else:
+            workflow_definition = self.get_workflow_definition(
+                resolved_workflow_id,
+                workflow_version,
+            )
+        if workflow_definition is None:
+            if workflow_version is None:
+                raise WorkflowDefinitionNotFoundError(
+                    f"Active workflow definition not found: {resolved_workflow_id}"
+                )
+            raise WorkflowDefinitionNotFoundError(
+                f"Workflow definition not found: {resolved_workflow_id}@{workflow_version}"
+            )
+        return workflow_definition
+
+    def _activate_workflow_definition_in_connection(
+        self,
+        connection: Any,
+        workflow_id: str,
+        version: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            "UPDATE workflow_definitions SET is_active = 0, updated_at = ? WHERE id = ?",
+            (now, workflow_id),
+        )
+        connection.execute(
+            """
+            UPDATE workflow_definitions
+            SET is_active = 1, updated_at = ?
+            WHERE id = ? AND version = ?
+            """,
+            (now, workflow_id, version),
+        )
+
+    def _update_workflow_run(
+        self,
+        workflow_run_id: str,
+        *,
+        status: str,
+        output: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+        started_at: str | None = None,
+        completed_at: str | None = None,
+    ) -> WorkflowRunRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE workflow_runs
+                SET status = ?,
+                    output_json = COALESCE(?, output_json),
+                    error_json = COALESCE(?, error_json),
+                    started_at = COALESCE(started_at, ?),
+                    completed_at = COALESCE(?, completed_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    _json_dumps(output),
+                    _json_dumps(error),
+                    started_at,
+                    completed_at,
+                    now,
+                    workflow_run_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_runs WHERE id = ?",
+                (workflow_run_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row) if row else None
+
+    def _update_workflow_node_run(
+        self,
+        workflow_run_id: str,
+        node_id: str,
+        *,
+        status: str,
+        output: dict[str, Any] | None = None,
+        error: dict[str, Any] | None = None,
+        completed_at: str | None = None,
+    ) -> WorkflowNodeRunRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_node_runs
+                WHERE workflow_run_id = ? AND node_id = ? AND attempt = 1
+                """,
+                (workflow_run_id, node_id),
+            ).fetchone()
+            if not row:
+                return None
+            connection.execute(
+                """
+                UPDATE workflow_node_runs
+                SET status = ?,
+                    output_json = COALESCE(?, output_json),
+                    error_json = COALESCE(?, error_json),
+                    completed_at = COALESCE(?, completed_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    _json_dumps(output),
+                    _json_dumps(error),
+                    completed_at,
+                    now,
+                    row["id"],
+                ),
+            )
+            updated = connection.execute(
+                "SELECT * FROM workflow_node_runs WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        return _workflow_node_run_from_row(updated) if updated else None
+
     def _append_event_in_connection(
         self,
         connection: Any,
@@ -599,7 +1390,7 @@ class TaskRepository:
                 task_id,
                 event_type,
                 message,
-                json.dumps(payload) if payload is not None else None,
+                json.dumps(payload, ensure_ascii=False) if payload is not None else None,
                 now,
             ),
         )

@@ -1,4 +1,5 @@
 from dataclasses import asdict, dataclass
+from inspect import signature
 
 from temporalio import activity
 
@@ -7,6 +8,9 @@ from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_RUNNING,
+    WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
 )
 from app.graph.schemas import (
@@ -22,6 +26,7 @@ from app.graph.task_graph import (
 from app.graph.task_graph import (
     run_task_graph as run_langgraph_task,
 )
+from app.workflows.loader import load_workflow_yaml_text
 
 
 @dataclass
@@ -32,77 +37,150 @@ class TaskWorkflowResult:
 
 
 class GraphProgressRecorder:
-    def __init__(self, repository: TaskRepository, task_id: str) -> None:
+    def __init__(
+        self,
+        repository: TaskRepository,
+        task_id: str,
+        workflow_run_id: str | None = None,
+    ) -> None:
         self.repository = repository
         self.task_id = task_id
+        self.workflow_run_id = workflow_run_id
+        self.node_runs: dict[str, str] = {}
 
     def record_step_started(self, event: GraphStepEvent) -> None:
+        node_run_id = None
+        if self.workflow_run_id and event.node_id and event.node_type:
+            node_run = self.repository.start_workflow_node_run(
+                workflow_run_id=self.workflow_run_id,
+                node_id=event.node_id,
+                node_type=event.node_type,
+            )
+            node_run_id = node_run.id
+            self.node_runs[event.node_id] = node_run.id
+        payload = {
+            "schema_version": GRAPH_SCHEMA_VERSION,
+            "stage": event.stage,
+            "stage_status": STAGE_STATUS_STARTED,
+            "sequence": event.sequence,
+            "artifact_type": event.artifact_type,
+        }
+        if event.node_id:
+            payload.update(
+                {
+                    "node_id": event.node_id,
+                    "node_type": event.node_type,
+                    "workflow_run_id": self.workflow_run_id,
+                    "node_run_id": node_run_id,
+                }
+            )
         self.repository.append_event(
             self.task_id,
             "GRAPH_STEP_STARTED",
             f"Graph step started: {event.stage}",
-            {
-                "schema_version": GRAPH_SCHEMA_VERSION,
-                "stage": event.stage,
-                "stage_status": STAGE_STATUS_STARTED,
-                "sequence": event.sequence,
-                "artifact_type": event.artifact_type,
-            },
+            payload,
         )
 
     def record_artifact_completed(self, artifact: GraphArtifact) -> None:
+        node_id = artifact.payload.get("node_id")
+        node_run_id = self.node_runs.get(node_id) if isinstance(node_id, str) else None
         persisted_artifact = self.repository.create_artifact(
             self.task_id,
             artifact.type,
             artifact.name,
             artifact.payload,
+            workflow_run_id=self.workflow_run_id,
+            node_run_id=node_run_id,
         )
+        completed_payload = {
+            "schema_version": GRAPH_SCHEMA_VERSION,
+            "stage": artifact.stage,
+            "stage_status": artifact.stage_status,
+            "sequence": artifact.sequence,
+            "artifact_id": persisted_artifact.id,
+            "artifact_type": artifact.type,
+            "artifact_name": artifact.name,
+        }
+        if isinstance(node_id, str):
+            completed_payload.update(
+                {
+                    "node_id": node_id,
+                    "node_type": artifact.payload.get("node_type"),
+                    "workflow_run_id": self.workflow_run_id,
+                    "node_run_id": node_run_id,
+                }
+            )
         self.repository.append_event(
             self.task_id,
             "GRAPH_STEP_COMPLETED",
             f"Graph produced artifact: {artifact.type}",
-            {
-                "schema_version": GRAPH_SCHEMA_VERSION,
-                "stage": artifact.stage,
-                "stage_status": artifact.stage_status,
-                "sequence": artifact.sequence,
-                "artifact_id": persisted_artifact.id,
-                "artifact_type": artifact.type,
-                "artifact_name": artifact.name,
-            },
+            completed_payload,
         )
         if artifact.type == "VERIFY_RESULT":
             passed = bool(artifact.payload.get("passed"))
             stage_status = artifact.stage_status if passed else STAGE_STATUS_FAILED
+            verify_payload = {
+                "schema_version": GRAPH_SCHEMA_VERSION,
+                "stage": artifact.stage,
+                "stage_status": stage_status,
+                "artifact_id": persisted_artifact.id,
+                "passed": passed,
+                "exit_code": artifact.payload.get("exit_code"),
+                "command": artifact.payload.get("command"),
+            }
+            if isinstance(node_id, str):
+                verify_payload.update(
+                    {"workflow_run_id": self.workflow_run_id, "node_run_id": node_run_id}
+                )
             self.repository.append_event(
                 self.task_id,
                 "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
                 "Verification command completed" if passed else "Verification command failed",
-                {
-                    "schema_version": GRAPH_SCHEMA_VERSION,
-                    "stage": artifact.stage,
-                    "stage_status": stage_status,
-                    "artifact_id": persisted_artifact.id,
-                    "passed": passed,
-                    "exit_code": artifact.payload.get("exit_code"),
-                    "command": artifact.payload.get("command"),
+                verify_payload,
+            )
+
+    def record_step_completed(self, event: GraphStepEvent) -> None:
+        if self.workflow_run_id and event.node_id:
+            self.repository.complete_workflow_node_run(
+                self.workflow_run_id,
+                event.node_id,
+                output={
+                    "stage": event.stage,
+                    "artifact_type": event.artifact_type,
+                    "sequence": event.sequence,
                 },
             )
 
     def record_step_failed(self, event: GraphStepEvent, exc: BaseException) -> None:
+        if self.workflow_run_id and event.node_id:
+            self.repository.fail_workflow_node_run(
+                self.workflow_run_id,
+                event.node_id,
+                error={"error_type": type(exc).__name__, "error": str(exc)},
+            )
+        failed_payload = {
+            "schema_version": GRAPH_SCHEMA_VERSION,
+            "stage": event.stage,
+            "stage_status": STAGE_STATUS_FAILED,
+            "sequence": event.sequence,
+            "artifact_type": event.artifact_type,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        if event.node_id:
+            failed_payload.update(
+                {
+                    "node_id": event.node_id,
+                    "node_type": event.node_type,
+                    "workflow_run_id": self.workflow_run_id,
+                    "node_run_id": self.node_runs.get(event.node_id),
+                }
+            )
         self.repository.append_event(
             self.task_id,
             "GRAPH_STEP_FAILED",
             f"Graph step failed: {event.stage}",
-            {
-                "schema_version": GRAPH_SCHEMA_VERSION,
-                "stage": event.stage,
-                "stage_status": STAGE_STATUS_FAILED,
-                "sequence": event.sequence,
-                "artifact_type": event.artifact_type,
-                "error_type": type(exc).__name__,
-                "error": str(exc),
-            },
+            failed_payload,
         )
 
 
@@ -110,6 +188,9 @@ class GraphProgressRecorder:
 async def mark_task_running(task_id: str) -> None:
     repository = TaskRepository()
     repository.update_task_status(task_id, TASK_STATUS_RUNNING)
+    workflow_run = repository.get_latest_workflow_run_for_task(task_id)
+    if workflow_run:
+        repository.mark_workflow_run_running(workflow_run.id)
     repository.append_event(task_id, "TASK_RUNNING", "Task workflow is running")
 
 
@@ -121,8 +202,34 @@ async def run_task_graph(task_id: str) -> dict:
         raise ValueError(f"Task not found: {task_id}")
 
     settings = get_settings()
-    task = context.task
+    task = repository.ensure_task_workflow_definition(task_id)
     project = context.project
+    workflow_run = repository.get_or_create_workflow_run_for_task(
+        task_id=task_id,
+        input={
+            "title": task.title,
+            "description": task.description,
+            "project_id": task.project_id,
+        },
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    if workflow_run.status != WORKFLOW_RUN_RUNNING:
+        workflow_run = repository.mark_workflow_run_running(workflow_run.id) or workflow_run
+    workflow_definition = repository.get_workflow_definition(
+        workflow_run.workflow_id,
+        workflow_run.workflow_version,
+    )
+    if workflow_definition is None:
+        raise ValueError(
+            "Workflow definition not found: "
+            f"{workflow_run.workflow_id}@{workflow_run.workflow_version}"
+        )
+    if workflow_definition.sha256 != workflow_run.workflow_sha256:
+        raise ValueError(
+            "Workflow definition hash mismatch: "
+            f"{workflow_run.workflow_id}@{workflow_run.workflow_version}"
+        )
+    workflow = load_workflow_yaml_text(workflow_definition.yaml_text)
     project_context = {
         "id": project.id,
         "name": project.name,
@@ -131,18 +238,23 @@ async def run_task_graph(task_id: str) -> dict:
         "verify_command": settings.verify_command,
         "verify_timeout_seconds": settings.verify_timeout_seconds,
     }
-    recorder = GraphProgressRecorder(repository, task_id)
-    result = run_langgraph_task(
-        task_id=task.id,
-        title=task.title,
-        description=task.description,
-        project=project_context,
-        callbacks=GraphCallbacks(
-            on_step_started=recorder.record_step_started,
-            on_artifact_completed=recorder.record_artifact_completed,
-            on_step_failed=recorder.record_step_failed,
-        ),
+    recorder = GraphProgressRecorder(repository, task_id, workflow_run.id)
+    callbacks = GraphCallbacks(
+        on_step_started=recorder.record_step_started,
+        on_artifact_completed=recorder.record_artifact_completed,
+        on_step_failed=recorder.record_step_failed,
+        on_step_completed=recorder.record_step_completed,
     )
+    graph_kwargs = {
+        "task_id": task.id,
+        "title": task.title,
+        "description": task.description,
+        "project": project_context,
+        "callbacks": callbacks,
+    }
+    if "workflow" in signature(run_langgraph_task).parameters:
+        graph_kwargs["workflow"] = workflow
+    result = run_langgraph_task(**graph_kwargs)
 
     return asdict(
         TaskWorkflowResult(
@@ -158,8 +270,19 @@ async def finalize_task(result: dict) -> None:
     task_id = result["task_id"]
     status = result.get("status", TASK_STATUS_SUCCEEDED)
     repository = TaskRepository()
+    workflow_run_id = result.get("workflow_run_id")
+    workflow_run = (
+        repository.get_workflow_run(workflow_run_id)
+        if workflow_run_id
+        else repository.get_latest_workflow_run_for_task(task_id)
+    )
     if status == TASK_STATUS_SUCCEEDED:
         repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
+        if workflow_run and workflow_run.status != WORKFLOW_RUN_SUCCEEDED:
+            repository.complete_workflow_run(
+                workflow_run.id,
+                {"artifact_count": result.get("artifact_count", 0)},
+            )
         repository.append_event(
             task_id,
             "TASK_SUCCEEDED",
@@ -168,6 +291,8 @@ async def finalize_task(result: dict) -> None:
         )
     else:
         repository.update_task_status(task_id, TASK_STATUS_FAILED)
+        if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
+            repository.fail_workflow_run(workflow_run.id, result)
         repository.append_event(
             task_id,
             "TASK_FAILED",
@@ -180,4 +305,7 @@ async def finalize_task(result: dict) -> None:
 async def mark_task_failed(task_id: str, reason: str) -> None:
     repository = TaskRepository()
     repository.update_task_status(task_id, TASK_STATUS_FAILED)
+    workflow_run = repository.get_latest_workflow_run_for_task(task_id)
+    if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
+        repository.fail_workflow_run(workflow_run.id, {"reason": reason})
     repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": reason})

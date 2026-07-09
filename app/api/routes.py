@@ -9,12 +9,17 @@ from app.api.schemas import (
     ArtifactResponse,
     CreateProjectRequest,
     CreateTaskRequest,
+    CreateWorkflowRequest,
     ProjectResponse,
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
     TaskResponse,
     TaskSummary,
+    ValidateWorkflowRequest,
+    ValidateWorkflowResponse,
+    WorkflowDefinitionResponse,
+    WorkflowDefinitionSummary,
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
@@ -23,9 +28,14 @@ from app.db.repository import (
     TASK_STATUS_QUEUED,
     RuntimeComponentHealth,
     TaskRepository,
+    WorkflowDefinitionConflictError,
+    WorkflowDefinitionNotFoundError,
 )
+from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
+from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
+from app.workflows.validator import WorkflowValidationError, validate_workflow
 
 router = APIRouter()
 
@@ -54,8 +64,32 @@ def to_task_summary(task) -> TaskSummary:
         title=task.title,
         status=task.status,
         workflow_id=task.workflow_id,
+        workflow_definition_id=task.workflow_definition_id,
+        workflow_definition_version=task.workflow_definition_version,
+        workflow_definition_sha256=task.workflow_definition_sha256,
         created_at=task.created_at,
         updated_at=task.updated_at,
+    )
+
+
+def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
+    return WorkflowDefinitionSummary(
+        id=definition.id,
+        version=definition.version,
+        name=definition.name,
+        description=definition.description,
+        sha256=definition.sha256,
+        is_active=definition.is_active,
+        created_at=definition.created_at,
+        updated_at=definition.updated_at,
+    )
+
+
+def to_workflow_definition_response(definition) -> WorkflowDefinitionResponse:
+    return WorkflowDefinitionResponse(
+        **to_workflow_definition_summary(definition).model_dump(),
+        yaml_text=definition.yaml_text,
+        normalized_json=definition.normalized_json,
     )
 
 
@@ -961,7 +995,9 @@ def ui() -> str:
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
           ${payloadPreview(artifact.payload)}
-          ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type) ? renderVerifyOutput(artifact.payload) : ''}
+          ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type)
+            ? renderVerifyOutput(artifact.payload)
+            : ''}
           <details>
             <summary>Raw artifact JSON</summary>
             <pre>${escapeHtml(payload)}</pre>
@@ -1181,6 +1217,79 @@ def ui() -> str:
 """
 
 
+@router.get("/workflows", response_model=list[WorkflowDefinitionSummary])
+def list_workflows(
+    repository: RepositoryDep,
+    workflow_id: str | None = None,
+    active_only: bool = False,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> list[WorkflowDefinitionSummary]:
+    repository.ensure_builtin_workflow_definitions()
+    return [
+        to_workflow_definition_summary(definition)
+        for definition in repository.list_workflow_definitions(
+            workflow_id=workflow_id,
+            active_only=active_only,
+            limit=limit,
+        )
+    ]
+
+
+@router.post(
+    "/workflows",
+    response_model=WorkflowDefinitionResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_workflow(
+    request: CreateWorkflowRequest,
+    repository: RepositoryDep,
+) -> WorkflowDefinitionResponse:
+    try:
+        definition = repository.create_workflow_definition(
+            request.yaml_text,
+            is_active=request.is_active,
+        )
+    except WorkflowDefinitionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (ValueError, WorkflowValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return to_workflow_definition_response(definition)
+
+
+@router.get(
+    "/workflows/{workflow_id}/versions/{version}",
+    response_model=WorkflowDefinitionResponse,
+)
+def get_workflow(
+    workflow_id: str,
+    version: str,
+    repository: RepositoryDep,
+) -> WorkflowDefinitionResponse:
+    definition = repository.get_workflow_definition(workflow_id, version)
+    if definition is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
+    return to_workflow_definition_response(definition)
+
+
+@router.post("/workflows/validate", response_model=ValidateWorkflowResponse)
+def validate_workflow_definition(request: ValidateWorkflowRequest) -> ValidateWorkflowResponse:
+    try:
+        workflow = load_workflow_yaml_text(request.yaml_text)
+        validate_workflow(workflow, build_default_registry())
+    except Exception as exc:
+        return ValidateWorkflowResponse(valid=False, errors=[str(exc)])
+    return ValidateWorkflowResponse(
+        valid=True,
+        workflow_id=workflow.metadata.id,
+        workflow_version=str(workflow.metadata.version),
+        name=workflow.metadata.name,
+        sha256=workflow_sha256(workflow),
+    )
+
+
 @router.post("/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
 def create_project(request: CreateProjectRequest, repository: RepositoryDep) -> ProjectResponse:
     project = repository.create_project(
@@ -1220,7 +1329,16 @@ def create_project_task(
 ) -> TaskResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    task = repository.create_task(request.title, request.description, project_id=project_id)
+    try:
+        task = repository.create_task(
+            request.title,
+            request.description,
+            project_id=project_id,
+            workflow_id=request.workflow_id,
+            workflow_version=request.workflow_version,
+        )
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return to_task_response(task)
 
 
@@ -1241,7 +1359,15 @@ def list_project_tasks(
 
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 def create_task(request: CreateTaskRequest, repository: RepositoryDep) -> TaskResponse:
-    task = repository.create_task(request.title, request.description)
+    try:
+        task = repository.create_task(
+            request.title,
+            request.description,
+            workflow_id=request.workflow_id,
+            workflow_version=request.workflow_version,
+        )
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     return to_task_response(task)
 
 
@@ -1309,6 +1435,17 @@ async def start_task(
         task_id,
         workflow_id=workflow_id,
         workflow_run_id=run_id,
+        status=TASK_STATUS_QUEUED,
+    )
+    repository.get_or_create_workflow_run_for_task(
+        task_id=task_id,
+        temporal_workflow_id=workflow_id,
+        temporal_run_id=run_id,
+        input={
+            "title": task.title,
+            "description": task.description,
+            "project_id": task.project_id,
+        },
         status=TASK_STATUS_QUEUED,
     )
     repository.append_event(

@@ -18,6 +18,7 @@ from app.db.schema import init_db
 from app.main import create_app
 from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import TaskWorkflow
+from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
 
 @dataclass
@@ -249,6 +250,76 @@ def test_project_api_missing_project_returns_404(sqlite_path):
         json={"title": "Missing", "description": "No project"},
     )
     assert response.status_code == 404
+
+
+def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
+    client = build_client(sqlite_path)
+
+    list_response = client.get("/workflows")
+    assert list_response.status_code == 200
+    assert {item["id"] for item in list_response.json()} >= {
+        "default_builtin",
+        "static_file_generation",
+    }
+
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    validate_response = client.post("/workflows/validate", json={"yaml_text": yaml_text})
+    assert validate_response.status_code == 200
+    assert validate_response.json()["valid"] is True
+    assert validate_response.json()["workflow_id"] == "default_builtin"
+
+    get_response = client.get("/workflows/default_builtin/versions/1")
+    assert get_response.status_code == 200
+    assert get_response.json()["normalized_json"]["metadata"]["id"] == "default_builtin"
+
+    invalid_response = client.post(
+        "/workflows/validate",
+        json={"yaml_text": yaml_text.replace("builtin:intake", "builtin:missing")},
+    )
+    assert invalid_response.status_code == 200
+    assert invalid_response.json()["valid"] is False
+
+    duplicate_response = client.post("/workflows", json={"yaml_text": yaml_text})
+    assert duplicate_response.status_code == 201
+    conflict_response = client.post(
+        "/workflows",
+        json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},
+    )
+    assert conflict_response.status_code == 409
+
+
+def test_project_task_api_accepts_workflow_selection(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Demo", "repo_path": "D:/demo"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Static task",
+            "description": "Generate files",
+            "workflow_id": "static_file_generation",
+            "workflow_version": 1,
+        },
+    )
+
+    assert response.status_code == 201
+    task = response.json()
+    assert task["workflow_definition_id"] == "static_file_generation"
+    assert task["workflow_definition_version"] == "1"
+    assert task["workflow_definition_sha256"].startswith("sha256:")
+
+    missing = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Missing workflow",
+            "description": "No such workflow",
+            "workflow_id": "missing",
+        },
+    )
+    assert missing.status_code == 404
 
 
 def test_task_api_create_list_get_and_start(sqlite_path):

@@ -30,6 +30,8 @@ def compile_workflow(
                 runtime=runtime,
                 stage=registration.stage,
                 artifact_type=registration.artifact_type,
+                node_id=node.id,
+                node_type=node.uses,
                 callbacks=callbacks,
             ),
         )
@@ -63,6 +65,8 @@ def _step_event(
     stage: str,
     stage_status: str,
     artifact_type: str,
+    node_id: str,
+    node_type: str,
 ) -> GraphStepEvent:
     return GraphStepEvent(
         task_id=state["task_id"],
@@ -70,6 +74,8 @@ def _step_event(
         stage_status=stage_status,
         sequence=len(state["artifacts"]) + 1,
         artifact_type=artifact_type,
+        node_id=node_id,
+        node_type=node_type,
     )
 
 
@@ -80,6 +86,8 @@ def _wrap_registered_node(
     runtime: dict[str, Any],
     stage: str,
     artifact_type: str,
+    node_id: str,
+    node_type: str,
     callbacks: GraphCallbacks | None,
 ):
     def wrapped(state: TaskGraphState) -> TaskGraphState:
@@ -88,6 +96,8 @@ def _wrap_registered_node(
             stage=stage,
             stage_status="STARTED",
             artifact_type=artifact_type,
+            node_id=node_id,
+            node_type=node_type,
         )
         if callbacks and callbacks.on_step_started:
             callbacks.on_step_started(started_event)
@@ -102,6 +112,8 @@ def _wrap_registered_node(
                 stage_status="FAILED",
                 sequence=started_event.sequence,
                 artifact_type=started_event.artifact_type,
+                node_id=started_event.node_id,
+                node_type=started_event.node_type,
             )
             if callbacks and callbacks.on_step_failed:
                 callbacks.on_step_failed(failed_event, exc)
@@ -110,6 +122,18 @@ def _wrap_registered_node(
         if callbacks and callbacks.on_artifact_completed:
             for artifact in next_state["artifacts"][artifact_count:]:
                 callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
+        if callbacks and callbacks.on_step_completed:
+            callbacks.on_step_completed(
+                GraphStepEvent(
+                    task_id=started_event.task_id,
+                    stage=started_event.stage,
+                    stage_status="COMPLETED",
+                    sequence=started_event.sequence,
+                    artifact_type=started_event.artifact_type,
+                    node_id=started_event.node_id,
+                    node_type=started_event.node_type,
+                )
+            )
         return next_state
 
     return wrapped

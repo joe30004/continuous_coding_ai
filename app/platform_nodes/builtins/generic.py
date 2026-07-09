@@ -67,7 +67,10 @@ def write_files(
         relative_path, target_path = _resolve_project_path(repo_root, file_config.path)
         _ensure_write_allowed(relative_path, permissions)
         if target_path.exists() and not config.overwrite:
-            raise PermissionError(f"Refusing to overwrite existing file without overwrite=true: {relative_path}")
+            raise PermissionError(
+                "Refusing to overwrite existing file without overwrite=true: "
+                f"{relative_path}"
+            )
         content = _resolve_content(file_config)
         old_content = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
         prepared_files.append((relative_path, target_path, old_content, content))
@@ -276,7 +279,11 @@ def _resolve_project_path(repo_root: Path, raw_path: str) -> tuple[str, Path]:
 
 
 def _resolve_cwd(repo_root: Path, raw_cwd: str) -> Path:
-    cwd = Path(raw_cwd).resolve() if Path(raw_cwd).is_absolute() else (repo_root / raw_cwd).resolve()
+    cwd = (
+        Path(raw_cwd).resolve()
+        if Path(raw_cwd).is_absolute()
+        else (repo_root / raw_cwd).resolve()
+    )
     if not _is_relative_to(cwd, repo_root):
         raise PermissionError(f"Command cwd escapes repo_path: {raw_cwd}")
     if not cwd.exists() or not cwd.is_dir():
@@ -289,7 +296,10 @@ def _ensure_write_allowed(relative_path: str, permissions: dict[str, Any]) -> No
     if not write_patterns:
         raise PermissionError("Workflow does not allow filesystem writes")
     if not _matches_any(relative_path, write_patterns):
-        raise PermissionError(f"Path is not allowed by workflow filesystem.write permissions: {relative_path}")
+        raise PermissionError(
+            "Path is not allowed by workflow filesystem.write permissions: "
+            f"{relative_path}"
+        )
 
 
 def _ensure_command_allowed(argv: list[str], permissions: dict[str, Any]) -> None:
@@ -331,7 +341,10 @@ def _resolve_content(file_config: WriteFileConfig) -> str:
     assert file_config.content_ref is not None
     content_ref = PurePosixPath(file_config.content_ref.replace("\\", "/"))
     if content_ref.is_absolute() or ".." in content_ref.parts:
-        raise PermissionError(f"content_ref must be a relative platform template path: {file_config.content_ref}")
+        raise PermissionError(
+            "content_ref must be a relative platform template path: "
+            f"{file_config.content_ref}"
+        )
     root = Path(__file__).resolve().parents[2] / "workflows"
     template_path = (root / Path(*content_ref.parts)).resolve()
     if not _is_relative_to(template_path, root) or not template_path.is_file():
@@ -366,7 +379,11 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
         if relative_path == "/dev/null":
             relative_path = _patch_path(old_header[4:].strip())
         _safe_relative_path, target_path = _resolve_project_path(repo_root, relative_path)
-        original_lines = target_path.read_text(encoding="utf-8").splitlines(keepends=True) if target_path.exists() else []
+        original_lines = (
+            target_path.read_text(encoding="utf-8").splitlines(keepends=True)
+            if target_path.exists()
+            else []
+        )
         output_lines: list[str] = []
         source_position = 0
         index += 2
@@ -384,17 +401,27 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
             output_lines.extend(original_lines[source_position:hunk_start])
             source_position = hunk_start
             index += 1
-            while index < len(lines) and not lines[index].startswith("@@") and not lines[index].startswith("--- "):
+            while (
+                index < len(lines)
+                and not lines[index].startswith("@@")
+                and not lines[index].startswith("--- ")
+            ):
                 line = lines[index]
                 if line.startswith(" "):
                     expected = line[1:]
-                    if source_position >= len(original_lines) or original_lines[source_position] != expected:
+                    if (
+                        source_position >= len(original_lines)
+                        or original_lines[source_position] != expected
+                    ):
                         raise ValueError(f"Patch context does not match for {relative_path}")
                     output_lines.append(original_lines[source_position])
                     source_position += 1
                 elif line.startswith("-"):
                     expected = line[1:]
-                    if source_position >= len(original_lines) or original_lines[source_position] != expected:
+                    if (
+                        source_position >= len(original_lines)
+                        or original_lines[source_position] != expected
+                    ):
                         raise ValueError(f"Patch removal does not match for {relative_path}")
                     source_position += 1
                 elif line.startswith("+"):

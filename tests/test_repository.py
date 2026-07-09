@@ -2,15 +2,19 @@ from datetime import datetime
 
 from app.db.connection import open_connection
 from app.db.repository import (
+    NODE_RUN_SUCCEEDED,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
     RUNTIME_COMPONENT_UNAVAILABLE,
     TASK_STATUS_RUNNING,
+    WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
+    WorkflowDefinitionConflictError,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
+from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
 
 def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
@@ -272,6 +276,86 @@ def test_repository_reports_runtime_component_health(sqlite_path):
     assert fresh.age_seconds == 5
     assert stale.status == RUNTIME_COMPONENT_STALE
     assert stale.age_seconds == 20
+
+
+def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    first = repository.ensure_builtin_workflow_definitions()
+    second = repository.ensure_builtin_workflow_definitions()
+
+    assert {definition.id for definition in first} == {"default_builtin", "static_file_generation"}
+    assert [(definition.id, definition.version) for definition in second] == [
+        (definition.id, definition.version) for definition in first
+    ]
+    default = repository.get_active_workflow_definition("default_builtin")
+    assert default is not None
+    assert default.version == "1"
+    assert default.is_active is True
+
+
+def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    repository.create_workflow_definition(yaml_text)
+
+    changed = yaml_text.replace("默认任务流程", "Changed workflow")
+
+    try:
+        repository.create_workflow_definition(changed)
+    except WorkflowDefinitionConflictError as exc:
+        assert "different content" in str(exc)
+    else:
+        raise AssertionError("Expected immutable workflow definition conflict")
+
+
+def test_repository_creates_task_with_selected_workflow_definition(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+
+    task = repository.create_task(
+        "Static files",
+        "Generate files",
+        workflow_id="static_file_generation",
+        workflow_version=1,
+    )
+
+    assert task.workflow_definition_id == "static_file_generation"
+    assert task.workflow_definition_version == "1"
+    assert task.workflow_definition_sha256.startswith("sha256:")
+    assert task.workflow_id is None
+    assert task.workflow_run_id is None
+
+
+def test_repository_records_workflow_run_and_node_run_lifecycle(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+
+    workflow_run = repository.create_workflow_run(task_id=task.id, input={"request": "demo"})
+    running_node = repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="intake",
+        node_type="builtin:intake",
+        config={},
+    )
+    completed_node = repository.complete_workflow_node_run(
+        workflow_run.id,
+        "intake",
+        output={"summary": "done"},
+    )
+    completed_run = repository.complete_workflow_run(
+        workflow_run.id,
+        output={"artifact_count": 1},
+    )
+
+    assert workflow_run.workflow_id == "default_builtin"
+    assert running_node.status == "RUNNING"
+    assert completed_node is not None
+    assert completed_node.status == NODE_RUN_SUCCEEDED
+    assert completed_node.output == {"summary": "done"}
+    assert completed_run is not None
+    assert completed_run.status == WORKFLOW_RUN_SUCCEEDED
+    assert completed_run.output == {"artifact_count": 1}
 
 
 def test_repository_reports_failed_runtime_component(sqlite_path):

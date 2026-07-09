@@ -39,6 +39,7 @@ async def main() -> None:
     settings = get_settings()
     init_db(settings.sqlite_path)
     repository = TaskRepository(settings.sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
     client = await get_temporal_client()
     worker = Worker(
         client,

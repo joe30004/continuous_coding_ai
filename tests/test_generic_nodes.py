@@ -186,12 +186,22 @@ def test_run_command_reports_timeout(tmp_path):
 def test_generic_nodes_run_from_compiled_workflow(tmp_path):
     workflow = make_workflow(
         [
-            {"id": "write", "uses": "builtin:write_files", "with": {"files": [{"path": "index.html", "content": "ok\n"}]}},
+            {
+                "id": "write",
+                "uses": "builtin:write_files",
+                "with": {"files": [{"path": "index.html", "content": "ok\n"}]},
+            },
             {
                 "id": "verify",
                 "uses": "builtin:run_command",
                 "needs": ["write"],
-                "with": {"argv": ["python", "-c", "from pathlib import Path; assert Path('index.html').exists()"]},
+                "with": {
+                    "argv": [
+                        "python",
+                        "-c",
+                        "from pathlib import Path; assert Path('index.html').exists()",
+                    ]
+                },
             },
         ],
         {

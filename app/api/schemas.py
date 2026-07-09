@@ -23,6 +23,8 @@ class ProjectResponse(BaseModel):
 class CreateTaskRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1)
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=200)
+    workflow_version: str | int | None = None
 
 
 class TaskResponse(BaseModel):
@@ -33,6 +35,9 @@ class TaskResponse(BaseModel):
     status: str
     workflow_id: str | None
     workflow_run_id: str | None
+    workflow_definition_id: str | None
+    workflow_definition_version: str | None
+    workflow_definition_sha256: str | None
     created_at: str
     updated_at: str
 
@@ -43,6 +48,9 @@ class TaskSummary(BaseModel):
     title: str
     status: str
     workflow_id: str | None
+    workflow_definition_id: str | None
+    workflow_definition_version: str | None
+    workflow_definition_sha256: str | None
     created_at: str
     updated_at: str
 
@@ -73,3 +81,37 @@ class StartTaskResponse(BaseModel):
     task_id: str
     workflow_id: str
     status: str
+
+
+class WorkflowDefinitionSummary(BaseModel):
+    id: str
+    version: str
+    name: str
+    description: str | None
+    sha256: str
+    is_active: bool
+    created_at: str
+    updated_at: str
+
+
+class WorkflowDefinitionResponse(WorkflowDefinitionSummary):
+    yaml_text: str
+    normalized_json: dict[str, Any]
+
+
+class CreateWorkflowRequest(BaseModel):
+    yaml_text: str = Field(min_length=1)
+    is_active: bool = False
+
+
+class ValidateWorkflowRequest(BaseModel):
+    yaml_text: str = Field(min_length=1)
+
+
+class ValidateWorkflowResponse(BaseModel):
+    valid: bool
+    workflow_id: str | None = None
+    workflow_version: str | None = None
+    name: str | None = None
+    sha256: str | None = None
+    errors: list[str] = Field(default_factory=list)
