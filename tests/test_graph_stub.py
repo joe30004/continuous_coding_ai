@@ -1,7 +1,9 @@
 import json
 
+import pytest
+
 from app.graph import task_graph
-from app.graph.task_graph import run_task_graph
+from app.graph.task_graph import GraphCallbacks, GraphStepEvent, run_task_graph
 
 SUCCESS_PAYLOAD = {
     "command": "python -m pytest",
@@ -90,3 +92,91 @@ def test_graph_returns_failed_when_verify_fails(monkeypatch):
     assert result.artifacts[-1].stage == "DELIVER"
     assert result.artifacts[-1].payload["status"] == "FAILED"
     assert result.artifacts[-1].payload["task_status"] == "FAILED"
+
+
+def test_graph_invokes_callbacks_for_each_node_in_order(monkeypatch):
+    monkeypatch.setattr(task_graph, "run_verification_command", lambda: SUCCESS_PAYLOAD)
+    events = []
+
+    def record_started(event: GraphStepEvent) -> None:
+        events.append(("started", event.stage, event.sequence, event.artifact_type))
+
+    def record_completed(artifact) -> None:
+        events.append(("completed", artifact.stage, artifact.sequence, artifact.type))
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        callbacks=GraphCallbacks(
+            on_step_started=record_started,
+            on_artifact_completed=record_completed,
+        ),
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert events == [
+        ("started", "INTAKE", 1, "INTAKE_SUMMARY"),
+        ("completed", "INTAKE", 1, "INTAKE_SUMMARY"),
+        ("started", "EXPLORE", 2, "EXPLORE_REPORT"),
+        ("completed", "EXPLORE", 2, "EXPLORE_REPORT"),
+        ("started", "PLAN", 3, "IMPLEMENT_PLAN"),
+        ("completed", "PLAN", 3, "IMPLEMENT_PLAN"),
+        ("started", "VERIFY", 4, "VERIFY_RESULT"),
+        ("completed", "VERIFY", 4, "VERIFY_RESULT"),
+        ("started", "DELIVER", 5, "DELIVERY_REPORT"),
+        ("completed", "DELIVER", 5, "DELIVERY_REPORT"),
+    ]
+
+
+def test_graph_callback_reports_verify_failed_artifact(monkeypatch):
+    monkeypatch.setattr(task_graph, "run_verification_command", lambda: FAILURE_PAYLOAD)
+    completed = []
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        callbacks=GraphCallbacks(on_artifact_completed=completed.append),
+    )
+
+    assert result.status == "FAILED"
+    verify_artifact = next(artifact for artifact in completed if artifact.type == "VERIFY_RESULT")
+    assert verify_artifact.stage == "VERIFY"
+    assert verify_artifact.stage_status == "FAILED"
+
+
+def test_graph_callback_reports_node_exception(monkeypatch):
+    def fail_explore(state):
+        raise RuntimeError("explore failed")
+
+    monkeypatch.setattr(
+        task_graph,
+        "NODE_DEFINITIONS",
+        (
+            ("intake", "INTAKE", "INTAKE_SUMMARY", task_graph.intake),
+            ("explore", "EXPLORE", "EXPLORE_REPORT", fail_explore),
+            ("plan", "PLAN", "IMPLEMENT_PLAN", task_graph.plan),
+            ("verify", "VERIFY", "VERIFY_RESULT", task_graph.verify),
+            ("deliver", "DELIVER", "DELIVERY_REPORT", task_graph.deliver),
+        ),
+    )
+    failed_events = []
+
+    with pytest.raises(RuntimeError, match="explore failed"):
+        run_task_graph(
+            task_id="task-1",
+            title="Demo task",
+            description="Run the graph",
+            callbacks=GraphCallbacks(
+                on_step_failed=lambda event, exc: failed_events.append((event, exc)),
+            ),
+        )
+
+    assert len(failed_events) == 1
+    event, exc = failed_events[0]
+    assert event.stage == "EXPLORE"
+    assert event.stage_status == "FAILED"
+    assert event.sequence == 2
+    assert event.artifact_type == "EXPLORE_REPORT"
+    assert str(exc) == "explore failed"

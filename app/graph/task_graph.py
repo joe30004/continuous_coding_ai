@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, TypedDict
 
 from langgraph.graph import END, StateGraph
@@ -21,6 +23,22 @@ class TaskGraphState(TypedDict):
     current_stage: str
     artifacts: list[dict[str, Any]]
     status: str
+
+
+@dataclass(frozen=True)
+class GraphStepEvent:
+    task_id: str
+    stage: GraphStage
+    stage_status: GraphStageStatus
+    sequence: int
+    artifact_type: str
+
+
+@dataclass(frozen=True)
+class GraphCallbacks:
+    on_step_started: Callable[[GraphStepEvent], None] | None = None
+    on_artifact_completed: Callable[[GraphArtifact], None] | None = None
+    on_step_failed: Callable[[GraphStepEvent, BaseException], None] | None = None
 
 
 def preview_field(label: str, value: Any) -> dict[str, Any]:
@@ -213,13 +231,80 @@ def deliver(state: TaskGraphState) -> TaskGraphState:
     return {**next_state, "status": status}
 
 
-def build_task_graph():
+NodeFunction = Callable[[TaskGraphState], TaskGraphState]
+
+NODE_DEFINITIONS: tuple[tuple[str, GraphStage, str, NodeFunction], ...] = (
+    ("intake", "INTAKE", "INTAKE_SUMMARY", intake),
+    ("explore", "EXPLORE", "EXPLORE_REPORT", explore),
+    ("plan", "PLAN", "IMPLEMENT_PLAN", plan),
+    ("verify", "VERIFY", "VERIFY_RESULT", verify),
+    ("deliver", "DELIVER", "DELIVERY_REPORT", deliver),
+)
+
+
+def _step_event(
+    state: TaskGraphState,
+    *,
+    stage: GraphStage,
+    stage_status: GraphStageStatus,
+    artifact_type: str,
+) -> GraphStepEvent:
+    return GraphStepEvent(
+        task_id=state["task_id"],
+        stage=stage,
+        stage_status=stage_status,
+        sequence=len(state["artifacts"]) + 1,
+        artifact_type=artifact_type,
+    )
+
+
+def _wrap_node(
+    node_fn: NodeFunction,
+    *,
+    stage: GraphStage,
+    artifact_type: str,
+    callbacks: GraphCallbacks | None,
+) -> NodeFunction:
+    def wrapped(state: TaskGraphState) -> TaskGraphState:
+        started_event = _step_event(
+            state,
+            stage=stage,
+            stage_status="STARTED",
+            artifact_type=artifact_type,
+        )
+        if callbacks and callbacks.on_step_started:
+            callbacks.on_step_started(started_event)
+
+        artifact_count = len(state["artifacts"])
+        try:
+            next_state = node_fn(state)
+        except BaseException as exc:
+            failed_event = GraphStepEvent(
+                task_id=started_event.task_id,
+                stage=started_event.stage,
+                stage_status="FAILED",
+                sequence=started_event.sequence,
+                artifact_type=started_event.artifact_type,
+            )
+            if callbacks and callbacks.on_step_failed:
+                callbacks.on_step_failed(failed_event, exc)
+            raise
+
+        if callbacks and callbacks.on_artifact_completed:
+            for artifact in next_state["artifacts"][artifact_count:]:
+                callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
+        return next_state
+
+    return wrapped
+
+
+def build_task_graph(callbacks: GraphCallbacks | None = None):
     graph = StateGraph(TaskGraphState)
-    graph.add_node("intake", intake)
-    graph.add_node("explore", explore)
-    graph.add_node("plan", plan)
-    graph.add_node("verify", verify)
-    graph.add_node("deliver", deliver)
+    for node_name, stage, artifact_type, node_fn in NODE_DEFINITIONS:
+        graph.add_node(
+            node_name,
+            _wrap_node(node_fn, stage=stage, artifact_type=artifact_type, callbacks=callbacks),
+        )
 
     graph.set_entry_point("intake")
     graph.add_edge("intake", "explore")
@@ -230,7 +315,13 @@ def build_task_graph():
     return graph.compile()
 
 
-def run_task_graph(*, task_id: str, title: str, description: str) -> GraphResult:
+def run_task_graph(
+    *,
+    task_id: str,
+    title: str,
+    description: str,
+    callbacks: GraphCallbacks | None = None,
+) -> GraphResult:
     initial_state: TaskGraphState = {
         "task_id": task_id,
         "title": title,
@@ -239,7 +330,7 @@ def run_task_graph(*, task_id: str, title: str, description: str) -> GraphResult
         "artifacts": [],
         "status": "RUNNING",
     }
-    result = build_task_graph().invoke(initial_state)
+    result = build_task_graph(callbacks=callbacks).invoke(initial_state)
     return GraphResult(
         task_id=task_id,
         status=result["status"],
