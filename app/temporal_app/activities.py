@@ -1,0 +1,94 @@
+from dataclasses import asdict, dataclass
+
+from temporalio import activity
+
+from app.db.repository import (
+    TASK_STATUS_FAILED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TaskRepository,
+)
+from app.graph.task_graph import run_task_graph as run_langgraph_task
+
+
+@dataclass
+class TaskWorkflowResult:
+    task_id: str
+    status: str
+    artifact_count: int
+
+
+@activity.defn
+async def mark_task_running(task_id: str) -> None:
+    repository = TaskRepository()
+    repository.update_task_status(task_id, TASK_STATUS_RUNNING)
+    repository.append_event(task_id, "TASK_RUNNING", "Task workflow is running")
+
+
+@activity.defn
+async def run_task_graph(task_id: str) -> dict:
+    repository = TaskRepository()
+    task = repository.get_task(task_id)
+    if task is None:
+        raise ValueError(f"Task not found: {task_id}")
+
+    repository.append_event(task_id, "GRAPH_STEP_STARTED", "Task graph started", {"step": "START"})
+    result = run_langgraph_task(task_id=task.id, title=task.title, description=task.description)
+
+    for artifact in result.artifacts:
+        step = (
+            artifact.type.removesuffix("_SUMMARY")
+            .removesuffix("_REPORT")
+            .removesuffix("_PLAN")
+            .removesuffix("_RESULT")
+        )
+        repository.append_event(
+            task_id,
+            "GRAPH_STEP_COMPLETED",
+            f"Graph produced artifact: {artifact.type}",
+            {"step": step, "artifact_type": artifact.type},
+        )
+        repository.create_artifact(
+            task_id,
+            artifact.type,
+            artifact.name,
+            artifact.payload,
+        )
+
+    return asdict(
+        TaskWorkflowResult(
+            task_id=task_id,
+            status=result.status,
+            artifact_count=len(result.artifacts),
+        )
+    )
+
+
+@activity.defn
+async def finalize_task(result: dict) -> None:
+    task_id = result["task_id"]
+    status = result.get("status", TASK_STATUS_SUCCEEDED)
+    repository = TaskRepository()
+    if status == TASK_STATUS_SUCCEEDED:
+        repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
+        repository.append_event(
+            task_id,
+            "TASK_SUCCEEDED",
+            "Task workflow completed successfully",
+            {"artifact_count": result.get("artifact_count", 0)},
+        )
+    else:
+        repository.update_task_status(task_id, TASK_STATUS_FAILED)
+        repository.append_event(
+            task_id,
+            "TASK_FAILED",
+            "Task graph returned a failed status",
+            result,
+        )
+
+
+@activity.defn
+async def mark_task_failed(task_id: str, reason: str) -> None:
+    repository = TaskRepository()
+    repository.update_task_status(task_id, TASK_STATUS_FAILED)
+    repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": reason})
