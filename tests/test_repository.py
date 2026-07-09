@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from app.db.connection import open_connection
 from app.db.repository import (
@@ -18,7 +18,6 @@ def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
     parsed = datetime.fromisoformat(timestamp)
 
     assert timestamp.endswith("+08:00")
-    assert parsed.utcoffset() == timedelta(hours=8)
     assert parsed.microsecond == 0
 
 
@@ -111,7 +110,7 @@ def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     assert repository.get_project(DEFAULT_PROJECT_ID) is not None
 
 
-def test_repository_normalizes_stored_utc_timestamps_to_shanghai_seconds(sqlite_path):
+def test_repository_formats_stored_timestamps_for_display(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Legacy", "Normalize timestamps")
 
@@ -132,8 +131,8 @@ def test_repository_normalizes_stored_utc_timestamps_to_shanghai_seconds(sqlite_
     normalized = repository.get_task(task.id)
 
     assert normalized is not None
-    assert normalized.created_at == "2026-07-09T23:20:08+08:00"
-    assert normalized.updated_at == "2026-07-09T23:20:09+08:00"
+    assert normalized.created_at == "2026/7/9 23:20:08"
+    assert normalized.updated_at == "2026/7/9 23:20:09"
 
 
 def test_repository_creates_and_reads_task_detail(sqlite_path):
@@ -240,7 +239,7 @@ def test_repository_records_runtime_component_heartbeat(sqlite_path):
     assert created.name == "temporal-worker"
     assert created.status == RUNTIME_COMPONENT_OK
     assert created.detail == {"task_queue": "task-manager"}
-    assert updated.last_seen_at == "2026-07-09T18:00:05+08:00"
+    assert updated.last_seen_at == "2026/7/9 18:00:05"
     assert updated.detail == {"task_queue": "task-manager", "pid": 123}
 
 

@@ -114,11 +114,14 @@ def current_timestamp() -> str:
 
 
 def _parse_timestamp(value: str) -> datetime:
-    return datetime.fromisoformat(value)
+    if "T" in value:
+        return datetime.fromisoformat(value)
+    return datetime.strptime(value, "%Y/%m/%d %H:%M:%S").replace(tzinfo=SHANGHAI_TZ)
 
 
 def _format_timestamp(value: str) -> str:
-    return _parse_timestamp(value).astimezone(SHANGHAI_TZ).isoformat(timespec="seconds")
+    timestamp = _parse_timestamp(value).astimezone(SHANGHAI_TZ)
+    return f"{timestamp.year}/{timestamp.month}/{timestamp.day} {timestamp:%H:%M:%S}"
 
 
 def _decode_json(value: str | None) -> dict[str, Any] | None:
