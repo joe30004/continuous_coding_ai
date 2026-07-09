@@ -1,4 +1,11 @@
-from app.db.repository import TaskRepository
+import pytest
+
+from app.db.repository import (
+    TASK_STATUS_FAILED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TaskRepository,
+)
 from app.graph.schemas import GraphArtifact, GraphResult
 from app.graph.task_graph import GraphStepEvent
 from app.temporal_app import activities
@@ -43,12 +50,91 @@ def emit_artifact(callbacks, task_id: str, artifact: GraphArtifact) -> None:
     callbacks.on_artifact_completed(artifact)
 
 
+def patch_activity_repository(monkeypatch, sqlite_path: str) -> None:
+    def fake_repository():
+        return TaskRepository(sqlite_path)
+
+    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+
+
+async def test_mark_task_running_updates_status_and_appends_event(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_running(task.id)
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_RUNNING
+    assert detail.events[-1].type == "TASK_RUNNING"
+    assert detail.events[-1].message == "Task workflow is running"
+
+
+async def test_finalize_task_marks_succeeded_and_records_artifact_count(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Finish workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.finalize_task(
+        {"task_id": task.id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 3}
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_SUCCEEDED
+    assert detail.events[-1].type == "TASK_SUCCEEDED"
+    assert detail.events[-1].payload == {"artifact_count": 3}
+
+
+async def test_finalize_task_marks_failed_when_graph_result_failed(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    result = {
+        "task_id": task.id,
+        "status": TASK_STATUS_FAILED,
+        "artifact_count": 1,
+        "error": "verify failed",
+    }
+
+    await activities.finalize_task(result)
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.events[-1].type == "TASK_FAILED"
+    assert detail.events[-1].message == "Task graph returned a failed status"
+    assert detail.events[-1].payload == result
+
+
+async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "boom")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.events[-1].type == "TASK_FAILED"
+    assert detail.events[-1].payload == {"reason": "boom"}
+
+
+async def test_run_task_graph_missing_task_raises_value_error(sqlite_path, monkeypatch):
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Task not found: missing"):
+        await activities.run_task_graph("missing")
+
+
 async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run verification")
-
-    def fake_repository():
-        return TaskRepository(sqlite_path)
 
     def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
         artifact = graph_artifact(
@@ -67,7 +153,7 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         emit_artifact(callbacks, task_id, artifact)
         return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[artifact])
 
-    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     result = await activities.run_task_graph(task.id)
@@ -76,6 +162,16 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
     assert result == {"task_id": task.id, "status": "SUCCEEDED", "artifact_count": 1}
     assert detail is not None
     assert [artifact.type for artifact in detail.artifacts] == ["VERIFY_RESULT"]
+    assert detail.artifacts[0].payload == {
+        "schema_version": 1,
+        "stage": "VERIFY",
+        "stage_status": "COMPLETED",
+        "command": "python -m pytest",
+        "stdout": "passed",
+        "stderr": "",
+        "exit_code": 0,
+        "passed": True,
+    }
     started_event = detail.events[1]
     assert started_event.type == "GRAPH_STEP_STARTED"
     assert started_event.payload == {
@@ -102,9 +198,6 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run verification")
 
-    def fake_repository():
-        return TaskRepository(sqlite_path)
-
     def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
         artifact = graph_artifact(
             artifact_type="VERIFY_RESULT",
@@ -123,13 +216,23 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
         emit_artifact(callbacks, task_id, artifact)
         return GraphResult(task_id=task_id, status="FAILED", artifacts=[artifact])
 
-    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     await activities.run_task_graph(task.id)
 
     detail = repository.get_task_detail(task.id)
     assert detail is not None
+    assert detail.artifacts[0].payload == {
+        "schema_version": 1,
+        "stage": "VERIFY",
+        "stage_status": "FAILED",
+        "command": "python -m pytest",
+        "stdout": "",
+        "stderr": "failed",
+        "exit_code": 1,
+        "passed": False,
+    }
     completed_event = next(event for event in detail.events if event.type == "GRAPH_STEP_COMPLETED")
     assert completed_event.payload["stage"] == "VERIFY"
     assert completed_event.payload["stage_status"] == "FAILED"
@@ -149,9 +252,6 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
 async def test_run_task_graph_uses_explicit_plan_and_deliver_stages(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Check stages")
-
-    def fake_repository():
-        return TaskRepository(sqlite_path)
 
     def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
         artifacts = [
@@ -174,7 +274,7 @@ async def test_run_task_graph_uses_explicit_plan_and_deliver_stages(sqlite_path,
             emit_artifact(callbacks, task_id, artifact)
         return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=artifacts)
 
-    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     await activities.run_task_graph(task.id)
@@ -192,9 +292,6 @@ async def test_run_task_graph_uses_explicit_plan_and_deliver_stages(sqlite_path,
 async def test_run_task_graph_persists_progress_before_graph_returns(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Check live progress")
-
-    def fake_repository():
-        return TaskRepository(sqlite_path)
 
     def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
         artifact = graph_artifact(
@@ -218,7 +315,7 @@ async def test_run_task_graph_persists_progress_before_graph_returns(sqlite_path
 
         return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[artifact])
 
-    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     await activities.run_task_graph(task.id)
@@ -227,9 +324,6 @@ async def test_run_task_graph_persists_progress_before_graph_returns(sqlite_path
 async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Fail graph")
-
-    def fake_repository():
-        return TaskRepository(sqlite_path)
 
     def fake_run_langgraph_task(*, task_id: str, title: str, description: str, callbacks=None):
         event = GraphStepEvent(
@@ -243,7 +337,7 @@ async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatc
         callbacks.on_step_failed(event, RuntimeError("explore failed"))
         raise RuntimeError("explore failed")
 
-    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     try:

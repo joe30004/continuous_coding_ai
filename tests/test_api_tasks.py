@@ -1,15 +1,23 @@
 from dataclasses import dataclass
 
+import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api import routes as api_routes
 from app.api.routes import get_repository, get_temporal_client
 from app.config import Settings, get_settings
-from app.db.repository import TaskRepository
+from app.db.repository import (
+    TASK_STATUS_FAILED,
+    TASK_STATUS_QUEUED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TaskRepository,
+)
 from app.db.schema import init_db
 from app.main import create_app
 from app.temporal_app import client as temporal_client_module
+from app.temporal_app.workflows import TaskWorkflow
 
 
 @dataclass
@@ -19,6 +27,18 @@ class FakeWorkflowHandle:
 
 class FakeTemporalClient:
     async def start_workflow(self, *args, **kwargs):
+        return FakeWorkflowHandle()
+
+
+class RecordingTemporalClient:
+    def __init__(self, exc: Exception | None = None) -> None:
+        self.calls = []
+        self.exc = exc
+
+    async def start_workflow(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.exc is not None:
+            raise self.exc
         return FakeWorkflowHandle()
 
 
@@ -36,6 +56,12 @@ def build_client(
             lambda: FakeTemporalClient()
         )
     return TestClient(app)
+
+
+def workflow_started_events(sqlite_path: str, task_id: str):
+    detail = TaskRepository(sqlite_path).get_task_detail(task_id)
+    assert detail is not None
+    return [event for event in detail.events if event.type == "WORKFLOW_STARTED"]
 
 
 def test_health_remains_ok(sqlite_path):
@@ -170,7 +196,8 @@ def test_ready_reports_both_failures_without_short_circuit(sqlite_path, monkeypa
 
 
 def test_task_api_create_list_get_and_start(sqlite_path):
-    client = build_client(sqlite_path)
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
 
     create_response = client.post(
         "/tasks",
@@ -195,9 +222,191 @@ def test_task_api_create_list_get_and_start(sqlite_path):
         "workflow_id": f"task-{task['id']}",
         "status": "QUEUED",
     }
+    assert len(temporal_client.calls) == 1
+    args, kwargs = temporal_client.calls[0]
+    assert args == (TaskWorkflow.run, task["id"])
+    assert kwargs == {
+        "id": f"task-{task['id']}",
+        "task_queue": Settings(sqlite_path=sqlite_path).temporal_task_queue,
+    }
 
+    started_detail = client.get(f"/tasks/{task['id']}")
+    assert started_detail.status_code == 200
+    body = started_detail.json()
+    assert body["task"]["status"] == "QUEUED"
+    assert body["task"]["workflow_id"] == f"task-{task['id']}"
+    assert body["task"]["workflow_run_id"] == "fake-run-id"
+    assert body["events"][-1]["type"] == "WORKFLOW_STARTED"
+    assert body["events"][-1]["payload"] == {
+        "workflow_id": f"task-{task['id']}",
+        "workflow_run_id": "fake-run-id",
+    }
+
+
+def test_task_api_second_start_does_not_start_second_workflow(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    task = client.post(
+        "/tasks",
+        json={"title": "Demo", "description": "Run the stub graph"},
+    ).json()
+
+    first_start_response = client.post(f"/tasks/{task['id']}/start")
     second_start_response = client.post(f"/tasks/{task['id']}/start")
+
+    assert first_start_response.status_code == 200
     assert second_start_response.status_code == 409
+    assert len(temporal_client.calls) == 1
+    detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_QUEUED
+    assert detail.task.workflow_id == f"task-{task['id']}"
+    assert detail.task.workflow_run_id == "fake-run-id"
+    assert [event.type for event in detail.events].count("WORKFLOW_STARTED") == 1
+
+
+@pytest.mark.parametrize(
+    "task_status",
+    [TASK_STATUS_QUEUED, TASK_STATUS_RUNNING, TASK_STATUS_SUCCEEDED],
+)
+def test_task_api_start_rejects_non_startable_statuses(sqlite_path, task_status):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Already in progress")
+    repository.update_task_status(task.id, task_status)
+
+    response = client.post(f"/tasks/{task.id}/start")
+
+    assert response.status_code == 409
+    assert len(temporal_client.calls) == 0
+    assert workflow_started_events(sqlite_path, task.id) == []
+
+
+def test_task_api_failed_task_with_workflow_metadata_rejects_restart(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Failed after starting")
+    repository.set_workflow_metadata(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        workflow_run_id="old-run-id",
+        status=TASK_STATUS_FAILED,
+    )
+
+    response = client.post(f"/tasks/{task.id}/start")
+
+    assert response.status_code == 409
+    assert len(temporal_client.calls) == 0
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.task.workflow_id == f"task-{task.id}"
+    assert detail.task.workflow_run_id == "old-run-id"
+
+
+def test_task_api_workflow_already_started_returns_409_without_persisting_metadata(
+    sqlite_path,
+    monkeypatch,
+):
+    class FakeWorkflowAlreadyStartedError(Exception):
+        pass
+
+    monkeypatch.setattr(
+        api_routes,
+        "WorkflowAlreadyStartedError",
+        FakeWorkflowAlreadyStartedError,
+    )
+    temporal_client = RecordingTemporalClient(exc=FakeWorkflowAlreadyStartedError())
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    task = client.post(
+        "/tasks",
+        json={"title": "Demo", "description": "Run the stub graph"},
+    ).json()
+
+    response = client.post(f"/tasks/{task['id']}/start")
+
+    assert response.status_code == 409
+    assert response.json() == {"detail": "Workflow is already started"}
+    assert len(temporal_client.calls) == 1
+    detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
+    assert detail is not None
+    assert detail.task.status == "CREATED"
+    assert detail.task.workflow_id is None
+    assert detail.task.workflow_run_id is None
+    assert [event.type for event in detail.events] == ["TASK_CREATED"]
+
+
+def test_task_api_start_workflow_failure_returns_503_without_persisting_metadata(
+    sqlite_path,
+):
+    temporal_client = RecordingTemporalClient(exc=RuntimeError("Temporal unavailable"))
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    task = client.post(
+        "/tasks",
+        json={"title": "Demo", "description": "Run the stub graph"},
+    ).json()
+
+    response = client.post(f"/tasks/{task['id']}/start")
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "detail": "Failed to start Temporal workflow: Temporal unavailable"
+    }
+    assert len(temporal_client.calls) == 1
+    detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
+    assert detail is not None
+    assert detail.task.status == "CREATED"
+    assert detail.task.workflow_id is None
+    assert detail.task.workflow_run_id is None
+    assert [event.type for event in detail.events] == ["TASK_CREATED"]
+
+
+def test_task_api_detail_returns_persisted_artifacts(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Persist artifact metadata")
+    artifact = repository.create_artifact(
+        task.id,
+        "EXPLORE_REPORT",
+        "Explore report",
+        {
+            "schema_version": 1,
+            "stage": "EXPLORE",
+            "stage_status": "COMPLETED",
+            "summary": "Explored the task",
+        },
+    )
+
+    response = client.get(f"/tasks/{task.id}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["artifacts"] == [
+        {
+            "id": artifact.id,
+            "type": "EXPLORE_REPORT",
+            "name": "Explore report",
+            "payload": {
+                "schema_version": 1,
+                "stage": "EXPLORE",
+                "stage_status": "COMPLETED",
+                "summary": "Explored the task",
+            },
+            "created_at": artifact.created_at,
+        }
+    ]
+    artifact_event = body["events"][-1]
+    assert artifact_event["type"] == "ARTIFACT_CREATED"
+    assert artifact_event["payload"] == {
+        "artifact_id": artifact.id,
+        "type": "EXPLORE_REPORT",
+        "name": "Explore report",
+        "schema_version": 1,
+        "stage": "EXPLORE",
+        "stage_status": "COMPLETED",
+    }
 
 
 def test_task_api_status_filter(sqlite_path):
