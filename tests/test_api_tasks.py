@@ -169,6 +169,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "page-workflow-edit" in response.text
     assert "workflow-list" in response.text
     assert "workflow-count" in response.text
+    assert "workflow-definition-table" in response.text
+    assert "<th>Workflow</th>" in response.text
+    assert "workflow.sha256" not in response.text
     assert "copyWorkflow" in response.text
     assert "deleteWorkflow" in response.text
     assert "data-workflow-delete" in response.text

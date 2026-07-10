@@ -515,18 +515,28 @@ def ui() -> str:
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     }
     .workflow-definition-list {
-      display: grid;
-      gap: 0.75rem;
+      overflow-x: auto;
     }
-    .workflow-definition-card {
-      align-items: flex-start;
-      background: #fbfdff;
-      border: 1px solid var(--border);
-      border-radius: 0.85rem;
-      display: grid;
-      gap: 0.75rem;
-      grid-template-columns: minmax(0, 1fr) auto;
-      padding: 0.85rem;
+    .workflow-definition-table {
+      border-collapse: collapse;
+      min-width: 900px;
+      width: 100%;
+    }
+    .workflow-definition-table th,
+    .workflow-definition-table td {
+      border-bottom: 1px solid var(--border);
+      padding: 0.75rem;
+      text-align: left;
+      vertical-align: top;
+    }
+    .workflow-definition-table th {
+      background: #f8fafc;
+      color: var(--muted);
+      font-size: 0.78rem;
+      text-transform: uppercase;
+    }
+    .workflow-definition-table tr.selected td {
+      background: var(--soft-primary);
     }
     .workflow-definition-actions {
       display: flex;
@@ -1953,54 +1963,55 @@ def ui() -> str:
         listTarget.innerHTML = '<p class="muted">暂无 Workflow。</p>';
         return;
       }
-      listTarget.innerHTML = state.workflows.map((workflow) => {
+      const rows = state.workflows.map((workflow) => {
         const key = workflowKey(workflow.id, workflow.version);
         const selected = key === state.selectedWorkflowKey ? 'selected' : '';
         const activeStatus = workflow.is_active ? 'SUCCEEDED' : 'PENDING';
         const activeLabel = workflow.is_active ? 'active' : 'inactive';
         const versionSummary = workflowVersionSummary(workflow);
         return `
-          <article class="workflow-definition-card ${selected}"
-            data-workflow-card-key="${escapeHtml(key)}">
-            <div class="stack">
-              <div class="row">
-                <div>
-                  <strong>${escapeHtml(workflow.name)}</strong>
-                  <p class="muted">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</p>
-                </div>
-                <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
+          <tr class="${selected}" data-workflow-card-key="${escapeHtml(key)}">
+            <td>
+              <strong>${escapeHtml(workflow.name)}</strong>
+              <div class="muted">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</div>
+            </td>
+            <td>${escapeHtml(workflow.description || '未设置描述')}</td>
+            <td><span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span></td>
+            <td>${escapeHtml(versionSummary.count)}</td>
+            <td>${escapeHtml(versionSummary.activeLabel)}</td>
+            <td>${escapeHtml(workflow.updated_at)}</td>
+            <td>
+              <div class="workflow-definition-actions">
+                <button type="button" data-workflow-view="${escapeHtml(key)}">查看</button>
+                <button type="button" class="secondary"
+                  data-workflow-edit="${escapeHtml(key)}">编辑</button>
+                <button type="button" class="secondary"
+                  data-workflow-copy="${escapeHtml(key)}">复制</button>
+                ${workflow.can_delete ? `
+                  <button type="button" class="secondary danger"
+                    data-workflow-delete="${escapeHtml(workflow.id)}">删除</button>
+                ` : ''}
               </div>
-              <p>${escapeHtml(workflow.description || '未设置描述')}</p>
-              <div class="detail-grid">
-                <div class="detail-item">
-                  <small class="muted">版本数</small><div>${escapeHtml(versionSummary.count)}</div>
-                </div>
-                <div class="detail-item">
-                  <small class="muted">Active</small>
-                  <div>${escapeHtml(versionSummary.activeLabel)}</div>
-                </div>
-                <div class="detail-item">
-                  <small class="muted">SHA256</small><div>${escapeHtml(workflow.sha256)}</div>
-                </div>
-                <div class="detail-item">
-                  <small class="muted">Updated</small><div>${escapeHtml(workflow.updated_at)}</div>
-                </div>
-              </div>
-            </div>
-            <div class="workflow-definition-actions">
-              <button type="button" data-workflow-view="${escapeHtml(key)}">查看</button>
-              <button type="button" class="secondary"
-                data-workflow-edit="${escapeHtml(key)}">编辑</button>
-              <button type="button" class="secondary"
-                data-workflow-copy="${escapeHtml(key)}">复制</button>
-              ${workflow.can_delete ? `
-                <button type="button" class="secondary danger"
-                  data-workflow-delete="${escapeHtml(workflow.id)}">删除</button>
-              ` : ''}
-            </div>
-          </article>
+            </td>
+          </tr>
         `;
       }).join('');
+      listTarget.innerHTML = `
+        <table class="workflow-definition-table">
+          <thead>
+            <tr>
+              <th>Workflow</th>
+              <th>Description</th>
+              <th>Status</th>
+              <th>Versions</th>
+              <th>Active</th>
+              <th>Updated</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
       listTarget.querySelectorAll('[data-workflow-view]').forEach((button) => {
         button.addEventListener('click', () => navigateWorkflowView(button.dataset.workflowView));
       });
