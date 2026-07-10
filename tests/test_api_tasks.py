@@ -138,6 +138,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert "task-form" in response.text
     assert "task-board" in response.text
     assert "status-filter" in response.text
+    assert "task-project-select" in response.text
     assert "auto-refresh" in response.text
     assert "CREATED" in response.text
     assert "QUEUED" in response.text

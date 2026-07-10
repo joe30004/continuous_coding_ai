@@ -691,6 +691,9 @@ def ui() -> str:
             <p class="muted">按状态分组展示任务；点击卡片进入独立详情页。</p>
           </div>
           <div class="stack">
+            <label>当前项目
+              <select id="task-project-select"></select>
+            </label>
             <span id="last-refresh" class="muted">尚未刷新</span>
             <span id="task-project-scope" class="badge primary-soft">未选择项目</span>
           </div>
@@ -1009,7 +1012,6 @@ def ui() -> str:
     }
 
     function renderProjects() {
-      const select = document.querySelector('#project-select');
       const options = state.projects.length
         ? state.projects.map((project) => `
           <option
@@ -1020,7 +1022,10 @@ def ui() -> str:
           </option>
         `).join('')
         : '<option value="">暂无项目</option>';
-      select.innerHTML = options;
+      document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
+        select.innerHTML = options;
+        select.disabled = !state.projects.length;
+      });
       const taskSubmitButton = document.querySelector('#task-form button[type="submit"]');
       taskSubmitButton.disabled = !state.selectedProjectId;
     }
@@ -2032,14 +2037,21 @@ def ui() -> str:
 
     document.querySelector('#sidebar-toggle').addEventListener('click', toggleSidebar);
     applySidebarState();
-    document.querySelector('#project-form').addEventListener('submit', createProject);
-    document.querySelector('#project-select').addEventListener('change', async (event) => {
-      state.selectedProjectId = event.target.value || null;
+    async function changeSelectedProject(projectId) {
+      state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
+      renderProjects();
       renderProjectConfig();
       renderTaskProjectScope();
       await loadBoard();
       renderEmptyTaskDetail();
+    }
+
+    document.querySelector('#project-form').addEventListener('submit', createProject);
+    document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
+      select.addEventListener('change', async (event) => {
+        await changeSelectedProject(event.target.value);
+      });
     });
     document.querySelector('#task-form').addEventListener('submit', createTask);
     document.querySelector('#workflow-select').addEventListener('change', async (event) => {
