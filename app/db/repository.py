@@ -230,6 +230,21 @@ def _parse_version_sort_key(version: str) -> tuple[tuple[int, int | str], ...]:
     )
 
 
+def _next_workflow_version(version: str | int, existing_versions: list[str]) -> str | int:
+    version_text = str(version)
+    if version_text.isdigit():
+        numeric_versions = [int(existing) for existing in existing_versions if existing.isdigit()]
+        return max([int(version_text), *numeric_versions]) + 1
+
+    existing = set(existing_versions)
+    suffix = 2
+    candidate = f"{version_text}-{suffix}"
+    while candidate in existing:
+        suffix += 1
+        candidate = f"{version_text}-{suffix}"
+    return candidate
+
+
 def _decode_json(value: str | None) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -663,7 +678,29 @@ class TaskRepository:
             raise ValueError(
                 f"Draft workflow id mismatch: expected {workflow_id}, got {workflow.metadata.id}"
             )
-        definition = self.create_workflow_definition(draft.yaml_text, is_active=True)
+        try:
+            definition = self.create_workflow_definition(draft.yaml_text, is_active=True)
+        except WorkflowDefinitionConflictError:
+            existing_versions = [
+                definition.version
+                for definition in self.list_workflow_definitions(workflow_id=workflow_id, limit=200)
+            ]
+            bumped_workflow = workflow.model_copy(
+                update={
+                    "metadata": workflow.metadata.model_copy(
+                        update={
+                            "version": _next_workflow_version(
+                                workflow.metadata.version,
+                                existing_versions,
+                            )
+                        }
+                    )
+                }
+            )
+            definition = self.create_workflow_definition(
+                workflow_normalized_json(bumped_workflow),
+                is_active=True,
+            )
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 "DELETE FROM workflow_drafts WHERE workflow_id = ? AND yaml_text = ?",

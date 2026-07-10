@@ -565,7 +565,7 @@ def test_workflow_draft_validate_and_publish_api(sqlite_path):
     assert after_publish.json()["draft"] is None
 
 
-def test_workflow_publish_conflict_returns_409(sqlite_path):
+def test_workflow_publish_same_version_draft_bumps_version(sqlite_path):
     client = build_client(sqlite_path)
     assert client.get("/workflows").status_code == 200
     yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -582,8 +582,12 @@ def test_workflow_publish_conflict_returns_409(sqlite_path):
     publish_response = client.post("/workflows/default_builtin/publish")
 
     assert save_response.status_code == 200
-    assert publish_response.status_code == 409
-    assert "different content" in publish_response.json()["detail"]
+    assert publish_response.status_code == 200
+    published = publish_response.json()
+    assert published["id"] == "default_builtin"
+    assert published["version"] == "2"
+    assert published["description"] == "Changed same-version workflow"
+    assert published["normalized_json"]["metadata"]["version"] == 2
 
 
 def test_global_task_collection_routes_require_project_scope(sqlite_path):

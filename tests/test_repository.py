@@ -325,6 +325,27 @@ def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):
         raise AssertionError("Expected immutable workflow definition conflict")
 
 
+def test_repository_publish_same_version_draft_bumps_version(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    repository.create_workflow_definition(yaml_text, is_active=True)
+    changed_same_version = yaml_text.replace(
+        "  version: 1",
+        "  version: 1\n  description: Changed same-version workflow",
+        1,
+    )
+
+    repository.save_workflow_draft("default_builtin", changed_same_version)
+    published = repository.publish_workflow_draft("default_builtin")
+
+    assert published.version == "2"
+    assert published.description == "Changed same-version workflow"
+    assert published.normalized_json["metadata"]["version"] == 2
+    assert published.is_active is True
+    assert repository.get_workflow_draft("default_builtin") is None
+    assert repository.get_workflow_definition("default_builtin", 1).name == "默认任务流程"
+
+
 def test_repository_creates_task_with_selected_workflow_definition(sqlite_path):
     repository = TaskRepository(sqlite_path)
     repository.ensure_builtin_workflow_definitions()
