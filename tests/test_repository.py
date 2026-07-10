@@ -484,6 +484,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "docs_publish",
         "infra_plan_apply",
         "issue_triage",
+        "one_sentence_to_product",
         "pr_review",
         "release",
         "scheduled_maintenance",
@@ -501,8 +502,19 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     assert default.category == "default"
     assert default.pinned is False
     assert all(definition.is_builtin is True for definition in first)
-    assert all(definition.category == "default" for definition in first)
-    assert all(definition.pinned is False for definition in first)
+    by_id = {definition.id: definition for definition in first}
+    assert by_id["one_sentence_to_product"].category == "engineering"
+    assert by_id["one_sentence_to_product"].pinned is True
+    assert all(
+        definition.category == "default"
+        for definition in first
+        if definition.id != "one_sentence_to_product"
+    )
+    assert all(
+        definition.pinned is False
+        for definition in first
+        if definition.id != "one_sentence_to_product"
+    )
 
 
 def test_repository_persists_and_updates_workflow_display_metadata(sqlite_path):

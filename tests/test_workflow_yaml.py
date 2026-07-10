@@ -337,9 +337,86 @@ def test_one_sentence_to_product_workflow_declares_three_phases():
     workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("one_sentence_to_product_v1.yaml"))
 
     assert [phase.id for phase in workflow.spec.phases] == ["understand", "implement", "integrate"]
+    assert [phase.name for phase in workflow.spec.phases] == ["需求理解", "开发实现", "集成合并"]
+    assert [phase.order for phase in workflow.spec.phases] == [1, 2, 3]
+    assert all(phase.description for phase in workflow.spec.phases)
     assert {node.phase for node in workflow.spec.nodes} == {"understand", "implement", "integrate"}
     assert workflow.metadata.category == "engineering"
     assert workflow.metadata.pinned is True
+
+
+def test_workflow_validation_rejects_duplicate_phase_ids():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: duplicate-phases
+  version: 1
+  name: Duplicate phases
+spec:
+  entrypoint: intake
+  phases:
+    - id: plan
+      name: Plan
+    - id: plan
+      name: Plan again
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: plan
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="Duplicate workflow phase id: plan"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_node_phase_without_phase_definitions():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: missing-phase-definitions
+  version: 1
+  name: Missing phase definitions
+spec:
+  entrypoint: intake
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: plan
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="require spec.phases definitions"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_unknown_node_phase():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: unknown-node-phase
+  version: 1
+  name: Unknown node phase
+spec:
+  entrypoint: intake
+  phases:
+    - id: plan
+      name: Plan
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: missing
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="reference missing phases: missing"):
+        validate_workflow(workflow, build_default_registry())
 
 
 def test_agent_implement_cli_workflow_validates_with_command_permissions():

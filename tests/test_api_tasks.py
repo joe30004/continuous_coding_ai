@@ -198,6 +198,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-node-config-form" in response.text
     assert "workflow-dag-editor" in response.text
     assert "workflow-permissions-editor" in response.text
+    assert "workflow-phases-panel" in response.text
+    assert "workflow-phases-list" in response.text
+    assert "workflow-phases-status" in response.text
+    assert "data-workflow-phases" in response.text
+    assert "renderWorkflowPhasesEditor" in response.text
+    assert "syncWorkflowPhasesFromForm" in response.text
+    assert "setWorkflowNodePhase" in response.text
     assert "workflow-permissions-form" in response.text
     assert "workflow-permissions-status" in response.text
     assert "workflow-permission-hints" in response.text
@@ -559,6 +566,7 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         "docs_publish",
         "infra_plan_apply",
         "issue_triage",
+        "one_sentence_to_product",
         "pr_review",
         "release",
         "scheduled_maintenance",
@@ -588,6 +596,20 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert "category" not in get_response.json()["normalized_json"]["metadata"]
     assert "pinned" not in get_response.json()["normalized_json"]["metadata"]
 
+    phased_response = client.get("/workflows/one_sentence_to_product/versions/1")
+    assert phased_response.status_code == 200
+    phased_definition = phased_response.json()["normalized_json"]
+    assert [phase["id"] for phase in phased_definition["spec"]["phases"]] == [
+        "understand",
+        "implement",
+        "integrate",
+    ]
+    assert {node["phase"] for node in phased_definition["spec"]["nodes"]} == {
+        "understand",
+        "implement",
+        "integrate",
+    }
+
     invalid_response = client.post(
         "/workflows/validate",
         json={"yaml_text": yaml_text.replace("builtin:intake", "builtin:missing")},
@@ -606,8 +628,8 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert display_response.json()["pinned"] is True
     filtered_response = client.get("/workflows")
     assert filtered_response.status_code == 200
-    assert filtered_response.json()[0]["id"] == "default_builtin"
-    assert filtered_response.json()[0]["pinned"] is True
+    updated_default = next(item for item in filtered_response.json() if item["id"] == "default_builtin")
+    assert updated_default["pinned"] is True
     conflict_response = client.post(
         "/workflows",
         json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},

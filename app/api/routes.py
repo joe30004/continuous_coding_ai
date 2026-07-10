@@ -556,6 +556,33 @@ def ui() -> str:
     .workflow-definition-actions button {
       padding: 0.5rem 0.75rem;
     }
+    .workflow-phase-list,
+    .workflow-phase-groups {
+      display: grid;
+      gap: 0.75rem;
+      margin-top: 0.75rem;
+    }
+    .workflow-phase-card,
+    .workflow-phase-node-group {
+      background: #fbfdff;
+      border: 1px solid var(--border);
+      border-radius: 0.9rem;
+      padding: 0.75rem;
+    }
+    .workflow-phase-card.referenced {
+      border-color: #bfdbfe;
+    }
+    .workflow-phase-card.unassigned {
+      border-style: dashed;
+    }
+    .workflow-phase-fields {
+      display: grid;
+      gap: 0.6rem;
+      grid-template-columns: minmax(120px, 1fr) minmax(140px, 1fr) minmax(90px, 0.5fr);
+    }
+    .workflow-phase-panel-focus {
+      box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.18);
+    }
     button.danger {
       border-color: #fecaca;
       color: #b91c1c;
@@ -936,6 +963,20 @@ def ui() -> str:
             </label>
           </div>
           <form id="workflow-draft-form" class="stack workflow-editor">
+            <section id="workflow-phases-panel" class="node-config-editor stack" aria-label="Workflow 阶段配置">
+              <div class="row">
+                <div>
+                  <h3>Workflow 阶段配置</h3>
+                  <p class="muted">
+                    编辑 spec.phases，并在节点配置面板中把节点分配到阶段。阶段用于配置与展示，不改变 needs 执行顺序。
+                  </p>
+                </div>
+                <span id="workflow-phases-status" class="badge primary-soft">phases</span>
+              </div>
+              <div id="workflow-phases-errors" class="node-config-error"></div>
+              <div id="workflow-phases-list" class="workflow-phase-list"></div>
+              <button id="workflow-add-phase-button" type="button" class="secondary">添加阶段</button>
+            </section>
             <section class="workflow-dag-editor" aria-label="Workflow DAG 编辑器">
               <aside class="workflow-dag-library stack" aria-label="Builtin 节点库">
                 <div>
@@ -1203,6 +1244,7 @@ def ui() -> str:
       autoRefreshTimer: null,
       sidebarCollapsed: localStorage.getItem('sidebarCollapsed') === 'true',
       loadedEditableWorkflowId: null,
+      workflowEditFocus: null,
     };
     const messageArea = document.querySelector('#message-area');
 
@@ -1335,8 +1377,9 @@ def ui() -> str:
       location.hash = nextHash;
     }
 
-    function navigateWorkflowEdit(key = state.selectedWorkflowKey) {
+    function navigateWorkflowEdit(key = state.selectedWorkflowKey, focus = null) {
       if (key) state.selectedWorkflowKey = key;
+      state.workflowEditFocus = focus;
       const nextHash = workflowRouteHash('workflow-edit', state.selectedWorkflowKey);
       if (location.hash === nextHash) {
         renderRoute();
@@ -1604,6 +1647,98 @@ def ui() -> str:
       document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
     }
 
+    function workflowPhases(documentValue) {
+      return Array.isArray(documentValue?.spec?.phases) ? documentValue.spec.phases : [];
+    }
+
+    function sortedWorkflowPhases(documentValue) {
+      return workflowPhases(documentValue)
+        .map((phase, index) => ({ phase, index }))
+        .sort((a, b) => {
+          const aOrder = Number.isFinite(Number(a.phase.order)) ? Number(a.phase.order) : null;
+          const bOrder = Number.isFinite(Number(b.phase.order)) ? Number(b.phase.order) : null;
+          if (aOrder !== null && bOrder !== null && aOrder !== bOrder) return aOrder - bOrder;
+          if (aOrder !== null && bOrder === null) return -1;
+          if (aOrder === null && bOrder !== null) return 1;
+          return a.index - b.index;
+        })
+        .map(({ phase }) => phase);
+    }
+
+    function phaseLabel(phase) {
+      if (!phase) return '未分配';
+      return phase.name ? `${phase.name} (${phase.id})` : phase.id;
+    }
+
+    function phaseById(documentValue) {
+      return Object.fromEntries(workflowPhases(documentValue).map((phase) => [phase.id, phase]));
+    }
+
+    function nodePhaseLabel(documentValue, node) {
+      const phases = phaseById(documentValue);
+      return node?.phase && phases[node.phase] ? phaseLabel(phases[node.phase]) : '未分配';
+    }
+
+    function phaseBadgeHtml(documentValue, node) {
+      const phaseId = node?.phase || '';
+      const label = nodePhaseLabel(documentValue, node);
+      const badge = phaseId ? 'primary-soft' : 'neutral';
+      return `<span class="badge ${badge}">${escapeHtml(label)}</span>`;
+    }
+
+    function nodesByPhase(documentValue, nodes = null) {
+      const workflowNodes = nodes || (Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : []);
+      const phases = sortedWorkflowPhases(documentValue);
+      const groups = phases.map((phase) => ({ phase, nodes: [] }));
+      const groupById = Object.fromEntries(groups.map((group) => [group.phase.id, group]));
+      const unassigned = { phase: null, nodes: [] };
+      workflowNodes.forEach((node) => {
+        if (node.phase && groupById[node.phase]) {
+          groupById[node.phase].nodes.push(node);
+        } else {
+          unassigned.nodes.push(node);
+        }
+      });
+      if (unassigned.nodes.length || !groups.length) groups.push(unassigned);
+      return groups;
+    }
+
+    function renderPhaseSummary(documentValue) {
+      const groups = nodesByPhase(documentValue);
+      if (!groups.length) return '<p class="muted">该 Workflow 未定义阶段。</p>';
+      return `
+        <div class="workflow-phase-groups">
+          ${groups.map((group) => `
+            <article class="workflow-phase-card ${group.phase ? 'referenced' : 'unassigned'}">
+              <div class="row">
+                <div>
+                  <strong>${escapeHtml(group.phase ? phaseLabel(group.phase) : '未分配')}</strong>
+                  ${group.phase?.description ? `<p class="muted">${escapeHtml(group.phase.description)}</p>` : ''}
+                </div>
+                <span class="badge primary-soft">${escapeHtml(group.nodes.length)} nodes</span>
+              </div>
+              ${group.phase ? `
+                <small class="muted">
+                  id: ${escapeHtml(group.phase.id)} · order: ${escapeHtml(group.phase.order ?? '-')}
+                </small>
+              ` : '<small class="muted">未设置 node.phase 或引用了不存在的 phase。</small>'}
+            </article>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function phaseOptionsHtml(documentValue, selectedPhaseId = '') {
+      return `
+        <option value="" ${selectedPhaseId ? '' : 'selected'}>未分配</option>
+        ${sortedWorkflowPhases(documentValue).map((phase) => `
+          <option value="${escapeHtml(phase.id)}" ${phase.id === selectedPhaseId ? 'selected' : ''}>
+            ${escapeHtml(phaseLabel(phase))}
+          </option>
+        `).join('')}
+      `;
+    }
+
     function ensureWorkflowPermissions(documentValue) {
       if (!isObject(documentValue.spec)) documentValue.spec = {};
       if (!isObject(documentValue.spec.permissions)) documentValue.spec.permissions = {};
@@ -1851,6 +1986,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
     }
 
@@ -1865,6 +2001,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
     }
 
@@ -1895,6 +2032,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
     }
 
@@ -1906,6 +2044,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
     }
 
@@ -2170,6 +2309,8 @@ def ui() -> str:
                 <button type="button" class="secondary"
                   data-workflow-edit="${escapeHtml(key)}">编辑</button>
                 <button type="button" class="secondary"
+                  data-workflow-phases="${escapeHtml(key)}">配置阶段</button>
+                <button type="button" class="secondary"
                   data-workflow-copy="${escapeHtml(key)}">复制</button>
                 ${workflow.can_delete ? `
                   <button type="button" class="secondary danger"
@@ -2206,6 +2347,9 @@ def ui() -> str:
       });
       listTarget.querySelectorAll('[data-workflow-edit]').forEach((button) => {
         button.addEventListener('click', () => navigateWorkflowEdit(button.dataset.workflowEdit));
+      });
+      listTarget.querySelectorAll('[data-workflow-phases]').forEach((button) => {
+        button.addEventListener('click', () => navigateWorkflowEdit(button.dataset.workflowPhases, 'phases'));
       });
       listTarget.querySelectorAll('[data-workflow-copy]').forEach((button) => {
         button.addEventListener('click', () => copyWorkflow(button.dataset.workflowCopy));
@@ -2282,24 +2426,39 @@ def ui() -> str:
     }
 
     function renderWorkflowNodeList(definition) {
-      const nodes = definition?.normalized_json?.spec?.nodes || [];
+      const documentValue = definition?.normalized_json || {};
+      const nodes = documentValue?.spec?.nodes || [];
       if (!nodes.length) return '<p class="muted">该 Workflow 没有节点。</p>';
       return `
-        <div class="workflow-node-list">
-          ${nodes.map((node) => `
-            <article class="node-card">
+        <div class="workflow-phase-groups">
+          ${nodesByPhase(documentValue, nodes).map((group) => `
+            <section class="workflow-phase-node-group ${group.phase ? '' : 'unassigned'}">
               <div class="row">
-                <strong>${escapeHtml(node.id)}</strong>
-                <span class="badge primary-soft">${escapeHtml(node.uses)}</span>
+                <div>
+                  <h4>${escapeHtml(group.phase ? phaseLabel(group.phase) : '未分配')}</h4>
+                  ${group.phase?.description ? `<p class="muted">${escapeHtml(group.phase.description)}</p>` : ''}
+                </div>
+                <span class="badge primary-soft">${escapeHtml(group.nodes.length)} nodes</span>
               </div>
-              <small class="muted">
-                needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
-              </small>
-              <details>
-                <summary>节点配置</summary>
-                <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
-              </details>
-            </article>
+              <div class="workflow-node-list">
+                ${group.nodes.map((node) => `
+                  <article class="node-card">
+                    <div class="row">
+                      <strong>${escapeHtml(node.id)}</strong>
+                      <span class="badge primary-soft">${escapeHtml(node.uses)}</span>
+                      ${phaseBadgeHtml(documentValue, node)}
+                    </div>
+                    <small class="muted">
+                      needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
+                    </small>
+                    <details>
+                      <summary>节点配置</summary>
+                      <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
+                    </details>
+                  </article>
+                `).join('')}
+              </div>
+            </section>
           `).join('')}
         </div>
       `;
@@ -2362,6 +2521,7 @@ def ui() -> str:
         </div>
       `;
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
       renderWorkflowDagEditor();
     }
@@ -2708,6 +2868,14 @@ def ui() -> str:
           </div>
         </div>
         <div class="detail-item">
+          <small class="muted">Phase</small>
+          <div>
+            <select data-node-phase-select="${escapeHtml(selectedNode.id)}">
+              ${phaseOptionsHtml(documentValue, selectedNode.phase || '')}
+            </select>
+          </div>
+        </div>
+        <div class="detail-item">
           <small class="muted">Incoming needs</small>
           <div class="node-dependency-list">
             ${needs.length ? needs.map((need) => `
@@ -2726,6 +2894,11 @@ def ui() -> str:
           <div>${renderPermissionHints(selectedNode, builtin)}</div>
         </div>
       `;
+      target.querySelectorAll('[data-node-phase-select]').forEach((select) => {
+        select.addEventListener('change', () => {
+          setWorkflowNodePhase(select.dataset.nodePhaseSelect, select.value);
+        });
+      });
       target.querySelectorAll('[data-entrypoint-node]').forEach((button) => {
         button.addEventListener('click', () => {
           setWorkflowEntrypoint(button.dataset.entrypointNode);
@@ -2826,6 +2999,7 @@ def ui() -> str:
             <div class="row">
               <strong>${escapeHtml(node.id)}</strong>
               ${node.id === entrypoint ? '<span class="badge ok">entry</span>' : ''}
+              ${phaseBadgeHtml(documentValue, node)}
             </div>
             <small class="muted">${escapeHtml(builtin?.title || node.uses)}</small>
             <small class="muted">needs: ${escapeHtml((node.needs || []).join(', ') || '-')}</small>
@@ -2912,6 +3086,185 @@ def ui() -> str:
       const builtinKey = event.dataTransfer.getData('application/x-builtin-node-key');
       if (!builtinKey) return;
       createWorkflowNodeFromBuiltin(builtinKey, canvasPointFromEvent(event));
+    }
+
+    function renderWorkflowPhasesEditor() {
+      const target = document.querySelector('#workflow-phases-list');
+      const status = document.querySelector('#workflow-phases-status');
+      const errors = document.querySelector('#workflow-phases-errors');
+      const addButton = document.querySelector('#workflow-add-phase-button');
+      if (!target || !status) return;
+      if (errors) errors.textContent = '';
+      const documentValue = parseDraftDocument();
+      if (!documentValue) {
+        status.textContent = 'JSON required';
+        target.innerHTML = `
+          <p class="muted">
+            当前草稿不是 JSON。请先保存/加载 JSON draft，再配置 spec.phases。
+          </p>
+        `;
+        if (addButton) addButton.disabled = true;
+        return;
+      }
+      if (addButton) addButton.disabled = false;
+      const phases = workflowPhases(documentValue);
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const counts = Object.fromEntries(phases.map((phase) => [phase.id, 0]));
+      let unassignedCount = 0;
+      nodes.forEach((node) => {
+        if (node.phase && counts[node.phase] !== undefined) counts[node.phase] += 1;
+        else unassignedCount += 1;
+      });
+      status.textContent = `${phases.length} phases · ${nodes.length} nodes`;
+      target.innerHTML = phases.length ? phases.map((phase, index) => `
+        <article class="workflow-phase-card" data-phase-row="${index}">
+          <div class="row">
+            <strong>${escapeHtml(phaseLabel(phase))}</strong>
+            <div class="workflow-definition-actions">
+              <span class="badge primary-soft">${escapeHtml(counts[phase.id] || 0)} nodes</span>
+              <button type="button" class="secondary danger" data-delete-phase-index="${index}">删除</button>
+            </div>
+          </div>
+          <div class="workflow-phase-fields">
+            <label>Phase ID
+              <input data-phase-field="id" value="${escapeHtml(phase.id)}" required>
+            </label>
+            <label>Name
+              <input data-phase-field="name" value="${escapeHtml(phase.name || '')}" required>
+            </label>
+            <label>Order
+              <input data-phase-field="order" type="number" step="1" value="${escapeHtml(phase.order ?? '')}">
+            </label>
+          </div>
+          <label>Description
+            <textarea data-phase-field="description">${escapeHtml(phase.description || '')}</textarea>
+          </label>
+        </article>
+      `).join('') : '<p class="muted">尚未定义阶段。点击“添加阶段”创建 spec.phases。</p>';
+      if (unassignedCount) {
+        target.innerHTML += `
+          <article class="workflow-phase-card unassigned">
+            <strong>未分配</strong>
+            <p class="muted">${escapeHtml(unassignedCount)} 个节点未设置 node.phase 或引用了不存在的 phase。</p>
+          </article>
+        `;
+      }
+      target.querySelectorAll('[data-phase-field]').forEach((control) => {
+        control.addEventListener('change', () => {
+          if (syncWorkflowPhasesFromForm()) {
+            renderWorkflowDagEditor();
+            renderWorkflowNodeConfigEditor();
+          }
+        });
+      });
+      target.querySelectorAll('[data-delete-phase-index]').forEach((button) => {
+        button.addEventListener('click', () => deleteWorkflowPhase(Number.parseInt(button.dataset.deletePhaseIndex, 10)));
+      });
+    }
+
+    function readWorkflowPhasesFromForm() {
+      const rows = [...document.querySelectorAll('[data-phase-row]')];
+      return rows.map((row) => {
+        const value = (field) => row.querySelector(`[data-phase-field="${field}"]`)?.value.trim() || '';
+        const phase = {
+          id: value('id'),
+          name: value('name'),
+        };
+        const description = value('description');
+        const order = value('order');
+        if (description) phase.description = description;
+        if (order) phase.order = Number.parseInt(order, 10);
+        return phase;
+      });
+    }
+
+    function phaseSyncError(message) {
+      const errors = document.querySelector('#workflow-phases-errors');
+      if (errors) errors.textContent = message;
+      renderDraftValidation('#workflow-draft-result', { valid: false, errors: [message] });
+      return false;
+    }
+
+    function syncWorkflowPhasesFromForm() {
+      if (!document.querySelector('#workflow-phases-list')) return true;
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return true;
+      const rows = document.querySelectorAll('[data-phase-row]');
+      if (!rows.length && !workflowPhases(documentValue).length) return true;
+      const phases = readWorkflowPhasesFromForm();
+      const ids = phases.map((phase) => phase.id).filter(Boolean);
+      if (ids.length !== phases.length) return phaseSyncError('阶段 ID 不能为空。');
+      const duplicate = ids.find((id, index) => ids.indexOf(id) !== index);
+      if (duplicate) return phaseSyncError(`阶段 ID 重复：${duplicate}`);
+      const idSet = new Set(ids);
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const missing = [...new Set(nodes.map((node) => node.phase).filter((phase) => phase && !idSet.has(phase)))];
+      if (missing.length) {
+        return phaseSyncError(`仍有节点引用不存在的阶段：${missing.join(', ')}。请先在节点配置面板调整 node.phase。`);
+      }
+      if (!isObject(documentValue.spec)) documentValue.spec = {};
+      if (phases.length) documentValue.spec.phases = phases;
+      else delete documentValue.spec.phases;
+      writeDraftDocument(documentValue);
+      const errors = document.querySelector('#workflow-phases-errors');
+      if (errors) errors.textContent = '';
+      return true;
+    }
+
+    function addWorkflowPhase() {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      if (!isObject(documentValue.spec)) documentValue.spec = {};
+      if (!Array.isArray(documentValue.spec.phases)) documentValue.spec.phases = [];
+      const existing = new Set(documentValue.spec.phases.map((phase) => phase.id));
+      let index = documentValue.spec.phases.length + 1;
+      let id = `phase_${index}`;
+      while (existing.has(id)) {
+        index += 1;
+        id = `phase_${index}`;
+      }
+      documentValue.spec.phases.push({ id, name: `阶段 ${index}`, order: index });
+      writeDraftDocument(documentValue);
+      renderWorkflowPhasesEditor();
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+      renderDraftValidation('#workflow-draft-result', null);
+    }
+
+    function deleteWorkflowPhase(index) {
+      const documentValue = parseDraftDocument();
+      const phases = workflowPhases(documentValue);
+      const phase = phases[index];
+      if (!phase) return;
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const referenced = nodes.filter((node) => node.phase === phase.id).map((node) => node.id);
+      if (referenced.length) {
+        phaseSyncError(`阶段 ${phase.id} 仍被节点引用：${referenced.join(', ')}。请先调整节点阶段。`);
+        return;
+      }
+      documentValue.spec.phases = phases.filter((_, phaseIndex) => phaseIndex !== index);
+      if (!documentValue.spec.phases.length) delete documentValue.spec.phases;
+      writeDraftDocument(documentValue);
+      renderWorkflowPhasesEditor();
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+      renderDraftValidation('#workflow-draft-result', null);
+    }
+
+    function setWorkflowNodePhase(nodeId, phaseId) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue || !nodeId) return;
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const node = nodes.find((item) => item.id === nodeId);
+      if (!node) return;
+      if (phaseId) node.phase = phaseId;
+      else delete node.phase;
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowPhasesEditor();
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
     }
 
     function renderWorkflowPermissionsEditor() {
@@ -3180,6 +3533,8 @@ def ui() -> str:
             <div>${escapeHtml(definition.description || '未设置')}</div>
           </div>
         </div>
+        <h3>Workflow 阶段</h3>
+        ${renderPhaseSummary(definition.normalized_json || {})}
         <h3>节点 DAG</h3>
         ${renderWorkflowNodeList(definition)}
         <details class="yaml-box">
@@ -3222,6 +3577,15 @@ def ui() -> str:
         <p class="muted">正在编辑 ${escapeHtml(definition.id)}@${escapeHtml(definition.version)}</p>
       `;
       renderWorkflowDraftEditor(editable, definition);
+      if (state.workflowEditFocus === 'phases') {
+        const panel = document.querySelector('#workflow-phases-panel');
+        if (panel) {
+          panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+          panel.classList.add('workflow-phase-panel-focus');
+          setTimeout(() => panel.classList.remove('workflow-phase-panel-focus'), 1600);
+        }
+        state.workflowEditFocus = null;
+      }
       return definition;
     }
 
@@ -3821,7 +4185,8 @@ def ui() -> str:
     }
 
     function renderExecutionGraph(detail, workflowDefinition) {
-      const nodes = workflowDefinition?.normalized_json?.spec?.nodes || [];
+      const documentValue = workflowDefinition?.normalized_json || {};
+      const nodes = documentValue?.spec?.nodes || [];
       if (!nodes.length) {
         return `
           <div id="execution-graph" class="execution-graph">
@@ -3832,45 +4197,59 @@ def ui() -> str:
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
       return `
-        <div id="execution-graph" class="execution-graph">
-          ${nodes.map((node) => {
-            const status = nodeStatus(node.id, events, artifacts);
-            const latestEvent = latestNodeEvent(node.id, events);
-            const failure = nodeFailureMessage(node.id, events);
-            const nodeArtifacts = artifactsForNode(node.id, artifacts);
-            return `
-              <article class="node-card ${status.toLowerCase()}">
-                <div class="row">
-                  <strong>${escapeHtml(node.id)}</strong>
-                  <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
+        <div id="execution-graph" class="workflow-phase-groups">
+          ${nodesByPhase(documentValue, nodes).map((group) => `
+            <section class="workflow-phase-node-group ${group.phase ? '' : 'unassigned'}">
+              <div class="row">
+                <div>
+                  <h4>${escapeHtml(group.phase ? phaseLabel(group.phase) : '未分配')}</h4>
+                  ${group.phase?.description ? `<p class="muted">${escapeHtml(group.phase.description)}</p>` : ''}
                 </div>
-                <small class="muted">uses: ${escapeHtml(node.uses)}</small>
-                <small class="muted">
-                needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
-              </small>
-                ${latestEvent ? `
-                  <small class="muted">
-                    最近事件：${escapeHtml(latestEvent.type)} ·
-                    ${escapeHtml(latestEvent.created_at)}
-                  </small>
-                ` : ''}
-                ${nodeArtifacts.length ? `
-                  <small class="muted">
-                    Artifacts：${escapeHtml(
-                      nodeArtifacts.map((artifact) => artifact.type).join(', ')
-                    )}
-                  </small>
-                ` : ''}
-                ${failure ? `
-                  <div class="callout bad"><strong>失败：</strong>${escapeHtml(failure)}</div>
-                ` : ''}
-                <details>
-                  <summary>节点配置</summary>
-                  <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
-                </details>
-              </article>
-            `;
-          }).join('')}
+                <span class="badge primary-soft">${escapeHtml(group.nodes.length)} nodes</span>
+              </div>
+              <div class="execution-graph">
+                ${group.nodes.map((node) => {
+                  const status = nodeStatus(node.id, events, artifacts);
+                  const latestEvent = latestNodeEvent(node.id, events);
+                  const failure = nodeFailureMessage(node.id, events);
+                  const nodeArtifacts = artifactsForNode(node.id, artifacts);
+                  return `
+                    <article class="node-card ${status.toLowerCase()}">
+                      <div class="row">
+                        <strong>${escapeHtml(node.id)}</strong>
+                        <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
+                        ${phaseBadgeHtml(documentValue, node)}
+                      </div>
+                      <small class="muted">uses: ${escapeHtml(node.uses)}</small>
+                      <small class="muted">
+                        needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
+                      </small>
+                      ${latestEvent ? `
+                        <small class="muted">
+                          最近事件：${escapeHtml(latestEvent.type)} ·
+                          ${escapeHtml(latestEvent.created_at)}
+                        </small>
+                      ` : ''}
+                      ${nodeArtifacts.length ? `
+                        <small class="muted">
+                          Artifacts：${escapeHtml(
+                            nodeArtifacts.map((artifact) => artifact.type).join(', ')
+                          )}
+                        </small>
+                      ` : ''}
+                      ${failure ? `
+                        <div class="callout bad"><strong>失败：</strong>${escapeHtml(failure)}</div>
+                      ` : ''}
+                      <details>
+                        <summary>节点配置</summary>
+                        <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
+                      </details>
+                    </article>
+                  `;
+                }).join('')}
+              </div>
+            </section>
+          `).join('')}
         </div>
       `;
     }
@@ -4123,6 +4502,7 @@ def ui() -> str:
 
     async function saveWorkflowDraft(event) {
       event.preventDefault();
+      if (!syncWorkflowPhasesFromForm()) return;
       syncWorkflowNodeConfigFromForm();
       syncWorkflowPermissionsFromForm();
       clearMessage();
@@ -4154,6 +4534,7 @@ def ui() -> str:
     }
 
     async function validateWorkflowDraft() {
+      if (!syncWorkflowPhasesFromForm()) return null;
       syncWorkflowNodeConfigFromForm();
       syncWorkflowPermissionsFromForm();
       clearMessage();
@@ -4172,10 +4553,12 @@ def ui() -> str:
           body: JSON.stringify({ yaml_text: yamlText }),
         });
         renderDraftValidation('#workflow-draft-result', result);
+        renderWorkflowPhasesEditor();
         renderWorkflowDagEditor();
         return result;
       } catch (error) {
         renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
+        renderWorkflowPhasesEditor();
         renderWorkflowDagEditor();
         return null;
       }
@@ -4186,6 +4569,7 @@ def ui() -> str:
       const workflowId = selectedEditableWorkflowId();
       if (!workflowId) return;
       const validation = await validateWorkflowDraft();
+      renderWorkflowPhasesEditor();
       renderWorkflowDagEditor();
       if (!validation?.valid) return;
       try {
@@ -4376,9 +4760,11 @@ def ui() -> str:
       bindRequired('#workflow-draft-form', 'submit', saveWorkflowDraft);
       bindRequired('#workflow-draft-text', 'change', () => {
         renderWorkflowNodeConfigEditor();
+        renderWorkflowPhasesEditor();
         renderWorkflowPermissionsEditor();
         renderWorkflowDagEditor();
       });
+      bindRequired('#workflow-add-phase-button', 'click', addWorkflowPhase);
       bindRequired('#workflow-node-library-filter', 'input', (event) => {
         state.dagLibraryFilter = event.target.value;
         renderWorkflowNodeLibrary();

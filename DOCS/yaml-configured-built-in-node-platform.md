@@ -1141,6 +1141,24 @@ YAML 校验
 任务执行图
 ```
 
+
+多段式 workflow 使用 `spec.phases` 声明阶段，并在每个节点上用顶层 `phase` 字段归属阶段：
+
+```yaml
+spec:
+  phases:
+    - id: understand
+      name: 需求理解
+      description: 标准化需求和验收标准
+      order: 1
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: understand
+```
+
+UI 上，Workflow 列表的“配置阶段”入口会进入编辑页阶段配置面板；查看页、DAG 编辑器和任务执行图会按 phase 展示节点。Phase 不等于 runtime stage，不改变 artifact stage，也不改变 `needs` 决定的执行顺序；当前 validator 仍保留串行链限制。
+
 再做完整编辑器：
 
 ```text
