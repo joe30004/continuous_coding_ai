@@ -173,6 +173,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "hashchange" in response.text
     assert "renderRoute" in response.text
     assert "getRouteFromHash" in response.text
+    assert "sidebar-toggle" in response.text
+    assert "sidebar-collapsed" in response.text
+    assert "toggleSidebar" in response.text
+    assert "applySidebarState" in response.text
+    assert "sidebarCollapsed" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):

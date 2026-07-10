@@ -238,6 +238,10 @@ def ui() -> str:
       display: grid;
       grid-template-columns: 280px minmax(0, 1fr);
       min-height: 100vh;
+      transition: grid-template-columns 0.18s ease;
+    }
+    .app-shell.sidebar-collapsed {
+      grid-template-columns: 88px minmax(0, 1fr);
     }
     .sidebar {
       align-content: start;
@@ -250,19 +254,45 @@ def ui() -> str:
       position: sticky;
       top: 0;
     }
-    .brand p { margin: 0.45rem 0 0; color: #cbd5e1; }
+    .brand { display: grid; gap: 0.75rem; }
+    .brand p { margin: 0; color: #cbd5e1; }
+    .sidebar-toggle {
+      background: rgb(255 255 255 / 0.12);
+      border: 1px solid rgb(255 255 255 / 0.18);
+      justify-self: start;
+      padding: 0.55rem 0.7rem;
+    }
     .sidebar-nav { display: grid; gap: 0.45rem; }
     .nav-link {
+      align-items: center;
       border-radius: 0.75rem;
       color: #cbd5e1;
+      display: flex;
       font-weight: 800;
+      gap: 0.65rem;
       padding: 0.8rem 0.9rem;
       text-decoration: none;
     }
+    .nav-icon { width: 1.2rem; text-align: center; }
     .nav-link:hover,
     .nav-link.active {
       background: rgb(37 99 235 / 0.22);
       color: white;
+    }
+    .app-shell.sidebar-collapsed .brand h1,
+    .app-shell.sidebar-collapsed .brand p,
+    .app-shell.sidebar-collapsed .nav-label,
+    .app-shell.sidebar-collapsed .toolbar {
+      display: none;
+    }
+    .app-shell.sidebar-collapsed .sidebar {
+      justify-items: center;
+      padding: 1.1rem 0.7rem;
+    }
+    .app-shell.sidebar-collapsed .sidebar-toggle,
+    .app-shell.sidebar-collapsed .nav-link {
+      justify-content: center;
+      width: 100%;
     }
     .toolbar {
       align-items: stretch;
@@ -441,6 +471,7 @@ def ui() -> str:
     }
     @media (max-width: 1100px) {
       .app-shell { grid-template-columns: 230px minmax(0, 1fr); }
+      .app-shell.sidebar-collapsed { grid-template-columns: 82px minmax(0, 1fr); }
       .grid { grid-template-columns: 1fr; }
       .task-board { grid-template-columns: repeat(5, minmax(220px, 1fr)); }
     }
@@ -463,15 +494,27 @@ def ui() -> str:
   <div class="app-shell">
     <aside class="sidebar" aria-label="主导航">
       <div class="brand">
+        <button id="sidebar-toggle" class="sidebar-toggle" type="button"
+          aria-label="收起左侧菜单" aria-expanded="true">☰</button>
         <h1>Task Manager</h1>
         <p>可视化任务管理：按功能分区观察 readiness、workflow、任务和产物。</p>
       </div>
       <nav class="sidebar-nav">
-        <a class="nav-link" data-route="overview" href="#/overview">概览</a>
-        <a class="nav-link" data-route="projects" href="#/projects">项目</a>
-        <a class="nav-link" data-route="workflows" href="#/workflows">Workflow</a>
-        <a class="nav-link" data-route="tasks" href="#/tasks">任务</a>
-        <a class="nav-link" data-route="task-detail" href="#/task-detail">任务详情</a>
+        <a class="nav-link" data-route="overview" href="#/overview">
+          <span class="nav-icon">⌂</span><span class="nav-label">概览</span>
+        </a>
+        <a class="nav-link" data-route="projects" href="#/projects">
+          <span class="nav-icon">▣</span><span class="nav-label">项目</span>
+        </a>
+        <a class="nav-link" data-route="workflows" href="#/workflows">
+          <span class="nav-icon">◇</span><span class="nav-label">Workflow</span>
+        </a>
+        <a class="nav-link" data-route="tasks" href="#/tasks">
+          <span class="nav-icon">☷</span><span class="nav-label">任务</span>
+        </a>
+        <a class="nav-link" data-route="task-detail" href="#/task-detail">
+          <span class="nav-icon">☰</span><span class="nav-label">任务详情</span>
+        </a>
       </nav>
       <div class="toolbar">
         <label class="auto-refresh">
@@ -646,6 +689,7 @@ def ui() -> str:
       selectedFilter: 'ALL',
       workerStatus: 'unknown',
       autoRefreshTimer: null,
+      sidebarCollapsed: localStorage.getItem('sidebarCollapsed') === 'true',
     };
     const messageArea = document.querySelector('#message-area');
 
@@ -699,6 +743,21 @@ def ui() -> str:
         <h2>任务详情</h2>
         <p class="muted">请先在任务页选择或创建一个任务。</p>
       `;
+    }
+
+    function applySidebarState() {
+      const shell = document.querySelector('.app-shell');
+      const toggle = document.querySelector('#sidebar-toggle');
+      shell.classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+      toggle.setAttribute('aria-expanded', String(!state.sidebarCollapsed));
+      toggle.setAttribute('aria-label', state.sidebarCollapsed ? '展开左侧菜单' : '收起左侧菜单');
+      toggle.textContent = state.sidebarCollapsed ? '☰' : '‹';
+    }
+
+    function toggleSidebar() {
+      state.sidebarCollapsed = !state.sidebarCollapsed;
+      localStorage.setItem('sidebarCollapsed', String(state.sidebarCollapsed));
+      applySidebarState();
     }
 
     async function renderRoute({ refresh = true } = {}) {
@@ -1764,6 +1823,8 @@ def ui() -> str:
       }
     }
 
+    document.querySelector('#sidebar-toggle').addEventListener('click', toggleSidebar);
+    applySidebarState();
     document.querySelector('#project-form').addEventListener('submit', createProject);
     document.querySelector('#project-select').addEventListener('change', async (event) => {
       state.selectedProjectId = event.target.value || null;
