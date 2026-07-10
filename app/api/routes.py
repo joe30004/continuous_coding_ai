@@ -406,6 +406,7 @@ def ui() -> str:
       background: white;
       border: 1px solid var(--border);
       border-radius: 0.75rem;
+      color: var(--text);
       cursor: pointer;
       padding: 0.75rem;
       text-align: left;
