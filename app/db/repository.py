@@ -205,10 +205,6 @@ class WorkflowDefinitionDeleteForbiddenError(ValueError):
     pass
 
 
-class WorkflowDefinitionInUseError(ValueError):
-    pass
-
-
 class WorkflowDefinitionNotFoundError(ValueError):
     pass
 
@@ -707,14 +703,6 @@ class TaskRepository:
             if any(definition.is_builtin for definition in definitions):
                 raise WorkflowDefinitionDeleteForbiddenError(
                     f"Built-in workflow cannot be deleted: {workflow_id}"
-                )
-            referenced_run = connection.execute(
-                "SELECT id FROM workflow_runs WHERE workflow_id = ? LIMIT 1",
-                (workflow_id,),
-            ).fetchone()
-            if referenced_run is not None:
-                raise WorkflowDefinitionInUseError(
-                    f"Workflow has historical runs and cannot be deleted: {workflow_id}"
                 )
             connection.execute("DELETE FROM workflow_drafts WHERE workflow_id = ?", (workflow_id,))
             connection.execute("DELETE FROM workflow_definitions WHERE id = ?", (workflow_id,))

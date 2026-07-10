@@ -95,9 +95,7 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   completed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
-  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
-  FOREIGN KEY(workflow_id, workflow_version)
-    REFERENCES workflow_definitions(id, version)
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
 CREATE TABLE IF NOT EXISTS workflow_node_runs (
@@ -247,6 +245,91 @@ def _migrate_workflow_definition_builtin_column(connection) -> None:
     )
 
 
+def _workflow_runs_has_definition_foreign_key(connection) -> bool:
+    foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
+    return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
+
+
+def _migrate_workflow_runs_definition_foreign_key(connection) -> None:
+    if not _workflow_runs_has_definition_foreign_key(connection):
+        return
+
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys=OFF")
+    try:
+        connection.execute(
+            """
+            CREATE TABLE workflow_runs_new (
+              id TEXT PRIMARY KEY,
+              task_id TEXT NOT NULL,
+              workflow_id TEXT NOT NULL,
+              workflow_version TEXT NOT NULL,
+              workflow_sha256 TEXT NOT NULL,
+              temporal_workflow_id TEXT,
+              temporal_run_id TEXT,
+              status TEXT NOT NULL,
+              input_json TEXT,
+              output_json TEXT,
+              error_json TEXT,
+              started_at TEXT,
+              completed_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO workflow_runs_new (
+              id,
+              task_id,
+              workflow_id,
+              workflow_version,
+              workflow_sha256,
+              temporal_workflow_id,
+              temporal_run_id,
+              status,
+              input_json,
+              output_json,
+              error_json,
+              started_at,
+              completed_at,
+              created_at,
+              updated_at
+            )
+            SELECT
+              id,
+              task_id,
+              workflow_id,
+              workflow_version,
+              workflow_sha256,
+              temporal_workflow_id,
+              temporal_run_id,
+              status,
+              input_json,
+              output_json,
+              error_json,
+              started_at,
+              completed_at,
+              created_at,
+              updated_at
+            FROM workflow_runs
+            """
+        )
+        connection.execute("DROP TABLE workflow_runs")
+        connection.execute("ALTER TABLE workflow_runs_new RENAME TO workflow_runs")
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_id ON workflow_runs(task_id)"
+        )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status)"
+        )
+        connection.commit()
+    finally:
+        connection.execute("PRAGMA foreign_keys=ON")
+
+
 def init_db(sqlite_path: str | None = None) -> None:
     with open_connection(sqlite_path) as connection:
         connection.executescript(SCHEMA_SQL)
@@ -254,3 +337,4 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_tasks_workflow_definition_columns(connection)
         _migrate_artifact_workflow_columns(connection)
         _migrate_workflow_definition_builtin_column(connection)
+        _migrate_workflow_runs_definition_foreign_key(connection)

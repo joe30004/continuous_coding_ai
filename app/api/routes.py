@@ -35,7 +35,6 @@ from app.db.repository import (
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
-    WorkflowDefinitionInUseError,
     WorkflowDefinitionNotFoundError,
 )
 from app.platform_nodes.agent_backends.registry import (
@@ -4162,8 +4161,6 @@ def delete_workflow(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkflowDefinitionDeleteForbiddenError as exc:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-    except WorkflowDefinitionInUseError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

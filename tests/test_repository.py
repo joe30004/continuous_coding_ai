@@ -14,7 +14,6 @@ from app.db.repository import (
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
-    WorkflowDefinitionInUseError,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
@@ -116,6 +115,142 @@ def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     assert task is not None
     assert task.project_id == DEFAULT_PROJECT_ID
     assert repository.get_project(DEFAULT_PROJECT_ID) is not None
+
+
+def test_init_db_removes_workflow_run_definition_foreign_key(tmp_path):
+    path = tmp_path / "legacy_workflow_runs.db"
+    with open_connection(str(path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE tasks (
+              id TEXT PRIMARY KEY,
+              title TEXT NOT NULL,
+              description TEXT NOT NULL,
+              status TEXT NOT NULL,
+              workflow_id TEXT,
+              workflow_run_id TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE workflow_definitions (
+              id TEXT NOT NULL,
+              version TEXT NOT NULL,
+              name TEXT NOT NULL,
+              description TEXT,
+              yaml_text TEXT NOT NULL,
+              normalized_json TEXT NOT NULL,
+              sha256 TEXT NOT NULL,
+              is_active INTEGER NOT NULL DEFAULT 0,
+              is_builtin INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (id, version)
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE workflow_runs (
+              id TEXT PRIMARY KEY,
+              task_id TEXT NOT NULL,
+              workflow_id TEXT NOT NULL,
+              workflow_version TEXT NOT NULL,
+              workflow_sha256 TEXT NOT NULL,
+              temporal_workflow_id TEXT,
+              temporal_run_id TEXT,
+              status TEXT NOT NULL,
+              input_json TEXT,
+              output_json TEXT,
+              error_json TEXT,
+              started_at TEXT,
+              completed_at TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+              FOREIGN KEY(workflow_id, workflow_version)
+                REFERENCES workflow_definitions(id, version)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO tasks (id, title, description, status, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "task-1",
+                "Legacy",
+                "Old row",
+                "CREATED",
+                "2026-07-09T18:00:00+08:00",
+                "2026-07-09T18:00:00+08:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO workflow_definitions (
+              id,
+              version,
+              name,
+              yaml_text,
+              normalized_json,
+              sha256,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy_workflow",
+                "1",
+                "Legacy workflow",
+                "{}",
+                "{}",
+                "sha256:legacy",
+                "2026-07-09T18:00:00+08:00",
+                "2026-07-09T18:00:00+08:00",
+            ),
+        )
+        connection.execute(
+            """
+            INSERT INTO workflow_runs (
+              id,
+              task_id,
+              workflow_id,
+              workflow_version,
+              workflow_sha256,
+              status,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "run-1",
+                "task-1",
+                "legacy_workflow",
+                "1",
+                "sha256:legacy",
+                "SUCCEEDED",
+                "2026-07-09T18:00:00+08:00",
+                "2026-07-09T18:00:00+08:00",
+            ),
+        )
+
+    init_db(str(path))
+    init_db(str(path))
+
+    with open_connection(str(path)) as connection:
+        foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
+        assert {foreign_key["table"] for foreign_key in foreign_keys} == {"tasks"}
+    repository = TaskRepository(str(path))
+    repository.delete_workflow_definition_family("legacy_workflow")
+    assert repository.get_workflow_run("run-1") is not None
+
 
 
 def test_repository_formats_stored_timestamps_for_display(sqlite_path):
@@ -383,7 +518,7 @@ def test_repository_rejects_deleting_builtin_workflow(sqlite_path):
     assert repository.get_workflow_definition("default_builtin", 1) is not None
 
 
-def test_repository_rejects_deleting_workflow_with_historical_runs(sqlite_path):
+def test_repository_deletes_workflow_with_historical_runs(sqlite_path):
     repository = TaskRepository(sqlite_path)
     yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
         "id: default_builtin",
@@ -401,12 +536,15 @@ def test_repository_rejects_deleting_workflow_with_historical_runs(sqlite_path):
         workflow_id="default_builtin_copy",
         workflow_version=1,
     )
-    repository.create_workflow_run(task_id=task.id, input={"request": "demo"})
+    workflow_run = repository.create_workflow_run(task_id=task.id, input={"request": "demo"})
 
-    with pytest.raises(WorkflowDefinitionInUseError):
-        repository.delete_workflow_definition_family("default_builtin_copy")
+    repository.delete_workflow_definition_family("default_builtin_copy")
 
-    assert repository.get_workflow_definition("default_builtin_copy", 1) is not None
+    assert repository.get_workflow_definition("default_builtin_copy", 1) is None
+    historical_run = repository.get_workflow_run(workflow_run.id)
+    assert historical_run is not None
+    assert historical_run.workflow_id == "default_builtin_copy"
+    assert historical_run.workflow_version == "1"
 
 
 def test_repository_creates_task_with_selected_workflow_definition(sqlite_path):

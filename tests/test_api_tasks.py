@@ -627,7 +627,7 @@ def test_workflow_api_rejects_deleting_builtin_workflow(sqlite_path):
     assert "Built-in workflow cannot be deleted" in response.json()["detail"]
 
 
-def test_workflow_api_rejects_deleting_workflow_with_runs(sqlite_path):
+def test_workflow_api_deletes_workflow_with_runs(sqlite_path):
     client = build_client(sqlite_path)
     yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
         "id: default_builtin",
@@ -662,8 +662,13 @@ def test_workflow_api_rejects_deleting_workflow_with_runs(sqlite_path):
 
     delete_response = client.delete("/workflows/default_builtin_copy")
 
-    assert delete_response.status_code == 409
-    assert "historical runs" in delete_response.json()["detail"]
+    assert delete_response.status_code == 204
+    list_response = client.get("/workflows?workflow_id=default_builtin_copy")
+    assert list_response.status_code == 200
+    assert list_response.json() == []
+    task_detail_response = client.get(f"/tasks/{task_response.json()['id']}")
+    assert task_detail_response.status_code == 200
+    assert task_detail_response.json()["task"]["workflow_definition_id"] == "default_builtin_copy"
 
 
 def test_workflow_draft_validate_and_publish_api(sqlite_path):
