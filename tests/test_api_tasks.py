@@ -139,6 +139,19 @@ def test_ui_prototype_renders(sqlite_path):
     assert "last_seen_at" in response.text
     assert "age_seconds" in response.text
     assert "reported_status" in response.text
+    assert "workflow-panel" in response.text
+    assert "workflow-select" in response.text
+    assert "task-workflow-select" in response.text
+    assert "yaml-validate-form" in response.text
+    assert "yaml-validate-text" in response.text
+    assert "yaml-validate-result" in response.text
+    assert "execution-graph" in response.text
+    assert "loadWorkflows" in response.text
+    assert "validateYaml" in response.text
+    assert "renderExecutionGraph" in response.text
+    assert "workflow_definition_id" in response.text
+    assert "workflow_definition_version" in response.text
+    assert "/workflows/validate" in response.text
     assert "stdout" in response.text
     assert "stderr" in response.text
     assert "Raw artifact JSON" in response.text
@@ -250,6 +263,27 @@ def test_project_api_missing_project_returns_404(sqlite_path):
         json={"title": "Missing", "description": "No project"},
     )
     assert response.status_code == 404
+
+
+def test_task_detail_exposes_artifact_workflow_and_node_links(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Linked artifact", "Expose linkage")
+    repository.create_artifact(
+        task.id,
+        "IMPLEMENT_RESULT",
+        "Implementation result",
+        {"summary": "Implemented", "node_id": "implement"},
+        workflow_run_id="workflow-run-1",
+        node_run_id="node-run-1",
+    )
+
+    response = client.get(f"/tasks/{task.id}")
+
+    assert response.status_code == 200
+    artifact = response.json()["artifacts"][0]
+    assert artifact["workflow_run_id"] == "workflow-run-1"
+    assert artifact["node_run_id"] == "node-run-1"
 
 
 def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
@@ -522,6 +556,8 @@ def test_task_api_detail_returns_persisted_artifacts(sqlite_path):
                 "stage_status": "COMPLETED",
                 "summary": "Explored the task",
             },
+            "workflow_run_id": None,
+            "node_run_id": None,
             "created_at": artifact.created_at,
         }
     ]

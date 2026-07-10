@@ -230,11 +230,11 @@ def ui() -> str:
       background: #e2e8f0;
       color: #334155;
     }
-    button:focus-visible, input:focus-visible, textarea:focus-visible {
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
       outline: 3px solid #93c5fd;
       outline-offset: 2px;
     }
-    input, textarea {
+    input, select, textarea {
       width: 100%;
       border: 1px solid var(--border);
       border-radius: 0.6rem;
@@ -376,6 +376,23 @@ def ui() -> str:
     .event { border-left: 4px solid var(--primary); }
     .stage-card { background: #fbfdff; }
     .stage-card.pending { border-style: dashed; color: var(--muted); }
+    .config-grid, .workflow-node-list, .execution-graph, .validation-result {
+      display: grid;
+      gap: 0.6rem;
+      margin-top: 0.75rem;
+    }
+    .workflow-node-list,
+    .execution-graph {
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    }
+    .node-card {
+      background: #fbfdff;
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      padding: 0.75rem;
+    }
+    .node-card.pending { border-style: dashed; color: var(--muted); }
+    .yaml-box pre { max-height: 24rem; }
     .heartbeat-details, .event-summary, .verify-output { display: grid; gap: 0.35rem; }
     .heartbeat-details { margin-top: 0.35rem; }
     .verify-output { margin-top: 0.7rem; }
@@ -428,6 +445,7 @@ def ui() -> str:
           <select id="project-select"></select>
         </label>
       </div>
+      <div id="project-config" class="config-grid"></div>
       <form id="project-form" class="stack">
         <label>项目名称
           <input id="project-name" maxlength="200" required placeholder="例如：prj_task_manager">
@@ -442,6 +460,28 @@ def ui() -> str:
           <input id="project-default-branch" maxlength="100" value="main" required>
         </label>
         <button type="submit">创建项目</button>
+      </form>
+    </section>
+    <section id="workflow-panel" class="panel stack">
+      <div class="row">
+        <div>
+          <h2>Workflow 配置</h2>
+          <p class="muted">查看模板、节点 DAG 和 YAML；校验 YAML 不会保存。</p>
+        </div>
+        <label>当前 Workflow
+          <select id="workflow-select"></select>
+        </label>
+      </div>
+      <div id="workflow-detail" class="stack">
+        <p class="muted">正在加载 workflow definitions...</p>
+      </div>
+      <form id="yaml-validate-form" class="stack">
+        <label>YAML 校验
+          <textarea id="yaml-validate-text"
+            placeholder="粘贴 workflow YAML，仅校验不保存"></textarea>
+        </label>
+        <button type="submit" class="secondary">校验 YAML</button>
+        <div id="yaml-validate-result" class="validation-result"></div>
       </form>
     </section>
     <div class="grid">
@@ -468,6 +508,9 @@ def ui() -> str:
             <label>描述
               <textarea id="task-description" required
                 placeholder="描述这次长任务需要完成什么"></textarea>
+            </label>
+            <label>Workflow
+              <select id="task-workflow-select"></select>
             </label>
             <button type="submit">创建任务</button>
           </form>
@@ -499,8 +542,12 @@ def ui() -> str:
     const state = {
       projects: [],
       selectedProjectId: null,
+      workflows: [],
+      selectedWorkflowKey: null,
+      workflowDetailsByKey: {},
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
+      selectedTaskDetail: null,
       selectedFilter: 'ALL',
       workerStatus: 'unknown',
       autoRefreshTimer: null,
@@ -548,6 +595,31 @@ def ui() -> str:
 
     function selectedProject() {
       return state.projects.find((project) => project.id === state.selectedProjectId) || null;
+    }
+
+    function workflowKey(id, version) {
+      return `${id}@${version}`;
+    }
+
+    function parseWorkflowKey(key) {
+      const index = key.lastIndexOf('@');
+      if (index < 0) return { id: key, version: '' };
+      return { id: key.slice(0, index), version: key.slice(index + 1) };
+    }
+
+    function workflowLabel(workflow) {
+      const active = workflow.is_active ? ' · active' : '';
+      return `${workflow.name} (${workflow.id}@${workflow.version})${active}`;
+    }
+
+    function selectedWorkflowSummary() {
+      return state.workflows.find(
+        (workflow) => workflowKey(workflow.id, workflow.version) === state.selectedWorkflowKey
+      ) || null;
+    }
+
+    function nodeConfig(node) {
+      return node?.with || node?.config || {};
     }
 
     async function api(path, options = {}) {
@@ -663,6 +735,28 @@ def ui() -> str:
       taskSubmitButton.disabled = !state.selectedProjectId;
     }
 
+    function renderProjectConfig() {
+      const target = document.querySelector('#project-config');
+      const project = selectedProject();
+      if (!project) {
+        target.innerHTML = '<p class="muted">暂无项目配置。请先创建项目。</p>';
+        return;
+      }
+      const rows = [
+        ['Project ID', project.id],
+        ['名称', project.name],
+        ['Repo Path', project.repo_path],
+        ['默认分支', project.default_branch],
+        ['描述', project.description || '未设置'],
+      ];
+      target.innerHTML = rows.map(([label, value]) => `
+        <div class="detail-item">
+          <small class="muted">${escapeHtml(label)}</small>
+          <div>${escapeHtml(value)}</div>
+        </div>
+      `).join('');
+    }
+
     async function loadProjects() {
       state.projects = await api('/projects');
       const selectedProjectExists = state.projects.some(
@@ -673,6 +767,125 @@ def ui() -> str:
         state.selectedTaskId = null;
       }
       renderProjects();
+      renderProjectConfig();
+    }
+
+    function renderWorkflowSelectors() {
+      const options = state.workflows.length
+        ? state.workflows.map((workflow) => {
+          const key = workflowKey(workflow.id, workflow.version);
+          const selected = key === state.selectedWorkflowKey ? 'selected' : '';
+          return `
+            <option value="${escapeHtml(key)}" ${selected}>
+              ${escapeHtml(workflowLabel(workflow))}
+            </option>
+          `;
+        }).join('')
+        : '<option value="">暂无 Workflow</option>';
+      document.querySelector('#workflow-select').innerHTML = options;
+      document.querySelector('#task-workflow-select').innerHTML = options;
+    }
+
+    async function getWorkflowDetail(id, version) {
+      const key = workflowKey(id, version);
+      if (!state.workflowDetailsByKey[key]) {
+        state.workflowDetailsByKey[key] = await api(
+          `/workflows/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`
+        );
+      }
+      return state.workflowDetailsByKey[key];
+    }
+
+    function renderWorkflowNodeList(definition) {
+      const nodes = definition?.normalized_json?.spec?.nodes || [];
+      if (!nodes.length) return '<p class="muted">该 Workflow 没有节点。</p>';
+      return `
+        <div class="workflow-node-list">
+          ${nodes.map((node) => `
+            <article class="node-card">
+              <div class="row">
+                <strong>${escapeHtml(node.id)}</strong>
+                <span class="badge primary-soft">${escapeHtml(node.uses)}</span>
+              </div>
+              <small class="muted">
+                needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
+              </small>
+              <details>
+                <summary>节点配置</summary>
+                <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
+              </details>
+            </article>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderWorkflowDetail(definition) {
+      const target = document.querySelector('#workflow-detail');
+      if (!definition) {
+        target.innerHTML = '<p class="muted">请选择 Workflow。</p>';
+        return;
+      }
+      const activeStatus = definition.is_active ? 'SUCCEEDED' : 'PENDING';
+      const activeLabel = definition.is_active ? 'active' : 'inactive';
+      target.innerHTML = `
+        <div class="detail-grid">
+          <div class="detail-item">
+            <small class="muted">ID</small><div>${escapeHtml(definition.id)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Version</small><div>${escapeHtml(definition.version)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Name</small><div>${escapeHtml(definition.name)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Active</small>
+            <div>
+              <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
+            </div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">SHA256</small><div>${escapeHtml(definition.sha256)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Description</small>
+            <div>${escapeHtml(definition.description || '未设置')}</div>
+          </div>
+        </div>
+        <h3>节点 DAG</h3>
+        ${renderWorkflowNodeList(definition)}
+        <details class="yaml-box">
+          <summary>Workflow YAML</summary>
+          <pre>${escapeHtml(definition.yaml_text)}</pre>
+        </details>
+      `;
+    }
+
+    async function loadSelectedWorkflowDetail() {
+      const selected = selectedWorkflowSummary();
+      if (!selected) {
+        renderWorkflowDetail(null);
+        return null;
+      }
+      const definition = await getWorkflowDetail(selected.id, selected.version);
+      renderWorkflowDetail(definition);
+      return definition;
+    }
+
+    async function loadWorkflows() {
+      state.workflows = await api('/workflows?limit=100');
+      const selectedExists = state.workflows.some(
+        (workflow) => workflowKey(workflow.id, workflow.version) === state.selectedWorkflowKey
+      );
+      if (!state.selectedWorkflowKey || !selectedExists) {
+        const active = (
+          state.workflows.find((workflow) => workflow.is_active) || state.workflows[0]
+        );
+        state.selectedWorkflowKey = active ? workflowKey(active.id, active.version) : null;
+      }
+      renderWorkflowSelectors();
+      await loadSelectedWorkflowDetail();
     }
 
     function renderSummary() {
@@ -717,7 +930,10 @@ def ui() -> str:
 
     function taskCard(task) {
       const selected = task.id === state.selectedTaskId ? 'selected' : '';
-      const workflowText = task.workflow_id ? 'workflow 已创建' : '尚未启动';
+      const runtimeText = task.workflow_id ? 'Temporal 已创建' : '尚未启动';
+      const definitionText = task.workflow_definition_id
+        ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
+        : '默认 Workflow';
       return `
         <button type="button" class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}">
           <strong>${escapeHtml(task.title)}</strong>
@@ -725,7 +941,8 @@ def ui() -> str:
           <div class="task-meta">
             <small class="muted">创建：${escapeHtml(task.created_at)}</small>
             <small class="muted">更新：${escapeHtml(task.updated_at)}</small>
-            <small class="muted">${escapeHtml(workflowText)}</small>
+            <small class="muted">Workflow Definition：${escapeHtml(definitionText)}</small>
+            <small class="muted">${escapeHtml(runtimeText)}</small>
             <small class="muted">${escapeHtml(task.id.slice(0, 8))}</small>
           </div>
         </button>
@@ -985,12 +1202,17 @@ def ui() -> str:
       const payload = formatPayload(artifact.payload);
       const stage = artifactStage(artifact);
       const stageStatus = artifactStageStatus(artifact);
+      const linkage = [
+        artifact.workflow_run_id ? `workflow_run_id: ${artifact.workflow_run_id}` : '',
+        artifact.node_run_id ? `node_run_id: ${artifact.node_run_id}` : '',
+      ].filter(Boolean).join(' · ');
       return `
         <article class="artifact">
           <div class="row">
             <div>
               <strong>${escapeHtml(stage)} · ${escapeHtml(stageStatus)}</strong>
               <p class="muted">${escapeHtml(artifact.type)} · ${escapeHtml(artifact.name)}</p>
+              ${linkage ? `<small class="muted">${escapeHtml(linkage)}</small>` : ''}
             </div>
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
@@ -1004,6 +1226,104 @@ def ui() -> str:
           </details>
         </article>
       `;
+    }
+
+    function eventsForNode(nodeId, events) {
+      return events.filter((event) => event.payload?.node_id === nodeId);
+    }
+
+    function artifactsForNode(nodeId, artifacts) {
+      return artifacts.filter((artifact) => artifact.payload?.node_id === nodeId);
+    }
+
+    function nodeStatus(nodeId, events, artifacts) {
+      const nodeEvents = eventsForNode(nodeId, events);
+      if (nodeEvents.some((event) => event.type === 'GRAPH_STEP_FAILED')) return 'FAILED';
+      const completed = [...nodeEvents].reverse().find(
+        (event) => event.type === 'GRAPH_STEP_COMPLETED'
+      );
+      if (completed) return completed.payload?.stage_status === 'FAILED' ? 'FAILED' : 'SUCCEEDED';
+      if (nodeEvents.some((event) => event.type === 'GRAPH_STEP_STARTED')) return 'RUNNING';
+      const nodeArtifacts = artifactsForNode(nodeId, artifacts);
+      if (nodeArtifacts.length) {
+        return nodeArtifacts.some((artifact) => artifact.payload?.stage_status === 'FAILED')
+          ? 'FAILED'
+          : 'SUCCEEDED';
+      }
+      return 'PENDING';
+    }
+
+    function latestNodeEvent(nodeId, events) {
+      return [...eventsForNode(nodeId, events)].reverse()[0] || null;
+    }
+
+    function nodeFailureMessage(nodeId, events) {
+      const failed = [...eventsForNode(nodeId, events)].reverse().find(
+        (event) => event.type === 'GRAPH_STEP_FAILED'
+      );
+      if (!failed) return '';
+      const payload = failed.payload || {};
+      return [payload.error_type, payload.error || failed.message].filter(Boolean).join(': ');
+    }
+
+    function renderExecutionGraph(detail, workflowDefinition) {
+      const nodes = workflowDefinition?.normalized_json?.spec?.nodes || [];
+      if (!nodes.length) {
+        return `
+          <div id="execution-graph" class="execution-graph">
+            <p class="muted">暂无 Workflow 节点信息。</p>
+          </div>
+        `;
+      }
+      const events = detail.events || [];
+      const artifacts = detail.artifacts || [];
+      return `
+        <div id="execution-graph" class="execution-graph">
+          ${nodes.map((node) => {
+            const status = nodeStatus(node.id, events, artifacts);
+            const latestEvent = latestNodeEvent(node.id, events);
+            const failure = nodeFailureMessage(node.id, events);
+            const nodeArtifacts = artifactsForNode(node.id, artifacts);
+            return `
+              <article class="node-card ${status.toLowerCase()}">
+                <div class="row">
+                  <strong>${escapeHtml(node.id)}</strong>
+                  <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
+                </div>
+                <small class="muted">uses: ${escapeHtml(node.uses)}</small>
+                <small class="muted">
+                needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
+              </small>
+                ${latestEvent ? `
+                  <small class="muted">
+                    最近事件：${escapeHtml(latestEvent.type)} ·
+                    ${escapeHtml(latestEvent.created_at)}
+                  </small>
+                ` : ''}
+                ${nodeArtifacts.length ? `
+                  <small class="muted">
+                    Artifacts：${escapeHtml(
+                      nodeArtifacts.map((artifact) => artifact.type).join(', ')
+                    )}
+                  </small>
+                ` : ''}
+                ${failure ? `
+                  <div class="callout bad"><strong>失败：</strong>${escapeHtml(failure)}</div>
+                ` : ''}
+                <details>
+                  <summary>节点配置</summary>
+                  <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
+                </details>
+              </article>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    async function workflowDefinitionForTask(task) {
+      if (!task.workflow_definition_id || !task.workflow_definition_version) return null;
+      return getWorkflowDetail(task.workflow_definition_id, task.workflow_definition_version);
     }
 
     function renderStageArtifact(stage, artifact, artifacts, events) {
@@ -1026,7 +1346,7 @@ def ui() -> str:
       return renderArtifact(artifact).replace('class="artifact"', 'class="artifact stage-card"');
     }
 
-    function renderDetail(detail) {
+    function renderDetail(detail, workflowDefinition = null) {
       const task = detail.task;
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
@@ -1048,6 +1368,9 @@ def ui() -> str:
       const artifactsHtml = STAGE_ORDER.map((stage) => (
         renderStageArtifact(stage, artifactForStage(stage, artifacts), artifacts, events)
       )).join('');
+      const workflowDefinitionText = task.workflow_definition_id
+        ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
+        : '未设置';
       document.querySelector('#task-detail').innerHTML = `
         <div class="row">
           <div>
@@ -1072,11 +1395,19 @@ def ui() -> str:
             <div>${escapeHtml(task.updated_at)}</div>
           </div>
           <div class="detail-item">
-            <small class="muted">Workflow ID</small>
+            <small class="muted">Workflow Definition</small>
+            <div>${escapeHtml(workflowDefinitionText)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Definition SHA256</small>
+            <div>${escapeHtml(task.workflow_definition_sha256 || '未设置')}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Temporal Workflow ID</small>
             <div>${escapeHtml(task.workflow_id || '未创建')}</div>
           </div>
           <div class="detail-item">
-            <small class="muted">Run ID</small>
+            <small class="muted">Temporal Run ID</small>
             <div>${escapeHtml(task.workflow_run_id || '未创建')}</div>
           </div>
         </div>
@@ -1084,6 +1415,8 @@ def ui() -> str:
           <small class="muted">${escapeHtml(helper)}</small>
           <button id="start-task-button" type="button" ${startDisabled}>启动任务</button>
         </div>
+        <h3>执行图</h3>
+        ${renderExecutionGraph(detail, workflowDefinition)}
         <h3>事件时间线</h3>
         <div class="timeline">
           ${eventsHtml}
@@ -1100,7 +1433,14 @@ def ui() -> str:
       state.selectedTaskId = taskId;
       renderBoard();
       const detail = await api(`/tasks/${taskId}`);
-      renderDetail(detail);
+      state.selectedTaskDetail = detail;
+      let workflowDefinition = null;
+      try {
+        workflowDefinition = await workflowDefinitionForTask(detail.task);
+      } catch (error) {
+        showMessage(`Workflow 详情加载失败：${error.message}`, 'warn');
+      }
+      renderDetail(detail, workflowDefinition);
     }
 
     async function createTask(event) {
@@ -1112,10 +1452,17 @@ def ui() -> str:
       }
       const title = document.querySelector('#task-title').value.trim();
       const description = document.querySelector('#task-description').value.trim();
+      const selectedTaskWorkflowKey = document.querySelector('#task-workflow-select').value;
+      const payload = { title, description };
+      if (selectedTaskWorkflowKey) {
+        const workflow = parseWorkflowKey(selectedTaskWorkflowKey);
+        payload.workflow_id = workflow.id;
+        payload.workflow_version = workflow.version;
+      }
       try {
         const task = await api(`/projects/${state.selectedProjectId}/tasks`, {
           method: 'POST',
-          body: JSON.stringify({ title, description }),
+          body: JSON.stringify(payload),
         });
         event.target.reset();
         showMessage(`已创建任务：${task.title}`, 'ok');
@@ -1123,6 +1470,63 @@ def ui() -> str:
         await selectTask(task.id);
       } catch (error) {
         showMessage(`创建失败：${error.message}`, 'bad');
+      }
+    }
+
+    function renderYamlValidation(result) {
+      const target = document.querySelector('#yaml-validate-result');
+      if (!result) {
+        target.innerHTML = '';
+        return;
+      }
+      if (result.valid) {
+        target.innerHTML = `
+          <div class="callout ok">
+            <strong>YAML 有效</strong>
+            <div class="detail-grid">
+              <div class="detail-item">
+                <small class="muted">Workflow ID</small><div>${escapeHtml(result.workflow_id)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Version</small>
+                <div>${escapeHtml(result.workflow_version)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Name</small><div>${escapeHtml(result.name)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">SHA256</small><div>${escapeHtml(result.sha256)}</div>
+              </div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+      const errors = result.errors || ['YAML 校验失败。'];
+      target.innerHTML = `
+        <div class="callout bad">
+          <strong>YAML 无效</strong>
+          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
+        </div>
+      `;
+    }
+
+    async function validateYaml(event) {
+      event.preventDefault();
+      clearMessage();
+      const yamlText = document.querySelector('#yaml-validate-text').value.trim();
+      if (!yamlText) {
+        renderYamlValidation({ valid: false, errors: ['请输入 YAML 内容。'] });
+        return;
+      }
+      try {
+        const result = await api('/workflows/validate', {
+          method: 'POST',
+          body: JSON.stringify({ yaml_text: yamlText }),
+        });
+        renderYamlValidation(result);
+      } catch (error) {
+        renderYamlValidation({ valid: false, errors: [error.message] });
       }
     }
 
@@ -1178,6 +1582,7 @@ def ui() -> str:
       try {
         await loadReadiness();
         await loadProjects();
+        await loadWorkflows();
         await loadBoard();
         if (state.selectedTaskId) await selectTask(state.selectedTaskId);
       } catch (error) {
@@ -1199,6 +1604,7 @@ def ui() -> str:
     document.querySelector('#project-select').addEventListener('change', async (event) => {
       state.selectedProjectId = event.target.value || null;
       state.selectedTaskId = null;
+      renderProjectConfig();
       await loadBoard();
       document.querySelector('#task-detail').innerHTML = `
         <h2>任务详情</h2>
@@ -1206,6 +1612,20 @@ def ui() -> str:
       `;
     });
     document.querySelector('#task-form').addEventListener('submit', createTask);
+    document.querySelector('#workflow-select').addEventListener('change', async (event) => {
+      state.selectedWorkflowKey = event.target.value || null;
+      document.querySelector('#task-workflow-select').value = state.selectedWorkflowKey || '';
+      try {
+        await loadSelectedWorkflowDetail();
+      } catch (error) {
+        showMessage(`Workflow 加载失败：${error.message}`, 'bad');
+      }
+    });
+    document.querySelector('#task-workflow-select').addEventListener('change', (event) => {
+      state.selectedWorkflowKey = event.target.value || null;
+      document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
+    });
+    document.querySelector('#yaml-validate-form').addEventListener('submit', validateYaml);
     document.querySelector('#refresh-button').addEventListener('click', () => refreshAll());
     document.querySelector('#auto-refresh').addEventListener('change', (event) => {
       setAutoRefresh(event.target.checked);

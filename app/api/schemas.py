@@ -68,6 +68,8 @@ class ArtifactResponse(BaseModel):
     type: str
     name: str
     payload: dict[str, Any]
+    workflow_run_id: str | None = None
+    node_run_id: str | None = None
     created_at: str
 
 
