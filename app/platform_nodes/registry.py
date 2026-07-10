@@ -24,6 +24,9 @@ class NodeRegistration:
     capabilities: tuple[str, ...] = ()
     side_effect_level: str = "none"
     output_artifacts: tuple[str, ...] = ()
+    title: str | None = None
+    description: str | None = None
+    category: str | None = None
 
 
 class NodeRegistry:
@@ -41,6 +44,9 @@ class NodeRegistry:
         capabilities: tuple[str, ...] = (),
         side_effect_level: str = "none",
         output_artifacts: tuple[str, ...] | None = None,
+        title: str | None = None,
+        description: str | None = None,
+        category: str | None = None,
     ) -> None:
         if key in self._nodes:
             raise ValueError(f"Duplicate platform node registration: {key}")
@@ -53,6 +59,9 @@ class NodeRegistry:
             capabilities=capabilities,
             side_effect_level=side_effect_level,
             output_artifacts=output_artifacts or (artifact_type,),
+            title=title,
+            description=description,
+            category=category,
         )
 
     def get(self, key: str) -> NodeRegistration:

@@ -52,13 +52,16 @@ def _ensure_capability_permissions(
     filesystem_permissions = permissions.get("filesystem", {})
     command_permissions = permissions.get("commands", {})
     llm_permissions = permissions.get("llm", {})
+    network_permissions = permissions.get("network", {})
+    if "filesystem.read" in capabilities and not filesystem_permissions.get("read"):
+        raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.filesystem.read")
     if "filesystem.write" in capabilities and not filesystem_permissions.get("write"):
-        raise WorkflowValidationError(
-            f"Node {node.id} requires spec.permissions.filesystem.write"
-        )
+        raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.filesystem.write")
     if "process.exec" in capabilities and not command_permissions.get("allow"):
+        raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.commands.allow")
+    if "network.http" in capabilities and not network_permissions.get("http", {}).get("allow"):
         raise WorkflowValidationError(
-            f"Node {node.id} requires spec.permissions.commands.allow"
+            f"Node {node.id} requires spec.permissions.network.http.allow"
         )
     if "llm.call" in capabilities and llm_permissions.get("allow") is not True:
         raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.llm.allow")

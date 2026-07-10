@@ -117,3 +117,16 @@ class ValidateWorkflowResponse(BaseModel):
     name: str | None = None
     sha256: str | None = None
     errors: list[str] = Field(default_factory=list)
+
+
+class BuiltinNodeResponse(BaseModel):
+    key: str
+    title: str | None
+    description: str | None
+    category: str | None
+    stage: str
+    artifact_type: str
+    capabilities: list[str]
+    side_effect_level: str
+    output_artifacts: list[str]
+    config_schema: dict[str, Any]

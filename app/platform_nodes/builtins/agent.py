@@ -21,8 +21,26 @@ class AgentImplementConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class AgentReviewConfig(BaseModel):
+    instruction: str | None = None
+    model: str = "claude-opus-4-8"
+    effort: EffortLevel = "high"
+    max_tokens: int = Field(default=64000, gt=0, le=128000)
+    context_artifact_limit: int = Field(default=10, ge=0, le=20)
+    include_paths: list[str] = Field(default_factory=list)
+    max_file_bytes: int = Field(default=65536, gt=0, le=262144)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 @dataclass(frozen=True)
 class AgentPatchResponse:
+    text: str
+    request_id: str | None = None
+
+
+@dataclass(frozen=True)
+class AgentReviewResponse:
     text: str
     request_id: str | None = None
 
@@ -30,6 +48,12 @@ class AgentPatchResponse:
 SYSTEM_PROMPT = """You are an implementation agent for a YAML-configured task workflow platform.
 Produce a unified diff patch proposal only. Do not write prose before or after the patch.
 The patch will be validated and reviewed by a human before it can be applied."""
+
+REVIEW_SYSTEM_PROMPT = (
+    "You are a read-only review agent for a YAML-configured task workflow platform.\n"
+    "Return a concise review report with findings, risks, and recommended follow-ups.\n"
+    "Do not produce a patch. Do not write files."
+)
 
 
 def agent_implement(
@@ -111,6 +135,46 @@ def agent_implement(
     return {**result_state, "status": "SUCCEEDED"}
 
 
+def agent_review(
+    state: TaskGraphState,
+    config: AgentReviewConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    permissions = runtime.get("permissions", {})
+    instruction = (
+        generic._render_template(config.instruction, state)
+        if config.instruction is not None
+        else state["description"]
+    )
+    prompt = _build_review_prompt(state, config, instruction, permissions)
+    response = _invoke_claude_for_review(prompt, config)
+    next_state = _append_artifact(
+        state,
+        stage="VERIFY",
+        artifact_type="AGENT_REVIEW_RESULT",
+        name="Agent review result",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Generated a read-only agent review report.",
+            ui_title="Agent review result",
+            values={
+                "review": response.text,
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+                "include_paths": config.include_paths,
+            },
+            preview_fields=[
+                preview_field("Model", config.model),
+                preview_field("Effort", config.effort),
+                preview_field("Files", len(config.include_paths)),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
 def _build_patch_prompt(
     state: TaskGraphState,
     config: AgentImplementConfig,
@@ -157,17 +221,115 @@ def _build_patch_prompt(
     )
 
 
+def _build_review_prompt(
+    state: TaskGraphState,
+    config: AgentReviewConfig,
+    instruction: str,
+    permissions: dict[str, Any],
+) -> str:
+    artifacts = state["artifacts"][-config.context_artifact_limit :]
+    artifact_summaries = []
+    for artifact in artifacts:
+        payload = artifact.get("payload", {})
+        artifact_summaries.append(
+            {
+                "type": artifact.get("type"),
+                "name": artifact.get("name"),
+                "summary": payload.get("summary") if isinstance(payload, dict) else None,
+                "status": payload.get("status") if isinstance(payload, dict) else None,
+            }
+        )
+    included_files = _read_review_files(state, config, permissions)
+    return "\n".join(
+        [
+            "Task title:",
+            state["title"],
+            "",
+            "Task description:",
+            state["description"],
+            "",
+            "Review instruction:",
+            instruction,
+            "",
+            "Project:",
+            f"- id: {state['project'].get('id', '')}",
+            f"- name: {state['project'].get('name', '')}",
+            f"- repo_path: {state['project'].get('repo_path', '')}",
+            "",
+            "Recent workflow artifacts:",
+            repr(artifact_summaries),
+            "",
+            "Included files:",
+            repr(included_files),
+            "",
+            "Return a read-only review report. Do not produce a patch. Do not write files.",
+        ]
+    )
+
+
+def _read_review_files(
+    state: TaskGraphState,
+    config: AgentReviewConfig,
+    permissions: dict[str, Any],
+) -> list[dict[str, Any]]:
+    if not config.include_paths:
+        return []
+    repo_root = generic._project_root(state)
+    included = []
+    for raw_path in config.include_paths:
+        relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
+        _ensure_read_allowed(relative_path, permissions)
+        if not target_path.is_file():
+            included.append({"path": relative_path, "skipped": "not a file"})
+            continue
+        size = target_path.stat().st_size
+        if size > config.max_file_bytes:
+            included.append({"path": relative_path, "size_bytes": size, "skipped": "too large"})
+            continue
+        try:
+            content = target_path.read_text(encoding="utf-8")
+        except UnicodeDecodeError:
+            included.append({"path": relative_path, "size_bytes": size, "skipped": "binary"})
+            continue
+        included.append({"path": relative_path, "size_bytes": size, "content": content})
+    return included
+
+
+def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
+    read_patterns = permissions.get("filesystem", {}).get("read", [])
+    if not read_patterns:
+        raise generic.PermissionError("Workflow does not allow filesystem reads")
+    if not generic._matches_any(relative_path, read_patterns):
+        raise generic.PermissionError(
+            f"Path is not allowed by workflow filesystem.read permissions: {relative_path}"
+        )
+
+
 def _invoke_claude_for_patch(prompt: str, config: AgentImplementConfig) -> AgentPatchResponse:
+    response = _invoke_claude(prompt, config, SYSTEM_PROMPT, "implementation patch")
+    return AgentPatchResponse(text=response.text, request_id=response.request_id)
+
+
+def _invoke_claude_for_review(prompt: str, config: AgentReviewConfig) -> AgentReviewResponse:
+    return _invoke_claude(prompt, config, REVIEW_SYSTEM_PROMPT, "review report")
+
+
+def _invoke_claude(
+    prompt: str,
+    config: AgentImplementConfig | AgentReviewConfig,
+    system_prompt: str,
+    output_label: str,
+) -> AgentReviewResponse:
     try:
         import anthropic
     except ImportError as exc:  # pragma: no cover - exercised only without dependency installed
-        raise RuntimeError("The anthropic package is required for builtin:agent_implement") from exc
+        raise RuntimeError("The anthropic package is required for Claude agent builtins") from exc
 
     client = anthropic.Anthropic()
     with client.messages.stream(
         model=config.model,
         max_tokens=config.max_tokens,
-        system=SYSTEM_PROMPT,
+        system=system_prompt,
         thinking={"type": "adaptive"},
         output_config={"effort": config.effort},
         messages=[{"role": "user", "content": prompt}],
@@ -175,13 +337,13 @@ def _invoke_claude_for_patch(prompt: str, config: AgentImplementConfig) -> Agent
         message = stream.get_final_message()
 
     if message.stop_reason == "refusal":
-        raise RuntimeError("Claude refused to generate an implementation patch")
+        raise RuntimeError(f"Claude refused to generate a {output_label}")
 
     text_blocks = [block.text for block in message.content if block.type == "text"]
     text = "\n".join(text_blocks).strip()
     if not text:
-        raise RuntimeError("Claude did not return a patch proposal")
-    return AgentPatchResponse(text=text, request_id=getattr(message, "_request_id", None))
+        raise RuntimeError(f"Claude did not return a {output_label}")
+    return AgentReviewResponse(text=text, request_id=getattr(message, "_request_id", None))
 
 
 def _extract_unified_diff(text: str) -> str:
@@ -227,5 +389,5 @@ def _ensure_allowed_patterns_are_safe(patterns: list[str]) -> None:
 def _ensure_agent_path_allowed(relative_path: str, allowed_paths: list[str]) -> None:
     if not generic._matches_any(relative_path, allowed_paths):
         raise generic.PermissionError(
-            "Patch path is not allowed by agent_implement.allowed_paths: " f"{relative_path}"
+            f"Patch path is not allowed by agent_implement.allowed_paths: {relative_path}"
         )

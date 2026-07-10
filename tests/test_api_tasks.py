@@ -182,11 +182,17 @@ def test_ui_prototype_renders(sqlite_path):
     assert "page-overview" in response.text
     assert "page-projects" in response.text
     assert "page-workflows" in response.text
+    assert "page-builtins" in response.text
+    assert "builtins-list" in response.text
+    assert "loadBuiltins" in response.text
+    assert "renderBuiltins" in response.text
+    assert "/builtins" in response.text
     assert "page-tasks" in response.text
     assert "page-task-detail" in response.text
     assert 'data-route="overview"' in response.text
     assert 'data-route="projects"' in response.text
     assert 'data-route="workflows"' in response.text
+    assert 'data-route="builtins"' in response.text
     assert 'data-route="tasks"' in response.text
     assert 'data-route="task-detail"' in response.text
     assert "hashchange" in response.text
@@ -326,6 +332,39 @@ def test_task_detail_exposes_artifact_workflow_and_node_links(sqlite_path):
     artifact = response.json()["artifacts"][0]
     assert artifact["workflow_run_id"] == "workflow-run-1"
     assert artifact["node_run_id"] == "node-run-1"
+
+
+def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/builtins")
+
+    assert response.status_code == 200
+    builtins = response.json()
+    keys = {item["key"] for item in builtins}
+    assert {
+        "builtin:noop",
+        "builtin:switch",
+        "builtin:join",
+        "builtin:map",
+        "builtin:suspend",
+        "builtin:manual_approval",
+        "builtin:debug",
+        "builtin:http_request",
+        "builtin:git_checkout",
+        "builtin:upload_artifact",
+        "builtin:download_artifact",
+        "builtin:run_tests",
+        "builtin:run_lint",
+        "builtin:run_typecheck",
+        "builtin:agent_review",
+    }.issubset(keys)
+    http_node = next(item for item in builtins if item["key"] == "builtin:http_request")
+    assert http_node["title"] == "HTTP request"
+    assert http_node["capabilities"] == ["network.http"]
+    assert http_node["output_artifacts"] == ["HTTP_RESPONSE"]
+    assert "config_schema" in http_node
+    assert "node_fn" not in http_node
 
 
 def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
@@ -569,9 +608,7 @@ def test_task_api_start_workflow_failure_returns_503_without_persisting_metadata
     response = client.post(f"/tasks/{task['id']}/start")
 
     assert response.status_code == 503
-    assert response.json() == {
-        "detail": "Failed to start Temporal workflow: Temporal unavailable"
-    }
+    assert response.json() == {"detail": "Failed to start Temporal workflow: Temporal unavailable"}
     assert len(temporal_client.calls) == 1
     detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
     assert detail is not None

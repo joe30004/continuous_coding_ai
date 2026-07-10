@@ -7,6 +7,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from app.api.schemas import (
     ArtifactResponse,
+    BuiltinNodeResponse,
     CreateProjectRequest,
     CreateTaskRequest,
     CreateWorkflowRequest,
@@ -32,6 +33,7 @@ from app.db.repository import (
     WorkflowDefinitionNotFoundError,
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.platform_nodes.registry import NodeRegistration
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
 from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
@@ -90,6 +92,21 @@ def to_workflow_definition_response(definition) -> WorkflowDefinitionResponse:
         **to_workflow_definition_summary(definition).model_dump(),
         yaml_text=definition.yaml_text,
         normalized_json=definition.normalized_json,
+    )
+
+
+def to_builtin_node_response(registration: NodeRegistration) -> BuiltinNodeResponse:
+    return BuiltinNodeResponse(
+        key=registration.key,
+        title=registration.title,
+        description=registration.description,
+        category=registration.category,
+        stage=registration.stage,
+        artifact_type=registration.artifact_type,
+        capabilities=list(registration.capabilities),
+        side_effect_level=registration.side_effect_level,
+        output_artifacts=list(registration.output_artifacts),
+        config_schema=registration.config_schema.model_json_schema(),
     )
 
 
@@ -510,6 +527,9 @@ def ui() -> str:
         <a class="nav-link" data-route="workflows" href="#/workflows">
           <span class="nav-icon">◇</span><span class="nav-label">Workflow</span>
         </a>
+        <a class="nav-link" data-route="builtins" href="#/builtins">
+          <span class="nav-icon">✦</span><span class="nav-label">Builtins</span>
+        </a>
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
@@ -607,6 +627,25 @@ def ui() -> str:
         </section>
       </section>
 
+      <section id="page-builtins" class="page" data-page="builtins" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Builtins</h2>
+            <p class="muted">查看平台内置节点、能力权限、产物类型和配置 schema。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Builtin Nodes</h3>
+              <p class="muted">此页面只读取节点目录元数据，不执行任务或访问项目仓库。</p>
+            </div>
+            <span id="builtins-count" class="badge primary-soft">0 nodes</span>
+          </div>
+          <div id="builtins-list" class="workflow-node-list"></div>
+        </section>
+      </section>
+
       <section id="page-tasks" class="page" data-page="tasks" hidden>
         <div class="page-header">
           <div>
@@ -672,8 +711,23 @@ def ui() -> str:
       IMPLEMENT_PLAN: 'PLAN',
       DIFF_PREVIEW: 'IMPLEMENT',
       IMPLEMENT_RESULT: 'IMPLEMENT',
+      NOOP_RESULT: 'PLAN',
+      SWITCH_RESULT: 'PLAN',
+      JOIN_RESULT: 'PLAN',
+      MAP_RESULT: 'PLAN',
+      SUSPEND_REQUEST: 'PLAN',
+      MANUAL_APPROVAL_REQUEST: 'PLAN',
+      HTTP_RESPONSE: 'IMPLEMENT',
+      GIT_CHECKOUT_RESULT: 'IMPLEMENT',
+      ARTIFACT_UPLOAD_RESULT: 'IMPLEMENT',
+      ARTIFACT_DOWNLOAD_RESULT: 'IMPLEMENT',
       COMMAND_OUTPUT: 'VERIFY',
       VERIFY_RESULT: 'VERIFY',
+      TEST_RESULT: 'VERIFY',
+      LINT_RESULT: 'VERIFY',
+      TYPECHECK_RESULT: 'VERIFY',
+      AGENT_REVIEW_RESULT: 'VERIFY',
+      DEBUG_INFO: 'VERIFY',
       DELIVERY_REPORT: 'DELIVER',
     };
     const STAGE_ORDER = ['INTAKE', 'EXPLORE', 'PLAN', 'IMPLEMENT', 'VERIFY', 'DELIVER'];
@@ -687,6 +741,7 @@ def ui() -> str:
       workflows: [],
       selectedWorkflowKey: null,
       workflowDetailsByKey: {},
+      builtins: [],
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedTaskDetail: null,
@@ -729,7 +784,9 @@ def ui() -> str:
 
     function getRouteFromHash() {
       const route = location.hash.replace(/^#\/?/, '') || 'overview';
-      const allowedRoutes = ['overview', 'projects', 'workflows', 'tasks', 'task-detail'];
+      const allowedRoutes = [
+        'overview', 'projects', 'workflows', 'builtins', 'tasks', 'task-detail',
+      ];
       return allowedRoutes.includes(route) ? route : 'overview';
     }
 
@@ -1088,6 +1145,55 @@ def ui() -> str:
       }
       renderWorkflowSelectors();
       await loadSelectedWorkflowDetail();
+    }
+
+    function renderBuiltinCard(node) {
+      return `
+        <article class="node-card">
+          <div class="row">
+            <strong>${escapeHtml(node.title || node.key)}</strong>
+            <span class="badge primary-soft">${escapeHtml(node.key)}</span>
+          </div>
+          <p class="muted">${escapeHtml(node.description || 'No description')}</p>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">Category</small><div>${escapeHtml(node.category || '-')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Stage</small><div>${escapeHtml(node.stage)}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Artifact</small><div>${escapeHtml(node.artifact_type)}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Side effects</small>
+              <div>${escapeHtml(node.side_effect_level)}</div>
+            </div>
+          </div>
+          <small class="muted">
+            capabilities: ${escapeHtml((node.capabilities || []).join(', ') || '-')}
+          </small>
+          <small class="muted">
+            output artifacts: ${escapeHtml((node.output_artifacts || []).join(', ') || '-')}
+          </small>
+          <details>
+            <summary>Config schema</summary>
+            <pre>${escapeHtml(formatPayload(node.config_schema))}</pre>
+          </details>
+        </article>
+      `;
+    }
+
+    function renderBuiltins() {
+      document.querySelector('#builtins-count').textContent = `${state.builtins.length} nodes`;
+      document.querySelector('#builtins-list').innerHTML = state.builtins.length
+        ? state.builtins.map(renderBuiltinCard).join('')
+        : '<p class="muted">暂无 builtin 节点。</p>';
+    }
+
+    async function loadBuiltins() {
+      state.builtins = await api('/builtins');
+      renderBuiltins();
     }
 
     function renderSummary() {
@@ -1804,6 +1910,8 @@ def ui() -> str:
           await loadProjects();
         } else if (state.route === 'workflows') {
           await loadWorkflows();
+        } else if (state.route === 'builtins') {
+          await loadBuiltins();
         } else if (state.route === 'tasks') {
           await loadProjects();
           await loadWorkflows();
@@ -1875,6 +1983,12 @@ def ui() -> str:
 </body>
 </html>
 """
+
+
+@router.get("/builtins", response_model=list[BuiltinNodeResponse])
+def list_builtins() -> list[BuiltinNodeResponse]:
+    registry = build_default_registry()
+    return [to_builtin_node_response(registry.get(key)) for key in registry.keys()]
 
 
 @router.get("/workflows", response_model=list[WorkflowDefinitionSummary])

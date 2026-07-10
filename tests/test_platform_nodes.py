@@ -1,0 +1,210 @@
+import subprocess
+
+import pytest
+
+from app.platform_nodes.builtins import generic, platform
+
+
+def make_state(tmp_path):
+    return {
+        "task_id": "task-1",
+        "title": "Demo",
+        "description": "Generate files",
+        "project": {
+            "id": "project-1",
+            "name": "Demo Project",
+            "repo_path": str(tmp_path),
+        },
+        "current_stage": "START",
+        "artifacts": [],
+        "status": "RUNNING",
+    }
+
+
+def test_control_nodes_emit_checkpoint_artifacts(tmp_path):
+    state = make_state(tmp_path)
+    state = platform.noop(state, platform.NoopConfig(), {})
+    state = platform.switch(state, platform.SwitchConfig(condition="{{ task.title }}"), {})
+    state = platform.join(state, platform.JoinConfig(expected_inputs=["a", "b"]), {})
+    state = platform.map_items(state, platform.MapConfig(items=[1, 2, 3]), {})
+    state = platform.suspend(state, platform.SuspendConfig(reason="pause"), {})
+
+    assert state["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in state["artifacts"]] == [
+        "NOOP_RESULT",
+        "SWITCH_RESULT",
+        "JOIN_RESULT",
+        "MAP_RESULT",
+        "SUSPEND_REQUEST",
+    ]
+    assert state["artifacts"][1]["payload"]["routing_applied"] is False
+    assert state["artifacts"][2]["payload"]["fan_in_applied"] is False
+    assert state["artifacts"][3]["payload"]["fan_out_applied"] is False
+    assert state["artifacts"][4]["payload"]["resume_supported"] is False
+
+
+def test_manual_approval_fails_until_approved(tmp_path):
+    pending = platform.manual_approval(
+        make_state(tmp_path),
+        platform.ManualApprovalConfig(prompt="Ship?"),
+        {},
+    )
+    approved = platform.manual_approval(
+        make_state(tmp_path),
+        platform.ManualApprovalConfig(prompt="Ship?", approved=True),
+        {},
+    )
+
+    assert pending["status"] == "FAILED"
+    assert pending["artifacts"][0]["type"] == "MANUAL_APPROVAL_REQUEST"
+    assert pending["artifacts"][0]["payload"]["approved"] is False
+    assert approved["status"] == "SUCCEEDED"
+    assert approved["artifacts"][0]["payload"]["approved"] is True
+
+
+def test_debug_redacts_sensitive_values(tmp_path):
+    state = make_state(tmp_path)
+    state["project"]["api_key"] = "secret-value"
+
+    result = platform.debug(state, platform.DebugConfig(), {})
+
+    assert result["status"] == "SUCCEEDED"
+    payload = result["artifacts"][0]["payload"]
+    assert payload["project"]["api_key"] == "[REDACTED]"
+
+
+def test_upload_artifact_reads_allowed_file(tmp_path):
+    (tmp_path / "report.txt").write_text("hello", encoding="utf-8")
+
+    result = platform.upload_artifact(
+        make_state(tmp_path),
+        platform.UploadArtifactConfig(path="report.txt"),
+        {"permissions": {"filesystem": {"read": ["report.txt"]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "ARTIFACT_UPLOAD_RESULT"
+    assert payload["content"]["encoding"] == "text"
+    assert payload["content"]["content"] == "hello"
+
+
+@pytest.mark.parametrize("path", ["../secret.txt", ".git/config"])
+def test_upload_artifact_rejects_unsafe_paths(tmp_path, path):
+    with pytest.raises(generic.PermissionError):
+        platform.upload_artifact(
+            make_state(tmp_path),
+            platform.UploadArtifactConfig.model_construct(path=path),
+            {"permissions": {"filesystem": {"read": ["**/*"]}}},
+        )
+
+
+def test_download_artifact_writes_selected_payload(tmp_path):
+    state = make_state(tmp_path)
+    state["artifacts"].append(
+        {
+            "sequence": 1,
+            "type": "DEBUG_INFO",
+            "name": "Debug info",
+            "payload": {"summary": "ok", "data": {"value": "hello"}},
+        }
+    )
+
+    result = platform.download_artifact(
+        state,
+        platform.DownloadArtifactConfig(
+            path="out.txt",
+            artifact_sequence=1,
+            payload_field="data.value",
+        ),
+        {"permissions": {"filesystem": {"write": ["out.txt"]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert (tmp_path / "out.txt").read_text(encoding="utf-8") == "hello"
+    assert result["artifacts"][-1]["type"] == "ARTIFACT_DOWNLOAD_RESULT"
+
+
+def test_http_request_redacts_headers_and_enforces_allowlist(tmp_path, monkeypatch):
+    class FakeHeaders(dict):
+        def items(self):
+            return [("Set-Cookie", "secret"), ("Content-Type", "text/plain")]
+
+    class FakeResponse:
+        status = 200
+        headers = FakeHeaders()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def read(self, _size):
+            return b"ok"
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            assert request.type == "https"
+            assert timeout == 30
+            return FakeResponse()
+
+    monkeypatch.setattr(platform.urllib.request, "build_opener", lambda *args: FakeOpener())
+
+    result = platform.http_request(
+        make_state(tmp_path),
+        platform.HttpRequestConfig(
+            url="https://api.example.com/status",
+            headers={"Authorization": "Bearer secret"},
+        ),
+        {"permissions": {"network": {"http": {"allow": ["*.example.com"]}}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert payload["request_headers"]["Authorization"] == "[REDACTED]"
+    assert payload["response_headers"]["Set-Cookie"] == "[REDACTED]"
+    assert payload["response_body"] == "ok"
+
+
+def test_http_request_rejects_disallowed_scheme(tmp_path):
+    with pytest.raises(generic.PermissionError, match="http or https"):
+        platform.http_request(
+            make_state(tmp_path),
+            platform.HttpRequestConfig(url="file:///etc/passwd"),
+            {"permissions": {"network": {"http": {"allow": ["*"]}}}},
+        )
+
+
+def test_run_tests_uses_shell_false_and_command_permissions(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args[0], 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.run_tests(
+        make_state(tmp_path),
+        platform.RunTestsConfig(argv=["python", "-c", "print('ok')"]),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "TEST_RESULT"
+    assert calls[0][1]["shell"] is False
+
+
+def test_git_checkout_rejects_unsafe_ref(tmp_path):
+    with pytest.raises(generic.PermissionError, match="ref cannot start"):
+        platform.git_checkout(
+            make_state(tmp_path),
+            platform.GitCheckoutConfig(ref="--help", paths=["src/app.py"]),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"argv": ["git"]}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )

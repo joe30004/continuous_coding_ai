@@ -48,17 +48,44 @@ def stub_patch(monkeypatch, text: str) -> None:
     )
 
 
+def review_response(text: str) -> agent.AgentReviewResponse:
+    return agent.AgentReviewResponse(text=text, request_id="req_review")
+
+
+def stub_review(monkeypatch, text: str) -> None:
+    monkeypatch.setattr(
+        agent,
+        "_invoke_claude_for_review",
+        lambda _prompt, _config: review_response(text),
+    )
+
+
+def test_agent_review_emits_review_artifact_without_writing(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("print('old')\n", encoding="utf-8")
+    stub_review(monkeypatch, "Looks safe.")
+
+    result = agent.agent_review(
+        make_state(tmp_path),
+        agent.AgentReviewConfig(include_paths=["src/hello.py"]),
+        {"permissions": {"filesystem": {"read": ["src/**"]}}},
+    )
+
+    assert source.read_text(encoding="utf-8") == "print('old')\n"
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == ["AGENT_REVIEW_RESULT"]
+    payload = result["artifacts"][0]["payload"]
+    assert payload["review"] == "Looks safe."
+    assert payload["model"] == "claude-opus-4-8"
+    assert payload["request_id"] == "req_review"
+
+
 def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
     source.write_text("print('old')\n", encoding="utf-8")
-    diff = (
-        "--- a/src/hello.py\n"
-        "+++ b/src/hello.py\n"
-        "@@ -1 +1 @@\n"
-        "-print('old')\n"
-        "+print('new')\n"
-    )
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-print('old')\n+print('new')\n"
     stub_patch(monkeypatch, diff)
 
     result = agent.agent_implement(

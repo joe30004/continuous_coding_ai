@@ -58,6 +58,35 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
 
 
+def test_default_registry_includes_buildin_nodes_with_metadata():
+    registry = build_default_registry()
+    expected = {
+        "builtin:noop",
+        "builtin:switch",
+        "builtin:join",
+        "builtin:map",
+        "builtin:suspend",
+        "builtin:manual_approval",
+        "builtin:debug",
+        "builtin:http_request",
+        "builtin:git_checkout",
+        "builtin:upload_artifact",
+        "builtin:download_artifact",
+        "builtin:run_tests",
+        "builtin:run_lint",
+        "builtin:run_typecheck",
+        "builtin:agent_review",
+    }
+
+    assert expected.issubset(set(registry.keys()))
+    http_node = registry.get("builtin:http_request")
+    assert http_node.title == "HTTP request"
+    assert http_node.capabilities == ("network.http",)
+    assert http_node.output_artifacts == ("HTTP_RESPONSE",)
+    upload_node = registry.get("builtin:upload_artifact")
+    assert upload_node.capabilities == ("filesystem.read",)
+
+
 def test_static_file_generation_workflow_validates_against_builtin_registry():
     workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("static_file_generation_v1.yaml"))
 
@@ -124,6 +153,64 @@ def test_workflow_validation_requires_permissions_for_side_effect_nodes():
 
     with pytest.raises(WorkflowValidationError, match="commands.allow"):
         validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_requires_new_buildin_permissions():
+    registry = build_default_registry()
+    cases = [
+        (
+            "builtin:http_request",
+            {"url": "https://example.com"},
+            {},
+            "network.http.allow",
+        ),
+        (
+            "builtin:upload_artifact",
+            {"path": "report.txt"},
+            {},
+            "filesystem.read",
+        ),
+        (
+            "builtin:download_artifact",
+            {"path": "out.txt", "artifact_type": "DEBUG_INFO"},
+            {},
+            "filesystem.write",
+        ),
+        (
+            "builtin:run_tests",
+            {},
+            {},
+            "commands.allow",
+        ),
+        (
+            "builtin:agent_review",
+            {},
+            {},
+            "llm.allow",
+        ),
+    ]
+    for uses, config, permissions, expected_error in cases:
+        workflow = load_workflow_yaml_text(
+            "\n".join(
+                [
+                    "apiVersion: task-manager/v1",
+                    "kind: Workflow",
+                    "metadata:",
+                    "  id: test",
+                    "  version: 1",
+                    "  name: Test",
+                    "spec:",
+                    "  entrypoint: step",
+                    f"  permissions: {permissions}",
+                    "  nodes:",
+                    "    - id: step",
+                    f"      uses: {uses}",
+                    f"      with: {config}",
+                ]
+            )
+        )
+        with pytest.raises(WorkflowValidationError, match=expected_error):
+            validate_workflow(workflow, registry)
 
 
 def test_workflow_validation_rejects_unknown_node_type():
