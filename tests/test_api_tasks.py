@@ -231,6 +231,37 @@ def test_ui_prototype_renders(sqlite_path):
     assert "toggleSidebar" in response.text
     assert "applySidebarState" in response.text
     assert "sidebarCollapsed" in response.text
+    assert "requiredElement" in response.text
+    assert "bindRequired" in response.text
+    assert "initUi" in response.text
+    assert "UI initialization failed" in response.text
+    assert ".sidebar-nav" in response.text
+    assert "navigate(link.dataset.route)" in response.text
+    assert "正在加载 Agent Backend" in response.text
+    assert "currentValue.join('\\n')" in response.text
+    assert "control.value.split('\\n')" in response.text
+
+
+def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    routes = [
+        "overview",
+        "projects",
+        "workflows",
+        "builtins",
+        "backends",
+        "tasks",
+        "task-detail",
+    ]
+    for route in routes:
+        assert f'data-route="{route}"' in response.text
+        assert f'href="#/{route}"' in response.text
+        assert f'data-page="{route}"' in response.text
+        assert f"'{route}'" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):

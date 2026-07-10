@@ -1027,6 +1027,18 @@ def ui() -> str:
     };
     const messageArea = document.querySelector('#message-area');
 
+    function requiredElement(selector) {
+      const element = document.querySelector(selector);
+      if (!element) {
+        throw new Error(`UI initialization failed: missing required element ${selector}`);
+      }
+      return element;
+    }
+
+    function bindRequired(selector, eventName, handler, options) {
+      requiredElement(selector).addEventListener(eventName, handler, options);
+    }
+
     function escapeHtml(value) {
       return String(value ?? '').replace(/[&<>"']/g, (char) => ({
         '&': '&amp;',
@@ -1058,7 +1070,7 @@ def ui() -> str:
     }
 
     function getRouteFromHash() {
-      const route = location.hash.replace(/^#\/?/, '') || 'overview';
+      const route = location.hash.replace(/^#\\/?/, '') || 'overview';
       const allowedRoutes = [
         'overview', 'projects', 'workflows', 'builtins', 'backends', 'tasks', 'task-detail',
       ];
@@ -1068,7 +1080,7 @@ def ui() -> str:
     function navigate(route) {
       const nextHash = `#/${route}`;
       if (location.hash === nextHash) {
-        renderRoute({ refresh: false });
+        renderRoute();
         return;
       }
       location.hash = nextHash;
@@ -1764,7 +1776,7 @@ def ui() -> str:
         );
         const serialized = complexItems
           ? JSON.stringify(currentValue || [], null, 2)
-          : (Array.isArray(currentValue) ? currentValue.join('\n') : '');
+          : (Array.isArray(currentValue) ? currentValue.join('\\n') : '');
         const hint = complexItems ? '请输入 JSON 数组。' : '每行一个数组元素。';
         const arrayControl = [
           `<textarea id="${domId}" ${common}`,
@@ -1810,7 +1822,7 @@ def ui() -> str:
         return control.value.trim() ? Number.parseFloat(control.value) : undefined;
       }
       if (kind === 'array') {
-        return control.value.split('\n').map((item) => item.trim()).filter(Boolean);
+        return control.value.split('\\n').map((item) => item.trim()).filter(Boolean);
       }
       if (kind === 'json') return control.value.trim() ? JSON.parse(control.value) : undefined;
       if (kind === 'const') return control.value;
@@ -2464,6 +2476,7 @@ def ui() -> str:
     }
 
     async function loadBackends() {
+      document.querySelector('#backends-list').innerHTML = '<p class="muted">正在加载 Agent Backend...</p>';
       state.backends = await api('/backends');
       renderBackends();
     }
@@ -3248,8 +3261,6 @@ def ui() -> str:
       }
     }
 
-    document.querySelector('#sidebar-toggle').addEventListener('click', toggleSidebar);
-    applySidebarState();
     async function changeSelectedProject(projectId) {
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
@@ -3260,77 +3271,77 @@ def ui() -> str:
       renderEmptyTaskDetail();
     }
 
-    document.querySelector('#project-form').addEventListener('submit', createProject);
-    document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
-      select.addEventListener('change', async (event) => {
-        await changeSelectedProject(event.target.value);
+    async function initUi() {
+      window.addEventListener('hashchange', () => renderRoute());
+
+      requiredElement('.sidebar-nav').addEventListener('click', (event) => {
+        const link = event.target.closest('[data-route]');
+        if (!link) return;
+        event.preventDefault();
+        navigate(link.dataset.route);
       });
-    });
-    document.querySelector('#task-form').addEventListener('submit', createTask);
-    document.querySelector('#workflow-select').addEventListener('change', async (event) => {
-      state.selectedWorkflowKey = event.target.value || null;
-      state.selectedWorkflowNodeId = null;
-      document.querySelector('#task-workflow-select').value = state.selectedWorkflowKey || '';
-      try {
-        await loadSelectedWorkflowDetail();
-      } catch (error) {
-        showMessage(`Workflow 加载失败：${error.message}`, 'bad');
+      bindRequired('#sidebar-toggle', 'click', toggleSidebar);
+      applySidebarState();
+
+      bindRequired('#project-form', 'submit', createProject);
+      document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
+        select.addEventListener('change', async (event) => {
+          await changeSelectedProject(event.target.value);
+        });
+      });
+      bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#workflow-select', 'change', async (event) => {
+        state.selectedWorkflowKey = event.target.value || null;
+        state.selectedWorkflowNodeId = null;
+        document.querySelector('#task-workflow-select').value = state.selectedWorkflowKey || '';
+        try {
+          await loadSelectedWorkflowDetail();
+        } catch (error) {
+          showMessage(`Workflow 加载失败：${error.message}`, 'bad');
+        }
+      });
+      bindRequired('#task-workflow-select', 'change', (event) => {
+        state.selectedWorkflowKey = event.target.value || null;
+        document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
+      });
+      bindRequired('#workflow-draft-form', 'submit', saveWorkflowDraft);
+      bindRequired('#workflow-draft-text', 'change', () => {
+        renderWorkflowNodeConfigEditor();
+        renderWorkflowDagEditor();
+      });
+      bindRequired('#workflow-node-library-filter', 'input', (event) => {
+        state.dagLibraryFilter = event.target.value;
+        renderWorkflowNodeLibrary();
+      });
+      bindRequired('#workflow-dag-canvas', 'dragover', handleDagCanvasDragOver);
+      bindRequired('#workflow-dag-canvas', 'drop', handleDagCanvasDrop);
+      bindRequired('#workflow-dag-canvas', 'pointermove', handleDagCanvasPointerMove);
+      bindRequired('#workflow-dag-canvas', 'pointerup', handleDagCanvasPointerUp);
+      bindRequired('#workflow-dag-canvas', 'pointerleave', handleDagCanvasPointerUp);
+      bindRequired('#workflow-node-select', 'change', (event) => {
+        selectWorkflowNode(event.target.value);
+      });
+      bindRequired('#workflow-node-builtin-select', 'change', (event) => {
+        replaceSelectedWorkflowNodeBuiltin(event.target.value);
+      });
+      bindRequired('#validate-draft-button', 'click', validateWorkflowDraft);
+      bindRequired('#publish-draft-button', 'click', publishWorkflowDraft);
+      bindRequired('#refresh-button', 'click', () => refreshCurrentPage());
+      bindRequired('#auto-refresh', 'change', (event) => {
+        setAutoRefresh(event.target.checked);
+      });
+
+      if (!location.hash) {
+        location.hash = '#/overview';
+      } else {
+        await renderRoute();
       }
-    });
-    document.querySelector('#task-workflow-select').addEventListener('change', (event) => {
-      state.selectedWorkflowKey = event.target.value || null;
-      document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
-    });
-    document.querySelector('#workflow-draft-form').addEventListener('submit', saveWorkflowDraft);
-    document.querySelector('#workflow-draft-text').addEventListener('change', () => {
-      renderWorkflowNodeConfigEditor();
-      renderWorkflowDagEditor();
-    });
-    document.querySelector('#workflow-node-library-filter').addEventListener('input', (event) => {
-      state.dagLibraryFilter = event.target.value;
-      renderWorkflowNodeLibrary();
-    });
-    document.querySelector('#workflow-dag-canvas').addEventListener(
-      'dragover',
-      handleDagCanvasDragOver,
-    );
-    document.querySelector('#workflow-dag-canvas').addEventListener('drop', handleDagCanvasDrop);
-    document.querySelector('#workflow-dag-canvas').addEventListener(
-      'pointermove',
-      handleDagCanvasPointerMove,
-    );
-    document.querySelector('#workflow-dag-canvas').addEventListener(
-      'pointerup',
-      handleDagCanvasPointerUp,
-    );
-    document.querySelector('#workflow-dag-canvas').addEventListener(
-      'pointerleave',
-      handleDagCanvasPointerUp,
-    );
-    document.querySelector('#workflow-node-select').addEventListener('change', (event) => {
-      selectWorkflowNode(event.target.value);
-    });
-    document.querySelector('#workflow-node-builtin-select').addEventListener('change', (event) => {
-      replaceSelectedWorkflowNodeBuiltin(event.target.value);
-    });
-    document.querySelector('#validate-draft-button').addEventListener(
-      'click',
-      validateWorkflowDraft,
-    );
-    document.querySelector('#publish-draft-button').addEventListener(
-      'click',
-      publishWorkflowDraft,
-    );
-    document.querySelector('#refresh-button').addEventListener('click', () => refreshCurrentPage());
-    document.querySelector('#auto-refresh').addEventListener('change', (event) => {
-      setAutoRefresh(event.target.checked);
-    });
-    window.addEventListener('hashchange', () => renderRoute());
-    if (!location.hash) {
-      location.hash = '#/overview';
-    } else {
-      renderRoute();
     }
+
+    initUi().catch((error) => {
+      console.error(error);
+      showMessage(error.message || 'UI 初始化失败', 'bad');
+    });
   </script>
 </body>
 </html>
