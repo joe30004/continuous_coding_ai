@@ -181,6 +181,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-node-builtin-select" in response.text
     assert "workflow-node-config-form" in response.text
     assert "workflow-dag-editor" in response.text
+    assert "workflow-permission-hints" in response.text
+    assert "Permissions" in response.text
     assert "workflow-node-library" in response.text
     assert "workflow-dag-canvas" in response.text
     assert "workflow-dag-edges" in response.text
@@ -193,6 +195,15 @@ def test_ui_prototype_renders(sqlite_path):
     assert "renderWorkflowNodeConfigEditor" in response.text
     assert "syncWorkflowNodeConfigFromForm" in response.text
     assert "replaceSelectedWorkflowNodeBuiltin" in response.text
+    assert "PERMISSION_HINTS_BY_CAPABILITY" in response.text
+    assert "permissionHintsForNode" in response.text
+    assert "agentCliCommandHint" in response.text
+    assert "process.exec" in response.text
+    assert "commands.allow" in response.text
+    assert "filesystem.read" in response.text
+    assert "filesystem.write" in response.text
+    assert "llm.allow" in response.text
+    assert "当前需要允许命令：claude" in response.text
     assert "builtin.config_schema" in response.text
     assert "saveWorkflowDraft" in response.text
     assert "validateWorkflowDraft" in response.text

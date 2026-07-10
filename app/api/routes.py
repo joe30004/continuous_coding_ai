@@ -678,10 +678,24 @@ def ui() -> str:
       font-weight: 700;
     }
     .workflow-json-details textarea { min-height: 18rem; }
-    .node-dependency-list {
+    .node-dependency-list,
+    .workflow-permission-hints {
       display: flex;
       flex-wrap: wrap;
       gap: 0.35rem;
+    }
+    .workflow-permission-hint {
+      background: #eef2ff;
+      border: 1px solid #c7d2fe;
+      border-radius: 999px;
+      color: #3730a3;
+      font-size: 0.82rem;
+      padding: 0.25rem 0.55rem;
+    }
+    .workflow-permission-command {
+      color: var(--warn);
+      font-weight: 700;
+      margin-top: 0.4rem;
     }
     .heartbeat-details,
     .event-summary,
@@ -1292,6 +1306,49 @@ def ui() -> str:
 
     function nodeConfig(node) {
       return node?.with || node?.config || {};
+    }
+
+    const PERMISSION_HINTS_BY_CAPABILITY = {
+      'process.exec': 'commands.allow',
+      'filesystem.read': 'filesystem.read',
+      'filesystem.write': 'filesystem.write',
+      'llm.call': 'llm.allow',
+    };
+
+    function permissionHintsForNode(selectedNode, builtin) {
+      if (!selectedNode || !builtin) return [];
+      const capabilities = Array.isArray(builtin.capabilities) ? builtin.capabilities : [];
+      return capabilities
+        .filter((capability) => PERMISSION_HINTS_BY_CAPABILITY[capability])
+        .map((capability) => ({
+          capability,
+          permission: PERMISSION_HINTS_BY_CAPABILITY[capability],
+        }));
+    }
+
+    function agentCliCommandHint(selectedNode) {
+      if (selectedNode?.uses !== 'builtin:agent_implement_cli') return '';
+      const command = nodeConfig(selectedNode)?.backend?.command;
+      if (!Array.isArray(command) || command[0] !== 'claude') return '';
+      return '当前需要允许命令：claude';
+    }
+
+    function renderPermissionHints(selectedNode, builtin) {
+      const hints = permissionHintsForNode(selectedNode, builtin);
+      const commandHint = agentCliCommandHint(selectedNode);
+      const hintHtml = hints.length
+        ? `<div class="workflow-permission-hints">
+            ${hints.map((hint) => `
+              <span class="workflow-permission-hint">
+                ${escapeHtml(hint.capability)} → ${escapeHtml(hint.permission)}
+              </span>
+            `).join('')}
+          </div>`
+        : '<span class="muted">无额外权限提示</span>';
+      return `
+        ${hintHtml}
+        ${commandHint ? `<div class="workflow-permission-command">${escapeHtml(commandHint)}</div>` : ''}
+      `;
     }
 
     function setNodeConfig(node, config) {
@@ -2192,6 +2249,7 @@ def ui() -> str:
       const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
       const dependents = dependentsByNode(nodes)[selectedNode.id] || [];
       const needs = selectedNode.needs || [];
+      const builtin = selectedBuiltin(selectedNode.uses);
       target.innerHTML = `
         <div class="detail-item">
           <small class="muted">Node ID</small>
@@ -2219,6 +2277,10 @@ def ui() -> str:
         <div class="detail-item">
           <small class="muted">Outgoing dependents</small>
           <div>${escapeHtml(dependents.join(', ') || '无')}</div>
+        </div>
+        <div class="detail-item">
+          <small class="muted">Permissions</small>
+          <div>${renderPermissionHints(selectedNode, builtin)}</div>
         </div>
       `;
       target.querySelectorAll('[data-entrypoint-node]').forEach((button) => {
@@ -2524,6 +2586,7 @@ def ui() -> str:
       if (errors.length) return;
       setNodeConfig(selectedNode, config);
       writeDraftDocument(documentValue);
+      renderDagInspector(documentValue, selectedNode);
       renderWorkflowDagEditor();
     }
 
