@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from app.db.connection import open_connection
 from app.db.repository import (
     NODE_RUN_SUCCEEDED,
@@ -11,6 +13,8 @@ from app.db.repository import (
     WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
     WorkflowDefinitionConflictError,
+    WorkflowDefinitionDeleteForbiddenError,
+    WorkflowDefinitionInUseError,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
@@ -308,6 +312,8 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     assert default is not None
     assert default.version == "1"
     assert default.is_active is True
+    assert default.is_builtin is True
+    assert all(definition.is_builtin is True for definition in first)
 
 
 def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):
@@ -328,7 +334,7 @@ def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):
 def test_repository_publish_same_version_draft_bumps_version(sqlite_path):
     repository = TaskRepository(sqlite_path)
     yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
-    repository.create_workflow_definition(yaml_text, is_active=True)
+    repository.create_workflow_definition(yaml_text, is_active=True, is_builtin=True)
     changed_same_version = yaml_text.replace(
         "  version: 1",
         "  version: 1\n  description: Changed same-version workflow",
@@ -344,6 +350,63 @@ def test_repository_publish_same_version_draft_bumps_version(sqlite_path):
     assert published.is_active is True
     assert repository.get_workflow_draft("default_builtin") is None
     assert repository.get_workflow_definition("default_builtin", 1).name == "默认任务流程"
+    assert published.is_builtin is True
+
+
+def test_repository_deletes_non_builtin_workflow_family_and_draft(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
+        "id: default_builtin",
+        "id: default_builtin_copy",
+        1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: 默认任务流程 COPY",
+        1,
+    )
+    repository.create_workflow_definition(yaml_text, is_active=True)
+    repository.save_workflow_draft("default_builtin_copy", yaml_text)
+
+    repository.delete_workflow_definition_family("default_builtin_copy")
+
+    assert repository.list_workflow_definitions(workflow_id="default_builtin_copy") == []
+    assert repository.get_workflow_draft("default_builtin_copy") is None
+
+
+def test_repository_rejects_deleting_builtin_workflow(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+
+    with pytest.raises(WorkflowDefinitionDeleteForbiddenError):
+        repository.delete_workflow_definition_family("default_builtin")
+
+    assert repository.get_workflow_definition("default_builtin", 1) is not None
+
+
+def test_repository_rejects_deleting_workflow_with_historical_runs(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
+        "id: default_builtin",
+        "id: default_builtin_copy",
+        1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: 默认任务流程 COPY",
+        1,
+    )
+    repository.create_workflow_definition(yaml_text, is_active=True)
+    task = repository.create_task(
+        "Copied workflow",
+        "Run copied workflow",
+        workflow_id="default_builtin_copy",
+        workflow_version=1,
+    )
+    repository.create_workflow_run(task_id=task.id, input={"request": "demo"})
+
+    with pytest.raises(WorkflowDefinitionInUseError):
+        repository.delete_workflow_definition_family("default_builtin_copy")
+
+    assert repository.get_workflow_definition("default_builtin_copy", 1) is not None
 
 
 def test_repository_creates_task_with_selected_workflow_definition(sqlite_path):

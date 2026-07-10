@@ -34,6 +34,8 @@ from app.db.repository import (
     RuntimeComponentHealth,
     TaskRepository,
     WorkflowDefinitionConflictError,
+    WorkflowDefinitionDeleteForbiddenError,
+    WorkflowDefinitionInUseError,
     WorkflowDefinitionNotFoundError,
 )
 from app.platform_nodes.agent_backends.registry import (
@@ -91,6 +93,8 @@ def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
         description=definition.description,
         sha256=definition.sha256,
         is_active=definition.is_active,
+        is_builtin=definition.is_builtin,
+        can_delete=not definition.is_builtin,
         created_at=definition.created_at,
         updated_at=definition.updated_at,
     )
@@ -493,6 +497,36 @@ def ui() -> str:
     .execution-graph {
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     }
+    .workflow-definition-list {
+      display: grid;
+      gap: 0.75rem;
+    }
+    .workflow-definition-card {
+      align-items: flex-start;
+      background: #fbfdff;
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      display: grid;
+      gap: 0.75rem;
+      grid-template-columns: minmax(0, 1fr) auto;
+      padding: 0.85rem;
+    }
+    .workflow-definition-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      justify-content: flex-end;
+    }
+    .workflow-definition-actions button {
+      padding: 0.5rem 0.75rem;
+    }
+    button.danger {
+      border-color: #fecaca;
+      color: #b91c1c;
+    }
+    button.danger:hover {
+      background: #fef2f2;
+    }
     .node-card {
       background: #fbfdff;
       border: 1px solid var(--border);
@@ -782,22 +816,60 @@ def ui() -> str:
       <section id="page-workflows" class="page" data-page="workflows" hidden>
         <div class="page-header">
           <div>
-            <h2>Workflow 配置</h2>
-            <p class="muted">第一阶段支持 YAML/JSON 文本草稿、校验和发布。</p>
+            <h2>Workflow 列表</h2>
+            <p class="muted">浏览 Workflow definitions；从列表进入查看、编辑或复制。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Workflow Definitions</h3>
+              <p class="muted">列表页只负责选择入口和复制，不再混合详情与编辑器。</p>
+            </div>
+            <span id="workflow-count" class="badge primary-soft">0 workflows</span>
+          </div>
+          <div id="workflow-list" class="workflow-definition-list">
+            <p class="muted">正在加载 workflow definitions...</p>
+          </div>
+        </section>
+      </section>
+
+      <section id="page-workflow-view" class="page" data-page="workflow-view" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 查看</h2>
+            <p class="muted">只读查看选中 workflow 的版本、节点和 YAML。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <a class="nav-link" data-route="workflows" href="#/workflows">返回列表</a>
+            <button id="workflow-view-edit-button" type="button" class="secondary">编辑</button>
+          </div>
+        </div>
+        <section id="workflow-detail" class="panel stack">
+          <p class="muted">请先从 Workflow 列表选择一项查看。</p>
+        </section>
+      </section>
+
+      <section id="page-workflow-edit" class="page" data-page="workflow-edit" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 编辑</h2>
+            <p class="muted">编辑草稿、可视化 DAG、校验并发布。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <a class="nav-link" data-route="workflows" href="#/workflows">返回列表</a>
+            <button id="workflow-edit-view-button" type="button" class="secondary">查看</button>
           </div>
         </div>
         <section id="workflow-panel" class="panel stack">
           <div class="row">
-            <div>
-              <h3>Workflow Definitions</h3>
-              <p class="muted">浏览内置和数据库管理的 workflow。</p>
+            <div id="workflow-edit-summary">
+              <h3>Workflow Draft</h3>
+              <p class="muted">选择 workflow 后加载当前草稿或 active/version JSON。</p>
             </div>
             <label>当前 Workflow
               <select id="workflow-select"></select>
             </label>
-          </div>
-          <div id="workflow-detail" class="stack">
-            <p class="muted">正在加载 workflow definitions...</p>
           </div>
           <form id="workflow-draft-form" class="stack workflow-editor">
             <section class="workflow-dag-editor" aria-label="Workflow DAG 编辑器">
@@ -1024,6 +1096,7 @@ def ui() -> str:
       workerStatus: 'unknown',
       autoRefreshTimer: null,
       sidebarCollapsed: localStorage.getItem('sidebarCollapsed') === 'true',
+      loadedEditableWorkflowId: null,
     };
     const messageArea = document.querySelector('#message-area');
 
@@ -1069,16 +1142,61 @@ def ui() -> str:
       messageArea.className = 'message hidden';
     }
 
+    function routePartsFromHash() {
+      const raw = location.hash.replace(/^#\\/?/, '') || 'overview';
+      const [route, ...parts] = raw.split('/').filter(Boolean);
+      return { route, parts };
+    }
+
+    function workflowKeyFromRouteParts(parts) {
+      if (!parts.length) return null;
+      const [id, version] = parts.map((part) => decodeURIComponent(part));
+      return id && version ? workflowKey(id, version) : null;
+    }
+
     function getRouteFromHash() {
-      const route = location.hash.replace(/^#\\/?/, '') || 'overview';
+      const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
-        'overview', 'projects', 'workflows', 'builtins', 'backends', 'tasks', 'task-detail',
+        'overview', 'projects', 'workflows', 'workflow-view', 'workflow-edit',
+        'builtins', 'backends', 'tasks', 'task-detail',
       ];
-      return allowedRoutes.includes(route) ? route : 'overview';
+      if (!allowedRoutes.includes(route)) return 'overview';
+      if (['workflow-view', 'workflow-edit'].includes(route)) {
+        const key = workflowKeyFromRouteParts(parts);
+        if (key) state.selectedWorkflowKey = key;
+      }
+      return route;
+    }
+
+    function workflowRouteHash(route, key) {
+      if (!key) return `#/${route}`;
+      const workflow = parseWorkflowKey(key);
+      if (!workflow.id || !workflow.version) return `#/${route}`;
+      return `#/${route}/${encodeURIComponent(workflow.id)}/${encodeURIComponent(workflow.version)}`;
     }
 
     function navigate(route) {
       const nextHash = `#/${route}`;
+      if (location.hash === nextHash) {
+        renderRoute();
+        return;
+      }
+      location.hash = nextHash;
+    }
+
+    function navigateWorkflowView(key = state.selectedWorkflowKey) {
+      if (key) state.selectedWorkflowKey = key;
+      const nextHash = workflowRouteHash('workflow-view', state.selectedWorkflowKey);
+      if (location.hash === nextHash) {
+        renderRoute();
+        return;
+      }
+      location.hash = nextHash;
+    }
+
+    function navigateWorkflowEdit(key = state.selectedWorkflowKey) {
+      if (key) state.selectedWorkflowKey = key;
+      const nextHash = workflowRouteHash('workflow-edit', state.selectedWorkflowKey);
       if (location.hash === nextHash) {
         renderRoute();
         return;
@@ -1114,7 +1232,8 @@ def ui() -> str:
         section.hidden = section.dataset.page !== state.route;
       });
       document.querySelectorAll('.sidebar [data-route]').forEach((link) => {
-        link.classList.toggle('active', link.dataset.route === state.route);
+        const activeRoute = state.route.startsWith('workflow-') ? 'workflows' : state.route;
+        link.classList.toggle('active', link.dataset.route === activeRoute);
       });
       if (state.route === 'task-detail' && !state.selectedTaskId) {
         renderEmptyTaskDetail();
@@ -1151,9 +1270,24 @@ def ui() -> str:
     }
 
     function selectedWorkflowSummary() {
-      return state.workflows.find(
+      const existing = state.workflows.find(
         (workflow) => workflowKey(workflow.id, workflow.version) === state.selectedWorkflowKey
-      ) || null;
+      );
+      if (existing) return existing;
+      const routeWorkflow = parseWorkflowKey(state.selectedWorkflowKey || '');
+      if (routeWorkflow.id && routeWorkflow.version) {
+        return {
+          id: routeWorkflow.id,
+          version: routeWorkflow.version,
+          name: routeWorkflow.id,
+          description: null,
+          sha256: '',
+          is_active: false,
+          created_at: '',
+          updated_at: '',
+        };
+      }
+      return null;
     }
 
     function nodeConfig(node) {
@@ -1534,14 +1668,113 @@ def ui() -> str:
       document.querySelector('#task-workflow-select').innerHTML = options;
     }
 
-    async function getWorkflowDetail(id, version) {
+    function workflowVersionSummary(workflow) {
+      const versions = state.workflows.filter((item) => item.id === workflow.id);
+      const active = versions.find((item) => item.is_active);
+      return {
+        count: versions.length,
+        activeLabel: active ? `${active.id}@${active.version}` : '无 active 版本',
+      };
+    }
+
+    function renderWorkflowList() {
+      const countTarget = document.querySelector('#workflow-count');
+      const listTarget = document.querySelector('#workflow-list');
+      countTarget.textContent = `${state.workflows.length} workflows`;
+      if (!state.workflows.length) {
+        listTarget.innerHTML = '<p class="muted">暂无 Workflow。</p>';
+        return;
+      }
+      listTarget.innerHTML = state.workflows.map((workflow) => {
+        const key = workflowKey(workflow.id, workflow.version);
+        const selected = key === state.selectedWorkflowKey ? 'selected' : '';
+        const activeStatus = workflow.is_active ? 'SUCCEEDED' : 'PENDING';
+        const activeLabel = workflow.is_active ? 'active' : 'inactive';
+        const versionSummary = workflowVersionSummary(workflow);
+        return `
+          <article class="workflow-definition-card ${selected}" data-workflow-card-key="${escapeHtml(key)}">
+            <div class="stack">
+              <div class="row">
+                <div>
+                  <strong>${escapeHtml(workflow.name)}</strong>
+                  <p class="muted">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</p>
+                </div>
+                <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
+              </div>
+              <p>${escapeHtml(workflow.description || '未设置描述')}</p>
+              <div class="detail-grid">
+                <div class="detail-item">
+                  <small class="muted">版本数</small><div>${escapeHtml(versionSummary.count)}</div>
+                </div>
+                <div class="detail-item">
+                  <small class="muted">Active</small><div>${escapeHtml(versionSummary.activeLabel)}</div>
+                </div>
+                <div class="detail-item">
+                  <small class="muted">SHA256</small><div>${escapeHtml(workflow.sha256)}</div>
+                </div>
+                <div class="detail-item">
+                  <small class="muted">Updated</small><div>${escapeHtml(workflow.updated_at)}</div>
+                </div>
+              </div>
+            </div>
+            <div class="workflow-definition-actions">
+              <button type="button" data-workflow-view="${escapeHtml(key)}">查看</button>
+              <button type="button" class="secondary" data-workflow-edit="${escapeHtml(key)}">编辑</button>
+              <button type="button" class="secondary" data-workflow-copy="${escapeHtml(key)}">复制</button>
+              ${workflow.can_delete ? `
+                <button type="button" class="secondary danger" data-workflow-delete="${escapeHtml(workflow.id)}">删除</button>
+              ` : ''}
+            </div>
+          </article>
+        `;
+      }).join('');
+      listTarget.querySelectorAll('[data-workflow-view]').forEach((button) => {
+        button.addEventListener('click', () => navigateWorkflowView(button.dataset.workflowView));
+      });
+      listTarget.querySelectorAll('[data-workflow-edit]').forEach((button) => {
+        button.addEventListener('click', () => navigateWorkflowEdit(button.dataset.workflowEdit));
+      });
+      listTarget.querySelectorAll('[data-workflow-copy]').forEach((button) => {
+        button.addEventListener('click', () => copyWorkflow(button.dataset.workflowCopy));
+      });
+      listTarget.querySelectorAll('[data-workflow-delete]').forEach((button) => {
+        button.addEventListener('click', () => deleteWorkflow(button.dataset.workflowDelete));
+      });
+    }
+
+    async function getWorkflowDetail(id, version, { force = false } = {}) {
       const key = workflowKey(id, version);
-      if (!state.workflowDetailsByKey[key]) {
+      if (force || !state.workflowDetailsByKey[key]) {
         state.workflowDetailsByKey[key] = await api(
           `/workflows/${encodeURIComponent(id)}/versions/${encodeURIComponent(version)}`
         );
       }
       return state.workflowDetailsByKey[key];
+    }
+
+    function invalidateWorkflowDetails(workflowId = null) {
+      Object.keys(state.workflowDetailsByKey).forEach((key) => {
+        if (!workflowId || parseWorkflowKey(key).id === workflowId) {
+          delete state.workflowDetailsByKey[key];
+        }
+      });
+    }
+
+    function setWorkflowEditorLoading(isLoading, message = '') {
+      const textarea = document.querySelector('#workflow-draft-text');
+      const result = document.querySelector('#workflow-draft-result');
+      const controls = [
+        document.querySelector('#save-draft-button'),
+        document.querySelector('#validate-draft-button'),
+        document.querySelector('#publish-draft-button'),
+      ];
+      textarea.disabled = isLoading;
+      controls.forEach((control) => { control.disabled = isLoading; });
+      if (isLoading) {
+        state.loadedEditableWorkflowId = null;
+        textarea.value = '';
+        result.innerHTML = message ? `<p class="muted">${escapeHtml(message)}</p>` : '';
+      }
     }
 
     async function getEditableWorkflow(id) {
@@ -1618,6 +1851,8 @@ def ui() -> str:
         ? JSON.stringify(fallbackDefinition.normalized_json, null, 2)
         : '';
       textarea.value = draft?.yaml_text || fallbackJson || fallbackDefinition?.yaml_text || '';
+      state.loadedEditableWorkflowId = editable?.id || fallbackDefinition?.id || null;
+      setWorkflowEditorLoading(false);
       const statusText = draft
         ? `Draft updated: ${draft.updated_at}`
         : '未保存 draft；编辑器加载当前 active/version JSON，保存时仍走 YAML/JSON draft API。';
@@ -2354,35 +2589,60 @@ def ui() -> str:
       `;
     }
 
-    async function loadSelectedWorkflowDetail() {
+    async function loadSelectedWorkflowView() {
       const selected = selectedWorkflowSummary();
       if (!selected) {
         renderWorkflowDetail(null);
         return null;
       }
+      const definition = await getWorkflowDetail(selected.id, selected.version, { force: true });
+      renderWorkflowDetail(definition);
+      return definition;
+    }
+
+    async function loadSelectedWorkflowEdit() {
+      const selected = selectedWorkflowSummary();
+      setWorkflowEditorLoading(true, selected ? '正在加载 Workflow draft...' : '请先选择 Workflow。');
+      if (!selected) {
+        renderWorkflowNodeConfigEditor();
+        renderWorkflowDagEditor();
+        return null;
+      }
       const [definition, editable] = await Promise.all([
-        getWorkflowDetail(selected.id, selected.version),
+        getWorkflowDetail(selected.id, selected.version, { force: true }),
         getEditableWorkflow(selected.id),
         ensureBuiltinsLoaded(),
       ]);
-      renderWorkflowDetail(definition);
+      const summary = document.querySelector('#workflow-edit-summary');
+      summary.innerHTML = `
+        <h3>${escapeHtml(definition.name)}</h3>
+        <p class="muted">正在编辑 ${escapeHtml(definition.id)}@${escapeHtml(definition.version)}</p>
+      `;
       renderWorkflowDraftEditor(editable, definition);
       return definition;
     }
 
-    async function loadWorkflows() {
+    async function loadWorkflows({ mode = 'list' } = {}) {
       state.workflows = await api('/workflows?limit=100');
       const selectedExists = state.workflows.some(
         (workflow) => workflowKey(workflow.id, workflow.version) === state.selectedWorkflowKey
       );
-      if (!state.selectedWorkflowKey || !selectedExists) {
+      const routeWorkflow = parseWorkflowKey(state.selectedWorkflowKey || '');
+      const explicitWorkflowSelection = Boolean(routeWorkflow.id && routeWorkflow.version);
+      if (!state.selectedWorkflowKey || (!selectedExists && !explicitWorkflowSelection)) {
         const active = (
           state.workflows.find((workflow) => workflow.is_active) || state.workflows[0]
         );
         state.selectedWorkflowKey = active ? workflowKey(active.id, active.version) : null;
       }
       renderWorkflowSelectors();
-      await loadSelectedWorkflowDetail();
+      if (mode === 'view') {
+        await loadSelectedWorkflowView();
+      } else if (mode === 'edit') {
+        await loadSelectedWorkflowEdit();
+      } else {
+        renderWorkflowList();
+      }
     }
 
     function renderBuiltinCard(node) {
@@ -3080,9 +3340,92 @@ def ui() -> str:
       }
     }
 
+    function workflowCopyBaseId(workflowId) {
+      return `${workflowId}_copy`.replace(/[^a-zA-Z0-9_-]+/g, '_');
+    }
+
+    async function workflowIdExists(workflowId) {
+      const definitions = await api(
+        `/workflows?workflow_id=${encodeURIComponent(workflowId)}&limit=1`
+      );
+      return definitions.length > 0;
+    }
+
+    async function uniqueWorkflowCopyId(workflowId) {
+      const baseId = workflowCopyBaseId(workflowId);
+      let candidate = baseId;
+      let index = 2;
+      while (await workflowIdExists(candidate)) {
+        candidate = `${baseId}_${index}`;
+        index += 1;
+      }
+      return candidate;
+    }
+
+    async function copyWorkflow(key) {
+      clearMessage();
+      const selected = key ? parseWorkflowKey(key) : parseWorkflowKey(state.selectedWorkflowKey || '');
+      if (!selected.id || !selected.version) {
+        showMessage('请选择要复制的 Workflow。', 'warn');
+        return;
+      }
+      try {
+        const definition = await getWorkflowDetail(selected.id, selected.version);
+        const documentValue = JSON.parse(JSON.stringify(definition.normalized_json || {}));
+        if (!documentValue.metadata || typeof documentValue.metadata !== 'object') {
+          documentValue.metadata = {};
+        }
+        documentValue.metadata.id = await uniqueWorkflowCopyId(definition.id);
+        documentValue.metadata.name = `${definition.name} COPY`;
+        const copied = await api('/workflows', {
+          method: 'POST',
+          body: JSON.stringify({
+            yaml_text: JSON.stringify(documentValue, null, 2),
+            is_active: true,
+          }),
+        });
+        const copiedKey = workflowKey(copied.id, copied.version);
+        state.workflowDetailsByKey[copiedKey] = copied;
+        state.selectedWorkflowKey = copiedKey;
+        showMessage(`已复制 Workflow：${copied.name}`, 'ok');
+        await loadWorkflows({ mode: 'list' });
+      } catch (error) {
+        showMessage(`复制失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function deleteWorkflow(workflowId) {
+      clearMessage();
+      if (!workflowId) {
+        showMessage('请选择要删除的 Workflow。', 'warn');
+        return;
+      }
+      const confirmed = window.confirm(
+        `确定删除 Workflow ${workflowId} 吗？将删除该 Workflow 的所有版本和草稿，该操作不可恢复。`
+      );
+      if (!confirmed) return;
+      try {
+        await api(`/workflows/${encodeURIComponent(workflowId)}`, { method: 'DELETE' });
+        invalidateWorkflowDetails(workflowId);
+        const selected = parseWorkflowKey(state.selectedWorkflowKey || '');
+        if (selected.id === workflowId) {
+          state.selectedWorkflowKey = null;
+        }
+        showMessage(`已删除 Workflow：${workflowId}`, 'ok');
+        await loadWorkflows({ mode: 'list' });
+      } catch (error) {
+        showMessage(`删除失败：${error.message}`, 'bad');
+      }
+    }
+
     function selectedEditableWorkflowId() {
       const selected = selectedWorkflowSummary();
       return selected?.id || state.editableWorkflow?.id || null;
+    }
+
+    function editorMatchesSelectedWorkflow() {
+      const workflowId = selectedEditableWorkflowId();
+      return Boolean(workflowId && state.loadedEditableWorkflowId === workflowId);
     }
 
     async function saveWorkflowDraft(event) {
@@ -3091,10 +3434,10 @@ def ui() -> str:
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
-      if (!workflowId || !yamlText) {
+      if (!workflowId || !yamlText || !editorMatchesSelectedWorkflow()) {
         renderDraftValidation('#workflow-draft-result', {
           valid: false,
-          errors: ['请选择 workflow 并输入 YAML/JSON 内容。'],
+          errors: ['请选择 workflow，等待草稿加载完成，并输入 YAML/JSON 内容。'],
         });
         return;
       }
@@ -3121,10 +3464,10 @@ def ui() -> str:
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
-      if (!workflowId || !yamlText) {
+      if (!workflowId || !yamlText || !editorMatchesSelectedWorkflow()) {
         renderDraftValidation('#workflow-draft-result', {
           valid: false,
-          errors: ['请选择 workflow 并输入 YAML/JSON 内容。'],
+          errors: ['请选择 workflow，等待草稿加载完成，并输入 YAML/JSON 内容。'],
         });
         return null;
       }
@@ -3159,10 +3502,11 @@ def ui() -> str:
         const published = await api(`/workflows/${encodeURIComponent(workflowId)}/publish`, {
           method: 'POST',
         });
+        invalidateWorkflowDetails(published.id);
         state.workflowDetailsByKey[workflowKey(published.id, published.version)] = published;
         state.selectedWorkflowKey = workflowKey(published.id, published.version);
         showMessage(`已发布 Workflow：${published.id}@${published.version}`, 'ok');
-        await loadWorkflows();
+        await loadWorkflows({ mode: 'edit' });
       } catch (error) {
         renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
       }
@@ -3225,14 +3569,18 @@ def ui() -> str:
         } else if (state.route === 'projects') {
           await loadProjects();
         } else if (state.route === 'workflows') {
-          await loadWorkflows();
+          await loadWorkflows({ mode: 'list' });
+        } else if (state.route === 'workflow-view') {
+          await loadWorkflows({ mode: 'view' });
+        } else if (state.route === 'workflow-edit') {
+          await loadWorkflows({ mode: 'edit' });
         } else if (state.route === 'builtins') {
           await loadBuiltins();
         } else if (state.route === 'backends') {
           await loadBackends();
         } else if (state.route === 'tasks') {
           await loadProjects();
-          await loadWorkflows();
+          await loadWorkflows({ mode: 'list' });
           await loadBoard();
         } else if (state.route === 'task-detail') {
           await loadReadiness();
@@ -3295,7 +3643,11 @@ def ui() -> str:
         state.selectedWorkflowNodeId = null;
         document.querySelector('#task-workflow-select').value = state.selectedWorkflowKey || '';
         try {
-          await loadSelectedWorkflowDetail();
+          if (state.route === 'workflow-view') {
+            await loadSelectedWorkflowView();
+          } else {
+            await loadSelectedWorkflowEdit();
+          }
         } catch (error) {
           showMessage(`Workflow 加载失败：${error.message}`, 'bad');
         }
@@ -3304,6 +3656,8 @@ def ui() -> str:
         state.selectedWorkflowKey = event.target.value || null;
         document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
       });
+      bindRequired('#workflow-view-edit-button', 'click', () => navigateWorkflowEdit());
+      bindRequired('#workflow-edit-view-button', 'click', () => navigateWorkflowView());
       bindRequired('#workflow-draft-form', 'submit', saveWorkflowDraft);
       bindRequired('#workflow-draft-text', 'change', () => {
         renderWorkflowNodeConfigEditor();
@@ -3410,6 +3764,23 @@ def create_workflow(
             detail=str(exc),
         ) from exc
     return to_workflow_definition_response(definition)
+
+
+@router.delete("/workflows/{workflow_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_workflow(
+    workflow_id: str,
+    repository: RepositoryDep,
+) -> Response:
+    repository.ensure_builtin_workflow_definitions()
+    try:
+        repository.delete_workflow_definition_family(workflow_id)
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkflowDefinitionDeleteForbiddenError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except WorkflowDefinitionInUseError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/workflows/{workflow_id}", response_model=WorkflowEditableResponse)

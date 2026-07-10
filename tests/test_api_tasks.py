@@ -159,6 +159,18 @@ def test_ui_prototype_renders(sqlite_path):
     assert "last_seen_at" in response.text
     assert "age_seconds" in response.text
     assert "reported_status" in response.text
+    assert "Workflow 列表" in response.text
+    assert "page-workflow-view" in response.text
+    assert "page-workflow-edit" in response.text
+    assert "workflow-list" in response.text
+    assert "workflow-count" in response.text
+    assert "copyWorkflow" in response.text
+    assert "deleteWorkflow" in response.text
+    assert "data-workflow-delete" in response.text
+    assert "workflow.can_delete" in response.text
+    assert " DELETE /workflows" not in response.text
+    assert " COPY" in response.text
+    assert "is_active: true" in response.text
     assert "workflow-panel" in response.text
     assert "workflow-select" in response.text
     assert "task-workflow-select" in response.text
@@ -248,7 +260,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
     response = client.get("/ui")
 
     assert response.status_code == 200
-    routes = [
+    nav_routes = [
         "overview",
         "projects",
         "workflows",
@@ -257,9 +269,14 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         "tasks",
         "task-detail",
     ]
-    for route in routes:
+    for route in nav_routes:
         assert f'data-route="{route}"' in response.text
         assert f'href="#/{route}"' in response.text
+        assert f'data-page="{route}"' in response.text
+        assert f"'{route}'" in response.text
+
+    workflow_subroutes = ["workflow-view", "workflow-edit"]
+    for route in workflow_subroutes:
         assert f'data-page="{route}"' in response.text
         assert f"'{route}'" in response.text
 
@@ -508,6 +525,100 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},
     )
     assert conflict_response.status_code == 409
+
+
+def test_workflow_api_exposes_builtin_and_delete_flags(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/workflows")
+
+    assert response.status_code == 200
+    default = next(item for item in response.json() if item["id"] == "default_builtin")
+    assert default["is_builtin"] is True
+    assert default["can_delete"] is False
+
+
+def test_workflow_api_deletes_non_builtin_workflow(sqlite_path):
+    client = build_client(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
+        "id: default_builtin",
+        "id: default_builtin_copy",
+        1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: 默认任务流程 COPY",
+        1,
+    )
+    create_response = client.post(
+        "/workflows",
+        json={"yaml_text": yaml_text, "is_active": True},
+    )
+    assert create_response.status_code == 201
+    assert create_response.json()["is_builtin"] is False
+    assert create_response.json()["can_delete"] is True
+    save_draft_response = client.put(
+        "/workflows/default_builtin_copy/draft",
+        json={"yaml_text": yaml_text},
+    )
+    assert save_draft_response.status_code == 200
+
+    delete_response = client.delete("/workflows/default_builtin_copy")
+
+    assert delete_response.status_code == 204
+    list_response = client.get("/workflows?workflow_id=default_builtin_copy")
+    assert list_response.status_code == 200
+    assert list_response.json() == []
+    detail_response = client.get("/workflows/default_builtin_copy")
+    assert detail_response.status_code == 404
+
+
+def test_workflow_api_rejects_deleting_builtin_workflow(sqlite_path):
+    client = build_client(sqlite_path)
+    assert client.get("/workflows").status_code == 200
+
+    response = client.delete("/workflows/default_builtin")
+
+    assert response.status_code == 403
+    assert "Built-in workflow cannot be deleted" in response.json()["detail"]
+
+
+def test_workflow_api_rejects_deleting_workflow_with_runs(sqlite_path):
+    client = build_client(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8").replace(
+        "id: default_builtin",
+        "id: default_builtin_copy",
+        1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: 默认任务流程 COPY",
+        1,
+    )
+    create_response = client.post(
+        "/workflows",
+        json={"yaml_text": yaml_text, "is_active": True},
+    )
+    assert create_response.status_code == 201
+    project = client.post(
+        "/projects",
+        json={"name": "Copied Workflow Project", "repo_path": "/repo/copied-workflow"},
+    ).json()
+    task_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Copied workflow",
+            "description": "Run copied workflow",
+            "workflow_id": "default_builtin_copy",
+            "workflow_version": 1,
+        },
+    )
+    assert task_response.status_code == 201
+    start_response = client.post(f"/tasks/{task_response.json()['id']}/start")
+    assert start_response.status_code == 200
+
+    delete_response = client.delete("/workflows/default_builtin_copy")
+
+    assert delete_response.status_code == 409
+    assert "historical runs" in delete_response.json()["detail"]
 
 
 def test_workflow_draft_validate_and_publish_api(sqlite_path):

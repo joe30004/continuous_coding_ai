@@ -92,6 +92,8 @@ class WorkflowDefinitionSummary(BaseModel):
     description: str | None
     sha256: str
     is_active: bool
+    is_builtin: bool
+    can_delete: bool
     created_at: str
     updated_at: str
 

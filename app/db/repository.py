@@ -127,6 +127,7 @@ class WorkflowDefinitionRecord:
     normalized_json: dict[str, Any]
     sha256: str
     is_active: bool
+    is_builtin: bool
     created_at: str
     updated_at: str
 
@@ -197,6 +198,14 @@ class RuntimeComponentHealth:
 
 
 class WorkflowDefinitionConflictError(ValueError):
+    pass
+
+
+class WorkflowDefinitionDeleteForbiddenError(ValueError):
+    pass
+
+
+class WorkflowDefinitionInUseError(ValueError):
     pass
 
 
@@ -323,6 +332,7 @@ def _workflow_definition_from_row(row: Any) -> WorkflowDefinitionRecord:
         normalized_json=normalized_json or {},
         sha256=row["sha256"],
         is_active=bool(row["is_active"]),
+        is_builtin=bool(row["is_builtin"]),
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -480,6 +490,7 @@ class TaskRepository:
         yaml_text: str,
         *,
         is_active: bool = False,
+        is_builtin: bool = False,
     ) -> WorkflowDefinitionRecord:
         workflow = load_workflow_yaml_text(yaml_text)
         validate_workflow(workflow, build_default_registry())
@@ -501,6 +512,7 @@ class TaskRepository:
                         f"Workflow definition already exists with different content: "
                         f"{workflow_id}@{version}"
                     )
+                should_mark_builtin = is_builtin and not existing_record.is_builtin
                 if is_active and not existing_record.is_active:
                     self._activate_workflow_definition_in_connection(
                         connection,
@@ -508,6 +520,16 @@ class TaskRepository:
                         version,
                         now,
                     )
+                if should_mark_builtin:
+                    connection.execute(
+                        """
+                        UPDATE workflow_definitions
+                        SET is_builtin = 1, updated_at = ?
+                        WHERE id = ? AND version = ?
+                        """,
+                        (now, workflow_id, version),
+                    )
+                if (is_active and not existing_record.is_active) or should_mark_builtin:
                     existing = connection.execute(
                         "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
                         (workflow_id, version),
@@ -530,10 +552,11 @@ class TaskRepository:
                   normalized_json,
                   sha256,
                   is_active,
+                  is_builtin,
                   created_at,
                   updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     workflow_id,
@@ -544,6 +567,7 @@ class TaskRepository:
                     normalized_json,
                     sha256,
                     1 if is_active else 0,
+                    1 if is_builtin else 0,
                     now,
                     now,
                 ),
@@ -565,6 +589,7 @@ class TaskRepository:
                     self.create_workflow_definition(
                         yaml_text,
                         is_active=self.get_active_workflow_definition(workflow.metadata.id) is None,
+                        is_builtin=True,
                     )
                 )
         return records
@@ -666,6 +691,34 @@ class TaskRepository:
             ).fetchall()
         return [_workflow_definition_from_row(row) for row in rows]
 
+    def delete_workflow_definition_family(self, workflow_id: str) -> None:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ?",
+                (workflow_id,),
+            ).fetchall()
+            draft = connection.execute(
+                "SELECT workflow_id FROM workflow_drafts WHERE workflow_id = ?",
+                (workflow_id,),
+            ).fetchone()
+            if not rows and draft is None:
+                raise WorkflowDefinitionNotFoundError(f"Workflow not found: {workflow_id}")
+            definitions = [_workflow_definition_from_row(row) for row in rows]
+            if any(definition.is_builtin for definition in definitions):
+                raise WorkflowDefinitionDeleteForbiddenError(
+                    f"Built-in workflow cannot be deleted: {workflow_id}"
+                )
+            referenced_run = connection.execute(
+                "SELECT id FROM workflow_runs WHERE workflow_id = ? LIMIT 1",
+                (workflow_id,),
+            ).fetchone()
+            if referenced_run is not None:
+                raise WorkflowDefinitionInUseError(
+                    f"Workflow has historical runs and cannot be deleted: {workflow_id}"
+                )
+            connection.execute("DELETE FROM workflow_drafts WHERE workflow_id = ?", (workflow_id,))
+            connection.execute("DELETE FROM workflow_definitions WHERE id = ?", (workflow_id,))
+
     def publish_workflow_draft(self, workflow_id: str) -> WorkflowDefinitionRecord:
         draft = self.get_workflow_draft(workflow_id)
         if draft is None:
@@ -678,13 +731,16 @@ class TaskRepository:
             raise ValueError(
                 f"Draft workflow id mismatch: expected {workflow_id}, got {workflow.metadata.id}"
             )
+        existing_definitions = self.list_workflow_definitions(workflow_id=workflow_id, limit=200)
+        is_builtin = any(definition.is_builtin for definition in existing_definitions)
         try:
-            definition = self.create_workflow_definition(draft.yaml_text, is_active=True)
+            definition = self.create_workflow_definition(
+                draft.yaml_text,
+                is_active=True,
+                is_builtin=is_builtin,
+            )
         except WorkflowDefinitionConflictError:
-            existing_versions = [
-                definition.version
-                for definition in self.list_workflow_definitions(workflow_id=workflow_id, limit=200)
-            ]
+            existing_versions = [definition.version for definition in existing_definitions]
             bumped_workflow = workflow.model_copy(
                 update={
                     "metadata": workflow.metadata.model_copy(
@@ -700,6 +756,7 @@ class TaskRepository:
             definition = self.create_workflow_definition(
                 workflow_normalized_json(bumped_workflow),
                 is_active=True,
+                is_builtin=is_builtin,
             )
         with open_connection(self.sqlite_path) as connection:
             connection.execute(

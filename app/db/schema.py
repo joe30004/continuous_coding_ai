@@ -66,6 +66,7 @@ CREATE TABLE IF NOT EXISTS workflow_definitions (
   normalized_json TEXT NOT NULL,
   sha256 TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 0,
+  is_builtin INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (id, version)
@@ -235,9 +236,21 @@ def _migrate_artifact_workflow_columns(connection) -> None:
     )
 
 
+def _migrate_workflow_definition_builtin_column(connection) -> None:
+    if not _table_has_column(connection, "workflow_definitions", "is_builtin"):
+        connection.execute(
+            "ALTER TABLE workflow_definitions ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0"
+        )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_definitions_builtin "
+        "ON workflow_definitions(is_builtin)"
+    )
+
+
 def init_db(sqlite_path: str | None = None) -> None:
     with open_connection(sqlite_path) as connection:
         connection.executescript(SCHEMA_SQL)
         _migrate_tasks_project_id(connection)
         _migrate_tasks_workflow_definition_columns(connection)
         _migrate_artifact_workflow_columns(connection)
+        _migrate_workflow_definition_builtin_column(connection)
