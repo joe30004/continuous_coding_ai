@@ -127,6 +127,32 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:requirement_breakdown",
+        stage="PLAN",
+        artifact_type="REQUIREMENT_PACKAGE",
+        node_fn=agent.requirement_breakdown,
+        config_schema=agent.RequirementBreakdownConfig,
+        capabilities=("llm.call",),
+        side_effect_level="external",
+        output_artifacts=("REQUIREMENT_PACKAGE",),
+        title="Requirement breakdown",
+        description="Turn a one-line request into a structured requirement package.",
+        category="Agent",
+    )
+    registry.register(
+        key="builtin:agent_implement_in_worktree",
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        node_fn=agent.agent_implement_in_worktree,
+        config_schema=agent.AgentImplementInWorktreeConfig,
+        capabilities=("llm.call", "filesystem.write"),
+        side_effect_level="external",
+        output_artifacts=("DIFF_PREVIEW", "IMPLEMENT_RESULT"),
+        title="Agent implement in worktree",
+        description="Ask Claude for a patch and apply it inside an isolated worktree.",
+        category="Agent",
+    )
+    registry.register(
         key="builtin:noop",
         stage="PLAN",
         artifact_type="NOOP_RESULT",
@@ -227,6 +253,32 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         output_artifacts=("GIT_CHECKOUT_RESULT",),
         title="Git checkout",
         description="Checkout selected paths from a git ref using an allowlisted command.",
+        category="Git",
+    )
+    registry.register(
+        key="builtin:git_worktree_create",
+        stage="IMPLEMENT",
+        artifact_type="WORKTREE_CREATED",
+        node_fn=platform.git_worktree_create,
+        config_schema=platform.GitWorktreeCreateConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=("WORKTREE_CREATED",),
+        title="Git worktree create",
+        description="Create an isolated Git worktree and feature branch for the task.",
+        category="Git",
+    )
+    registry.register(
+        key="builtin:git_commit",
+        stage="DELIVER",
+        artifact_type="GIT_COMMIT_CREATED",
+        node_fn=platform.git_commit,
+        config_schema=platform.GitCommitConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=("GIT_COMMIT_CREATED",),
+        title="Git commit",
+        description="Commit changes in the selected repository or worktree.",
         category="Git",
     )
     registry.register(

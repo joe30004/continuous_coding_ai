@@ -171,6 +171,14 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-count" in response.text
     assert "workflow-definition-table" in response.text
     assert "<th>Workflow</th>" in response.text
+    assert "<th>Category</th>" in response.text
+    assert "<th>Pinned</th>" in response.text
+    assert "workflow-search" in response.text
+    assert "workflow-category-filter" in response.text
+    assert "workflow-pinned-filter" in response.text
+    assert "toggleWorkflowPinned" in response.text
+    assert "workflow?.category" in response.text
+    assert "workflow?.pinned" in response.text
     assert "workflow.sha256" not in response.text
     assert "copyWorkflow" in response.text
     assert "deleteWorkflow" in response.text
@@ -527,6 +535,9 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
 
     list_response = client.get("/workflows")
     assert list_response.status_code == 200
+    listed_default = next(item for item in list_response.json() if item["id"] == "default_builtin")
+    assert listed_default["category"] == "default"
+    assert listed_default["pinned"] is False
     assert {item["id"] for item in list_response.json()} >= {
         "agent_implement",
         "ci_test",
@@ -554,10 +565,17 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert editable_response.status_code == 200
     assert editable_response.json()["active_version"] == "1"
     assert editable_response.json()["draft"] is None
+    assert editable_response.json()["active"]["category"] == "default"
+    assert editable_response.json()["active"]["pinned"] is False
+    assert editable_response.json()["versions"][0]["category"] == "default"
 
     get_response = client.get("/workflows/default_builtin/versions/1")
     assert get_response.status_code == 200
+    assert get_response.json()["category"] == "default"
+    assert get_response.json()["pinned"] is False
     assert get_response.json()["normalized_json"]["metadata"]["id"] == "default_builtin"
+    assert "category" not in get_response.json()["normalized_json"]["metadata"]
+    assert "pinned" not in get_response.json()["normalized_json"]["metadata"]
 
     invalid_response = client.post(
         "/workflows/validate",
@@ -568,6 +586,17 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
 
     duplicate_response = client.post("/workflows", json={"yaml_text": yaml_text})
     assert duplicate_response.status_code == 201
+    display_response = client.patch(
+        "/workflows/default_builtin/versions/1/display",
+        json={"category": "release", "pinned": True},
+    )
+    assert display_response.status_code == 200
+    assert display_response.json()["category"] == "release"
+    assert display_response.json()["pinned"] is True
+    filtered_response = client.get("/workflows")
+    assert filtered_response.status_code == 200
+    assert filtered_response.json()[0]["id"] == "default_builtin"
+    assert filtered_response.json()[0]["pinned"] is True
     conflict_response = client.post(
         "/workflows",
         json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},

@@ -117,6 +117,56 @@ def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     assert repository.get_project(DEFAULT_PROJECT_ID) is not None
 
 
+def test_init_db_backfills_workflow_display_columns(tmp_path):
+    path = tmp_path / "legacy_workflow_display.db"
+    with open_connection(str(path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE workflow_definitions (
+              id TEXT NOT NULL,
+              version TEXT NOT NULL,
+              name TEXT NOT NULL,
+              description TEXT,
+              yaml_text TEXT NOT NULL,
+              normalized_json TEXT NOT NULL,
+              sha256 TEXT NOT NULL,
+              is_active INTEGER NOT NULL DEFAULT 0,
+              is_builtin INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              PRIMARY KEY (id, version)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT INTO workflow_definitions (
+              id, version, name, yaml_text, normalized_json, sha256, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "legacy_workflow",
+                "1",
+                "Legacy workflow",
+                "{}",
+                "{}",
+                "sha256:legacy",
+                "2026-07-09T18:00:00+08:00",
+                "2026-07-09T18:00:00+08:00",
+            ),
+        )
+
+    init_db(str(path))
+    init_db(str(path))
+
+    repository = TaskRepository(str(path))
+    legacy = repository.get_workflow_definition("legacy_workflow", 1)
+    assert legacy is not None
+    assert legacy.category == "default"
+    assert legacy.pinned is False
+
+
 def test_init_db_removes_workflow_run_definition_foreign_key(tmp_path):
     path = tmp_path / "legacy_workflow_runs.db"
     with open_connection(str(path)) as connection:
@@ -448,7 +498,60 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     assert default.version == "1"
     assert default.is_active is True
     assert default.is_builtin is True
+    assert default.category == "default"
+    assert default.pinned is False
     assert all(definition.is_builtin is True for definition in first)
+    assert all(definition.category == "default" for definition in first)
+    assert all(definition.pinned is False for definition in first)
+
+
+def test_repository_persists_and_updates_workflow_display_metadata(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    display_yaml_text = yaml_text.replace(
+        "  name: 默认任务流程",
+        "  name: 默认任务流程\n  category: engineering\n  pinned: true",
+        1,
+    )
+
+    created = repository.create_workflow_definition(display_yaml_text)
+    original_sha = created.sha256
+    updated = repository.update_workflow_display_metadata(
+        created.id,
+        created.version,
+        category="release",
+        pinned=False,
+    )
+
+    assert created.category == "engineering"
+    assert created.pinned is True
+    assert updated.category == "release"
+    assert updated.pinned is False
+    assert updated.sha256 == original_sha
+    assert repository.get_workflow_definition(created.id, created.version) == updated
+
+
+def test_repository_lists_pinned_workflows_first(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    first_yaml = yaml_text.replace("id: default_builtin", "id: z_workflow", 1).replace(
+        "name: 默认任务流程",
+        "name: Z Workflow",
+        1,
+    )
+    pinned_yaml = yaml_text.replace("id: default_builtin", "id: a_workflow", 1).replace(
+        "name: 默认任务流程",
+        "name: A Workflow",
+        1,
+    )
+
+    repository.create_workflow_definition(first_yaml)
+    pinned = repository.create_workflow_definition(pinned_yaml)
+    repository.update_workflow_display_metadata(pinned.id, pinned.version, pinned=True)
+
+    definitions = repository.list_workflow_definitions(limit=10)
+    assert definitions[0].id == "a_workflow"
+    assert definitions[0].pinned is True
 
 
 def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):

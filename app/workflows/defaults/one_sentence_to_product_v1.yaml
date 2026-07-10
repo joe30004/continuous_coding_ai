@@ -1,0 +1,138 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: one_sentence_to_product
+  version: 1
+  name: 一句话需求到产品交付
+  description: 将一句话需求拆解为需求包，在隔离 worktree 中实现、验证、提交，并交付合并建议。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: intake
+
+  phases:
+    - id: understand
+      name: 需求理解
+      description: 标准化一句话需求，产出验收标准、任务拆分、风险和测试计划。
+      order: 1
+    - id: implement
+      name: 开发实现
+      description: 创建需求级 worktree，在隔离分支中实现并自测。
+      order: 2
+    - id: integrate
+      name: 集成合并
+      description: 审查并提交 feature branch，交付合并建议；MVP 不自动合并主分支。
+      order: 3
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      read:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+        - "README*"
+        - "pyproject.toml"
+      write:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+    commands:
+      allow:
+        - argv: ["git"]
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: understand
+
+    - id: requirement_breakdown
+      uses: builtin:requirement_breakdown
+      phase: understand
+      needs: [intake]
+      with:
+        instruction: |
+          Analyze the user's one-line requirement.
+          Produce a structured requirement package with:
+          - normalized requirement
+          - assumptions
+          - acceptance criteria
+          - implementation tasks with dependencies and risk
+          - test plan
+          - whether human approval is required before merge
+
+    - id: create_worktree
+      uses: builtin:git_worktree_create
+      phase: implement
+      needs: [requirement_breakdown]
+      with:
+        branch_prefix: feature
+        base_branch: "{{ project.default_branch }}"
+        worktree_dir: ".task-manager/worktrees"
+        timeout_seconds: 300
+
+    - id: implement_in_worktree
+      uses: builtin:agent_implement_in_worktree
+      phase: implement
+      needs: [create_worktree]
+      with:
+        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Implement the requirement package in the created worktree.
+          Follow the task list and acceptance criteria.
+          Add or update tests where appropriate.
+        allowed_paths:
+          - "app/**"
+          - "src/**"
+          - "tests/**"
+          - "DOCS/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: verify_in_worktree
+      uses: builtin:run_tests
+      phase: implement
+      needs: [implement_in_worktree]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "pytest"
+        timeout_seconds: 600
+
+    - id: review
+      uses: builtin:agent_review
+      phase: integrate
+      needs: [verify_in_worktree]
+      with:
+        instruction: |
+          Review the implementation for correctness, missing acceptance criteria,
+          test coverage, and merge risk. Do not merge.
+        model: claude-opus-4-8
+        effort: high
+        include_paths:
+          - "app"
+          - "src"
+          - "tests"
+          - "DOCS"
+
+    - id: commit_feature_branch
+      uses: builtin:git_commit
+      phase: integrate
+      needs: [review]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        message: "Implement {{ task.title }}"
+        timeout_seconds: 300
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: integrate
+      needs: [commit_feature_branch]

@@ -1,9 +1,11 @@
 import base64
 import json
 import os
+import re
 import subprocess
 import urllib.error
 import urllib.request
+from pathlib import Path
 from time import perf_counter
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -95,6 +97,23 @@ class GitCheckoutConfig(BaseModel):
     ref: str
     paths: list[str] = Field(min_length=1)
     cwd: str | None = None
+    timeout_seconds: float = Field(default=300, gt=0, le=600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class GitWorktreeCreateConfig(BaseModel):
+    branch_prefix: str = "feature"
+    base_branch: str | None = None
+    worktree_dir: str = ".task-manager/worktrees"
+    timeout_seconds: float = Field(default=300, gt=0, le=600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class GitCommitConfig(BaseModel):
+    cwd: str | None = None
+    message: str
     timeout_seconds: float = Field(default=300, gt=0, le=600)
 
     model_config = ConfigDict(extra="forbid")
@@ -427,6 +446,129 @@ def git_checkout(
     )
 
 
+def git_worktree_create(
+    state: TaskGraphState,
+    config: GitWorktreeCreateConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = generic._project_root(state)
+    permissions = runtime.get("permissions", {})
+    base_branch = generic._render_template(config.base_branch, state) if config.base_branch else None
+    branch_prefix = _sanitize_branch_segment(generic._render_template(config.branch_prefix, state))
+    slug = _slugify_branch_segment(state["title"] or state["task_id"])
+    branch_name = f"{branch_prefix}/{state['task_id']}-{slug}"[:100].rstrip("-/")
+    worktree_root = _resolve_worktree_dir(repo_root, config.worktree_dir)
+    worktree_path = worktree_root / _slugify_path_segment(f"{state['task_id']}-{slug}")
+
+    _ensure_command_allowed_by_name("git", permissions)
+    _ensure_clean_git_worktree(repo_root, config.timeout_seconds)
+    worktree_root.mkdir(parents=True, exist_ok=True)
+
+    argv = ["git", "worktree", "add", "-b", branch_name, str(worktree_path)]
+    if base_branch:
+        argv.append(base_branch)
+    result = _run_subprocess(argv, cwd=repo_root, timeout_seconds=config.timeout_seconds)
+    passed = result["exit_code"] == 0 and not result["timed_out"]
+    if not passed:
+        raise RuntimeError(result["stderr"] or result["stdout"] or "git worktree add failed")
+
+    payload = _artifact_payload(
+        stage="IMPLEMENT",
+        stage_status=STAGE_STATUS_COMPLETED,
+        summary=f"Created worktree branch {branch_name}.",
+        ui_title="Git worktree created",
+        values={
+            "type": "WORKTREE_CREATED",
+            "repo_path": str(repo_root),
+            "worktree_path": str(worktree_path.resolve()),
+            "branch_name": branch_name,
+            "base_branch": base_branch,
+            "command": " ".join(argv),
+            **result,
+        },
+        preview_fields=[
+            preview_field("Branch", branch_name),
+            preview_field("Worktree", str(worktree_path)),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="WORKTREE_CREATED",
+        name="Git worktree created",
+        payload=payload,
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
+def git_commit(
+    state: TaskGraphState,
+    config: GitCommitConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = generic._project_root(state)
+    permissions = runtime.get("permissions", {})
+    cwd_text = generic._render_template(config.cwd, state) if config.cwd is not None else str(repo_root)
+    cwd = _resolve_git_cwd(repo_root, cwd_text)
+    message = generic._render_template(config.message, state)
+    _ensure_command_allowed_by_name("git", permissions)
+
+    status_result = _run_subprocess(
+        ["git", "status", "--porcelain"], cwd=cwd, timeout_seconds=config.timeout_seconds
+    )
+    if status_result["exit_code"] != 0 or status_result["timed_out"]:
+        raise RuntimeError(status_result["stderr"] or "git status failed")
+    changed_files = [line[3:] for line in status_result["stdout"].splitlines() if len(line) > 3]
+    if not changed_files:
+        raise RuntimeError("No changes to commit")
+
+    add_result = _run_subprocess(["git", "add", "--all"], cwd=cwd, timeout_seconds=config.timeout_seconds)
+    if add_result["exit_code"] != 0 or add_result["timed_out"]:
+        raise RuntimeError(add_result["stderr"] or "git add failed")
+    commit_result = _run_subprocess(
+        ["git", "commit", "-m", message], cwd=cwd, timeout_seconds=config.timeout_seconds
+    )
+    if commit_result["exit_code"] != 0 or commit_result["timed_out"]:
+        raise RuntimeError(commit_result["stderr"] or "git commit failed")
+    sha_result = _run_subprocess(
+        ["git", "rev-parse", "HEAD"], cwd=cwd, timeout_seconds=config.timeout_seconds
+    )
+    branch_result = _run_subprocess(
+        ["git", "branch", "--show-current"], cwd=cwd, timeout_seconds=config.timeout_seconds
+    )
+    commit_sha = sha_result["stdout"].strip() if sha_result["exit_code"] == 0 else None
+    branch_name = branch_result["stdout"].strip() if branch_result["exit_code"] == 0 else None
+    payload = _artifact_payload(
+        stage="DELIVER",
+        stage_status=STAGE_STATUS_COMPLETED,
+        summary=f"Created git commit {commit_sha or ''}.".strip(),
+        ui_title="Git commit created",
+        values={
+            "type": "GIT_COMMIT_CREATED",
+            "cwd": str(cwd),
+            "branch_name": branch_name,
+            "commit_sha": commit_sha,
+            "message": message,
+            "changed_files": changed_files,
+            "stdout": commit_result["stdout"],
+            "stderr": commit_result["stderr"],
+        },
+        preview_fields=[
+            preview_field("Branch", branch_name),
+            preview_field("Commit", commit_sha),
+            preview_field("Files", len(changed_files)),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="DELIVER",
+        artifact_type="GIT_COMMIT_CREATED",
+        name="Git commit created",
+        payload=payload,
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
 def upload_artifact(
     state: TaskGraphState,
     config: UploadArtifactConfig,
@@ -618,6 +760,85 @@ def _run_quality_command(
         failure_summary=f"{ui_title} failed.",
         stage="VERIFY",
     )
+
+
+def _ensure_command_allowed_by_name(command: str, permissions: dict[str, Any]) -> None:
+    generic._ensure_command_allowed([command], permissions)
+
+
+def _resolve_worktree_dir(repo_root: Path, raw_path: str) -> Path:
+    if not raw_path:
+        raise generic.PermissionError("worktree_dir is required")
+    if Path(raw_path).is_absolute():
+        raise generic.PermissionError(f"worktree_dir must be relative: {raw_path}")
+    relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
+    if relative_path == "." or ".git" in relative_path.split("/"):
+        raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
+    return target_path
+
+
+def _resolve_git_cwd(repo_root: Path, raw_cwd: str) -> Path:
+    return generic._resolve_cwd(repo_root, raw_cwd)
+
+
+def _ensure_clean_git_worktree(repo_root: Path, timeout_seconds: float) -> None:
+    result = _run_subprocess(
+        ["git", "status", "--porcelain"], cwd=repo_root, timeout_seconds=timeout_seconds
+    )
+    if result["exit_code"] != 0 or result["timed_out"]:
+        raise RuntimeError(result["stderr"] or "git status failed")
+    if result["stdout"].strip():
+        raise RuntimeError("Refusing to create a worktree from a dirty repository")
+
+
+def _run_subprocess(argv: list[str], *, cwd: Path, timeout_seconds: float) -> dict[str, Any]:
+    executable_argv = generic._normalize_executable(argv)
+    env = {**os.environ, VERIFY_ACTIVE_ENV: "1"}
+    timed_out = False
+    try:
+        completed = subprocess.run(
+            executable_argv,
+            cwd=str(cwd),
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=timeout_seconds,
+            shell=False,
+            check=False,
+        )
+        stdout = completed.stdout
+        stderr = completed.stderr
+        exit_code = completed.returncode
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        stdout = generic._stringify_output(exc.stdout)
+        stderr = generic._stringify_output(exc.stderr)
+        exit_code = None
+    return {
+        "argv": argv,
+        "stdout": stdout,
+        "stderr": stderr,
+        "exit_code": exit_code,
+        "passed": exit_code == 0 and not timed_out,
+        "timed_out": timed_out,
+    }
+
+
+def _sanitize_branch_segment(value: str) -> str:
+    segment = _slugify_branch_segment(value)
+    if segment.startswith("-"):
+        raise generic.PermissionError(f"Branch segment cannot start with '-': {value}")
+    return segment
+
+
+def _slugify_branch_segment(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._/-]+", "-", value.strip()).strip("-/.").lower()
+    return slug or "feature"
+
+
+def _slugify_path_segment(value: str) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", value.strip()).strip("-.").lower()
+    return slug or "task"
 
 
 def _run_command_artifact(

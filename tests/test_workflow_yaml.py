@@ -33,6 +33,8 @@ def test_default_workflow_yaml_matches_current_builtin_flow():
     assert workflow.kind == "Workflow"
     assert workflow.metadata.id == "default_builtin"
     assert workflow.metadata.version == 1
+    assert workflow.metadata.category == "default"
+    assert workflow.metadata.pinned is False
     assert workflow.spec.entrypoint == "intake"
     assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == [
         ("intake", "builtin:intake", []),
@@ -47,6 +49,27 @@ def test_default_workflow_validates_against_builtin_registry():
     validate_workflow(load_default_workflow(), build_default_registry())
 
 
+def test_workflow_metadata_accepts_display_fields_without_changing_hash():
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    baseline = load_workflow_yaml_text(yaml_text)
+    with_display = load_workflow_yaml_text(
+        yaml_text.replace(
+            "  name: 默认任务流程",
+            "  name: 默认任务流程\n  category: engineering\n  pinned: true",
+            1,
+        )
+    )
+    blank_category = load_workflow_yaml_text(
+        yaml_text.replace("  name: 默认任务流程", "  name: 默认任务流程\n  category: ' '", 1)
+    )
+
+    assert with_display.metadata.category == "engineering"
+    assert with_display.metadata.pinned is True
+    assert blank_category.metadata.category == "default"
+    assert workflow_sha256(with_display) == workflow_sha256(baseline)
+    assert workflow_normalized_json(with_display) == workflow_normalized_json(baseline)
+
+
 def test_default_registry_includes_generic_stage_2_nodes():
     registry = build_default_registry()
 
@@ -55,6 +78,10 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:run_command" in registry.keys()
     assert "builtin:agent_implement" in registry.keys()
     assert "builtin:agent_implement_cli" in registry.keys()
+    assert "builtin:requirement_breakdown" in registry.keys()
+    assert "builtin:agent_implement_in_worktree" in registry.keys()
+    assert "builtin:git_worktree_create" in registry.keys()
+    assert "builtin:git_commit" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
@@ -269,6 +296,24 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("deliver", "builtin:deliver", ["notify"]),
             ],
         ),
+        (
+            "one_sentence_to_product_v1.yaml",
+            "one_sentence_to_product",
+            [
+                ("intake", "builtin:intake", []),
+                ("requirement_breakdown", "builtin:requirement_breakdown", ["intake"]),
+                ("create_worktree", "builtin:git_worktree_create", ["requirement_breakdown"]),
+                (
+                    "implement_in_worktree",
+                    "builtin:agent_implement_in_worktree",
+                    ["create_worktree"],
+                ),
+                ("verify_in_worktree", "builtin:run_tests", ["implement_in_worktree"]),
+                ("review", "builtin:agent_review", ["verify_in_worktree"]),
+                ("commit_feature_branch", "builtin:git_commit", ["review"]),
+                ("deliver", "builtin:deliver", ["commit_feature_branch"]),
+            ],
+        ),
     ],
 )
 def test_priority_software_workflows_validate_against_builtin_registry(
@@ -286,6 +331,15 @@ def test_builtin_workflow_catalog_paths_exist_and_validate():
     for workflow_path in BUILTIN_WORKFLOW_PATHS:
         assert workflow_path.exists()
         validate_workflow(load_workflow_yaml(workflow_path), registry)
+
+
+def test_one_sentence_to_product_workflow_declares_three_phases():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("one_sentence_to_product_v1.yaml"))
+
+    assert [phase.id for phase in workflow.spec.phases] == ["understand", "implement", "integrate"]
+    assert {node.phase for node in workflow.spec.nodes} == {"understand", "implement", "integrate"}
+    assert workflow.metadata.category == "engineering"
+    assert workflow.metadata.pinned is True
 
 
 def test_agent_implement_cli_workflow_validates_with_command_permissions():

@@ -194,6 +194,49 @@ def test_agent_implement_rejects_unsafe_allowed_paths(tmp_path, monkeypatch):
         )
 
 
+def test_requirement_breakdown_emits_requirement_package(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        agent,
+        "_invoke_claude_for_requirement_breakdown",
+        lambda _prompt, _config: review_response("Goal: ship it"),
+    )
+
+    result = agent.requirement_breakdown(
+        make_state(tmp_path),
+        agent.RequirementBreakdownConfig(instruction="Break it down"),
+        {},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == ["REQUIREMENT_PACKAGE"]
+    payload = result["artifacts"][0]["payload"]
+    assert payload["package"] == "Goal: ship it"
+    assert payload["model"] == "claude-opus-4-8"
+
+
+def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, monkeypatch):
+    worktree = tmp_path / "worktree"
+    source = worktree / "src" / "hello.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    stub_patch(monkeypatch, diff)
+
+    result = agent.agent_implement_in_worktree(
+        make_state(tmp_path),
+        agent.AgentImplementInWorktreeConfig(
+            worktree_path=str(worktree),
+            allowed_paths=["src/**"],
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert source.read_text(encoding="utf-8") == "new\n"
+    assert result["artifacts"][0]["payload"]["applied"] is True
+    assert result["artifacts"][0]["payload"]["worktree_path"] == str(worktree.resolve())
+
+
 def test_agent_implement_config_rejects_local_cli_backend():
     with pytest.raises(ValueError, match="anthropic_sdk"):
         agent.AgentImplementConfig.model_validate(

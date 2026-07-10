@@ -25,6 +25,7 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_DIR / "issue_triage_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "docs_publish_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "scheduled_maintenance_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "one_sentence_to_product_v1.yaml",
 )
 
 
@@ -48,8 +49,13 @@ def load_default_workflow() -> WorkflowDefinition:
 
 
 def workflow_normalized_json(workflow: WorkflowDefinition) -> str:
+    normalized = workflow.model_dump(by_alias=True, mode="json")
+    metadata = normalized.get("metadata")
+    if isinstance(metadata, dict):
+        metadata.pop("category", None)
+        metadata.pop("pinned", None)
     return json.dumps(
-        workflow.model_dump(by_alias=True, mode="json"),
+        normalized,
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

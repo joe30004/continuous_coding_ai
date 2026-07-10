@@ -18,6 +18,7 @@ from app.api.schemas import (
     TaskEventResponse,
     TaskResponse,
     TaskSummary,
+    UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
     ValidateWorkflowRequest,
     ValidateWorkflowResponse,
@@ -94,6 +95,8 @@ def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
         is_active=definition.is_active,
         is_builtin=definition.is_builtin,
         can_delete=not definition.is_builtin,
+        category=definition.category,
+        pinned=definition.pinned,
         created_at=definition.created_at,
         updated_at=definition.updated_at,
     )
@@ -866,6 +869,23 @@ def ui() -> str:
             </div>
             <span id="workflow-count" class="badge primary-soft">0 workflows</span>
           </div>
+          <div class="row workflow-filter-bar">
+            <label>Search
+              <input id="workflow-search" placeholder="搜索名称、ID、描述或分类">
+            </label>
+            <label>Category
+              <select id="workflow-category-filter">
+                <option value="">全部分类</option>
+              </select>
+            </label>
+            <label>Pinned
+              <select id="workflow-pinned-filter">
+                <option value="all">全部</option>
+                <option value="pinned">仅置顶</option>
+                <option value="unpinned">未置顶</option>
+              </select>
+            </label>
+          </div>
           <div id="workflow-list" class="workflow-definition-list">
             <p class="muted">正在加载 workflow definitions...</p>
           </div>
@@ -1141,6 +1161,9 @@ def ui() -> str:
       selectedProjectId: null,
       workflows: [],
       selectedWorkflowKey: null,
+      workflowSearch: '',
+      workflowCategoryFilter: '',
+      workflowPinnedFilter: 'all',
       workflowDetailsByKey: {},
       builtins: [],
       backends: [],
@@ -1358,9 +1381,78 @@ def ui() -> str:
       return { id: key.slice(0, index), version: key.slice(index + 1) };
     }
 
+    function workflowCategory(workflow) {
+      const category = String(workflow?.category || '').trim();
+      return category || 'default';
+    }
+
+    function workflowPinned(workflow) {
+      return Boolean(workflow?.pinned);
+    }
+
     function workflowLabel(workflow) {
       const active = workflow.is_active ? ' · active' : '';
-      return `${workflow.name} (${workflow.id}@${workflow.version})${active}`;
+      const pinned = workflowPinned(workflow) ? '★ ' : '';
+      const category = workflowCategory(workflow);
+      const identity = `${workflow.name} (${workflow.id}@${workflow.version})`;
+      return `${pinned}${identity} · ${category}${active}`;
+    }
+
+    function compareWorkflows(a, b) {
+      if (workflowPinned(a) !== workflowPinned(b)) return workflowPinned(a) ? -1 : 1;
+      const categoryCompare = workflowCategory(a).localeCompare(workflowCategory(b));
+      if (categoryCompare) return categoryCompare;
+      const nameCompare = String(a.name || '').localeCompare(String(b.name || ''));
+      if (nameCompare) return nameCompare;
+      const idCompare = String(a.id || '').localeCompare(String(b.id || ''));
+      if (idCompare) return idCompare;
+      return String(a.version || '').localeCompare(
+        String(b.version || ''),
+        undefined,
+        { numeric: true },
+      );
+    }
+
+    function sortedWorkflows(workflows = state.workflows) {
+      return [...workflows].sort(compareWorkflows);
+    }
+
+    function workflowMatchesFilters(workflow) {
+      const search = state.workflowSearch.trim().toLowerCase();
+      const category = workflowCategory(workflow);
+      if (state.workflowCategoryFilter && category !== state.workflowCategoryFilter) return false;
+      if (state.workflowPinnedFilter === 'pinned' && !workflowPinned(workflow)) return false;
+      if (state.workflowPinnedFilter === 'unpinned' && workflowPinned(workflow)) return false;
+      if (!search) return true;
+      return [workflow.id, workflow.name, workflow.description, category]
+        .some((value) => String(value || '').toLowerCase().includes(search));
+    }
+
+    function filteredWorkflows() {
+      return sortedWorkflows(state.workflows).filter(workflowMatchesFilters);
+    }
+
+    function workflowCategories() {
+      return [...new Set(state.workflows.map(workflowCategory))].sort((a, b) => a.localeCompare(b));
+    }
+
+    function renderWorkflowFilters() {
+      const categorySelect = document.querySelector('#workflow-category-filter');
+      const searchInput = document.querySelector('#workflow-search');
+      const pinnedSelect = document.querySelector('#workflow-pinned-filter');
+      if (!categorySelect || !searchInput || !pinnedSelect) return;
+      searchInput.value = state.workflowSearch;
+      pinnedSelect.value = state.workflowPinnedFilter;
+      const categories = workflowCategories();
+      categorySelect.innerHTML = `
+        <option value="">全部分类</option>
+        ${categories.map((category) => `
+          <option value="${escapeHtml(category)}"
+            ${category === state.workflowCategoryFilter ? 'selected' : ''}>
+            ${escapeHtml(category)}
+          </option>
+        `).join('')}
+      `;
     }
 
     function selectedWorkflowSummary() {
@@ -1514,10 +1606,16 @@ def ui() -> str:
 
     function readWorkflowPermissionsFromForm() {
       const llmAllow = document.querySelector('#workflow-permissions-llm-allow')?.checked || false;
+      const filesystemRead = document.querySelector(
+        '#workflow-permissions-filesystem-read',
+      )?.value;
+      const filesystemWrite = document.querySelector(
+        '#workflow-permissions-filesystem-write',
+      )?.value;
       return {
         llmAllow,
-        filesystemRead: linesToArray(document.querySelector('#workflow-permissions-filesystem-read')?.value),
-        filesystemWrite: linesToArray(document.querySelector('#workflow-permissions-filesystem-write')?.value),
+        filesystemRead: linesToArray(filesystemRead),
+        filesystemWrite: linesToArray(filesystemWrite),
         commandsAllow: linesToCommandAllows(
           document.querySelector('#workflow-permissions-commands-allow')?.value,
         ),
@@ -1535,9 +1633,21 @@ def ui() -> str:
         ['llm', 'allow'],
         formPermissions.llmAllow ? true : undefined,
       );
-      setOrDeleteKnownPermission(permissions, ['filesystem', 'read'], formPermissions.filesystemRead);
-      setOrDeleteKnownPermission(permissions, ['filesystem', 'write'], formPermissions.filesystemWrite);
-      setOrDeleteKnownPermission(permissions, ['commands', 'allow'], formPermissions.commandsAllow);
+      setOrDeleteKnownPermission(
+        permissions,
+        ['filesystem', 'read'],
+        formPermissions.filesystemRead,
+      );
+      setOrDeleteKnownPermission(
+        permissions,
+        ['filesystem', 'write'],
+        formPermissions.filesystemWrite,
+      );
+      setOrDeleteKnownPermission(
+        permissions,
+        ['commands', 'allow'],
+        formPermissions.commandsAllow,
+      );
       setOrDeleteKnownPermission(
         permissions,
         ['network', 'http', 'allow'],
@@ -1555,7 +1665,9 @@ def ui() -> str:
       if (!command) return;
       const existing = valueAtPath(permissions, ['commands', 'allow']);
       const allows = Array.isArray(existing) ? existing : [];
-      const hasCommand = allows.some((entry) => Array.isArray(entry?.argv) && entry.argv[0] === command);
+      const hasCommand = allows.some(
+        (entry) => Array.isArray(entry?.argv) && entry.argv[0] === command,
+      );
       if (!hasCommand) {
         setValueAtPath(permissions, ['commands', 'allow'], [...allows, { argv: [command] }]);
       }
@@ -1931,15 +2043,21 @@ def ui() -> str:
     }
 
     function renderWorkflowSelectors() {
-      const options = state.workflows.length
-        ? state.workflows.map((workflow) => {
-          const key = workflowKey(workflow.id, workflow.version);
-          const selected = key === state.selectedWorkflowKey ? 'selected' : '';
-          return `
-            <option value="${escapeHtml(key)}" ${selected}>
-              ${escapeHtml(workflowLabel(workflow))}
-            </option>
-          `;
+      const workflows = sortedWorkflows();
+      const options = workflows.length
+        ? workflowCategories().map((category) => {
+          const categoryOptions = workflows
+            .filter((workflow) => workflowCategory(workflow) === category)
+            .map((workflow) => {
+              const key = workflowKey(workflow.id, workflow.version);
+              const selected = key === state.selectedWorkflowKey ? 'selected' : '';
+              return `
+                <option value="${escapeHtml(key)}" ${selected}>
+                  ${escapeHtml(workflowLabel(workflow))}
+                </option>
+              `;
+            }).join('');
+          return `<optgroup label="${escapeHtml(category)}">${categoryOptions}</optgroup>`;
         }).join('')
         : '<option value="">暂无 Workflow</option>';
       document.querySelector('#workflow-select').innerHTML = options;
@@ -1958,16 +2076,23 @@ def ui() -> str:
     function renderWorkflowList() {
       const countTarget = document.querySelector('#workflow-count');
       const listTarget = document.querySelector('#workflow-list');
-      countTarget.textContent = `${state.workflows.length} workflows`;
+      renderWorkflowFilters();
+      const workflows = filteredWorkflows();
+      countTarget.textContent = `${workflows.length}/${state.workflows.length} workflows`;
       if (!state.workflows.length) {
         listTarget.innerHTML = '<p class="muted">暂无 Workflow。</p>';
         return;
       }
-      const rows = state.workflows.map((workflow) => {
+      if (!workflows.length) {
+        listTarget.innerHTML = '<p class="muted">没有匹配当前筛选条件的 Workflow。</p>';
+        return;
+      }
+      const rows = workflows.map((workflow) => {
         const key = workflowKey(workflow.id, workflow.version);
         const selected = key === state.selectedWorkflowKey ? 'selected' : '';
         const activeStatus = workflow.is_active ? 'SUCCEEDED' : 'PENDING';
         const activeLabel = workflow.is_active ? 'active' : 'inactive';
+        const pinned = workflowPinned(workflow);
         const versionSummary = workflowVersionSummary(workflow);
         return `
           <tr class="${selected}" data-workflow-card-key="${escapeHtml(key)}">
@@ -1975,8 +2100,17 @@ def ui() -> str:
               <strong>${escapeHtml(workflow.name)}</strong>
               <div class="muted">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</div>
             </td>
+            <td><span class="badge neutral">${escapeHtml(workflowCategory(workflow))}</span></td>
+            <td>
+              <button type="button" class="secondary" data-workflow-pin="${escapeHtml(key)}"
+                aria-label="${pinned ? '取消置顶' : '置顶'} ${escapeHtml(workflow.name)}">
+                ${pinned ? '★ 已置顶' : '☆ 置顶'}
+              </button>
+            </td>
             <td>${escapeHtml(workflow.description || '未设置描述')}</td>
-            <td><span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span></td>
+            <td>
+              <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
+            </td>
             <td>${escapeHtml(versionSummary.count)}</td>
             <td>${escapeHtml(versionSummary.activeLabel)}</td>
             <td>${escapeHtml(workflow.updated_at)}</td>
@@ -2001,6 +2135,8 @@ def ui() -> str:
           <thead>
             <tr>
               <th>Workflow</th>
+              <th>Category</th>
+              <th>Pinned</th>
               <th>Description</th>
               <th>Status</th>
               <th>Versions</th>
@@ -2012,6 +2148,9 @@ def ui() -> str:
           <tbody>${rows}</tbody>
         </table>
       `;
+      listTarget.querySelectorAll('[data-workflow-pin]').forEach((button) => {
+        button.addEventListener('click', () => toggleWorkflowPinned(button.dataset.workflowPin));
+      });
       listTarget.querySelectorAll('[data-workflow-view]').forEach((button) => {
         button.addEventListener('click', () => navigateWorkflowView(button.dataset.workflowView));
       });
@@ -2024,6 +2163,32 @@ def ui() -> str:
       listTarget.querySelectorAll('[data-workflow-delete]').forEach((button) => {
         button.addEventListener('click', () => deleteWorkflow(button.dataset.workflowDelete));
       });
+    }
+
+    async function toggleWorkflowPinned(key) {
+      const workflow = state.workflows.find(
+        (item) => workflowKey(item.id, item.version) === key
+      );
+      if (!workflow) return;
+      try {
+        const updated = await api(
+          `/workflows/${encodeURIComponent(workflow.id)}/versions/${encodeURIComponent(workflow.version)}/display`,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ pinned: !workflowPinned(workflow) }),
+          },
+        );
+        const index = state.workflows.findIndex(
+          (item) => workflowKey(item.id, item.version) === key
+        );
+        if (index >= 0) state.workflows[index] = updated;
+        state.workflowDetailsByKey[key] = updated;
+        renderWorkflowSelectors();
+        renderWorkflowList();
+        showMessage(updated.pinned ? 'Workflow 已置顶。' : 'Workflow 已取消置顶。', 'ok');
+      } catch (error) {
+        showMessage(`更新置顶状态失败：${error.message}`, 'bad');
+      }
     }
 
     async function getWorkflowDetail(id, version, { force = false } = {}) {
@@ -2944,6 +3109,14 @@ def ui() -> str:
             <small class="muted">Name</small><div>${escapeHtml(definition.name)}</div>
           </div>
           <div class="detail-item">
+            <small class="muted">Category</small>
+            <div>${escapeHtml(workflowCategory(definition))}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Pinned</small>
+            <div>${workflowPinned(definition) ? '★ 已置顶' : '未置顶'}</div>
+          </div>
+          <div class="detail-item">
             <small class="muted">Active</small>
             <div>
               <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
@@ -3762,6 +3935,8 @@ def ui() -> str:
         }
         documentValue.metadata.id = await uniqueWorkflowCopyId(definition.id);
         documentValue.metadata.name = `${definition.name} COPY`;
+        documentValue.metadata.category = workflowCategory(definition);
+        documentValue.metadata.pinned = false;
         const copied = await api('/workflows', {
           method: 'POST',
           body: JSON.stringify({
@@ -4031,6 +4206,18 @@ def ui() -> str:
         if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#workflow-search', 'input', (event) => {
+        state.workflowSearch = event.target.value;
+        renderWorkflowList();
+      });
+      bindRequired('#workflow-category-filter', 'change', (event) => {
+        state.workflowCategoryFilter = event.target.value;
+        renderWorkflowList();
+      });
+      bindRequired('#workflow-pinned-filter', 'change', (event) => {
+        state.workflowPinnedFilter = event.target.value || 'all';
+        renderWorkflowList();
+      });
       bindRequired('#workflow-select', 'change', async (event) => {
         state.selectedWorkflowKey = event.target.value || null;
         state.selectedWorkflowNodeId = null;
@@ -4193,6 +4380,28 @@ def get_editable_workflow(
         draft=to_workflow_draft_response(draft) if draft else None,
         versions=[to_workflow_definition_summary(definition) for definition in versions],
     )
+
+
+@router.patch(
+    "/workflows/{workflow_id}/versions/{version}/display",
+    response_model=WorkflowDefinitionResponse,
+)
+def update_workflow_display(
+    workflow_id: str,
+    version: str,
+    request: UpdateWorkflowDisplayRequest,
+    repository: RepositoryDep,
+) -> WorkflowDefinitionResponse:
+    try:
+        definition = repository.update_workflow_display_metadata(
+            workflow_id,
+            version,
+            category=request.category,
+            pinned=request.pinned,
+        )
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return to_workflow_definition_response(definition)
 
 
 @router.put("/workflows/{workflow_id}/draft", response_model=WorkflowDraftResponse)

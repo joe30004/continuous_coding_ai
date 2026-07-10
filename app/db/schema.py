@@ -67,6 +67,8 @@ CREATE TABLE IF NOT EXISTS workflow_definitions (
   sha256 TEXT NOT NULL,
   is_active INTEGER NOT NULL DEFAULT 0,
   is_builtin INTEGER NOT NULL DEFAULT 0,
+  category TEXT NOT NULL DEFAULT 'default',
+  pinned INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   PRIMARY KEY (id, version)
@@ -245,6 +247,29 @@ def _migrate_workflow_definition_builtin_column(connection) -> None:
     )
 
 
+def _migrate_workflow_definition_display_columns(connection) -> None:
+    if not _table_has_column(connection, "workflow_definitions", "category"):
+        connection.execute(
+            "ALTER TABLE workflow_definitions ADD COLUMN category TEXT NOT NULL DEFAULT 'default'"
+        )
+    if not _table_has_column(connection, "workflow_definitions", "pinned"):
+        connection.execute(
+            "ALTER TABLE workflow_definitions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"
+        )
+    connection.execute(
+        "UPDATE workflow_definitions SET category = 'default' "
+        "WHERE category IS NULL OR TRIM(category) = ''"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_definitions_category "
+        "ON workflow_definitions(category)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_definitions_pinned_category "
+        "ON workflow_definitions(pinned, category)"
+    )
+
+
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
     return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
@@ -337,4 +362,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_tasks_workflow_definition_columns(connection)
         _migrate_artifact_workflow_columns(connection)
         _migrate_workflow_definition_builtin_column(connection)
+        _migrate_workflow_definition_display_columns(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

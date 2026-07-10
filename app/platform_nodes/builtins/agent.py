@@ -37,12 +37,26 @@ class AgentImplementBaseConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class RequirementBreakdownConfig(BaseModel):
+    instruction: str | None = None
+    model: str = "claude-opus-4-8"
+    effort: EffortLevel = "high"
+    max_tokens: int = Field(default=16000, gt=0, le=128000)
+    context_artifact_limit: int = Field(default=5, ge=0, le=20)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class AgentImplementConfig(AgentImplementBaseConfig):
     backend: AnthropicSdkBackendConfig = Field(default_factory=AnthropicSdkBackendConfig)
 
 
 class AgentImplementCliConfig(AgentImplementBaseConfig):
     backend: LocalCliBackendConfig
+
+
+class AgentImplementInWorktreeConfig(AgentImplementConfig):
+    worktree_path: str
 
 
 class AgentReviewConfig(BaseModel):
@@ -74,6 +88,51 @@ REVIEW_SYSTEM_PROMPT = (
     "Do not produce a patch. Do not write files."
 )
 
+REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT = (
+    "You are a product requirement analyst for a YAML-configured task workflow platform.\n"
+    "Break the user's request into a concise implementation package for downstream agents.\n"
+    "Do not write code or modify files."
+)
+
+
+def requirement_breakdown(
+    state: TaskGraphState,
+    config: RequirementBreakdownConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    del runtime
+    instruction = (
+        generic._render_template(config.instruction, state)
+        if config.instruction is not None
+        else state["description"]
+    )
+    prompt = _build_requirement_prompt(state, config, instruction)
+    response = _invoke_claude_for_requirement_breakdown(prompt, config)
+    next_state = _append_artifact(
+        state,
+        stage="PLAN",
+        artifact_type="REQUIREMENT_PACKAGE",
+        name="Requirement package",
+        payload=_artifact_payload(
+            stage="PLAN",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Generated requirement breakdown package.",
+            ui_title="Requirement package",
+            values={
+                "package": response.text,
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+            },
+            preview_fields=[
+                preview_field("Model", config.model),
+                preview_field("Effort", config.effort),
+                preview_field("Package chars", len(response.text)),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
 
 def agent_implement(
     state: TaskGraphState,
@@ -101,6 +160,102 @@ def agent_implement_cli(
         runtime,
         source="agent_implement_cli",
     )
+
+
+def agent_implement_in_worktree(
+    state: TaskGraphState,
+    config: AgentImplementInWorktreeConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    worktree_path = generic._render_template(config.worktree_path, state)
+    worktree_root = Path(worktree_path).resolve()
+    if not worktree_root.exists() or not worktree_root.is_dir():
+        raise generic.PermissionError(f"Worktree path is not a directory: {worktree_root}")
+
+    worktree_state = {**state, "project": {**state["project"], "repo_path": str(worktree_root)}}
+    permissions = runtime.get("permissions", {})
+    _ensure_allowed_patterns_are_safe(config.allowed_paths)
+    instruction = (
+        generic._render_template(config.instruction, worktree_state)
+        if config.instruction is not None
+        else state["description"]
+    )
+    prompt = _build_patch_prompt(worktree_state, config, instruction)
+    response = _generate_patch_response(prompt, config, worktree_root)
+    patch_text = _extract_unified_diff(response.text)
+    patched_files = generic._parse_unified_patch(patch_text, worktree_root)
+    touched_files = sorted(patched_files)
+
+    prepared_files = []
+    for relative_path in touched_files:
+        _ensure_agent_path_allowed(relative_path, config.allowed_paths)
+        generic._ensure_write_allowed(relative_path, permissions)
+        _safe_relative_path, target_path = generic._resolve_project_path(worktree_root, relative_path)
+        prepared_files.append((relative_path, target_path, patched_files[relative_path]))
+
+    for _relative_path, target_path, patched_content in prepared_files:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        target_path.write_text(patched_content, encoding="utf-8")
+
+    backend_type = config.backend.type
+    diff_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="DIFF_PREVIEW",
+        name="Agent worktree patch",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Applied agent patch in worktree for {len(touched_files)} file(s).",
+            ui_title="Agent worktree patch",
+            values={
+                "diff": patch_text,
+                "files": touched_files,
+                "applied": True,
+                "source": "agent_implement_in_worktree",
+                "backend_type": backend_type,
+                "worktree_path": str(worktree_root),
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+            },
+            preview_fields=[
+                preview_field("Files", len(touched_files)),
+                preview_field("Applied", True),
+                preview_field("Backend", backend_type),
+                preview_field("Model", config.model),
+            ],
+        ),
+    )
+    result_state = _append_artifact(
+        diff_state,
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        name="Agent worktree implementation result",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Applied generated patch inside the worktree.",
+            ui_title="Agent worktree implementation result",
+            values={
+                "status": "patch_applied",
+                "applied": True,
+                "files_touched": touched_files,
+                "allowed_paths": config.allowed_paths,
+                "backend_type": backend_type,
+                "worktree_path": str(worktree_root),
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+            },
+            preview_fields=[
+                preview_field("Status", "patch_applied"),
+                preview_field("Applied", True),
+                preview_field("Files touched", len(touched_files)),
+            ],
+        ),
+    )
+    return {**result_state, "status": "SUCCEEDED"}
 
 
 def _run_agent_implement(
@@ -226,6 +381,52 @@ def agent_review(
         ),
     )
     return {**next_state, "status": "SUCCEEDED"}
+
+
+def _build_requirement_prompt(
+    state: TaskGraphState,
+    config: RequirementBreakdownConfig,
+    instruction: str,
+) -> str:
+    artifacts = state["artifacts"][-config.context_artifact_limit :]
+    artifact_summaries = []
+    for artifact in artifacts:
+        payload = artifact.get("payload", {})
+        artifact_summaries.append(
+            {
+                "type": artifact.get("type"),
+                "name": artifact.get("name"),
+                "summary": payload.get("summary") if isinstance(payload, dict) else None,
+            }
+        )
+    return "\n".join(
+        [
+            "Task title:",
+            state["title"],
+            "",
+            "Task description:",
+            state["description"],
+            "",
+            "Breakdown instruction:",
+            instruction,
+            "",
+            "Project:",
+            f"- id: {state['project'].get('id', '')}",
+            f"- name: {state['project'].get('name', '')}",
+            f"- repo_path: {state['project'].get('repo_path', '')}",
+            f"- default_branch: {state['project'].get('default_branch', '')}",
+            "",
+            "Recent workflow artifacts:",
+            repr(artifact_summaries),
+            "",
+            "Return a concise requirement package with these sections:",
+            "1. Goal",
+            "2. Scope",
+            "3. Implementation tasks",
+            "4. Verification plan",
+            "5. Risks and assumptions",
+        ]
+    )
 
 
 def _build_patch_prompt(
@@ -379,6 +580,17 @@ def _invoke_claude_for_patch(prompt: str, config: AgentImplementConfig) -> Agent
         output_label="implementation patch",
     )
     return backend.generate_patch(prompt=prompt, repo_root=Path.cwd())
+
+
+def _invoke_claude_for_requirement_breakdown(
+    prompt: str, config: RequirementBreakdownConfig
+) -> AgentReviewResponse:
+    return _invoke_claude(
+        prompt,
+        config,
+        REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT,
+        "requirement package",
+    )
 
 
 def _invoke_claude_for_review(prompt: str, config: AgentReviewConfig) -> AgentReviewResponse:

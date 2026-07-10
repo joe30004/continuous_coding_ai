@@ -128,6 +128,8 @@ class WorkflowDefinitionRecord:
     sha256: str
     is_active: bool
     is_builtin: bool
+    category: str
+    pinned: bool
     created_at: str
     updated_at: str
 
@@ -263,6 +265,17 @@ def _json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(value, ensure_ascii=False) if value is not None else None
 
 
+def _normalize_workflow_category(value: object) -> str:
+    if value is None:
+        return "default"
+    category = str(value).strip()
+    return category or "default"
+
+
+def _row_has_column(row: Any, column_name: str) -> bool:
+    return column_name in row.keys()
+
+
 def _project_from_row(row: Any) -> ProjectRecord:
     return ProjectRecord(
         id=row["id"],
@@ -329,6 +342,10 @@ def _workflow_definition_from_row(row: Any) -> WorkflowDefinitionRecord:
         sha256=row["sha256"],
         is_active=bool(row["is_active"]),
         is_builtin=bool(row["is_builtin"]),
+        category=_normalize_workflow_category(
+            row["category"] if _row_has_column(row, "category") else None
+        ),
+        pinned=bool(row["pinned"]) if _row_has_column(row, "pinned") else False,
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -494,6 +511,8 @@ class TaskRepository:
         version = str(workflow.metadata.version)
         normalized_json = workflow_normalized_json(workflow)
         sha256 = workflow_sha256(workflow)
+        category = _normalize_workflow_category(workflow.metadata.category)
+        pinned = bool(workflow.metadata.pinned)
         now = current_timestamp()
 
         with open_connection(self.sqlite_path) as connection:
@@ -549,10 +568,12 @@ class TaskRepository:
                   sha256,
                   is_active,
                   is_builtin,
+                  category,
+                  pinned,
                   created_at,
                   updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     workflow_id,
@@ -564,6 +585,8 @@ class TaskRepository:
                     sha256,
                     1 if is_active else 0,
                     1 if is_builtin else 0,
+                    category,
+                    1 if pinned else 0,
                     now,
                     now,
                 ),
@@ -601,6 +624,48 @@ class TaskRepository:
                 (workflow_id, str(version)),
             ).fetchone()
         return _workflow_definition_from_row(row) if row else None
+
+    def update_workflow_display_metadata(
+        self,
+        workflow_id: str,
+        version: str | int,
+        *,
+        category: str | None = None,
+        pinned: bool | None = None,
+    ) -> WorkflowDefinitionRecord:
+        definition = self.get_workflow_definition(workflow_id, version)
+        if definition is None:
+            raise WorkflowDefinitionNotFoundError(f"Workflow not found: {workflow_id}@{version}")
+
+        updates: list[str] = []
+        parameters: list[Any] = []
+        if category is not None:
+            updates.append("category = ?")
+            parameters.append(_normalize_workflow_category(category))
+        if pinned is not None:
+            updates.append("pinned = ?")
+            parameters.append(1 if pinned else 0)
+        if not updates:
+            return definition
+
+        now = current_timestamp()
+        updates.append("updated_at = ?")
+        parameters.append(now)
+        parameters.extend([workflow_id, str(version)])
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                f"""
+                UPDATE workflow_definitions
+                SET {', '.join(updates)}
+                WHERE id = ? AND version = ?
+                """,
+                parameters,
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, str(version)),
+            ).fetchone()
+        return _workflow_definition_from_row(row)
 
     def get_workflow_draft(self, workflow_id: str) -> WorkflowDraftRecord | None:
         with open_connection(self.sqlite_path) as connection:
@@ -680,7 +745,7 @@ class TaskRepository:
                 f"""
                 SELECT * FROM workflow_definitions
                 {where_clause}
-                ORDER BY id ASC, version ASC
+                ORDER BY pinned DESC, category ASC, id ASC, version ASC
                 LIMIT ?
                 """,
                 (*parameters, limit),

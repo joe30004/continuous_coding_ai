@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -208,3 +209,82 @@ def test_git_checkout_rejects_unsafe_ref(tmp_path):
                 }
             },
         )
+
+
+def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["default_branch"] = "main"
+
+    result = platform.git_worktree_create(
+        state,
+        platform.GitWorktreeCreateConfig(base_branch="{{ project.default_branch }}"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "WORKTREE_CREATED"
+    assert payload["branch_name"].startswith("feature/task-1-demo")
+    assert payload["base_branch"] == "main"
+    assert Path(payload["worktree_path"]).name == "task-1-demo"
+    assert calls[1][0][:4] == ["git", "worktree", "add", "-b"]
+
+
+def test_git_worktree_create_rejects_dirty_repository(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=" M app.py\n", stderr=""),
+    )
+
+    with pytest.raises(RuntimeError, match="dirty repository"):
+        platform.git_worktree_create(
+            make_state(tmp_path),
+            platform.GitWorktreeCreateConfig(),
+            {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+        )
+
+
+def test_git_commit_commits_changes_and_emits_artifact(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=" M src/hello.py\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="abc123\n", stderr="")
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="feature/task\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.git_commit(
+        make_state(tmp_path),
+        platform.GitCommitConfig(message="Implement {{ task.title }}"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "GIT_COMMIT_CREATED"
+    assert payload["commit_sha"] == "abc123"
+    assert payload["branch_name"] == "feature/task"
+    assert payload["message"] == "Implement Demo"
+    assert [call[0][:2] for call in calls] == [
+        ["git", "status"],
+        ["git", "add"],
+        ["git", "commit"],
+        ["git", "rev-parse"],
+        ["git", "branch"],
+    ]

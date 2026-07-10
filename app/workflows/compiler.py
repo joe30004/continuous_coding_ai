@@ -59,6 +59,28 @@ def _dependents(nodes: list[WorkflowNodeSpec]) -> dict[str, list[str]]:
     return dependents
 
 
+def _annotate_new_artifacts(
+    state: TaskGraphState,
+    *,
+    artifact_count: int,
+    node_id: str,
+    node_type: str,
+) -> TaskGraphState:
+    artifacts = list(state["artifacts"])
+    changed = False
+    for index in range(artifact_count, len(artifacts)):
+        artifact = artifacts[index]
+        payload = dict(artifact.get("payload", {}))
+        if payload.get("node_id") == node_id and payload.get("node_type") == node_type:
+            continue
+        payload.update({"node_id": node_id, "node_type": node_type})
+        artifacts[index] = {**artifact, "payload": payload}
+        changed = True
+    if not changed:
+        return state
+    return {**state, "artifacts": artifacts}
+
+
 def _step_event(
     state: TaskGraphState,
     *,
@@ -119,6 +141,12 @@ def _wrap_registered_node(
                 callbacks.on_step_failed(failed_event, exc)
             raise
 
+        next_state = _annotate_new_artifacts(
+            next_state,
+            artifact_count=artifact_count,
+            node_id=node_id,
+            node_type=node_type,
+        )
         if callbacks and callbacks.on_artifact_completed:
             for artifact in next_state["artifacts"][artifact_count:]:
                 callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))

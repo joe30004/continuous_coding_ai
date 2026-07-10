@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class CreateProjectRequest(BaseModel):
@@ -94,6 +94,8 @@ class WorkflowDefinitionSummary(BaseModel):
     is_active: bool
     is_builtin: bool
     can_delete: bool
+    category: str = "default"
+    pinned: bool = False
     created_at: str
     updated_at: str
 
@@ -110,6 +112,19 @@ class CreateWorkflowRequest(BaseModel):
 
 class UpdateWorkflowDraftRequest(BaseModel):
     yaml_text: str = Field(min_length=1)
+
+
+class UpdateWorkflowDisplayRequest(BaseModel):
+    category: str | None = Field(default=None, max_length=100)
+    pinned: bool | None = None
+
+    @field_validator("category", mode="before")
+    @classmethod
+    def normalize_category(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        category = str(value).strip()
+        return category or "default"
 
 
 class WorkflowDraftResponse(BaseModel):

@@ -39,9 +39,35 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
             raise WorkflowValidationError(f"Invalid config for node {node.id}: {exc}") from exc
         _ensure_capability_permissions(node, registration.capabilities, workflow.spec.permissions)
 
+    _ensure_phase_references(workflow)
     _ensure_acyclic(nodes)
     _ensure_serial(nodes)
     _ensure_reachable_from_entrypoint(workflow.spec.entrypoint, nodes)
+
+
+def _ensure_phase_references(workflow: WorkflowDefinition) -> None:
+    phase_ids: set[str] = set()
+    duplicates: set[str] = set()
+    for phase in workflow.spec.phases:
+        if phase.id in phase_ids:
+            duplicates.add(phase.id)
+        phase_ids.add(phase.id)
+    if duplicates:
+        raise WorkflowValidationError(f"Duplicate workflow phase id: {', '.join(sorted(duplicates))}")
+
+    if not phase_ids:
+        referenced = sorted(node.phase for node in workflow.spec.nodes if node.phase is not None)
+        if referenced:
+            raise WorkflowValidationError(
+                "Workflow node phases require spec.phases definitions: " + ", ".join(referenced)
+            )
+        return
+
+    missing = sorted({node.phase for node in workflow.spec.nodes if node.phase and node.phase not in phase_ids})
+    if missing:
+        raise WorkflowValidationError(
+            "Workflow node phases reference missing phases: " + ", ".join(missing)
+        )
 
 
 def _ensure_capability_permissions(

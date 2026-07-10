@@ -457,15 +457,41 @@ def _render_template(value: str | None, state: TaskGraphState) -> str:
         "project.repo_path": state["project"].get("repo_path", ""),
         "project.id": state["project"].get("id", ""),
         "project.name": state["project"].get("name", ""),
+        "project.default_branch": state["project"].get("default_branch", ""),
     }
 
     def replace(match: re.Match[str]) -> str:
         key = match.group(1).strip()
-        if key not in replacements:
-            raise ValueError(f"Unsupported template variable: {key}")
-        return str(replacements[key])
+        if key in replacements:
+            return str(replacements[key])
+        if key.startswith("artifacts."):
+            return str(_resolve_artifact_template(key, state))
+        raise ValueError(f"Unsupported template variable: {key}")
 
     return re.sub(r"\{\{\s*([^}]+?)\s*\}\}", replace, value)
+
+
+def _resolve_artifact_template(key: str, state: TaskGraphState) -> Any:
+    parts = key.split(".")
+    if len(parts) < 3:
+        raise ValueError(f"Unsupported template variable: {key}")
+    _prefix, node_id, *path = parts
+    for artifact in reversed(state["artifacts"]):
+        payload = artifact.get("payload", {})
+        if isinstance(payload, dict) and payload.get("node_id") == node_id:
+            if path and path[0] == "payload":
+                path = path[1:]
+            return _resolve_mapping_path(payload, path, key)
+    raise ValueError(f"Artifact not found for template variable: {key}")
+
+
+def _resolve_mapping_path(value: Any, path: list[str], key: str) -> Any:
+    current = value
+    for part in path:
+        if not isinstance(current, dict) or part not in current:
+            raise ValueError(f"Unsupported template variable: {key}")
+        current = current[part]
+    return current
 
 
 def _normalize_executable(argv: list[str]) -> list[str]:
