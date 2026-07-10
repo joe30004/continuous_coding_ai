@@ -136,6 +136,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "text/html" in response.headers["content-type"]
     assert "Task Manager" in response.text
     assert "task-form" in response.text
+    assert "task-create-dialog" in response.text
+    assert "open-task-create-dialog" in response.text
+    assert "openTaskCreateDialog" in response.text
+    assert "closeTaskCreateDialog" in response.text
+    assert "showModal" in response.text
     assert "task-board" in response.text
     assert "status-filter" in response.text
     assert "task-project-select" in response.text
@@ -245,7 +250,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert 'data-route="builtins"' in response.text
     assert 'data-route="backends"' in response.text
     assert 'data-route="tasks"' in response.text
-    assert 'data-route="task-detail"' in response.text
+    assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
+    assert "'task-detail'" in response.text
+    assert "navigate('task-detail')" in response.text
     assert "hashchange" in response.text
     assert "renderRoute" in response.text
     assert "getRouteFromHash" in response.text
@@ -271,20 +278,26 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
     response = client.get("/ui")
 
     assert response.status_code == 200
-    nav_routes = [
+    sidebar_routes = [
         "overview",
         "projects",
         "workflows",
         "builtins",
         "backends",
         "tasks",
-        "task-detail",
     ]
-    for route in nav_routes:
+    for route in sidebar_routes:
         assert f'data-route="{route}"' in response.text
         assert f'href="#/{route}"' in response.text
         assert f'data-page="{route}"' in response.text
         assert f"'{route}'" in response.text
+
+    internal_routes = ["task-detail"]
+    for route in internal_routes:
+        assert f'data-page="{route}"' in response.text
+        assert f"'{route}'" in response.text
+        assert f'data-route="{route}"' not in response.text
+        assert f'href="#/{route}"' not in response.text
 
     workflow_subroutes = ["workflow-view", "workflow-edit"]
     for route in workflow_subroutes:

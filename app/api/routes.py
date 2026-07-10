@@ -374,6 +374,24 @@ def ui() -> str:
       grid-template-columns: minmax(0, 1fr) 420px;
       gap: 1rem;
     }
+    .task-page-layout {
+      display: grid;
+      gap: 1rem;
+    }
+    dialog.modal {
+      border: 0;
+      border-radius: 1rem;
+      box-shadow: 0 24px 80px rgb(15 23 42 / 0.28);
+      max-width: 560px;
+      padding: 0;
+      width: min(560px, calc(100vw - 2rem));
+    }
+    dialog.modal::backdrop {
+      background: rgb(15 23 42 / 0.45);
+    }
+    dialog.modal form {
+      padding: 1rem;
+    }
     .panel {
       background: var(--panel);
       border: 1px solid var(--border);
@@ -764,9 +782,6 @@ def ui() -> str:
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
-        <a class="nav-link" data-route="task-detail" href="#/task-detail">
-          <span class="nav-icon">☰</span><span class="nav-label">任务详情</span>
-        </a>
       </nav>
       <div class="toolbar">
         <label class="auto-refresh">
@@ -1009,35 +1024,46 @@ def ui() -> str:
             <span id="task-project-scope" class="badge primary-soft">未选择项目</span>
           </div>
         </div>
-        <div class="grid">
+        <div class="task-page-layout">
           <section class="panel">
             <div class="row">
               <div>
                 <h3>任务看板</h3>
                 <p class="muted">按项目和状态筛选任务。</p>
               </div>
+              <button id="open-task-create-dialog" type="button">创建任务</button>
             </div>
             <div id="status-filter" class="status-filter"></div>
             <div id="task-board" class="task-board"></div>
           </section>
-          <aside class="panel">
-            <h3>创建任务</h3>
-            <form id="task-form" class="stack">
-              <label>标题
-                <input id="task-title" maxlength="200" required placeholder="例如：整理需求">
-              </label>
-              <label>描述
-                <textarea id="task-description" required
-                  placeholder="描述这次长任务需要完成什么"></textarea>
-              </label>
-              <label>Workflow
-                <select id="task-workflow-select"></select>
-              </label>
-              <button type="submit">创建任务</button>
-            </form>
-          </aside>
         </div>
       </section>
+
+      <dialog id="task-create-dialog" class="modal">
+        <form id="task-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>创建任务</h3>
+              <p class="muted">为当前项目创建一个任务。</p>
+            </div>
+            <button id="close-task-create-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>标题
+            <input id="task-title" maxlength="200" required placeholder="例如：整理需求">
+          </label>
+          <label>描述
+            <textarea id="task-description" required
+              placeholder="描述这次长任务需要完成什么"></textarea>
+          </label>
+          <label>Workflow
+            <select id="task-workflow-select"></select>
+          </label>
+          <div class="row">
+            <button id="cancel-task-create-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">创建任务</button>
+          </div>
+        </form>
+      </dialog>
 
       <section id="page-task-detail" class="page" data-page="task-detail" hidden>
         <div class="page-header">
@@ -1156,6 +1182,29 @@ def ui() -> str:
       messageArea.className = 'message hidden';
     }
 
+    function openTaskCreateDialog() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const dialog = document.querySelector('#task-create-dialog');
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+      document.querySelector('#task-title').focus();
+    }
+
+    function closeTaskCreateDialog() {
+      const dialog = document.querySelector('#task-create-dialog');
+      if (typeof dialog.close === 'function') {
+        dialog.close();
+      } else {
+        dialog.removeAttribute('open');
+      }
+    }
+
     function routePartsFromHash() {
       const raw = location.hash.replace(/^#\\/?/, '') || 'overview';
       const [route, ...parts] = raw.split('/').filter(Boolean);
@@ -1186,7 +1235,11 @@ def ui() -> str:
       if (!key) return `#/${route}`;
       const workflow = parseWorkflowKey(key);
       if (!workflow.id || !workflow.version) return `#/${route}`;
-      return `#/${route}/${encodeURIComponent(workflow.id)}/${encodeURIComponent(workflow.version)}`;
+      return [
+        `#/${route}`,
+        encodeURIComponent(workflow.id),
+        encodeURIComponent(workflow.version),
+      ].join('/');
     }
 
     function navigate(route) {
@@ -1246,7 +1299,11 @@ def ui() -> str:
         section.hidden = section.dataset.page !== state.route;
       });
       document.querySelectorAll('.sidebar [data-route]').forEach((link) => {
-        const activeRoute = state.route.startsWith('workflow-') ? 'workflows' : state.route;
+        const activeRoute = state.route.startsWith('workflow-')
+          ? 'workflows'
+          : state.route === 'task-detail'
+            ? 'tasks'
+            : state.route;
         link.classList.toggle('active', link.dataset.route === activeRoute);
       });
       if (state.route === 'task-detail' && !state.selectedTaskId) {
@@ -1347,7 +1404,9 @@ def ui() -> str:
         : '<span class="muted">无额外权限提示</span>';
       return `
         ${hintHtml}
-        ${commandHint ? `<div class="workflow-permission-command">${escapeHtml(commandHint)}</div>` : ''}
+        ${commandHint
+          ? `<div class="workflow-permission-command">${escapeHtml(commandHint)}</div>`
+          : ''}
       `;
     }
 
@@ -1663,7 +1722,9 @@ def ui() -> str:
         select.disabled = !state.projects.length;
       });
       const taskSubmitButton = document.querySelector('#task-form button[type="submit"]');
-      taskSubmitButton.disabled = !state.selectedProjectId;
+      if (taskSubmitButton) taskSubmitButton.disabled = !state.selectedProjectId;
+      const taskCreateButton = document.querySelector('#open-task-create-dialog');
+      if (taskCreateButton) taskCreateButton.disabled = !state.selectedProjectId;
     }
 
     function renderProjectConfig() {
@@ -1749,7 +1810,8 @@ def ui() -> str:
         const activeLabel = workflow.is_active ? 'active' : 'inactive';
         const versionSummary = workflowVersionSummary(workflow);
         return `
-          <article class="workflow-definition-card ${selected}" data-workflow-card-key="${escapeHtml(key)}">
+          <article class="workflow-definition-card ${selected}"
+            data-workflow-card-key="${escapeHtml(key)}">
             <div class="stack">
               <div class="row">
                 <div>
@@ -1764,7 +1826,8 @@ def ui() -> str:
                   <small class="muted">版本数</small><div>${escapeHtml(versionSummary.count)}</div>
                 </div>
                 <div class="detail-item">
-                  <small class="muted">Active</small><div>${escapeHtml(versionSummary.activeLabel)}</div>
+                  <small class="muted">Active</small>
+                  <div>${escapeHtml(versionSummary.activeLabel)}</div>
                 </div>
                 <div class="detail-item">
                   <small class="muted">SHA256</small><div>${escapeHtml(workflow.sha256)}</div>
@@ -1776,10 +1839,13 @@ def ui() -> str:
             </div>
             <div class="workflow-definition-actions">
               <button type="button" data-workflow-view="${escapeHtml(key)}">查看</button>
-              <button type="button" class="secondary" data-workflow-edit="${escapeHtml(key)}">编辑</button>
-              <button type="button" class="secondary" data-workflow-copy="${escapeHtml(key)}">复制</button>
+              <button type="button" class="secondary"
+                data-workflow-edit="${escapeHtml(key)}">编辑</button>
+              <button type="button" class="secondary"
+                data-workflow-copy="${escapeHtml(key)}">复制</button>
               ${workflow.can_delete ? `
-                <button type="button" class="secondary danger" data-workflow-delete="${escapeHtml(workflow.id)}">删除</button>
+                <button type="button" class="secondary danger"
+                  data-workflow-delete="${escapeHtml(workflow.id)}">删除</button>
               ` : ''}
             </div>
           </article>
@@ -2665,7 +2731,10 @@ def ui() -> str:
 
     async function loadSelectedWorkflowEdit() {
       const selected = selectedWorkflowSummary();
-      setWorkflowEditorLoading(true, selected ? '正在加载 Workflow draft...' : '请先选择 Workflow。');
+      setWorkflowEditorLoading(
+        true,
+        selected ? '正在加载 Workflow draft...' : '请先选择 Workflow。',
+      );
       if (!selected) {
         renderWorkflowNodeConfigEditor();
         renderWorkflowDagEditor();
@@ -2799,7 +2868,9 @@ def ui() -> str:
     }
 
     async function loadBackends() {
-      document.querySelector('#backends-list').innerHTML = '<p class="muted">正在加载 Agent Backend...</p>';
+      document.querySelector('#backends-list').innerHTML = [
+        '<p class="muted">正在加载 Agent Backend...</p>',
+      ].join('');
       state.backends = await api('/backends');
       renderBackends();
     }
@@ -3395,6 +3466,7 @@ def ui() -> str:
           body: JSON.stringify(payload),
         });
         event.target.reset();
+        closeTaskCreateDialog();
         showMessage(`已创建任务：${task.title}`, 'ok');
         await loadBoard();
         await selectTask(task.id);
@@ -3427,7 +3499,9 @@ def ui() -> str:
 
     async function copyWorkflow(key) {
       clearMessage();
-      const selected = key ? parseWorkflowKey(key) : parseWorkflowKey(state.selectedWorkflowKey || '');
+      const selected = key
+        ? parseWorkflowKey(key)
+        : parseWorkflowKey(state.selectedWorkflowKey || '');
       if (!selected.id || !selected.version) {
         showMessage('请选择要复制的 Workflow。', 'warn');
         return;
@@ -3699,6 +3773,12 @@ def ui() -> str:
         select.addEventListener('change', async (event) => {
           await changeSelectedProject(event.target.value);
         });
+      });
+      bindRequired('#open-task-create-dialog', 'click', openTaskCreateDialog);
+      bindRequired('#close-task-create-dialog', 'click', closeTaskCreateDialog);
+      bindRequired('#cancel-task-create-dialog', 'click', closeTaskCreateDialog);
+      bindRequired('#task-create-dialog', 'click', (event) => {
+        if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
       bindRequired('#workflow-select', 'change', async (event) => {
