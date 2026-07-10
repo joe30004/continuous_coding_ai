@@ -541,6 +541,12 @@ def ui() -> str:
     .workflow-definition-table tr.selected td {
       background: var(--soft-primary);
     }
+    .workflow-definition-table tr[data-builtin-key] {
+      cursor: pointer;
+    }
+    .workflow-definition-table tr[data-builtin-key]:hover td {
+      background: #f8fafc;
+    }
     .workflow-definition-actions {
       display: flex;
       flex-wrap: wrap;
@@ -1026,7 +1032,20 @@ def ui() -> str:
             </div>
             <span id="builtins-count" class="badge primary-soft">0 nodes</span>
           </div>
-          <div id="builtins-list" class="workflow-node-list"></div>
+          <div id="builtins-list" class="workflow-definition-list"></div>
+        </section>
+      </section>
+
+      <section id="page-builtin-detail" class="page" data-page="builtin-detail" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Builtin 详情</h2>
+            <p class="muted">查看选中 builtin 节点的完整元数据、能力权限和配置 schema。</p>
+          </div>
+          <a class="nav-link" data-route="builtins" href="#/builtins">返回 Builtins 列表</a>
+        </div>
+        <section id="builtin-detail" class="panel stack">
+          <p class="muted">请先从 Builtins 列表选择一项查看。</p>
         </section>
       </section>
 
@@ -1166,6 +1185,7 @@ def ui() -> str:
       workflowPinnedFilter: 'all',
       workflowDetailsByKey: {},
       builtins: [],
+      selectedBuiltinKey: null,
       backends: [],
       editableWorkflow: null,
       draftValidation: null,
@@ -1263,16 +1283,24 @@ def ui() -> str:
       return id && version ? workflowKey(id, version) : null;
     }
 
+    function builtinKeyFromRouteParts(parts) {
+      if (!parts.length) return null;
+      return decodeURIComponent(parts[0]);
+    }
+
     function getRouteFromHash() {
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'workflows', 'workflow-view', 'workflow-edit',
-        'builtins', 'backends', 'tasks', 'task-detail',
+        'builtins', 'builtin-detail', 'backends', 'tasks', 'task-detail',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
         const key = workflowKeyFromRouteParts(parts);
         if (key) state.selectedWorkflowKey = key;
+      }
+      if (route === 'builtin-detail') {
+        state.selectedBuiltinKey = builtinKeyFromRouteParts(parts);
       }
       return route;
     }
@@ -1317,6 +1345,21 @@ def ui() -> str:
       location.hash = nextHash;
     }
 
+    function builtinRouteHash(key) {
+      if (!key) return '#/builtins';
+      return `#/builtin-detail/${encodeURIComponent(key)}`;
+    }
+
+    function navigateBuiltinDetail(key = state.selectedBuiltinKey) {
+      if (key) state.selectedBuiltinKey = key;
+      const nextHash = builtinRouteHash(state.selectedBuiltinKey);
+      if (location.hash === nextHash) {
+        renderRoute();
+        return;
+      }
+      location.hash = nextHash;
+    }
+
     function renderEmptyTaskDetail() {
       document.querySelector('#task-detail').innerHTML = `
         <h2>任务详情</h2>
@@ -1347,9 +1390,11 @@ def ui() -> str:
       document.querySelectorAll('.sidebar [data-route]').forEach((link) => {
         const activeRoute = state.route.startsWith('workflow-')
           ? 'workflows'
-          : state.route === 'task-detail'
-            ? 'tasks'
-            : state.route;
+          : state.route === 'builtin-detail'
+            ? 'builtins'
+            : state.route === 'task-detail'
+              ? 'tasks'
+              : state.route;
         link.classList.toggle('active', link.dataset.route === activeRoute);
       });
       if (state.route === 'task-detail' && !state.selectedTaskId) {
@@ -1474,6 +1519,11 @@ def ui() -> str:
         };
       }
       return null;
+    }
+
+    function selectedBuiltin() {
+      if (!state.selectedBuiltinKey) return null;
+      return state.builtins.find((node) => node.key === state.selectedBuiltinKey) || null;
     }
 
     function nodeConfig(node) {
@@ -3198,53 +3248,136 @@ def ui() -> str:
       }
     }
 
-    function renderBuiltinCard(node) {
-      return `
-        <article class="node-card">
-          <div class="row">
-            <strong>${escapeHtml(node.title || node.key)}</strong>
-            <span class="badge primary-soft">${escapeHtml(node.key)}</span>
+    function renderBuiltinDetail(node) {
+      const target = document.querySelector('#builtin-detail');
+      if (!node) {
+        target.innerHTML = '<p class="muted">请先从 Builtins 列表选择一项查看。</p>';
+        return;
+      }
+      target.innerHTML = `
+        <div class="row">
+          <div>
+            <h3>${escapeHtml(node.title || node.key)}</h3>
+            <p class="muted">${escapeHtml(node.description || 'No description')}</p>
           </div>
-          <p class="muted">${escapeHtml(node.description || 'No description')}</p>
-          <div class="detail-grid">
-            <div class="detail-item">
-              <small class="muted">Category</small><div>${escapeHtml(node.category || '-')}</div>
-            </div>
-            <div class="detail-item">
-              <small class="muted">Stage</small><div>${escapeHtml(node.stage)}</div>
-            </div>
-            <div class="detail-item">
-              <small class="muted">Artifact</small><div>${escapeHtml(node.artifact_type)}</div>
-            </div>
-            <div class="detail-item">
-              <small class="muted">Side effects</small>
-              <div>${escapeHtml(node.side_effect_level)}</div>
-            </div>
+          <span class="badge primary-soft">${escapeHtml(node.key)}</span>
+        </div>
+        <div class="detail-grid">
+          <div class="detail-item">
+            <small class="muted">Category</small><div>${escapeHtml(node.category || '-')}</div>
           </div>
-          <small class="muted">
-            capabilities: ${escapeHtml((node.capabilities || []).join(', ') || '-')}
-          </small>
-          <small class="muted">
-            output artifacts: ${escapeHtml((node.output_artifacts || []).join(', ') || '-')}
-          </small>
-          <details>
-            <summary>Config schema</summary>
-            <pre>${escapeHtml(formatPayload(node.config_schema))}</pre>
-          </details>
-        </article>
+          <div class="detail-item">
+            <small class="muted">Stage</small><div>${escapeHtml(node.stage)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Artifact</small><div>${escapeHtml(node.artifact_type)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Side effects</small>
+            <div>${escapeHtml(node.side_effect_level)}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Capabilities</small>
+            <div>${escapeHtml((node.capabilities || []).join(', ') || '-')}</div>
+          </div>
+          <div class="detail-item">
+            <small class="muted">Output artifacts</small>
+            <div>${escapeHtml((node.output_artifacts || []).join(', ') || '-')}</div>
+          </div>
+        </div>
+        <details open>
+          <summary>Config schema</summary>
+          <pre>${escapeHtml(formatPayload(node.config_schema))}</pre>
+        </details>
+      `;
+    }
+
+    function renderEmptyBuiltinDetail(message = '请先从 Builtins 列表选择一项查看。') {
+      document.querySelector('#builtin-detail').innerHTML = `
+        <p class="muted">${escapeHtml(message)}</p>
+        <a class="nav-link" data-route="builtins" href="#/builtins">返回 Builtins 列表</a>
       `;
     }
 
     function renderBuiltins() {
+      const listTarget = document.querySelector('#builtins-list');
       document.querySelector('#builtins-count').textContent = `${state.builtins.length} nodes`;
-      document.querySelector('#builtins-list').innerHTML = state.builtins.length
-        ? state.builtins.map(renderBuiltinCard).join('')
-        : '<p class="muted">暂无 builtin 节点。</p>';
+      if (!state.builtins.length) {
+        listTarget.innerHTML = '<p class="muted">暂无 builtin 节点。</p>';
+        return;
+      }
+      const rows = state.builtins.map((node) => {
+        const selected = node.key === state.selectedBuiltinKey ? 'selected' : '';
+        return `
+          <tr class="${selected}" data-builtin-key="${escapeHtml(node.key)}">
+            <td>
+              <strong>${escapeHtml(node.title || node.key)}</strong>
+              <div class="muted">${escapeHtml(node.key)}</div>
+            </td>
+            <td>${escapeHtml(node.description || 'No description')}</td>
+            <td><span class="badge neutral">${escapeHtml(node.category || '-')}</span></td>
+            <td>${escapeHtml(node.stage)}</td>
+            <td>${escapeHtml(node.artifact_type)}</td>
+            <td>${escapeHtml(node.side_effect_level)}</td>
+            <td>${escapeHtml((node.capabilities || []).join(', ') || '-')}</td>
+            <td>${escapeHtml((node.output_artifacts || []).join(', ') || '-')}</td>
+            <td>
+              <div class="workflow-definition-actions">
+                <button type="button" data-builtin-view="${escapeHtml(node.key)}">查看</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }).join('');
+      listTarget.innerHTML = `
+        <table class="workflow-definition-table">
+          <thead>
+            <tr>
+              <th>Builtin</th>
+              <th>Description</th>
+              <th>Category</th>
+              <th>Stage</th>
+              <th>Artifact</th>
+              <th>Side effects</th>
+              <th>Capabilities</th>
+              <th>Output artifacts</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      `;
+      listTarget.querySelectorAll('[data-builtin-key]').forEach((row) => {
+        row.addEventListener('click', () => navigateBuiltinDetail(row.dataset.builtinKey));
+      });
+      listTarget.querySelectorAll('[data-builtin-view]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          navigateBuiltinDetail(button.dataset.builtinView);
+        });
+      });
     }
 
     async function loadBuiltins() {
       state.builtins = await api('/builtins');
       renderBuiltins();
+      if (state.route === 'builtin-detail') renderBuiltinDetail(selectedBuiltin());
+    }
+
+    async function loadSelectedBuiltinDetail() {
+      if (!state.selectedBuiltinKey) {
+        renderEmptyBuiltinDetail();
+        return null;
+      }
+      if (!state.builtins.length) await loadBuiltins();
+      const node = selectedBuiltin();
+      if (!node) {
+        renderEmptyBuiltinDetail(`未找到 Builtin：${state.selectedBuiltinKey}`);
+        return null;
+      }
+      renderBuiltinDetail(node);
+      renderBuiltins();
+      return node;
     }
 
     function renderBackendCard(backend) {
@@ -4138,6 +4271,8 @@ def ui() -> str:
           await loadWorkflows({ mode: 'edit' });
         } else if (state.route === 'builtins') {
           await loadBuiltins();
+        } else if (state.route === 'builtin-detail') {
+          await loadSelectedBuiltinDetail();
         } else if (state.route === 'backends') {
           await loadBackends();
         } else if (state.route === 'tasks') {

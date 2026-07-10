@@ -262,6 +262,17 @@ def test_ui_prototype_renders(sqlite_path):
     assert "page-workflows" in response.text
     assert "page-builtins" in response.text
     assert "builtins-list" in response.text
+    assert "page-builtin-detail" in response.text
+    assert 'data-page="builtin-detail"' in response.text
+    assert "selectedBuiltinKey" in response.text
+    assert "builtinRouteHash" in response.text
+    assert "navigateBuiltinDetail" in response.text
+    assert "renderBuiltinDetail" in response.text
+    assert "data-builtin-key" in response.text
+    assert "data-builtin-view" in response.text
+    assert "<th>Builtin</th>" in response.text
+    assert "<th>Stage</th>" in response.text
+    assert "<th>Artifact</th>" in response.text
     assert "loadBuiltins" in response.text
     assert "renderBuiltins" in response.text
     assert "/builtins" in response.text
@@ -324,7 +335,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         assert f'data-page="{route}"' in response.text
         assert f"'{route}'" in response.text
 
-    internal_routes = ["task-detail"]
+    internal_routes = ["task-detail", "builtin-detail"]
     for route in internal_routes:
         assert f'data-page="{route}"' in response.text
         assert f"'{route}'" in response.text
