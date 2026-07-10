@@ -6,6 +6,7 @@ from fastapi.responses import HTMLResponse
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from app.api.schemas import (
+    AgentBackendResponse,
     ArtifactResponse,
     BuiltinNodeResponse,
     CreateProjectRequest,
@@ -32,6 +33,8 @@ from app.db.repository import (
     WorkflowDefinitionConflictError,
     WorkflowDefinitionNotFoundError,
 )
+from app.platform_nodes.agent_backends.registry import BackendCatalogEntry, list_agent_backend_catalog
+from app.platform_nodes.builtins import agent
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.registry import NodeRegistration
 from app.temporal_app.client import get_temporal_client
@@ -107,6 +110,19 @@ def to_builtin_node_response(registration: NodeRegistration) -> BuiltinNodeRespo
         side_effect_level=registration.side_effect_level,
         output_artifacts=list(registration.output_artifacts),
         config_schema=registration.config_schema.model_json_schema(),
+    )
+
+
+def to_agent_backend_response(entry: BackendCatalogEntry) -> AgentBackendResponse:
+    return AgentBackendResponse(
+        type=entry.type,
+        title=entry.title,
+        description=entry.description,
+        capabilities=list(entry.capabilities),
+        builtin_node_key=entry.builtin_node_key,
+        config_schema=entry.config_schema,
+        example_config=entry.example_config,
+        workflow_example=entry.workflow_example,
     )
 
 
@@ -530,6 +546,9 @@ def ui() -> str:
         <a class="nav-link" data-route="builtins" href="#/builtins">
           <span class="nav-icon">✦</span><span class="nav-label">Builtins</span>
         </a>
+        <a class="nav-link" data-route="backends" href="#/backends">
+          <span class="nav-icon">⚙</span><span class="nav-label">BACKEND</span>
+        </a>
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
@@ -646,6 +665,25 @@ def ui() -> str:
         </section>
       </section>
 
+      <section id="page-backends" class="page" data-page="backends" hidden>
+        <div class="page-header">
+          <div>
+            <h2>BACKEND</h2>
+            <p class="muted">查看可用 Agent Backend、权限能力、配置 schema 和 Workflow YAML 示例。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Agent Backends</h3>
+              <p class="muted">此页面是只读 backend 目录；实际 backend 仍由 workflow 节点配置选择。</p>
+            </div>
+            <span id="backends-count" class="badge primary-soft">0 backends</span>
+          </div>
+          <div id="backends-list" class="workflow-node-list"></div>
+        </section>
+      </section>
+
       <section id="page-tasks" class="page" data-page="tasks" hidden>
         <div class="page-header">
           <div>
@@ -742,6 +780,7 @@ def ui() -> str:
       selectedWorkflowKey: null,
       workflowDetailsByKey: {},
       builtins: [],
+      backends: [],
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedTaskDetail: null,
@@ -785,7 +824,7 @@ def ui() -> str:
     function getRouteFromHash() {
       const route = location.hash.replace(/^#\/?/, '') || 'overview';
       const allowedRoutes = [
-        'overview', 'projects', 'workflows', 'builtins', 'tasks', 'task-detail',
+        'overview', 'projects', 'workflows', 'builtins', 'backends', 'tasks', 'task-detail',
       ];
       return allowedRoutes.includes(route) ? route : 'overview';
     }
@@ -1194,6 +1233,52 @@ def ui() -> str:
     async function loadBuiltins() {
       state.builtins = await api('/builtins');
       renderBuiltins();
+    }
+
+    function renderBackendCard(backend) {
+      return `
+        <article class="node-card">
+          <div class="row">
+            <strong>${escapeHtml(backend.title || backend.type)}</strong>
+            <span class="badge primary-soft">${escapeHtml(backend.type)}</span>
+          </div>
+          <p class="muted">${escapeHtml(backend.description || 'No description')}</p>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">Builtin node</small>
+              <div>${escapeHtml(backend.builtin_node_key)}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Capabilities</small>
+              <div>${escapeHtml((backend.capabilities || []).join(', ') || '-')}</div>
+            </div>
+          </div>
+          <details>
+            <summary>Example config</summary>
+            <pre>${escapeHtml(formatPayload(backend.example_config))}</pre>
+          </details>
+          <details>
+            <summary>Config schema</summary>
+            <pre>${escapeHtml(formatPayload(backend.config_schema))}</pre>
+          </details>
+          <details>
+            <summary>Workflow YAML example</summary>
+            <pre>${escapeHtml(backend.workflow_example || '')}</pre>
+          </details>
+        </article>
+      `;
+    }
+
+    function renderBackends() {
+      document.querySelector('#backends-count').textContent = `${state.backends.length} backends`;
+      document.querySelector('#backends-list').innerHTML = state.backends.length
+        ? state.backends.map(renderBackendCard).join('')
+        : '<p class="muted">暂无 Agent Backend。</p>';
+    }
+
+    async function loadBackends() {
+      state.backends = await api('/backends');
+      renderBackends();
     }
 
     function renderSummary() {
@@ -1912,6 +1997,8 @@ def ui() -> str:
           await loadWorkflows();
         } else if (state.route === 'builtins') {
           await loadBuiltins();
+        } else if (state.route === 'backends') {
+          await loadBackends();
         } else if (state.route === 'tasks') {
           await loadProjects();
           await loadWorkflows();
@@ -1989,6 +2076,17 @@ def ui() -> str:
 def list_builtins() -> list[BuiltinNodeResponse]:
     registry = build_default_registry()
     return [to_builtin_node_response(registry.get(key)) for key in registry.keys()]
+
+
+@router.get("/backends", response_model=list[AgentBackendResponse])
+def list_agent_backends() -> list[AgentBackendResponse]:
+    catalog = list_agent_backend_catalog(
+        config_schemas={
+            "anthropic_sdk": agent.AnthropicSdkBackendConfig.model_json_schema(),
+            "local_cli": agent.LocalCliBackendConfig.model_json_schema(),
+        }
+    )
+    return [to_agent_backend_response(entry) for entry in catalog]
 
 
 @router.get("/workflows", response_model=list[WorkflowDefinitionSummary])

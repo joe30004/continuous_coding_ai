@@ -44,10 +44,14 @@ def patch_response(text: str) -> agent.AgentPatchResponse:
 
 
 def stub_patch(monkeypatch, text: str) -> None:
+    class StubBackend:
+        def generate_patch(self, *, prompt, repo_root):
+            return patch_response(text)
+
     monkeypatch.setattr(
         agent,
-        "_invoke_claude_for_patch",
-        lambda _prompt, _config: patch_response(text),
+        "build_agent_patch_backend",
+        lambda _config, **_kwargs: StubBackend(),
     )
 
 

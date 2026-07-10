@@ -187,12 +187,18 @@ def test_ui_prototype_renders(sqlite_path):
     assert "loadBuiltins" in response.text
     assert "renderBuiltins" in response.text
     assert "/builtins" in response.text
+    assert "page-backends" in response.text
+    assert "backends-list" in response.text
+    assert "loadBackends" in response.text
+    assert "renderBackends" in response.text
+    assert "/backends" in response.text
     assert "page-tasks" in response.text
     assert "page-task-detail" in response.text
     assert 'data-route="overview"' in response.text
     assert 'data-route="projects"' in response.text
     assert 'data-route="workflows"' in response.text
     assert 'data-route="builtins"' in response.text
+    assert 'data-route="backends"' in response.text
     assert 'data-route="tasks"' in response.text
     assert 'data-route="task-detail"' in response.text
     assert "hashchange" in response.text
@@ -332,6 +338,34 @@ def test_task_detail_exposes_artifact_workflow_and_node_links(sqlite_path):
     artifact = response.json()["artifacts"][0]
     assert artifact["workflow_run_id"] == "workflow-run-1"
     assert artifact["node_run_id"] == "node-run-1"
+
+
+def test_backends_api_lists_agent_backend_catalog(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/backends")
+
+    assert response.status_code == 200
+    backends = response.json()
+    by_type = {item["type"]: item for item in backends}
+    assert set(by_type) == {"anthropic_sdk", "local_cli"}
+    anthropic = by_type["anthropic_sdk"]
+    assert anthropic["title"] == "Anthropic SDK"
+    assert anthropic["capabilities"] == ["llm.call"]
+    assert anthropic["builtin_node_key"] == "builtin:agent_implement"
+    assert anthropic["example_config"] == {"type": "anthropic_sdk"}
+    assert anthropic["config_schema"]["properties"]["type"]
+    assert "builtin:agent_implement" in anthropic["workflow_example"]
+    local_cli = by_type["local_cli"]
+    assert local_cli["capabilities"] == ["llm.call", "process.exec"]
+    assert local_cli["builtin_node_key"] == "builtin:agent_implement_cli"
+    assert local_cli["example_config"] == {
+        "type": "local_cli",
+        "command": ["claude", "-p"],
+        "timeout_seconds": 600,
+    }
+    assert "command" in local_cli["config_schema"]["properties"]
+    assert "builtin:agent_implement_cli" in local_cli["workflow_example"]
 
 
 def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):

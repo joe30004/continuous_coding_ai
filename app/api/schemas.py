@@ -130,3 +130,14 @@ class BuiltinNodeResponse(BaseModel):
     side_effect_level: str
     output_artifacts: list[str]
     config_schema: dict[str, Any]
+
+
+class AgentBackendResponse(BaseModel):
+    type: str
+    title: str
+    description: str
+    capabilities: list[str]
+    builtin_node_key: str
+    config_schema: dict[str, Any]
+    example_config: dict[str, Any]
+    workflow_example: str

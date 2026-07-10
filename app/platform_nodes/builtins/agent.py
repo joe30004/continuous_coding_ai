@@ -364,8 +364,6 @@ def _generate_patch_response(
     config: AgentImplementConfig | AgentImplementCliConfig,
     repo_root: Path,
 ) -> AgentPatchResponse:
-    if config.backend.type == "anthropic_sdk":
-        return _invoke_claude_for_patch(prompt, config)
     backend = build_agent_patch_backend(
         config,
         system_prompt=SYSTEM_PROMPT,
