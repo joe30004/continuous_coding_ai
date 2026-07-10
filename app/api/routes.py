@@ -537,6 +537,118 @@ def ui() -> str:
       color: var(--bad);
       font-weight: 700;
     }
+    .workflow-dag-editor {
+      align-items: start;
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: minmax(220px, 0.8fr) minmax(420px, 1.6fr) minmax(300px, 1fr);
+    }
+    .workflow-dag-library,
+    .workflow-dag-canvas-panel,
+    .workflow-dag-inspector {
+      background: #fbfdff;
+      border: 1px solid var(--border);
+      border-radius: 1rem;
+      padding: 0.9rem;
+    }
+    .workflow-node-library {
+      display: grid;
+      gap: 0.6rem;
+      max-height: 38rem;
+      overflow: auto;
+    }
+    .workflow-library-card {
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      cursor: grab;
+      display: grid;
+      gap: 0.35rem;
+      padding: 0.7rem;
+      text-align: left;
+      width: 100%;
+    }
+    .workflow-library-card:active { cursor: grabbing; }
+    .workflow-dag-canvas {
+      background:
+        linear-gradient(#eef2f7 1px, transparent 1px),
+        linear-gradient(90deg, #eef2f7 1px, transparent 1px);
+      background-size: 24px 24px;
+      border: 1px solid var(--border);
+      border-radius: 0.9rem;
+      min-height: 36rem;
+      overflow: auto;
+      position: relative;
+    }
+    .workflow-dag-canvas svg {
+      height: 100%;
+      left: 0;
+      pointer-events: none;
+      position: absolute;
+      top: 0;
+      width: 100%;
+      z-index: 1;
+    }
+    .workflow-dag-nodes {
+      min-height: 36rem;
+      min-width: 100%;
+      position: relative;
+      z-index: 2;
+    }
+    .workflow-dag-node {
+      background: white;
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      box-shadow: 0 8px 18px rgb(15 23 42 / 0.08);
+      cursor: grab;
+      display: grid;
+      gap: 0.45rem;
+      padding: 0.7rem;
+      position: absolute;
+      text-align: left;
+      width: 190px;
+    }
+    .workflow-dag-node:active { cursor: grabbing; }
+    .workflow-dag-node.selected {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 3px rgb(37 99 235 / 0.14);
+    }
+    .workflow-dag-node.connecting { border-color: var(--warn); }
+    .workflow-dag-node.entrypoint { border-left: 5px solid var(--ok); }
+    .workflow-dag-node-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .workflow-dag-node-actions button,
+    .workflow-edge-remove,
+    .workflow-dependency-button {
+      font-size: 0.78rem;
+      padding: 0.35rem 0.5rem;
+    }
+    .workflow-dag-edge-path {
+      fill: none;
+      stroke: var(--primary);
+      stroke-width: 2;
+    }
+    .workflow-dag-edge-path.warn {
+      stroke: var(--warn);
+      stroke-dasharray: 6 4;
+    }
+    .workflow-edge-remove {
+      position: absolute;
+      z-index: 3;
+    }
+    .workflow-dag-warning {
+      color: var(--bad);
+      font-weight: 700;
+    }
+    .workflow-json-details textarea { min-height: 18rem; }
+    .node-dependency-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
     .heartbeat-details,
     .event-summary,
     .verify-output,
@@ -556,8 +668,10 @@ def ui() -> str:
     @media (max-width: 1100px) {
       .app-shell { grid-template-columns: 230px minmax(0, 1fr); }
       .app-shell.sidebar-collapsed { grid-template-columns: 82px minmax(0, 1fr); }
-      .grid { grid-template-columns: 1fr; }
+      .grid,
+      .workflow-dag-editor { grid-template-columns: 1fr; }
       .task-board { grid-template-columns: repeat(5, minmax(220px, 1fr)); }
+      .workflow-dag-canvas { min-height: 30rem; }
     }
     @media (max-width: 900px) {
       .app-shell { display: block; }
@@ -686,30 +800,63 @@ def ui() -> str:
             <p class="muted">正在加载 workflow definitions...</p>
           </div>
           <form id="workflow-draft-form" class="stack workflow-editor">
-            <label>Workflow Draft YAML/JSON
-              <textarea id="workflow-draft-text"
-                placeholder="选择 workflow 后会加载当前草稿或 active 版本 YAML"></textarea>
-            </label>
-            <section class="node-config-editor stack" aria-label="节点配置表单">
-              <div class="row">
+            <section class="workflow-dag-editor" aria-label="Workflow DAG 编辑器">
+              <aside class="workflow-dag-library stack" aria-label="Builtin 节点库">
                 <div>
-                  <h3>节点配置表单</h3>
-                  <p class="muted">
-                    第二阶段：选择节点和 builtin 后，根据 config_schema 生成 with 表单。
-                  </p>
+                  <h3>Builtin 节点库</h3>
+                  <p class="muted">拖拽节点到画布，或点击 Add 创建 workflow 节点。</p>
                 </div>
-                <span id="workflow-node-form-status" class="badge primary-soft">schema form</span>
-              </div>
-              <div class="detail-grid">
-                <label>Workflow 节点
-                  <select id="workflow-node-select"></select>
+                <label>过滤 builtin
+                  <input id="workflow-node-library-filter" placeholder="按 key、title、stage 过滤">
                 </label>
-                <label>Builtin
-                  <select id="workflow-node-builtin-select"></select>
-                </label>
-              </div>
-              <div id="workflow-node-config-form" class="node-config-form"></div>
+                <div id="workflow-node-library" class="workflow-node-library"></div>
+              </aside>
+              <section class="workflow-dag-canvas-panel stack" aria-label="DAG 画布">
+                <div class="row">
+                  <div>
+                    <h3>Visual DAG</h3>
+                    <p class="muted">
+                      连线会保存为目标节点的 needs 数组；Validate/Publish 仍由后端校验。
+                    </p>
+                  </div>
+                  <span id="workflow-dag-status" class="badge primary-soft">DAG</span>
+                </div>
+                <div id="workflow-dag-message" class="muted"></div>
+                <div id="workflow-dag-canvas" class="workflow-dag-canvas">
+                  <svg id="workflow-dag-edges" aria-hidden="true"></svg>
+                  <div id="workflow-dag-nodes" class="workflow-dag-nodes"></div>
+                </div>
+              </section>
+              <aside class="workflow-dag-inspector node-config-editor stack"
+                aria-label="节点配置表单">
+                <div class="row">
+                  <div>
+                    <h3>节点配置面板</h3>
+                    <p class="muted">
+                      选择节点、替换 builtin，并根据 config_schema 编辑 node.with。
+                    </p>
+                  </div>
+                  <span id="workflow-node-form-status" class="badge primary-soft">schema form</span>
+                </div>
+                <div id="workflow-node-dag-inspector" class="config-grid"></div>
+                <div class="detail-grid">
+                  <label>Workflow 节点
+                    <select id="workflow-node-select"></select>
+                  </label>
+                  <label>Builtin
+                    <select id="workflow-node-builtin-select"></select>
+                  </label>
+                </div>
+                <div id="workflow-node-config-form" class="node-config-form"></div>
+              </aside>
             </section>
+            <details class="workflow-json-details" open>
+              <summary>Workflow Draft YAML/JSON</summary>
+              <label>Workflow Draft YAML/JSON
+                <textarea id="workflow-draft-text"
+                  placeholder="选择 workflow 后会加载当前草稿或 active 版本 YAML"></textarea>
+              </label>
+            </details>
             <div class="row">
               <button id="save-draft-button" type="submit">保存 Draft</button>
               <button id="validate-draft-button" type="button" class="secondary">Validate</button>
@@ -865,6 +1012,11 @@ def ui() -> str:
       editableWorkflow: null,
       draftValidation: null,
       selectedWorkflowNodeId: null,
+      dagNodePositions: {},
+      dagConnectionSourceId: null,
+      dagDraggingNodeId: null,
+      dagDragOffset: null,
+      dagLibraryFilter: '',
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedTaskDetail: null,
@@ -1022,6 +1174,155 @@ def ui() -> str:
 
     function writeDraftDocument(documentValue) {
       document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
+    }
+
+    function dagLayoutKey() {
+      return selectedEditableWorkflowId() || state.selectedWorkflowKey || 'workflow-draft';
+    }
+
+    function currentDagPositions() {
+      const key = dagLayoutKey();
+      if (!state.dagNodePositions[key]) state.dagNodePositions[key] = {};
+      return state.dagNodePositions[key];
+    }
+
+    function graphEdgesFromNeeds(nodes) {
+      const nodeIds = new Set(nodes.map((node) => node.id));
+      return nodes.flatMap((node) => (node.needs || []).map((need) => ({
+        from: need,
+        to: node.id,
+        dangling: !nodeIds.has(need),
+      })));
+    }
+
+    function draftToGraph(documentValue) {
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      return {
+        nodes,
+        edges: graphEdgesFromNeeds(nodes),
+        entrypoint: documentValue?.spec?.entrypoint || '',
+      };
+    }
+
+    function dependentsByNode(nodes) {
+      const dependents = Object.fromEntries(nodes.map((node) => [node.id, []]));
+      nodes.forEach((node) => {
+        (node.needs || []).forEach((need) => {
+          if (!dependents[need]) dependents[need] = [];
+          dependents[need].push(node.id);
+        });
+      });
+      return dependents;
+    }
+
+    function graphShapeWarnings(nodes) {
+      const dependents = dependentsByNode(nodes);
+      const branching = Object.entries(dependents)
+        .filter(([, values]) => values.length > 1)
+        .map(([nodeId]) => nodeId);
+      const fanIn = nodes.filter((node) => (node.needs || []).length > 1).map((node) => node.id);
+      return { branching, fanIn };
+    }
+
+    function setNodeNeeds(documentValue, nodeId, needs) {
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const node = nodes.find((item) => item.id === nodeId);
+      if (!node) return false;
+      node.needs = [...new Set((needs || []).filter((need) => need && need !== nodeId))];
+      return true;
+    }
+
+    function wouldCreateCycle(nodes, fromId, toId) {
+      const dependents = dependentsByNode(nodes);
+      const stack = [toId];
+      const seen = new Set();
+      while (stack.length) {
+        const current = stack.pop();
+        if (current === fromId) return true;
+        if (seen.has(current)) continue;
+        seen.add(current);
+        stack.push(...(dependents[current] || []));
+      }
+      return false;
+    }
+
+    function addGraphEdge(fromId, toId) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue || !fromId || !toId) return;
+      if (fromId === toId) {
+        showMessage('不能连接节点到自身。', 'warn');
+        return;
+      }
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const target = nodes.find((node) => node.id === toId);
+      if (!nodes.some((node) => node.id === fromId) || !target) return;
+      if ((target.needs || []).includes(fromId)) {
+        showMessage('该连线已存在。', 'warn');
+        return;
+      }
+      if (wouldCreateCycle(nodes, fromId, toId)) {
+        showMessage('该连线会形成环，已取消。', 'warn');
+        return;
+      }
+      setNodeNeeds(documentValue, toId, [...(target.needs || []), fromId]);
+      writeDraftDocument(documentValue);
+      state.dagConnectionSourceId = null;
+      state.selectedWorkflowNodeId = toId;
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function removeGraphEdge(fromId, toId) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const target = nodes.find((node) => node.id === toId);
+      if (!target) return;
+      setNodeNeeds(documentValue, toId, (target.needs || []).filter((need) => need !== fromId));
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function uniqueNodeId(baseId, nodes) {
+      const existing = new Set(nodes.map((node) => node.id));
+      let candidate = baseId || 'node';
+      let index = 2;
+      while (existing.has(candidate)) {
+        candidate = `${baseId || 'node'}_${index}`;
+        index += 1;
+      }
+      return candidate;
+    }
+
+    function createWorkflowNodeFromBuiltin(builtinKey, position = null) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue || !builtinKey) return;
+      if (!documentValue.spec || typeof documentValue.spec !== 'object') documentValue.spec = {};
+      if (!Array.isArray(documentValue.spec.nodes)) documentValue.spec.nodes = [];
+      const nodes = documentValue.spec.nodes;
+      const baseId = builtinKey.replace(/^builtin:/, '').replace(/[^a-zA-Z0-9_-]+/g, '_') || 'node';
+      const id = uniqueNodeId(baseId, nodes);
+      nodes.push({ id, uses: builtinKey, needs: [] });
+      if (!documentValue.spec.entrypoint) documentValue.spec.entrypoint = id;
+      if (position) currentDagPositions()[id] = position;
+      state.selectedWorkflowNodeId = id;
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function setWorkflowEntrypoint(nodeId) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue?.spec || !nodeId) return;
+      documentValue.spec.entrypoint = nodeId;
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
     }
 
     function editableDraftNodes() {
@@ -1315,6 +1616,7 @@ def ui() -> str:
         </div>
       `;
       renderWorkflowNodeConfigEditor();
+      renderWorkflowDagEditor();
     }
 
     function resolveSchemaReference(schema, rootSchema) {
@@ -1532,6 +1834,334 @@ def ui() -> str:
       return { config, errors };
     }
 
+    function dagLayout(nodes, entrypoint) {
+      const nodeIds = new Set(nodes.map((node) => node.id));
+      const dependents = dependentsByNode(nodes);
+      const indegree = Object.fromEntries(nodes.map((node) => [node.id, 0]));
+      nodes.forEach((node) => {
+        (node.needs || []).forEach((need) => {
+          if (nodeIds.has(need)) indegree[node.id] += 1;
+        });
+      });
+      const roots = nodes.filter((node) => indegree[node.id] === 0).map((node) => node.id);
+      const orderedRoots = [entrypoint, ...roots].filter((id, index, values) => (
+        id && nodeIds.has(id) && values.indexOf(id) === index
+      ));
+      const layerById = {};
+      const queue = orderedRoots.map((id) => [id, 0]);
+      nodes.forEach((node) => {
+        if (!orderedRoots.includes(node.id)) queue.push([node.id, 0]);
+      });
+      while (queue.length) {
+        const [nodeId, layer] = queue.shift();
+        if (layerById[nodeId] !== undefined && layerById[nodeId] >= layer) continue;
+        layerById[nodeId] = layer;
+        (dependents[nodeId] || []).forEach((dependent) => queue.push([dependent, layer + 1]));
+      }
+      const layers = {};
+      nodes.forEach((node, index) => {
+        const layer = layerById[node.id] ?? index;
+        if (!layers[layer]) layers[layer] = [];
+        layers[layer].push(node.id);
+      });
+      const positions = {};
+      Object.entries(layers).forEach(([layerText, ids]) => {
+        const layer = Number.parseInt(layerText, 10);
+        ids.forEach((id, index) => {
+          positions[id] = { x: 36 + layer * 300, y: 36 + index * 150 };
+        });
+      });
+      return positions;
+    }
+
+    function ensureDagNodePositions(documentValue) {
+      const { nodes, entrypoint } = draftToGraph(documentValue);
+      const stored = currentDagPositions();
+      const defaults = dagLayout(nodes, entrypoint);
+      const nodeIds = new Set(nodes.map((node) => node.id));
+      Object.keys(stored).forEach((nodeId) => {
+        if (!nodeIds.has(nodeId)) delete stored[nodeId];
+      });
+      nodes.forEach((node) => {
+        if (!stored[node.id]) stored[node.id] = defaults[node.id] || { x: 36, y: 36 };
+      });
+      return stored;
+    }
+
+    function renderWorkflowNodeLibrary() {
+      const target = document.querySelector('#workflow-node-library');
+      if (!target) return;
+      const filter = state.dagLibraryFilter.trim().toLowerCase();
+      const nodes = state.builtins.filter((builtin) => [
+        builtin.key,
+        builtin.title,
+        builtin.description,
+        builtin.category,
+        builtin.stage,
+      ].filter(Boolean).join(' ').toLowerCase().includes(filter));
+      target.innerHTML = nodes.length ? nodes.map((builtin) => `
+        <button type="button" class="workflow-library-card" draggable="true"
+          data-builtin-key="${escapeHtml(builtin.key)}">
+          <strong>${escapeHtml(builtin.title || builtin.key)}</strong>
+          <span class="badge primary-soft">${escapeHtml(builtin.stage)}</span>
+          <small class="muted">${escapeHtml(builtin.key)}</small>
+          <small class="muted">${escapeHtml(builtin.description || 'No description')}</small>
+          <span>Add</span>
+        </button>
+      `).join('') : '<p class="muted">没有匹配的 builtin 节点。</p>';
+      target.querySelectorAll('[data-builtin-key]').forEach((card) => {
+        card.addEventListener('dragstart', (event) => {
+          event.dataTransfer.setData('application/x-builtin-node-key', card.dataset.builtinKey);
+          event.dataTransfer.effectAllowed = 'copy';
+        });
+        card.addEventListener('click', () => {
+          createWorkflowNodeFromBuiltin(card.dataset.builtinKey, nextNodeDropPosition());
+        });
+      });
+    }
+
+    function nextNodeDropPosition() {
+      const documentValue = parseDraftDocument();
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      return { x: 36 + Math.max(0, nodes.length) * 36, y: 36 + Math.max(0, nodes.length) * 24 };
+    }
+
+    function canvasPointFromEvent(event) {
+      const canvas = document.querySelector('#workflow-dag-canvas');
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: Math.max(12, event.clientX - rect.left + canvas.scrollLeft - 95),
+        y: Math.max(12, event.clientY - rect.top + canvas.scrollTop - 43),
+      };
+    }
+
+    function renderDagInspector(documentValue, selectedNode) {
+      const target = document.querySelector('#workflow-node-dag-inspector');
+      if (!target) return;
+      if (!documentValue || !selectedNode) {
+        target.innerHTML = '<p class="muted">请选择一个 DAG 节点。</p>';
+        return;
+      }
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const dependents = dependentsByNode(nodes)[selectedNode.id] || [];
+      const needs = selectedNode.needs || [];
+      target.innerHTML = `
+        <div class="detail-item">
+          <small class="muted">Node ID</small>
+          <div>${escapeHtml(selectedNode.id)}</div>
+        </div>
+        <div class="detail-item">
+          <small class="muted">Entrypoint</small>
+          <div>
+            ${documentValue.spec?.entrypoint === selectedNode.id
+              ? '<span class="badge ok">entrypoint</span>'
+              : `<button type="button" class="secondary workflow-dependency-button"
+                  data-entrypoint-node="${escapeHtml(selectedNode.id)}">Set as entrypoint</button>`}
+          </div>
+        </div>
+        <div class="detail-item">
+          <small class="muted">Incoming needs</small>
+          <div class="node-dependency-list">
+            ${needs.length ? needs.map((need) => `
+              <button type="button" class="secondary workflow-dependency-button"
+                data-remove-need-from="${escapeHtml(need)}"
+                data-remove-need-to="${escapeHtml(selectedNode.id)}">${escapeHtml(need)} ×</button>
+            `).join('') : '<span class="muted">无</span>'}
+          </div>
+        </div>
+        <div class="detail-item">
+          <small class="muted">Outgoing dependents</small>
+          <div>${escapeHtml(dependents.join(', ') || '无')}</div>
+        </div>
+      `;
+      target.querySelectorAll('[data-entrypoint-node]').forEach((button) => {
+        button.addEventListener('click', () => {
+          setWorkflowEntrypoint(button.dataset.entrypointNode);
+        });
+      });
+      target.querySelectorAll('[data-remove-need-from]').forEach((button) => {
+        button.addEventListener('click', () => {
+          removeGraphEdge(button.dataset.removeNeedFrom, button.dataset.removeNeedTo);
+        });
+      });
+    }
+
+    function renderWorkflowDagEditor() {
+      renderWorkflowNodeLibrary();
+      const canvas = document.querySelector('#workflow-dag-canvas');
+      const nodesTarget = document.querySelector('#workflow-dag-nodes');
+      const edgesTarget = document.querySelector('#workflow-dag-edges');
+      const status = document.querySelector('#workflow-dag-status');
+      const message = document.querySelector('#workflow-dag-message');
+      if (!canvas || !nodesTarget || !edgesTarget) return;
+      const documentValue = parseDraftDocument();
+      if (!documentValue) {
+        status.textContent = 'JSON required';
+        message.innerHTML = [
+          '<span class="workflow-dag-warning">',
+          '当前草稿不是 JSON，无法进行可视化 DAG 编辑。',
+          '</span>',
+        ].join('');
+        nodesTarget.innerHTML = '<p class="muted">请先加载或保存 JSON draft。</p>';
+        edgesTarget.innerHTML = '';
+        return;
+      }
+      const { nodes, edges, entrypoint } = draftToGraph(documentValue);
+      const positions = ensureDagNodePositions(documentValue);
+      const warnings = graphShapeWarnings(nodes);
+      const hasSerialWarning = warnings.branching.length || warnings.fanIn.length;
+      status.textContent = `${nodes.length} nodes · ${edges.length} edges`;
+      const serialWarningHtml = `
+        <span class="workflow-dag-warning">
+          当前后端 MVP publish validation only supports serial node chains；
+          branching: ${escapeHtml(warnings.branching.join(', ') || '-')}；
+          fan-in: ${escapeHtml(warnings.fanIn.join(', ') || '-')}
+        </span>
+      `;
+      const readyHintHtml = [
+        '<span class="muted">',
+        '拖拽节点调整位置；点击 Connect 后选择目标节点创建 needs 连线。',
+        '</span>',
+      ].join('');
+      message.innerHTML = hasSerialWarning ? serialWarningHtml : readyHintHtml;
+      const maxX = Math.max(720, ...nodes.map((node) => (positions[node.id]?.x || 0) + 240));
+      const maxY = Math.max(560, ...nodes.map((node) => (positions[node.id]?.y || 0) + 140));
+      nodesTarget.style.width = `${maxX}px`;
+      nodesTarget.style.height = `${maxY}px`;
+      edgesTarget.setAttribute('viewBox', `0 0 ${maxX} ${maxY}`);
+      edgesTarget.style.width = `${maxX}px`;
+      edgesTarget.style.height = `${maxY}px`;
+      const nodeIds = new Set(nodes.map((node) => node.id));
+      const visibleEdges = edges.filter((edge) => nodeIds.has(edge.from) && nodeIds.has(edge.to));
+      const edgePaths = visibleEdges.map((edge) => {
+        const from = positions[edge.from];
+        const to = positions[edge.to];
+        const startX = from.x + 190;
+        const startY = from.y + 43;
+        const endX = to.x;
+        const endY = to.y + 43;
+        const mid = Math.max(40, (endX - startX) / 2);
+        const path = [
+          `M ${startX} ${startY}`,
+          `C ${startX + mid} ${startY},`,
+          `${endX - mid} ${endY},`,
+          `${endX} ${endY}`,
+        ].join(' ');
+        return `<path class="workflow-dag-edge-path ${edge.dangling ? 'warn' : ''}"
+          d="${path}" />`;
+      });
+      edgesTarget.innerHTML = edgePaths.join('');
+      const removeButtons = visibleEdges.map((edge) => {
+        const from = positions[edge.from];
+        const to = positions[edge.to];
+        const left = (from.x + 190 + to.x) / 2;
+        const top = (from.y + to.y) / 2 + 34;
+        return `<button type="button" class="secondary workflow-edge-remove"
+          style="left: ${left}px; top: ${top}px;"
+          data-remove-edge-from="${escapeHtml(edge.from)}"
+          data-remove-edge-to="${escapeHtml(edge.to)}">×</button>`;
+      }).join('');
+      nodesTarget.innerHTML = nodes.map((node) => {
+        const builtin = selectedBuiltin(node.uses);
+        const position = positions[node.id] || { x: 36, y: 36 };
+        const selected = node.id === state.selectedWorkflowNodeId ? 'selected' : '';
+        const connecting = node.id === state.dagConnectionSourceId ? 'connecting' : '';
+        const entrypointClass = node.id === entrypoint ? 'entrypoint' : '';
+        return `
+          <article class="workflow-dag-node ${selected} ${connecting} ${entrypointClass}"
+            style="left: ${position.x}px; top: ${position.y}px;"
+            data-dag-node-id="${escapeHtml(node.id)}">
+            <div class="row">
+              <strong>${escapeHtml(node.id)}</strong>
+              ${node.id === entrypoint ? '<span class="badge ok">entry</span>' : ''}
+            </div>
+            <small class="muted">${escapeHtml(builtin?.title || node.uses)}</small>
+            <small class="muted">needs: ${escapeHtml((node.needs || []).join(', ') || '-')}</small>
+            <div class="workflow-dag-node-actions">
+              <button type="button" class="secondary"
+                data-connect-from="${escapeHtml(node.id)}">Connect</button>
+            </div>
+          </article>
+        `;
+      }).join('') + removeButtons;
+      nodesTarget.querySelectorAll('[data-dag-node-id]').forEach((card) => {
+        card.addEventListener('click', (event) => {
+          if (event.target.closest('button')) return;
+          if (
+            state.dagConnectionSourceId
+            && state.dagConnectionSourceId !== card.dataset.dagNodeId
+          ) {
+            addGraphEdge(state.dagConnectionSourceId, card.dataset.dagNodeId);
+            return;
+          }
+          selectWorkflowNode(card.dataset.dagNodeId);
+        });
+        card.addEventListener('pointerdown', handleDagNodePointerDown);
+      });
+      nodesTarget.querySelectorAll('[data-connect-from]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          state.dagConnectionSourceId = button.dataset.connectFrom;
+          renderWorkflowDagEditor();
+        });
+      });
+      nodesTarget.querySelectorAll('[data-remove-edge-from]').forEach((button) => {
+        button.addEventListener('click', () => {
+          removeGraphEdge(button.dataset.removeEdgeFrom, button.dataset.removeEdgeTo);
+        });
+      });
+    }
+
+    function handleDagNodePointerDown(event) {
+      if (event.target.closest('button, input, select, textarea')) return;
+      const card = event.currentTarget;
+      const position = currentDagPositions()[card.dataset.dagNodeId] || { x: 0, y: 0 };
+      const canvas = document.querySelector('#workflow-dag-canvas');
+      const rect = canvas.getBoundingClientRect();
+      state.dagDraggingNodeId = card.dataset.dagNodeId;
+      state.dagDragOffset = {
+        x: event.clientX - rect.left + canvas.scrollLeft - position.x,
+        y: event.clientY - rect.top + canvas.scrollTop - position.y,
+      };
+      card.setPointerCapture(event.pointerId);
+      state.selectedWorkflowNodeId = card.dataset.dagNodeId;
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function handleDagCanvasPointerMove(event) {
+      if (!state.dagDraggingNodeId || !state.dagDragOffset) return;
+      const canvas = document.querySelector('#workflow-dag-canvas');
+      const rect = canvas.getBoundingClientRect();
+      currentDagPositions()[state.dagDraggingNodeId] = {
+        x: Math.max(
+          12,
+          event.clientX - rect.left + canvas.scrollLeft - state.dagDragOffset.x,
+        ),
+        y: Math.max(
+          12,
+          event.clientY - rect.top + canvas.scrollTop - state.dagDragOffset.y,
+        ),
+      };
+      renderWorkflowDagEditor();
+    }
+
+    function handleDagCanvasPointerUp() {
+      state.dagDraggingNodeId = null;
+      state.dagDragOffset = null;
+    }
+
+    function handleDagCanvasDragOver(event) {
+      event.preventDefault();
+      event.dataTransfer.dropEffect = 'copy';
+    }
+
+    function handleDagCanvasDrop(event) {
+      event.preventDefault();
+      const builtinKey = event.dataTransfer.getData('application/x-builtin-node-key');
+      if (!builtinKey) return;
+      createWorkflowNodeFromBuiltin(builtinKey, canvasPointFromEvent(event));
+    }
+
     function renderWorkflowNodeConfigEditor() {
       const nodeSelect = document.querySelector('#workflow-node-select');
       const builtinSelect = document.querySelector('#workflow-node-builtin-select');
@@ -1539,6 +2169,7 @@ def ui() -> str:
       const status = document.querySelector('#workflow-node-form-status');
       const documentValue = parseDraftDocument();
       if (!documentValue) {
+        renderDagInspector(null, null);
         nodeSelect.innerHTML = '<option value="">需要 JSON draft</option>';
         nodeSelect.disabled = true;
         builtinSelect.innerHTML = '<option value="">需要 JSON draft</option>';
@@ -1553,6 +2184,7 @@ def ui() -> str:
       }
       const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
       if (!nodes.length) {
+        renderDagInspector(documentValue, null);
         nodeSelect.innerHTML = '<option value="">暂无节点</option>';
         nodeSelect.disabled = true;
         builtinSelect.innerHTML = '<option value="">暂无节点</option>';
@@ -1585,6 +2217,7 @@ def ui() -> str:
         `).join('')
         : '<option value="">正在加载 builtin...</option>';
       const builtin = selectedBuiltin(selectedNode.uses);
+      renderDagInspector(documentValue, selectedNode);
       status.textContent = builtin ? builtin.key : 'unknown builtin';
       if (!builtin) {
         target.innerHTML = `
@@ -1644,11 +2277,13 @@ def ui() -> str:
       if (errors.length) return;
       setNodeConfig(selectedNode, config);
       writeDraftDocument(documentValue);
+      renderWorkflowDagEditor();
     }
 
     function selectWorkflowNode(nodeId) {
       state.selectedWorkflowNodeId = nodeId || null;
       renderWorkflowNodeConfigEditor();
+      renderWorkflowDagEditor();
     }
 
     function replaceSelectedWorkflowNodeBuiltin(nextBuiltinKey) {
@@ -1661,6 +2296,8 @@ def ui() -> str:
       setNodeConfig(selectedNode, {});
       writeDraftDocument(documentValue);
       renderWorkflowNodeConfigEditor();
+      renderWorkflowDagEditor();
+      renderDraftValidation('#workflow-draft-result', null);
     }
 
     function renderWorkflowDetail(definition) {
@@ -2484,9 +3121,11 @@ def ui() -> str:
           body: JSON.stringify({ yaml_text: yamlText }),
         });
         renderDraftValidation('#workflow-draft-result', result);
+        renderWorkflowDagEditor();
         return result;
       } catch (error) {
         renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
+        renderWorkflowDagEditor();
         return null;
       }
     }
@@ -2496,6 +3135,7 @@ def ui() -> str:
       const workflowId = selectedEditableWorkflowId();
       if (!workflowId) return;
       const validation = await validateWorkflowDraft();
+      renderWorkflowDagEditor();
       if (!validation?.valid) return;
       try {
         const draftYamlText = document.querySelector('#workflow-draft-text').value.trim();
@@ -2642,9 +3282,30 @@ def ui() -> str:
       document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
     });
     document.querySelector('#workflow-draft-form').addEventListener('submit', saveWorkflowDraft);
-    document.querySelector('#workflow-draft-text').addEventListener(
-      'change',
-      renderWorkflowNodeConfigEditor,
+    document.querySelector('#workflow-draft-text').addEventListener('change', () => {
+      renderWorkflowNodeConfigEditor();
+      renderWorkflowDagEditor();
+    });
+    document.querySelector('#workflow-node-library-filter').addEventListener('input', (event) => {
+      state.dagLibraryFilter = event.target.value;
+      renderWorkflowNodeLibrary();
+    });
+    document.querySelector('#workflow-dag-canvas').addEventListener(
+      'dragover',
+      handleDagCanvasDragOver,
+    );
+    document.querySelector('#workflow-dag-canvas').addEventListener('drop', handleDagCanvasDrop);
+    document.querySelector('#workflow-dag-canvas').addEventListener(
+      'pointermove',
+      handleDagCanvasPointerMove,
+    );
+    document.querySelector('#workflow-dag-canvas').addEventListener(
+      'pointerup',
+      handleDagCanvasPointerUp,
+    );
+    document.querySelector('#workflow-dag-canvas').addEventListener(
+      'pointerleave',
+      handleDagCanvasPointerUp,
     );
     document.querySelector('#workflow-node-select').addEventListener('change', (event) => {
       selectWorkflowNode(event.target.value);
