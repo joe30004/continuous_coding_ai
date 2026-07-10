@@ -287,6 +287,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "正在加载 Agent Backend" in response.text
     assert "currentValue.join('\\n')" in response.text
     assert "control.value.split('\\n')" in response.text
+    assert ".split('\\n')" in response.text
+    assert ".join('\\n')" in response.text
+    assert ".split('\n')" not in response.text
+    assert ".join('\n')" not in response.text
 
 
 def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):

@@ -1461,13 +1461,13 @@ def ui() -> str:
 
     function linesToArray(value) {
       return String(value || '')
-        .split('\n')
+        .split('\\n')
         .map((item) => item.trim())
         .filter(Boolean);
     }
 
     function arrayToLines(value) {
-      return Array.isArray(value) ? value.map((item) => String(item)).join('\n') : '';
+      return Array.isArray(value) ? value.map((item) => String(item)).join('\\n') : '';
     }
 
     function commandAllowsToLines(value) {
@@ -1476,7 +1476,7 @@ def ui() -> str:
         .map((entry) => (Array.isArray(entry?.argv) ? entry.argv[0] : ''))
         .filter(Boolean)
         .map((command) => String(command))
-        .join('\n');
+        .join('\\n');
     }
 
     function linesToCommandAllows(value) {
