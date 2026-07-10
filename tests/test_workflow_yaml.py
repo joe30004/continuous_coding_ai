@@ -53,9 +53,14 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:apply_patch" in registry.keys()
     assert "builtin:run_command" in registry.keys()
     assert "builtin:agent_implement" in registry.keys()
+    assert "builtin:agent_implement_cli" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
+    assert registry.get("builtin:agent_implement_cli").capabilities == (
+        "llm.call",
+        "process.exec",
+    )
 
 
 def test_default_registry_includes_buildin_nodes_with_metadata():
@@ -113,6 +118,42 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
     ]
 
 
+def test_agent_implement_cli_workflow_validates_with_command_permissions():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: cli-agent
+  version: 1
+  name: CLI Agent
+spec:
+  entrypoint: implement
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+    commands:
+      allow:
+        - argv: ["claude"]
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_cli
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: local_cli
+          command: ["claude", "-p"]
+          timeout_seconds: 600
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+
+
 def test_workflow_validation_requires_llm_permission_for_agent_node():
     workflow = load_workflow_yaml(
         DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
@@ -123,11 +164,90 @@ def test_workflow_validation_requires_llm_permission_for_agent_node():
         validate_workflow(workflow, build_default_registry())
 
 
+def test_workflow_validation_requires_command_permission_for_agent_cli_node():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: cli-agent
+  version: 1
+  name: CLI Agent
+spec:
+  entrypoint: implement
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_cli
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: local_cli
+          command: ["claude", "-p"]
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="commands.allow"):
+        validate_workflow(workflow, build_default_registry())
+
+
 def test_workflow_validation_rejects_invalid_agent_node_config():
     workflow = load_workflow_yaml(
         DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
     )
     workflow.spec.nodes[2].config = {"allowed_paths": ["src/**"], "unknown": True}
+
+    with pytest.raises(WorkflowValidationError, match="Invalid config"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_local_cli_backend_on_sdk_agent_node():
+    workflow = load_workflow_yaml(
+        DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
+    )
+    workflow.spec.nodes[2].config = {
+        "allowed_paths": ["src/**"],
+        "backend": {"type": "local_cli", "command": ["claude", "-p"]},
+    }
+
+    with pytest.raises(WorkflowValidationError, match="Invalid config"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_invalid_agent_cli_node_config():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: cli-agent
+  version: 1
+  name: CLI Agent
+spec:
+  entrypoint: implement
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - argv: ["claude"]
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_cli
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: local_cli
+          command: []
+"""
+    )
 
     with pytest.raises(WorkflowValidationError, match="Invalid config"):
         validate_workflow(workflow, build_default_registry())
@@ -187,6 +307,12 @@ def test_workflow_validation_requires_new_buildin_permissions():
             {},
             {},
             "llm.allow",
+        ),
+        (
+            "builtin:agent_implement_cli",
+            {"allowed_paths": ["src/**"], "backend": {"command": ["claude"]}},
+            {"llm": {"allow": True}},
+            "commands.allow",
         ),
     ]
     for uses, config, permissions, expected_error in cases:

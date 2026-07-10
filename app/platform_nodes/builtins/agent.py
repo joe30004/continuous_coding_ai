@@ -1,16 +1,32 @@
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.graph.schemas import STAGE_STATUS_COMPLETED
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
+from app.platform_nodes.agent_backends import AgentPatchResponse, build_agent_patch_backend
 from app.platform_nodes.builtins import generic
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
 
 
-class AgentImplementConfig(BaseModel):
+class AnthropicSdkBackendConfig(BaseModel):
+    type: Literal["anthropic_sdk"] = "anthropic_sdk"
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class LocalCliBackendConfig(BaseModel):
+    type: Literal["local_cli"] = "local_cli"
+    command: list[str] = Field(min_length=1)
+    timeout_seconds: int = Field(default=600, gt=0, le=3600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class AgentImplementBaseConfig(BaseModel):
     instruction: str | None = None
     allowed_paths: list[str] = Field(min_length=1)
     model: str = "claude-opus-4-8"
@@ -19,6 +35,14 @@ class AgentImplementConfig(BaseModel):
     context_artifact_limit: int = Field(default=5, ge=0, le=20)
 
     model_config = ConfigDict(extra="forbid")
+
+
+class AgentImplementConfig(AgentImplementBaseConfig):
+    backend: AnthropicSdkBackendConfig = Field(default_factory=AnthropicSdkBackendConfig)
+
+
+class AgentImplementCliConfig(AgentImplementBaseConfig):
+    backend: LocalCliBackendConfig
 
 
 class AgentReviewConfig(BaseModel):
@@ -34,12 +58,6 @@ class AgentReviewConfig(BaseModel):
 
 
 @dataclass(frozen=True)
-class AgentPatchResponse:
-    text: str
-    request_id: str | None = None
-
-
-@dataclass(frozen=True)
 class AgentReviewResponse:
     text: str
     request_id: str | None = None
@@ -47,6 +65,7 @@ class AgentReviewResponse:
 
 SYSTEM_PROMPT = """You are an implementation agent for a YAML-configured task workflow platform.
 Produce a unified diff patch proposal only. Do not write prose before or after the patch.
+Do not modify files directly.
 The patch will be validated and reviewed by a human before it can be applied."""
 
 REVIEW_SYSTEM_PROMPT = (
@@ -61,6 +80,36 @@ def agent_implement(
     config: AgentImplementConfig,
     runtime: dict[str, Any],
 ) -> TaskGraphState:
+    return _run_agent_implement(
+        state,
+        config,
+        runtime,
+        source="agent_implement",
+    )
+
+
+def agent_implement_cli(
+    state: TaskGraphState,
+    config: AgentImplementCliConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    permissions = runtime.get("permissions", {})
+    generic._ensure_command_allowed(config.backend.command, permissions)
+    return _run_agent_implement(
+        state,
+        config,
+        runtime,
+        source="agent_implement_cli",
+    )
+
+
+def _run_agent_implement(
+    state: TaskGraphState,
+    config: AgentImplementConfig | AgentImplementCliConfig,
+    runtime: dict[str, Any],
+    *,
+    source: str,
+) -> TaskGraphState:
     repo_root = generic._project_root(state)
     permissions = runtime.get("permissions", {})
     _ensure_allowed_patterns_are_safe(config.allowed_paths)
@@ -71,7 +120,7 @@ def agent_implement(
         else state["description"]
     )
     prompt = _build_patch_prompt(state, config, instruction)
-    response = _invoke_claude_for_patch(prompt, config)
+    response = _generate_patch_response(prompt, config, repo_root)
     patch_text = _extract_unified_diff(response.text)
     patched_files = generic._parse_unified_patch(patch_text, repo_root)
     touched_files = sorted(patched_files)
@@ -80,6 +129,7 @@ def agent_implement(
         _ensure_agent_path_allowed(relative_path, config.allowed_paths)
         generic._ensure_write_allowed(relative_path, permissions)
 
+    backend_type = config.backend.type
     diff_state = _append_artifact(
         state,
         stage="IMPLEMENT",
@@ -94,7 +144,8 @@ def agent_implement(
                 "diff": patch_text,
                 "files": touched_files,
                 "applied": False,
-                "source": "agent_implement",
+                "source": source,
+                "backend_type": backend_type,
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
@@ -102,6 +153,7 @@ def agent_implement(
             preview_fields=[
                 preview_field("Files", len(touched_files)),
                 preview_field("Applied", False),
+                preview_field("Backend", backend_type),
                 preview_field("Model", config.model),
             ],
         ),
@@ -121,6 +173,7 @@ def agent_implement(
                 "applied": False,
                 "files_touched": touched_files,
                 "allowed_paths": config.allowed_paths,
+                "backend_type": backend_type,
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
@@ -177,7 +230,7 @@ def agent_review(
 
 def _build_patch_prompt(
     state: TaskGraphState,
-    config: AgentImplementConfig,
+    config: AgentImplementBaseConfig,
     instruction: str,
 ) -> str:
     artifacts = state["artifacts"][-config.context_artifact_limit :]
@@ -216,6 +269,7 @@ def _build_patch_prompt(
             repr(artifact_summaries),
             "",
             "Return only a unified diff. Use paths relative to the project root.",
+            "Do not modify files directly.",
             "Do not include Markdown fences unless they contain only the diff.",
         ]
     )
@@ -305,9 +359,28 @@ def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> Non
         )
 
 
+def _generate_patch_response(
+    prompt: str,
+    config: AgentImplementConfig | AgentImplementCliConfig,
+    repo_root: Path,
+) -> AgentPatchResponse:
+    if config.backend.type == "anthropic_sdk":
+        return _invoke_claude_for_patch(prompt, config)
+    backend = build_agent_patch_backend(
+        config,
+        system_prompt=SYSTEM_PROMPT,
+        output_label="implementation patch",
+    )
+    return backend.generate_patch(prompt=prompt, repo_root=repo_root)
+
+
 def _invoke_claude_for_patch(prompt: str, config: AgentImplementConfig) -> AgentPatchResponse:
-    response = _invoke_claude(prompt, config, SYSTEM_PROMPT, "implementation patch")
-    return AgentPatchResponse(text=response.text, request_id=response.request_id)
+    backend = build_agent_patch_backend(
+        config,
+        system_prompt=SYSTEM_PROMPT,
+        output_label="implementation patch",
+    )
+    return backend.generate_patch(prompt=prompt, repo_root=Path.cwd())
 
 
 def _invoke_claude_for_review(prompt: str, config: AgentReviewConfig) -> AgentReviewResponse:
@@ -316,7 +389,7 @@ def _invoke_claude_for_review(prompt: str, config: AgentReviewConfig) -> AgentRe
 
 def _invoke_claude(
     prompt: str,
-    config: AgentImplementConfig | AgentReviewConfig,
+    config: AgentImplementBaseConfig | AgentReviewConfig,
     system_prompt: str,
     output_label: str,
 ) -> AgentReviewResponse:

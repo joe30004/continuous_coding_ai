@@ -114,6 +114,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:agent_implement_cli",
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        node_fn=agent.agent_implement_cli,
+        config_schema=agent.AgentImplementCliConfig,
+        capabilities=("llm.call", "process.exec"),
+        side_effect_level="external",
+        output_artifacts=("DIFF_PREVIEW", "IMPLEMENT_RESULT"),
+        title="Agent implement CLI",
+        description="Ask a local agent CLI for a patch proposal without writing files.",
+        category="Agent",
+    )
+    registry.register(
         key="builtin:noop",
         stage="PLAN",
         artifact_type="NOOP_RESULT",

@@ -1,5 +1,8 @@
+import subprocess
+
 import pytest
 
+from app.platform_nodes.agent_backends import base, local_cli
 from app.platform_nodes.builtins import agent, generic
 from app.workflows.compiler import compile_workflow
 from app.workflows.models import WorkflowDefinition
@@ -105,10 +108,12 @@ def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, mon
     assert diff_payload["files"] == ["src/hello.py"]
     assert diff_payload["applied"] is False
     assert diff_payload["source"] == "agent_implement"
+    assert diff_payload["backend_type"] == "anthropic_sdk"
     result_payload = result["artifacts"][1]["payload"]
     assert result_payload["status"] == "patch_generated"
     assert result_payload["applied"] is False
     assert result_payload["files_touched"] == ["src/hello.py"]
+    assert result_payload["backend_type"] == "anthropic_sdk"
 
 
 def test_agent_implement_accepts_fenced_diff(tmp_path, monkeypatch):
@@ -183,6 +188,103 @@ def test_agent_implement_rejects_unsafe_allowed_paths(tmp_path, monkeypatch):
             agent.AgentImplementConfig.model_construct(allowed_paths=["../src/**"]),
             {"permissions": {"filesystem": {"write": ["src/**"]}}},
         )
+
+
+def test_agent_implement_config_rejects_local_cli_backend():
+    with pytest.raises(ValueError, match="anthropic_sdk"):
+        agent.AgentImplementConfig.model_validate(
+            {
+                "allowed_paths": ["src/**"],
+                "backend": {"type": "local_cli", "command": ["claude", "-p"]},
+            }
+        )
+
+
+def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+
+    result = agent.agent_implement_cli(
+        make_state(tmp_path),
+        agent.AgentImplementCliConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "local_cli", "command": ["claude", "-p"], "timeout_seconds": 123},
+        ),
+        {
+            "permissions": {
+                "commands": {"allow": [{"argv": ["claude"]}]},
+                "filesystem": {"write": ["src/**"]},
+            }
+        },
+    )
+
+    assert captured["argv"][0:2] == ["claude", "-p"]
+    assert "Return only a unified diff" in captured["argv"][-1]
+    assert captured["cwd"] == str(tmp_path)
+    assert captured["shell"] is False
+    assert captured["timeout"] == 123
+    assert source.read_text(encoding="utf-8") == "old\n"
+    diff_payload = result["artifacts"][0]["payload"]
+    assert diff_payload["source"] == "agent_implement_cli"
+    assert diff_payload["backend_type"] == "local_cli"
+    assert diff_payload["files"] == ["src/hello.py"]
+    result_payload = result["artifacts"][1]["payload"]
+    assert result_payload["status"] == "patch_generated"
+    assert result_payload["files_touched"] == ["src/hello.py"]
+
+
+def test_agent_implement_cli_rejects_unallowlisted_command(tmp_path):
+    with pytest.raises(generic.PermissionError, match="Command is not allowed"):
+        agent.agent_implement_cli(
+            make_state(tmp_path),
+            agent.AgentImplementCliConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "local_cli", "command": ["claude", "-p"]},
+            ),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"argv": ["codex"]}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )
+
+
+def test_local_cli_backend_raises_on_failures(tmp_path, monkeypatch):
+    backend = local_cli.LocalCliBackend(command=["agent"], timeout_seconds=10)
+
+    monkeypatch.setattr(
+        local_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom"),
+    )
+    with pytest.raises(base.AgentBackendError, match="boom"):
+        backend.generate_patch(prompt="prompt", repo_root=tmp_path)
+
+    monkeypatch.setattr(
+        local_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="", stderr=""),
+    )
+    with pytest.raises(base.AgentBackendEmptyOutputError, match="empty"):
+        backend.generate_patch(prompt="prompt", repo_root=tmp_path)
+
+    def raise_timeout(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, timeout=10)
+
+    monkeypatch.setattr(local_cli.subprocess, "run", raise_timeout)
+    with pytest.raises(base.AgentBackendTimeoutError, match="timed out"):
+        backend.generate_patch(prompt="prompt", repo_root=tmp_path)
 
 
 def test_agent_node_runs_from_compiled_workflow(tmp_path, monkeypatch):
