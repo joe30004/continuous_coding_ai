@@ -186,6 +186,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-node-builtin-select" in response.text
     assert "workflow-node-config-form" in response.text
     assert "workflow-dag-editor" in response.text
+    assert "workflow-permissions-editor" in response.text
+    assert "workflow-permissions-form" in response.text
+    assert "workflow-permissions-status" in response.text
     assert "workflow-permission-hints" in response.text
     assert "Permissions" in response.text
     assert "workflow-node-library" in response.text
@@ -200,6 +203,20 @@ def test_ui_prototype_renders(sqlite_path):
     assert "renderWorkflowNodeConfigEditor" in response.text
     assert "syncWorkflowNodeConfigFromForm" in response.text
     assert "replaceSelectedWorkflowNodeBuiltin" in response.text
+    assert "workflow-permissions-llm-allow" in response.text
+    assert "workflow-permissions-filesystem-read" in response.text
+    assert "workflow-permissions-filesystem-write" in response.text
+    assert "workflow-permissions-commands-allow" in response.text
+    assert "workflow-permissions-apply-selected-node" in response.text
+    assert "renderWorkflowPermissionsEditor" in response.text
+    assert "syncWorkflowPermissionsFromForm" in response.text
+    assert "readWorkflowPermissionsFromForm" in response.text
+    assert "writeWorkflowPermissionsToDraft" in response.text
+    assert "spec.permissions" in response.text
+    assert "permissions.llm.allow" in response.text
+    assert "permissions.filesystem.read" in response.text
+    assert "permissions.filesystem.write" in response.text
+    assert "permissions.commands.allow" in response.text
     assert "PERMISSION_HINTS_BY_CAPABILITY" in response.text
     assert "permissionHintsForNode" in response.text
     assert "agentCliCommandHint" in response.text

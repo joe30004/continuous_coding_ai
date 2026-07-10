@@ -951,6 +951,20 @@ def ui() -> str:
                 <div id="workflow-node-config-form" class="node-config-form"></div>
               </aside>
             </section>
+            <section id="workflow-permissions-editor" class="node-config-editor stack"
+              aria-label="Workflow 权限设置">
+              <div class="row">
+                <div>
+                  <h3>Workflow 权限设置</h3>
+                  <p class="muted">
+                    编辑 spec.permissions，用于 Validate/Publish 和运行时权限检查。
+                  </p>
+                </div>
+                <span id="workflow-permissions-status" class="badge primary-soft">permissions</span>
+              </div>
+              <div id="workflow-permissions-form" class="node-config-form"></div>
+              <div id="workflow-permissions-errors" class="node-config-error"></div>
+            </section>
             <details class="workflow-json-details" open>
               <summary>Workflow Draft YAML/JSON</summary>
               <label>Workflow Draft YAML/JSON
@@ -1370,6 +1384,7 @@ def ui() -> str:
       'filesystem.read': 'filesystem.read',
       'filesystem.write': 'filesystem.write',
       'llm.call': 'llm.allow',
+      'network.http': 'network.http.allow',
     };
 
     function permissionHintsForNode(selectedNode, builtin) {
@@ -1436,6 +1451,138 @@ def ui() -> str:
 
     function writeDraftDocument(documentValue) {
       document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
+    }
+
+    function ensureWorkflowPermissions(documentValue) {
+      if (!isObject(documentValue.spec)) documentValue.spec = {};
+      if (!isObject(documentValue.spec.permissions)) documentValue.spec.permissions = {};
+      return documentValue.spec.permissions;
+    }
+
+    function linesToArray(value) {
+      return String(value || '')
+        .split('\n')
+        .map((item) => item.trim())
+        .filter(Boolean);
+    }
+
+    function arrayToLines(value) {
+      return Array.isArray(value) ? value.map((item) => String(item)).join('\n') : '';
+    }
+
+    function commandAllowsToLines(value) {
+      if (!Array.isArray(value)) return '';
+      return value
+        .map((entry) => (Array.isArray(entry?.argv) ? entry.argv[0] : ''))
+        .filter(Boolean)
+        .map((command) => String(command))
+        .join('\n');
+    }
+
+    function linesToCommandAllows(value) {
+      return linesToArray(value).map((command) => ({ argv: [command] }));
+    }
+
+    function deleteEmptyBranch(target, path) {
+      const parent = valueAtPath(target, path.slice(0, -1));
+      if (!isObject(parent)) return;
+      const key = path[path.length - 1];
+      if (isObject(parent[key]) && !Object.keys(parent[key]).length) delete parent[key];
+    }
+
+    function setOrDeleteKnownPermission(permissions, path, value) {
+      const shouldDelete = Array.isArray(value) ? !value.length : value === undefined;
+      if (!shouldDelete) {
+        setValueAtPath(permissions, path, value);
+        return;
+      }
+      const parent = valueAtPath(permissions, path.slice(0, -1));
+      if (isObject(parent)) delete parent[path[path.length - 1]];
+      for (let index = path.length - 1; index > 0; index -= 1) {
+        deleteEmptyBranch(permissions, path.slice(0, index));
+      }
+    }
+
+    function readWorkflowPermissionsFromForm() {
+      const llmAllow = document.querySelector('#workflow-permissions-llm-allow')?.checked || false;
+      return {
+        llmAllow,
+        filesystemRead: linesToArray(document.querySelector('#workflow-permissions-filesystem-read')?.value),
+        filesystemWrite: linesToArray(document.querySelector('#workflow-permissions-filesystem-write')?.value),
+        commandsAllow: linesToCommandAllows(
+          document.querySelector('#workflow-permissions-commands-allow')?.value,
+        ),
+        networkHttpAllow: linesToArray(
+          document.querySelector('#workflow-permissions-network-http-allow')?.value,
+        ),
+      };
+    }
+
+    function writeWorkflowPermissionsToDraft(documentValue, formPermissions) {
+      const current = ensureWorkflowPermissions(documentValue);
+      const permissions = JSON.parse(JSON.stringify(current));
+      setOrDeleteKnownPermission(
+        permissions,
+        ['llm', 'allow'],
+        formPermissions.llmAllow ? true : undefined,
+      );
+      setOrDeleteKnownPermission(permissions, ['filesystem', 'read'], formPermissions.filesystemRead);
+      setOrDeleteKnownPermission(permissions, ['filesystem', 'write'], formPermissions.filesystemWrite);
+      setOrDeleteKnownPermission(permissions, ['commands', 'allow'], formPermissions.commandsAllow);
+      setOrDeleteKnownPermission(
+        permissions,
+        ['network', 'http', 'allow'],
+        formPermissions.networkHttpAllow,
+      );
+      documentValue.spec.permissions = permissions;
+    }
+
+    function selectedWorkflowNode(documentValue) {
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      return nodes.find((node) => node.id === state.selectedWorkflowNodeId) || nodes[0] || null;
+    }
+
+    function addCommandAllow(permissions, command) {
+      if (!command) return;
+      const existing = valueAtPath(permissions, ['commands', 'allow']);
+      const allows = Array.isArray(existing) ? existing : [];
+      const hasCommand = allows.some((entry) => Array.isArray(entry?.argv) && entry.argv[0] === command);
+      if (!hasCommand) {
+        setValueAtPath(permissions, ['commands', 'allow'], [...allows, { argv: [command] }]);
+      }
+    }
+
+    function applySelectedNodePermissionHints() {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      const selectedNode = selectedWorkflowNode(documentValue);
+      const builtin = selectedBuiltin(selectedNode?.uses);
+      if (!selectedNode || !builtin) return;
+      const permissions = ensureWorkflowPermissions(documentValue);
+      const capabilities = Array.isArray(builtin.capabilities) ? builtin.capabilities : [];
+      if (capabilities.includes('llm.call')) setValueAtPath(permissions, ['llm', 'allow'], true);
+      if (capabilities.includes('filesystem.read')) {
+        const current = valueAtPath(permissions, ['filesystem', 'read']);
+        if (!Array.isArray(current)) setValueAtPath(permissions, ['filesystem', 'read'], []);
+      }
+      if (capabilities.includes('filesystem.write')) {
+        const current = valueAtPath(permissions, ['filesystem', 'write']);
+        if (!Array.isArray(current)) setValueAtPath(permissions, ['filesystem', 'write'], []);
+      }
+      if (capabilities.includes('network.http')) {
+        const current = valueAtPath(permissions, ['network', 'http', 'allow']);
+        if (!Array.isArray(current)) setValueAtPath(permissions, ['network', 'http', 'allow'], []);
+      }
+      if (capabilities.includes('process.exec')) {
+        const command = nodeConfig(selectedNode)?.backend?.command;
+        if (Array.isArray(command) && command[0]) addCommandAllow(permissions, String(command[0]));
+        const current = valueAtPath(permissions, ['commands', 'allow']);
+        if (!Array.isArray(current)) setValueAtPath(permissions, ['commands', 'allow'], []);
+      }
+      writeDraftDocument(documentValue);
+      renderWorkflowPermissionsEditor();
+      renderDagInspector(documentValue, selectedNode);
+      renderDraftValidation('#workflow-draft-result', null);
     }
 
     function dagLayoutKey() {
@@ -1533,6 +1680,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
     }
 
     function removeGraphEdge(fromId, toId) {
@@ -1546,6 +1694,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
     }
 
     function uniqueNodeId(baseId, nodes) {
@@ -1575,6 +1724,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
     }
 
     function setWorkflowEntrypoint(nodeId) {
@@ -1585,6 +1735,7 @@ def ui() -> str:
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
     }
 
     function editableDraftNodes() {
@@ -1986,6 +2137,7 @@ def ui() -> str:
         </div>
       `;
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
       renderWorkflowDagEditor();
     }
 
@@ -2537,6 +2689,90 @@ def ui() -> str:
       createWorkflowNodeFromBuiltin(builtinKey, canvasPointFromEvent(event));
     }
 
+    function renderWorkflowPermissionsEditor() {
+      const target = document.querySelector('#workflow-permissions-form');
+      const status = document.querySelector('#workflow-permissions-status');
+      const errors = document.querySelector('#workflow-permissions-errors');
+      if (!target || !status) return;
+      if (errors) errors.textContent = '';
+      const documentValue = parseDraftDocument();
+      if (!documentValue) {
+        status.textContent = 'JSON required';
+        target.innerHTML = `
+          <p class="muted">
+            当前草稿不是 JSON。请先保存/加载 JSON draft，再设置 spec.permissions。
+          </p>
+        `;
+        return;
+      }
+      const permissions = isObject(documentValue?.spec?.permissions)
+        ? documentValue.spec.permissions
+        : {};
+      const filesystem = isObject(permissions.filesystem) ? permissions.filesystem : {};
+      const commands = isObject(permissions.commands) ? permissions.commands : {};
+      const llm = isObject(permissions.llm) ? permissions.llm : {};
+      const network = isObject(permissions.network) ? permissions.network : {};
+      const networkHttp = isObject(network.http) ? network.http : {};
+      const selectedNode = selectedWorkflowNode(documentValue);
+      status.textContent = selectedNode ? `selected: ${selectedNode.id}` : 'permissions';
+      target.innerHTML = `
+        <div class="callout">
+          <strong>spec.permissions</strong>
+          <p class="muted">
+            按行填写 pattern 或命令；修改会同步写回 draft JSON 的 spec.permissions。
+          </p>
+          <button id="workflow-permissions-apply-selected-node" type="button" class="secondary">
+            应用选中节点提示
+          </button>
+        </div>
+        <label class="node-config-field" for="workflow-permissions-llm-allow">
+          <span>permissions.llm.allow</span>
+          <input id="workflow-permissions-llm-allow" type="checkbox"
+            ${llm.allow === true ? 'checked' : ''}>
+          <small class="muted">允许 llm.call 节点调用模型。</small>
+        </label>
+        <label class="node-config-field" for="workflow-permissions-filesystem-read">
+          <span>permissions.filesystem.read</span>
+          <textarea id="workflow-permissions-filesystem-read"
+            placeholder="app/**&#10;tests/**">${escapeHtml(arrayToLines(filesystem.read))}</textarea>
+          <small class="muted">一行一个可读路径 pattern。</small>
+        </label>
+        <label class="node-config-field" for="workflow-permissions-filesystem-write">
+          <span>permissions.filesystem.write</span>
+          <textarea id="workflow-permissions-filesystem-write"
+            placeholder="app/**&#10;tests/**">${escapeHtml(arrayToLines(filesystem.write))}</textarea>
+          <small class="muted">一行一个可写路径 pattern；不会自动授予 **/*。</small>
+        </label>
+        <label class="node-config-field" for="workflow-permissions-commands-allow">
+          <span>permissions.commands.allow</span>
+          <textarea id="workflow-permissions-commands-allow"
+            placeholder="python&#10;claude">${escapeHtml(commandAllowsToLines(commands.allow))}</textarea>
+          <small class="muted">一行一个允许的命令可执行文件，会保存为 { argv: [command] }。</small>
+        </label>
+        <label class="node-config-field" for="workflow-permissions-network-http-allow">
+          <span>permissions.network.http.allow</span>
+          <textarea id="workflow-permissions-network-http-allow"
+            placeholder="example.com&#10;*.example.org">${escapeHtml(arrayToLines(networkHttp.allow))}</textarea>
+          <small class="muted">一行一个允许访问的 HTTP host pattern。</small>
+        </label>
+      `;
+      target.querySelectorAll('input, textarea').forEach((control) => {
+        control.addEventListener('input', syncWorkflowPermissionsFromForm);
+        control.addEventListener('change', syncWorkflowPermissionsFromForm);
+      });
+      target.querySelector('#workflow-permissions-apply-selected-node')
+        ?.addEventListener('click', applySelectedNodePermissionHints);
+    }
+
+    function syncWorkflowPermissionsFromForm() {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      if (!document.querySelector('#workflow-permissions-llm-allow')) return;
+      writeWorkflowPermissionsToDraft(documentValue, readWorkflowPermissionsFromForm());
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+    }
+
     function renderWorkflowNodeConfigEditor() {
       const nodeSelect = document.querySelector('#workflow-node-select');
       const builtinSelect = document.querySelector('#workflow-node-builtin-select');
@@ -2659,6 +2895,7 @@ def ui() -> str:
     function selectWorkflowNode(nodeId) {
       state.selectedWorkflowNodeId = nodeId || null;
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
       renderWorkflowDagEditor();
     }
 
@@ -2672,6 +2909,7 @@ def ui() -> str:
       setNodeConfig(selectedNode, {});
       writeDraftDocument(documentValue);
       renderWorkflowNodeConfigEditor();
+      renderWorkflowPermissionsEditor();
       renderWorkflowDagEditor();
       renderDraftValidation('#workflow-draft-result', null);
     }
@@ -3568,6 +3806,7 @@ def ui() -> str:
     async function saveWorkflowDraft(event) {
       event.preventDefault();
       syncWorkflowNodeConfigFromForm();
+      syncWorkflowPermissionsFromForm();
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
@@ -3598,6 +3837,7 @@ def ui() -> str:
 
     async function validateWorkflowDraft() {
       syncWorkflowNodeConfigFromForm();
+      syncWorkflowPermissionsFromForm();
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
@@ -3804,6 +4044,7 @@ def ui() -> str:
       bindRequired('#workflow-draft-form', 'submit', saveWorkflowDraft);
       bindRequired('#workflow-draft-text', 'change', () => {
         renderWorkflowNodeConfigEditor();
+        renderWorkflowPermissionsEditor();
         renderWorkflowDagEditor();
       });
       bindRequired('#workflow-node-library-filter', 'input', (event) => {
