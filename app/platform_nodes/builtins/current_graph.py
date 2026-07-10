@@ -1,5 +1,5 @@
 from app.graph import task_graph
-from app.platform_nodes.builtins import generic
+from app.platform_nodes.builtins import agent, generic
 from app.platform_nodes.registry import EmptyNodeConfig, NodeRegistry
 
 
@@ -75,6 +75,16 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         capabilities=("process.exec",),
         side_effect_level="command",
         output_artifacts=("COMMAND_OUTPUT",),
+    )
+    registry.register(
+        key="builtin:agent_implement",
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        node_fn=agent.agent_implement,
+        config_schema=agent.AgentImplementConfig,
+        capabilities=("llm.call",),
+        side_effect_level="external",
+        output_artifacts=("DIFF_PREVIEW", "IMPLEMENT_RESULT"),
     )
 
 

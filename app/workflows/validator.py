@@ -51,6 +51,7 @@ def _ensure_capability_permissions(
 ) -> None:
     filesystem_permissions = permissions.get("filesystem", {})
     command_permissions = permissions.get("commands", {})
+    llm_permissions = permissions.get("llm", {})
     if "filesystem.write" in capabilities and not filesystem_permissions.get("write"):
         raise WorkflowValidationError(
             f"Node {node.id} requires spec.permissions.filesystem.write"
@@ -59,6 +60,8 @@ def _ensure_capability_permissions(
         raise WorkflowValidationError(
             f"Node {node.id} requires spec.permissions.commands.allow"
         )
+    if "llm.call" in capabilities and llm_permissions.get("allow") is not True:
+        raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.llm.allow")
 
 
 def _ensure_acyclic(nodes: list[WorkflowNodeSpec]) -> None:

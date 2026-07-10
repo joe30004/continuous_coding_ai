@@ -9,6 +9,7 @@ description = "MVP long-running task runtime using FastAPI, Temporal, LangGraph,
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+  "anthropic>=0.116",
   "fastapi>=0.111",
   "uvicorn[standard]>=0.30",
   "temporalio>=1.6",

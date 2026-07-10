@@ -154,6 +154,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/workflows/validate" in response.text
     assert "stdout" in response.text
     assert "stderr" in response.text
+    assert "Patch 提案" in response.text
+    assert "patch proposal only" in response.text
     assert "Raw artifact JSON" in response.text
 
 

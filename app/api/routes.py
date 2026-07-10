@@ -393,9 +393,12 @@ def ui() -> str:
     }
     .node-card.pending { border-style: dashed; color: var(--muted); }
     .yaml-box pre { max-height: 24rem; }
-    .heartbeat-details, .event-summary, .verify-output { display: grid; gap: 0.35rem; }
+    .heartbeat-details,
+    .event-summary,
+    .verify-output,
+    .patch-preview { display: grid; gap: 0.35rem; }
     .heartbeat-details { margin-top: 0.35rem; }
-    .verify-output { margin-top: 0.7rem; }
+    .verify-output, .patch-preview { margin-top: 0.7rem; }
     .output-block pre { max-height: 18rem; }
     details { margin-top: 0.5rem; }
     pre {
@@ -1198,6 +1201,18 @@ def ui() -> str:
       `;
     }
 
+    function renderPatchPreview(payload) {
+      if (!payload || typeof payload !== 'object' || !payload.diff) return '';
+      const applied = payload.applied === true ? '已应用' : '未应用 / patch proposal only';
+      return `
+        <section class="patch-preview" aria-label="Patch proposal">
+          <h4>Patch 提案</h4>
+          <p><span class="badge ${payload.applied === true ? 'ok' : 'warn'}">${applied}</span></p>
+          <pre>${escapeHtml(payload.diff)}</pre>
+        </section>
+      `;
+    }
+
     function renderArtifact(artifact) {
       const payload = formatPayload(artifact.payload);
       const stage = artifactStage(artifact);
@@ -1217,6 +1232,7 @@ def ui() -> str:
             <small class="muted">${escapeHtml(artifact.created_at)}</small>
           </div>
           ${payloadPreview(artifact.payload)}
+          ${artifact.type === 'DIFF_PREVIEW' ? renderPatchPreview(artifact.payload) : ''}
           ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type)
             ? renderVerifyOutput(artifact.payload)
             : ''}

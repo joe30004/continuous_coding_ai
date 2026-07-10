@@ -12,6 +12,7 @@ DEFAULT_WORKFLOW_DIR = Path(__file__).parent / "defaults"
 BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_PATH,
     DEFAULT_WORKFLOW_DIR / "static_file_generation_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "agent_implement_preview_v1.yaml",
 )
 
 

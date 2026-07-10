@@ -52,8 +52,10 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:write_files" in registry.keys()
     assert "builtin:apply_patch" in registry.keys()
     assert "builtin:run_command" in registry.keys()
+    assert "builtin:agent_implement" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
+    assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
 
 
 def test_static_file_generation_workflow_validates_against_builtin_registry():
@@ -66,6 +68,40 @@ def test_static_file_generation_workflow_validates_against_builtin_registry():
         ("verify", "builtin:run_command", ["implement"]),
         ("deliver", "builtin:deliver", ["verify"]),
     ]
+
+
+def test_agent_implement_preview_workflow_validates_against_builtin_registry():
+    workflow = load_workflow_yaml(
+        DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
+    )
+
+    validate_workflow(workflow, build_default_registry())
+    assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == [
+        ("intake", "builtin:intake", []),
+        ("plan", "builtin:plan", ["intake"]),
+        ("implement", "builtin:agent_implement", ["plan"]),
+        ("deliver", "builtin:deliver", ["implement"]),
+    ]
+
+
+def test_workflow_validation_requires_llm_permission_for_agent_node():
+    workflow = load_workflow_yaml(
+        DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
+    )
+    workflow.spec.permissions = {"filesystem": {"write": ["src/**", "tests/**"]}}
+
+    with pytest.raises(WorkflowValidationError, match="llm.allow"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_validation_rejects_invalid_agent_node_config():
+    workflow = load_workflow_yaml(
+        DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
+    )
+    workflow.spec.nodes[2].config = {"allowed_paths": ["src/**"], "unknown": True}
+
+    with pytest.raises(WorkflowValidationError, match="Invalid config"):
+        validate_workflow(workflow, build_default_registry())
 
 
 def test_workflow_validation_rejects_invalid_generic_node_config():

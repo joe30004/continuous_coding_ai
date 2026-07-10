@@ -1,0 +1,42 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: agent_implement_preview
+  version: 1
+  name: Agent 代码修改预览
+  description: 调用 Agent 生成 patch 提案，不直接写入文件
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+        - "tests/**"
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: plan
+      uses: builtin:plan
+      needs: [intake]
+
+    - id: implement
+      uses: builtin:agent_implement
+      needs: [plan]
+      with:
+        instruction: "{{ task.description }}"
+        allowed_paths:
+          - "src/**"
+          - "tests/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [implement]
