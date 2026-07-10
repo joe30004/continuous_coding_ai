@@ -613,7 +613,10 @@ def ui() -> str:
             <h2>任务</h2>
             <p class="muted">按状态分组展示任务；点击卡片进入独立详情页。</p>
           </div>
-          <span id="last-refresh" class="muted">尚未刷新</span>
+          <div class="stack">
+            <span id="last-refresh" class="muted">尚未刷新</span>
+            <span id="task-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
         </div>
         <div class="grid">
           <section class="panel">
@@ -948,6 +951,13 @@ def ui() -> str:
       `).join('');
     }
 
+    function renderTaskProjectScope() {
+      const target = document.querySelector('#task-project-scope');
+      if (!target) return;
+      const project = selectedProject();
+      target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
+    }
+
     async function loadProjects() {
       state.projects = await api('/projects');
       const selectedProjectExists = state.projects.some(
@@ -959,6 +969,7 @@ def ui() -> str:
       }
       renderProjects();
       renderProjectConfig();
+      renderTaskProjectScope();
     }
 
     function renderWorkflowSelectors() {
@@ -1831,6 +1842,7 @@ def ui() -> str:
       state.selectedProjectId = event.target.value || null;
       state.selectedTaskId = null;
       renderProjectConfig();
+      renderTaskProjectScope();
       await loadBoard();
       renderEmptyTaskDetail();
     });
@@ -2007,16 +2019,10 @@ def list_project_tasks(
 
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
 def create_task(request: CreateTaskRequest, repository: RepositoryDep) -> TaskResponse:
-    try:
-        task = repository.create_task(
-            request.title,
-            request.description,
-            workflow_id=request.workflow_id,
-            workflow_version=request.workflow_version,
-        )
-    except WorkflowDefinitionNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    return to_task_response(task)
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="Task creation requires a project. Use /projects/{project_id}/tasks.",
+    )
 
 
 @router.get("/tasks", response_model=list[TaskSummary])
@@ -2026,7 +2032,12 @@ def list_tasks(
     status_filter: Annotated[str | None, Query(alias="status")] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[TaskSummary]:
-    if project_id is not None and repository.get_project(project_id) is None:
+    if project_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Task listing requires project_id. Use /projects/{project_id}/tasks.",
+        )
+    if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return [
         to_task_summary(task)

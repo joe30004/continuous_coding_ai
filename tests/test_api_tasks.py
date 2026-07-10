@@ -65,6 +65,24 @@ def workflow_started_events(sqlite_path: str, task_id: str):
     return [event for event in detail.events if event.type == "WORKFLOW_STARTED"]
 
 
+def create_project_task(
+    client: TestClient,
+    title: str = "Demo",
+    description: str = "Run the stub graph",
+):
+    repo_path = f"/repo/{title.lower().replace(' ', '-')}"
+    project = client.post(
+        "/projects",
+        json={"name": f"{title} Project", "repo_path": repo_path},
+    ).json()
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": title, "description": description},
+    )
+    assert response.status_code == 201
+    return project, response.json()
+
+
 def test_health_remains_ok(sqlite_path):
     client = build_client(sqlite_path)
 
@@ -128,7 +146,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "FAILED" in response.text
     assert "Worker" in response.text
     assert "/ready" in response.text
-    assert "/tasks?status=" in response.text
+    assert "/projects/${state.selectedProjectId}/tasks?status=" in response.text
+    assert "task-project-scope" in response.text
     assert "ARTIFACT_STAGE_BY_TYPE" in response.text
     assert "STAGE_ORDER" in response.text
     assert "stageStatusFromDetail" in response.text
@@ -345,6 +364,34 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert conflict_response.status_code == 409
 
 
+def test_global_task_collection_routes_require_project_scope(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Scoped", "repo_path": "D:/scoped"},
+    ).json()
+
+    create_response = client.post(
+        "/tasks",
+        json={"title": "Global", "description": "No project path"},
+    )
+    list_response = client.get("/tasks")
+    missing_project_response = client.get("/tasks?project_id=missing")
+    scoped_response = client.get(f"/tasks?project_id={project['id']}")
+
+    assert create_response.status_code == 400
+    assert create_response.json() == {
+        "detail": "Task creation requires a project. Use /projects/{project_id}/tasks."
+    }
+    assert list_response.status_code == 400
+    assert list_response.json() == {
+        "detail": "Task listing requires project_id. Use /projects/{project_id}/tasks."
+    }
+    assert missing_project_response.status_code == 404
+    assert scoped_response.status_code == 200
+    assert scoped_response.json() == []
+
+
 def test_project_task_api_accepts_workflow_selection(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(
@@ -383,16 +430,11 @@ def test_task_api_create_list_get_and_start(sqlite_path):
     temporal_client = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
 
-    create_response = client.post(
-        "/tasks",
-        json={"title": "Demo", "description": "Run the stub graph"},
-    )
-    assert create_response.status_code == 201
-    task = create_response.json()
+    project, task = create_project_task(client)
     assert task["status"] == "CREATED"
-    assert task["project_id"]
+    assert task["project_id"] == project["id"]
 
-    list_response = client.get("/tasks")
+    list_response = client.get(f"/tasks?project_id={project['id']}")
     assert list_response.status_code == 200
     assert [item["id"] for item in list_response.json()] == [task["id"]]
 
@@ -431,10 +473,7 @@ def test_task_api_create_list_get_and_start(sqlite_path):
 def test_task_api_second_start_does_not_start_second_workflow(sqlite_path):
     temporal_client = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
-    task = client.post(
-        "/tasks",
-        json={"title": "Demo", "description": "Run the stub graph"},
-    ).json()
+    _, task = create_project_task(client)
 
     first_start_response = client.post(f"/tasks/{task['id']}/start")
     second_start_response = client.post(f"/tasks/{task['id']}/start")
@@ -505,10 +544,7 @@ def test_task_api_workflow_already_started_returns_409_without_persisting_metada
     )
     temporal_client = RecordingTemporalClient(exc=FakeWorkflowAlreadyStartedError())
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
-    task = client.post(
-        "/tasks",
-        json={"title": "Demo", "description": "Run the stub graph"},
-    ).json()
+    _, task = create_project_task(client)
 
     response = client.post(f"/tasks/{task['id']}/start")
 
@@ -528,10 +564,7 @@ def test_task_api_start_workflow_failure_returns_503_without_persisting_metadata
 ):
     temporal_client = RecordingTemporalClient(exc=RuntimeError("Temporal unavailable"))
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
-    task = client.post(
-        "/tasks",
-        json={"title": "Demo", "description": "Run the stub graph"},
-    ).json()
+    _, task = create_project_task(client)
 
     response = client.post(f"/tasks/{task['id']}/start")
 
@@ -599,22 +632,27 @@ def test_task_api_detail_returns_persisted_artifacts(sqlite_path):
 def test_task_api_status_filter(sqlite_path):
     client = build_client(sqlite_path)
 
-    queued_task = client.post(
-        "/tasks",
-        json={"title": "Queued", "description": "Start this task"},
-    ).json()
-    created_task = client.post(
-        "/tasks",
+    project, queued_task = create_project_task(
+        client,
+        title="Queued",
+        description="Start this task",
+    )
+    created_task_response = client.post(
+        f"/projects/{project['id']}/tasks",
         json={"title": "Created", "description": "Keep this task created"},
-    ).json()
+    )
+    assert created_task_response.status_code == 201
+    created_task = created_task_response.json()
     start_response = client.post(f"/tasks/{queued_task['id']}/start")
     assert start_response.status_code == 200
 
-    queued_response = client.get("/tasks?status=QUEUED")
-    created_response = client.get("/tasks?status=CREATED")
+    queued_response = client.get(f"/tasks?project_id={project['id']}&status=QUEUED")
+    created_response = client.get(f"/tasks?project_id={project['id']}&status=CREATED")
+    unscoped_response = client.get("/tasks?status=CREATED")
 
     assert queued_response.status_code == 200
     assert created_response.status_code == 200
+    assert unscoped_response.status_code == 400
     assert [task["id"] for task in queued_response.json()] == [queued_task["id"]]
     assert [task["id"] for task in created_response.json()] == [created_task["id"]]
 
@@ -632,12 +670,7 @@ async def test_task_api_temporal_connect_failure_returns_503(sqlite_path, monkey
 
     monkeypatch.setattr(temporal_client_module.Client, "connect", fail_connect)
     client = build_client(sqlite_path, override_temporal=False)
-
-    create_response = client.post(
-        "/tasks",
-        json={"title": "Demo", "description": "Run the stub graph"},
-    )
-    task = create_response.json()
+    _, task = create_project_task(client)
 
     start_response = client.post(f"/tasks/{task['id']}/start")
 
