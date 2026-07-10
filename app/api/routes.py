@@ -204,18 +204,7 @@ def ui() -> str:
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
         "Segoe UI", sans-serif;
     }
-    header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 1rem;
-      padding: 1.5rem 2rem;
-      background: #0f172a;
-      color: white;
-    }
     h1, h2, h3 { margin: 0; }
-    header p { margin: 0.35rem 0 0; color: #cbd5e1; }
-    main { padding: 1.5rem 2rem 2rem; }
     button {
       border: 0;
       border-radius: 0.6rem;
@@ -230,7 +219,8 @@ def ui() -> str:
       background: #e2e8f0;
       color: #334155;
     }
-    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible {
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
+    a:focus-visible {
       outline: 3px solid #93c5fd;
       outline-offset: 2px;
     }
@@ -244,12 +234,40 @@ def ui() -> str:
     input[type="checkbox"] { width: auto; }
     textarea { min-height: 7rem; resize: vertical; }
     label { display: grid; gap: 0.4rem; font-weight: 700; }
+    .app-shell {
+      display: grid;
+      grid-template-columns: 280px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+    .sidebar {
+      align-content: start;
+      background: #0f172a;
+      color: white;
+      display: grid;
+      gap: 1.5rem;
+      min-height: 100vh;
+      padding: 1.4rem;
+      position: sticky;
+      top: 0;
+    }
+    .brand p { margin: 0.45rem 0 0; color: #cbd5e1; }
+    .sidebar-nav { display: grid; gap: 0.45rem; }
+    .nav-link {
+      border-radius: 0.75rem;
+      color: #cbd5e1;
+      font-weight: 800;
+      padding: 0.8rem 0.9rem;
+      text-decoration: none;
+    }
+    .nav-link:hover,
+    .nav-link.active {
+      background: rgb(37 99 235 / 0.22);
+      color: white;
+    }
     .toolbar {
-      align-items: center;
-      display: flex;
-      flex-wrap: wrap;
+      align-items: stretch;
+      display: grid;
       gap: 0.75rem;
-      justify-content: flex-end;
     }
     .auto-refresh {
       align-items: center;
@@ -257,6 +275,18 @@ def ui() -> str:
       display: inline-flex;
       font-weight: 700;
       gap: 0.45rem;
+    }
+    .main-content {
+      min-width: 0;
+      padding: 1.5rem 2rem 2rem;
+    }
+    .page { display: grid; gap: 1rem; }
+    .page[hidden] { display: none; }
+    .page-header {
+      align-items: flex-start;
+      display: flex;
+      justify-content: space-between;
+      gap: 1rem;
     }
     .grid {
       display: grid;
@@ -410,121 +440,182 @@ def ui() -> str:
       white-space: pre-wrap;
     }
     @media (max-width: 1100px) {
+      .app-shell { grid-template-columns: 230px minmax(0, 1fr); }
       .grid { grid-template-columns: 1fr; }
       .task-board { grid-template-columns: repeat(5, minmax(220px, 1fr)); }
     }
     @media (max-width: 900px) {
-      header { align-items: flex-start; flex-direction: column; }
-      main { padding: 1rem; }
+      .app-shell { display: block; }
+      .sidebar {
+        min-height: auto;
+        position: static;
+      }
+      .sidebar-nav {
+        grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      }
+      .main-content { padding: 1rem; }
+      .page-header { display: grid; }
       .status-grid, .summary-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
 <body>
-  <header>
-    <div>
-      <h1>Task Manager</h1>
-      <p>可视化任务看板：观察 readiness、任务状态、事件和产物。</p>
-    </div>
-    <div class="toolbar">
-      <label class="auto-refresh">
-        <input id="auto-refresh" type="checkbox">
-        自动刷新 5s
-      </label>
-      <button id="refresh-button" type="button">刷新</button>
-    </div>
-  </header>
-  <main>
-    <div id="message-area" class="message hidden" aria-live="polite"></div>
-    <section id="readiness-panel" class="status-grid"></section>
-    <section id="summary-panel" class="summary-grid"></section>
-    <section class="panel">
-      <div class="row">
-        <div>
-          <h2>项目</h2>
-          <p class="muted">选择任务所属项目；worker 会使用项目 repo path 作为执行目录。</p>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <h1>Task Manager</h1>
+        <p>可视化任务管理：按功能分区观察 readiness、workflow、任务和产物。</p>
+      </div>
+      <nav class="sidebar-nav">
+        <a class="nav-link" data-route="overview" href="#/overview">概览</a>
+        <a class="nav-link" data-route="projects" href="#/projects">项目</a>
+        <a class="nav-link" data-route="workflows" href="#/workflows">Workflow</a>
+        <a class="nav-link" data-route="tasks" href="#/tasks">任务</a>
+        <a class="nav-link" data-route="task-detail" href="#/task-detail">任务详情</a>
+      </nav>
+      <div class="toolbar">
+        <label class="auto-refresh">
+          <input id="auto-refresh" type="checkbox">
+          自动刷新 5s
+        </label>
+        <button id="refresh-button" type="button">刷新当前页</button>
+      </div>
+    </aside>
+    <main class="main-content">
+      <div id="message-area" class="message hidden" aria-live="polite"></div>
+
+      <section id="page-overview" class="page" data-page="overview">
+        <div class="page-header">
+          <div>
+            <h2>概览</h2>
+            <p class="muted">查看系统 readiness、worker heartbeat 和当前项目任务摘要。</p>
+          </div>
         </div>
-        <label>当前项目
-          <select id="project-select"></select>
-        </label>
-      </div>
-      <div id="project-config" class="config-grid"></div>
-      <form id="project-form" class="stack">
-        <label>项目名称
-          <input id="project-name" maxlength="200" required placeholder="例如：prj_task_manager">
-        </label>
-        <label>Repo Path
-          <input id="project-repo-path" required placeholder="例如：D:/work/prj_task_manager">
-        </label>
-        <label>描述
-          <input id="project-description" placeholder="项目说明（可选）">
-        </label>
-        <label>默认分支
-          <input id="project-default-branch" maxlength="100" value="main" required>
-        </label>
-        <button type="submit">创建项目</button>
-      </form>
-    </section>
-    <section id="workflow-panel" class="panel stack">
-      <div class="row">
-        <div>
-          <h2>Workflow 配置</h2>
-          <p class="muted">查看模板、节点 DAG 和 YAML；校验 YAML 不会保存。</p>
+        <section id="readiness-panel" class="status-grid"></section>
+        <section id="summary-panel" class="summary-grid"></section>
+      </section>
+
+      <section id="page-projects" class="page" data-page="projects" hidden>
+        <div class="page-header">
+          <div>
+            <h2>项目</h2>
+            <p class="muted">选择任务所属项目；worker 会使用项目 repo path 作为执行目录。</p>
+          </div>
         </div>
-        <label>当前 Workflow
-          <select id="workflow-select"></select>
-        </label>
-      </div>
-      <div id="workflow-detail" class="stack">
-        <p class="muted">正在加载 workflow definitions...</p>
-      </div>
-      <form id="yaml-validate-form" class="stack">
-        <label>YAML 校验
-          <textarea id="yaml-validate-text"
-            placeholder="粘贴 workflow YAML，仅校验不保存"></textarea>
-        </label>
-        <button type="submit" class="secondary">校验 YAML</button>
-        <div id="yaml-validate-result" class="validation-result"></div>
-      </form>
-    </section>
-    <div class="grid">
-      <section class="stack">
-        <section class="panel">
+        <section class="panel stack">
           <div class="row">
             <div>
-              <h2>任务看板</h2>
-              <p class="muted">按状态分组展示任务；点击卡片查看详情。</p>
+              <h3>项目配置</h3>
+              <p class="muted">管理当前项目和执行目录。</p>
             </div>
-            <span id="last-refresh" class="muted">尚未刷新</span>
+            <label>当前项目
+              <select id="project-select"></select>
+            </label>
           </div>
-          <div id="status-filter" class="status-filter"></div>
-          <div id="task-board" class="task-board"></div>
-        </section>
-      </section>
-      <aside class="stack">
-        <section class="panel">
-          <h2>创建任务</h2>
-          <form id="task-form" class="stack">
-            <label>标题
-              <input id="task-title" maxlength="200" required placeholder="例如：整理需求">
+          <div id="project-config" class="config-grid"></div>
+          <form id="project-form" class="stack">
+            <label>项目名称
+              <input id="project-name" maxlength="200" required
+                placeholder="例如：prj_task_manager">
+            </label>
+            <label>Repo Path
+              <input id="project-repo-path" required placeholder="例如：D:/work/prj_task_manager">
             </label>
             <label>描述
-              <textarea id="task-description" required
-                placeholder="描述这次长任务需要完成什么"></textarea>
+              <input id="project-description" placeholder="项目说明（可选）">
             </label>
-            <label>Workflow
-              <select id="task-workflow-select"></select>
+            <label>默认分支
+              <input id="project-default-branch" maxlength="100" value="main" required>
             </label>
-            <button type="submit">创建任务</button>
+            <button type="submit">创建项目</button>
           </form>
         </section>
+      </section>
+
+      <section id="page-workflows" class="page" data-page="workflows" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 配置</h2>
+            <p class="muted">查看模板、节点 DAG 和 YAML；校验 YAML 不会保存。</p>
+          </div>
+        </div>
+        <section id="workflow-panel" class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Workflow Definitions</h3>
+              <p class="muted">浏览内置和数据库管理的 workflow。</p>
+            </div>
+            <label>当前 Workflow
+              <select id="workflow-select"></select>
+            </label>
+          </div>
+          <div id="workflow-detail" class="stack">
+            <p class="muted">正在加载 workflow definitions...</p>
+          </div>
+          <form id="yaml-validate-form" class="stack">
+            <label>YAML 校验
+              <textarea id="yaml-validate-text"
+                placeholder="粘贴 workflow YAML，仅校验不保存"></textarea>
+            </label>
+            <button type="submit" class="secondary">校验 YAML</button>
+            <div id="yaml-validate-result" class="validation-result"></div>
+          </form>
+        </section>
+      </section>
+
+      <section id="page-tasks" class="page" data-page="tasks" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务</h2>
+            <p class="muted">按状态分组展示任务；点击卡片进入独立详情页。</p>
+          </div>
+          <span id="last-refresh" class="muted">尚未刷新</span>
+        </div>
+        <div class="grid">
+          <section class="panel">
+            <div class="row">
+              <div>
+                <h3>任务看板</h3>
+                <p class="muted">按项目和状态筛选任务。</p>
+              </div>
+            </div>
+            <div id="status-filter" class="status-filter"></div>
+            <div id="task-board" class="task-board"></div>
+          </section>
+          <aside class="panel">
+            <h3>创建任务</h3>
+            <form id="task-form" class="stack">
+              <label>标题
+                <input id="task-title" maxlength="200" required placeholder="例如：整理需求">
+              </label>
+              <label>描述
+                <textarea id="task-description" required
+                  placeholder="描述这次长任务需要完成什么"></textarea>
+              </label>
+              <label>Workflow
+                <select id="task-workflow-select"></select>
+              </label>
+              <button type="submit">创建任务</button>
+            </form>
+          </aside>
+        </div>
+      </section>
+
+      <section id="page-task-detail" class="page" data-page="task-detail" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务详情</h2>
+            <p class="muted">独立查看执行图、事件时间线、步骤产物和启动状态。</p>
+          </div>
+          <a class="nav-link" data-route="tasks" href="#/tasks">返回任务看板</a>
+        </div>
         <section id="task-detail" class="panel">
           <h2>任务详情</h2>
-          <p class="muted">选择或创建一个任务后查看事件、产物和启动状态。</p>
+          <p class="muted">请先在任务页选择或创建一个任务。</p>
         </section>
-      </aside>
-    </div>
-  </main>
+      </section>
+    </main>
+  </div>
   <script>
     const STATUSES = ['CREATED', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'];
     const FILTERS = ['ALL', ...STATUSES];
@@ -543,6 +634,7 @@ def ui() -> str:
       Object.entries(ARTIFACT_STAGE_BY_TYPE).map(([type, stage]) => [stage, type])
     );
     const state = {
+      route: 'overview',
       projects: [],
       selectedProjectId: null,
       workflows: [],
@@ -585,6 +677,42 @@ def ui() -> str:
     function clearMessage() {
       messageArea.textContent = '';
       messageArea.className = 'message hidden';
+    }
+
+    function getRouteFromHash() {
+      const route = location.hash.replace(/^#\/?/, '') || 'overview';
+      const allowedRoutes = ['overview', 'projects', 'workflows', 'tasks', 'task-detail'];
+      return allowedRoutes.includes(route) ? route : 'overview';
+    }
+
+    function navigate(route) {
+      const nextHash = `#/${route}`;
+      if (location.hash === nextHash) {
+        renderRoute({ refresh: false });
+        return;
+      }
+      location.hash = nextHash;
+    }
+
+    function renderEmptyTaskDetail() {
+      document.querySelector('#task-detail').innerHTML = `
+        <h2>任务详情</h2>
+        <p class="muted">请先在任务页选择或创建一个任务。</p>
+      `;
+    }
+
+    async function renderRoute({ refresh = true } = {}) {
+      state.route = getRouteFromHash();
+      document.querySelectorAll('[data-page]').forEach((section) => {
+        section.hidden = section.dataset.page !== state.route;
+      });
+      document.querySelectorAll('.sidebar [data-route]').forEach((link) => {
+        link.classList.toggle('active', link.dataset.route === state.route);
+      });
+      if (state.route === 'task-detail' && !state.selectedTaskId) {
+        renderEmptyTaskDetail();
+      }
+      if (refresh) await refreshCurrentPage({ keepMessage: true });
     }
 
     function formatPayload(value) {
@@ -1445,7 +1573,7 @@ def ui() -> str:
       document.querySelector('#start-task-button').addEventListener('click', startSelectedTask);
     }
 
-    async function selectTask(taskId) {
+    async function selectTask(taskId, { navigateToDetail = true } = {}) {
       state.selectedTaskId = taskId;
       renderBoard();
       const detail = await api(`/tasks/${taskId}`);
@@ -1457,6 +1585,7 @@ def ui() -> str:
         showMessage(`Workflow 详情加载失败：${error.message}`, 'warn');
       }
       renderDetail(detail, workflowDefinition);
+      if (navigateToDetail) navigate('task-detail');
     }
 
     async function createTask(event) {
@@ -1585,7 +1714,7 @@ def ui() -> str:
         const result = await api(`/tasks/${state.selectedTaskId}/start`, { method: 'POST' });
         showMessage(`任务已启动：${result.workflow_id}`, 'ok');
         await loadBoard();
-        await selectTask(state.selectedTaskId);
+        await selectTask(state.selectedTaskId, { navigateToDetail: false });
       } catch (error) {
         showMessage(`启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
       } finally {
@@ -1593,17 +1722,36 @@ def ui() -> str:
       }
     }
 
-    async function refreshAll({ keepMessage = false } = {}) {
+    async function refreshCurrentPage({ keepMessage = false } = {}) {
       if (!keepMessage) clearMessage();
       try {
-        await loadReadiness();
-        await loadProjects();
-        await loadWorkflows();
-        await loadBoard();
-        if (state.selectedTaskId) await selectTask(state.selectedTaskId);
+        if (state.route === 'overview') {
+          await loadReadiness();
+          await loadProjects();
+          await loadBoard();
+        } else if (state.route === 'projects') {
+          await loadProjects();
+        } else if (state.route === 'workflows') {
+          await loadWorkflows();
+        } else if (state.route === 'tasks') {
+          await loadProjects();
+          await loadWorkflows();
+          await loadBoard();
+        } else if (state.route === 'task-detail') {
+          await loadReadiness();
+          if (state.selectedTaskId) {
+            await selectTask(state.selectedTaskId, { navigateToDetail: false });
+          } else {
+            renderEmptyTaskDetail();
+          }
+        }
       } catch (error) {
         showMessage(`刷新失败：${error.message}`, 'bad');
       }
+    }
+
+    async function refreshAll(options = {}) {
+      await refreshCurrentPage(options);
     }
 
     function setAutoRefresh(enabled) {
@@ -1612,7 +1760,7 @@ def ui() -> str:
         state.autoRefreshTimer = null;
       }
       if (enabled) {
-        state.autoRefreshTimer = setInterval(() => refreshAll({ keepMessage: true }), 5000);
+        state.autoRefreshTimer = setInterval(() => refreshCurrentPage({ keepMessage: true }), 5000);
       }
     }
 
@@ -1622,10 +1770,7 @@ def ui() -> str:
       state.selectedTaskId = null;
       renderProjectConfig();
       await loadBoard();
-      document.querySelector('#task-detail').innerHTML = `
-        <h2>任务详情</h2>
-        <p class="muted">选择或创建一个任务后查看事件、产物和启动状态。</p>
-      `;
+      renderEmptyTaskDetail();
     });
     document.querySelector('#task-form').addEventListener('submit', createTask);
     document.querySelector('#workflow-select').addEventListener('change', async (event) => {
@@ -1642,11 +1787,16 @@ def ui() -> str:
       document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
     });
     document.querySelector('#yaml-validate-form').addEventListener('submit', validateYaml);
-    document.querySelector('#refresh-button').addEventListener('click', () => refreshAll());
+    document.querySelector('#refresh-button').addEventListener('click', () => refreshCurrentPage());
     document.querySelector('#auto-refresh').addEventListener('change', (event) => {
       setAutoRefresh(event.target.checked);
     });
-    refreshAll();
+    window.addEventListener('hashchange', () => renderRoute());
+    if (!location.hash) {
+      location.hash = '#/overview';
+    } else {
+      renderRoute();
+    }
   </script>
 </body>
 </html>

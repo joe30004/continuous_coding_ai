@@ -157,6 +157,22 @@ def test_ui_prototype_renders(sqlite_path):
     assert "Patch 提案" in response.text
     assert "patch proposal only" in response.text
     assert "Raw artifact JSON" in response.text
+    assert "app-shell" in response.text
+    assert "sidebar" in response.text
+    assert "main-content" in response.text
+    assert "page-overview" in response.text
+    assert "page-projects" in response.text
+    assert "page-workflows" in response.text
+    assert "page-tasks" in response.text
+    assert "page-task-detail" in response.text
+    assert 'data-route="overview"' in response.text
+    assert 'data-route="projects"' in response.text
+    assert 'data-route="workflows"' in response.text
+    assert 'data-route="tasks"' in response.text
+    assert 'data-route="task-detail"' in response.text
+    assert "hashchange" in response.text
+    assert "renderRoute" in response.text
+    assert "getRouteFromHash" in response.text
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):
