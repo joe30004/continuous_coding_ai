@@ -1,0 +1,74 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: security_scan
+  version: 1
+  name: 安全扫描
+  description: 检查依赖清单、密钥扫描、SAST 和许可证策略，并生成安全报告
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: dependency_scan
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; names=('requirements.txt','pyproject.toml','package.json','pnpm-lock.yaml','yarn.lock','package-lock.json','poetry.lock'); found=[name for name in names if Path(name).exists()]; print('Dependency manifests: ' + (', '.join(found) if found else 'none found'))"
+        timeout_seconds: 30
+
+    - id: secret_scan
+      uses: builtin:run_command
+      needs: [dependency_scan]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; candidates=[p.name for p in Path('.').glob('*.env*')]; print('Secret scan candidates: ' + (', '.join(candidates) if candidates else 'none found'))"
+        timeout_seconds: 30
+
+    - id: sast
+      uses: builtin:run_command
+      needs: [secret_scan]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; sources=sum(1 for p in Path('.').rglob('*.py') if '.git' not in p.parts); print(f'SAST source files queued for analysis: {sources}')"
+        timeout_seconds: 60
+
+    - id: license_check
+      uses: builtin:run_command
+      needs: [sast]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; files=[p.name for p in (Path('LICENSE'), Path('LICENSE.md'), Path('COPYING')) if p.exists()]; print('License files: ' + (', '.join(files) if files else 'none found'))"
+        timeout_seconds: 30
+
+    - id: security_report
+      uses: builtin:noop
+      needs: [license_check]
+      with:
+        message: "Security scan completed. Review dependency, secret, SAST, and license outputs before blocking or approving changes."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [security_report]

@@ -1,0 +1,49 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: issue_triage
+  version: 1
+  name: Issue 分流
+  description: 对 issue 进行分类、重复检查、标签和分配建议，并生成回复检查点
+
+spec:
+  entrypoint: intake
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: classify
+      uses: builtin:noop
+      needs: [intake]
+      with:
+        message: "Classify issue as bug, feature, question, or maintenance based on the task description."
+
+    - id: duplicate_check
+      uses: builtin:noop
+      needs: [classify]
+      with:
+        message: "Duplicate check checkpoint recorded. Configure an issue-provider search node for automatic matching."
+
+    - id: label
+      uses: builtin:noop
+      needs: [duplicate_check]
+      with:
+        message: "Label recommendation checkpoint recorded. This built-in default does not mutate issue labels."
+
+    - id: assign
+      uses: builtin:noop
+      needs: [label]
+      with:
+        message: "Maintainer assignment checkpoint recorded. This built-in default does not assign users automatically."
+
+    - id: respond
+      uses: builtin:noop
+      needs: [assign]
+      with:
+        message: "Response draft checkpoint recorded. Review before posting comments to an issue tracker."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [respond]

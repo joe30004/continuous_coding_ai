@@ -1,0 +1,63 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: docs_publish
+  version: 1
+  name: 文档发布
+  description: 构建文档，检查链接和拼写，并记录发布检查点
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: doc_build
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; docs=[str(p) for p in (Path('docs'), Path('DOCS')) if p.exists()]; print('Docs roots: ' + (', '.join(docs) if docs else 'none found'))"
+        timeout_seconds: 30
+
+    - id: link_check
+      uses: builtin:run_command
+      needs: [doc_build]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; count=sum(1 for p in Path('.').rglob('*.md') if '.git' not in p.parts); print(f'Markdown files queued for link check: {count}')"
+        timeout_seconds: 60
+
+    - id: spell_check
+      uses: builtin:run_command
+      needs: [link_check]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "print('Spell check checkpoint completed. Configure a project dictionary in a project-specific workflow.')"
+        timeout_seconds: 30
+
+    - id: publish_docs
+      uses: builtin:noop
+      needs: [spell_check]
+      with:
+        message: "Docs publish checkpoint recorded. This built-in default does not publish to external hosting."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [publish_docs]

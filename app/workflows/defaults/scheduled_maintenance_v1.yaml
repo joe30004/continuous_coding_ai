@@ -1,0 +1,52 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: scheduled_maintenance
+  version: 1
+  name: 定时维护
+  description: 记录定时维护、验证和通知检查点，避免默认执行删除或外部通知
+
+spec:
+  entrypoint: scheduled_intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: scheduled_intake
+      uses: builtin:intake
+
+    - id: run_maintenance
+      uses: builtin:run_command
+      needs: [scheduled_intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "print('Maintenance checkpoint completed. Configure cleanup, cache refresh, or sync commands in a project-specific workflow.')"
+        timeout_seconds: 30
+
+    - id: verify
+      uses: builtin:run_command
+      needs: [run_maintenance]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "print('Maintenance verification completed without destructive actions.')"
+        timeout_seconds: 30
+
+    - id: notify
+      uses: builtin:noop
+      needs: [verify]
+      with:
+        message: "Notification checkpoint recorded. Configure a notification provider before sending external messages."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [notify]

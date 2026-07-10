@@ -18,6 +18,13 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_DIR / "agent_implement_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "pr_review_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "release_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "security_scan_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "dependency_update_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "deploy_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "infra_plan_apply_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "issue_triage_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "docs_publish_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "scheduled_maintenance_v1.yaml",
 )
 
 

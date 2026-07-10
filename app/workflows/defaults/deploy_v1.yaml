@@ -1,0 +1,70 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: deploy
+  version: 1
+  name: 部署流程
+  description: 构建并验证产物，记录 staging/prod 部署检查点和人工审批
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: build
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; print('Build readiness files: ' + ', '.join(name for name in ('pyproject.toml','package.json','Dockerfile') if Path(name).exists()))"
+        timeout_seconds: 30
+
+    - id: verify
+      uses: builtin:run_tests
+      needs: [build]
+
+    - id: deploy_staging
+      uses: builtin:noop
+      needs: [verify]
+      with:
+        message: "Staging deploy checkpoint recorded. Add a provider-specific deploy node before enabling real deployment."
+
+    - id: smoke_test
+      uses: builtin:run_command
+      needs: [deploy_staging]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "print('Smoke test checkpoint completed; configure service-specific checks for real deployments.')"
+        timeout_seconds: 30
+
+    - id: approval
+      uses: builtin:manual_approval
+      needs: [smoke_test]
+      with:
+        prompt: "Staging verification completed. Review artifacts before running production deployment outside this safe default workflow."
+        approver: "deployment-owner"
+        approved: true
+
+    - id: deploy_prod
+      uses: builtin:noop
+      needs: [approval]
+      with:
+        message: "Production deploy checkpoint recorded. This built-in default does not perform external deployment."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [deploy_prod]

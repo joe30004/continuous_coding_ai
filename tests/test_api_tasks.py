@@ -412,8 +412,15 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         "ci_test",
         "code_quality_check",
         "default_builtin",
+        "dependency_update",
+        "deploy",
+        "docs_publish",
+        "infra_plan_apply",
+        "issue_triage",
         "pr_review",
         "release",
+        "scheduled_maintenance",
+        "security_scan",
         "static_file_generation",
     }
 

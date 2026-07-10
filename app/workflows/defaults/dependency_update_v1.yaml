@@ -1,0 +1,51 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: dependency_update
+  version: 1
+  name: 依赖升级
+  description: 检查过期依赖，记录升级计划，运行测试，并准备 PR 交付检查点
+
+spec:
+  entrypoint: scheduled_intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: scheduled_intake
+      uses: builtin:intake
+
+    - id: check_outdated
+      uses: builtin:run_command
+      needs: [scheduled_intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; manifests=[name for name in ('pyproject.toml','requirements.txt','package.json','go.mod','Cargo.toml') if Path(name).exists()]; print('Dependency update candidates: ' + (', '.join(manifests) if manifests else 'none found'))"
+        timeout_seconds: 30
+
+    - id: update_deps
+      uses: builtin:noop
+      needs: [check_outdated]
+      with:
+        message: "Dependency update plan recorded. This built-in template does not mutate lockfiles by default."
+
+    - id: test
+      uses: builtin:run_tests
+      needs: [update_deps]
+
+    - id: open_pr
+      uses: builtin:noop
+      needs: [test]
+      with:
+        message: "PR creation checkpoint recorded. Configure a provider-specific node before opening pull requests automatically."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [open_pr]

@@ -290,8 +290,15 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "ci_test",
         "code_quality_check",
         "default_builtin",
+        "dependency_update",
+        "deploy",
+        "docs_publish",
+        "infra_plan_apply",
+        "issue_triage",
         "pr_review",
         "release",
+        "scheduled_maintenance",
+        "security_scan",
         "static_file_generation",
     }
     assert [(definition.id, definition.version) for definition in second] == [

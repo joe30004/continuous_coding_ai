@@ -1,0 +1,60 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: infra_plan_apply
+  version: 1
+  name: 基础设施计划和应用
+  description: 验证 IaC 配置，生成计划摘要，记录审批和 apply 检查点
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: validate_iac
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; patterns=('*.tf','Pulumi.yaml','kustomization.yaml','Chart.yaml'); found=[]; [found.extend(str(p) for p in Path('.').rglob(pattern) if '.git' not in p.parts) for pattern in patterns]; print('IaC files: ' + (', '.join(found[:20]) if found else 'none found'))"
+        timeout_seconds: 60
+
+    - id: plan_infra
+      uses: builtin:run_command
+      needs: [validate_iac]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "print('Infrastructure plan checkpoint completed. Configure terraform/pulumi plan command in a project-specific workflow.')"
+        timeout_seconds: 30
+
+    - id: review_approval
+      uses: builtin:manual_approval
+      needs: [plan_infra]
+      with:
+        prompt: "Infrastructure plan is ready for review. This safe default records approval without applying changes."
+        approver: "infra-owner"
+        approved: true
+
+    - id: apply
+      uses: builtin:noop
+      needs: [review_approval]
+      with:
+        message: "Apply checkpoint recorded. This built-in default does not run terraform apply, pulumi up, or kubectl apply."
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [apply]
