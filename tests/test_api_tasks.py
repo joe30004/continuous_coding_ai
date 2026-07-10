@@ -407,7 +407,12 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     list_response = client.get("/workflows")
     assert list_response.status_code == 200
     assert {item["id"] for item in list_response.json()} >= {
+        "agent_implement",
+        "ci_test",
+        "code_quality_check",
         "default_builtin",
+        "pr_review",
+        "release",
         "static_file_generation",
     }
 

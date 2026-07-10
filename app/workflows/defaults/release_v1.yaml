@@ -1,0 +1,76 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: release
+  version: 1
+  name: Release 准备
+  description: 检查版本和变更日志，运行测试和构建，并记录发布审批检查点
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: version_check
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "import pathlib, tomllib; p=pathlib.Path('pyproject.toml'); print(tomllib.loads(p.read_text(encoding='utf-8')).get('project', {}).get('version', 'version-not-found') if p.exists() else 'pyproject.toml-not-found')"
+        timeout_seconds: 30
+
+    - id: changelog
+      uses: builtin:run_command
+      needs: [version_check]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-c"
+          - "from pathlib import Path; p=Path('CHANGELOG.md'); print(p.read_text(encoding='utf-8')[:4000] if p.exists() else 'CHANGELOG.md not found')"
+        timeout_seconds: 30
+
+    - id: full_test
+      uses: builtin:run_tests
+      needs: [changelog]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "pytest"
+        timeout_seconds: 600
+
+    - id: build
+      uses: builtin:run_command
+      needs: [full_test]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "build"
+        timeout_seconds: 600
+
+    - id: approval
+      uses: builtin:manual_approval
+      needs: [build]
+      with:
+        prompt: "Release preparation checks passed. Review artifacts before running any publish/tag/deploy step outside this workflow."
+        approver: "release-owner"
+        approved: true
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [approval]

@@ -3,6 +3,7 @@ from pydantic import ValidationError
 
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.workflows.loader import (
+    BUILTIN_WORKFLOW_PATHS,
     DEFAULT_WORKFLOW_PATH,
     load_default_workflow,
     load_workflow_yaml,
@@ -116,6 +117,88 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
         ("implement", "builtin:agent_implement", ["plan"]),
         ("deliver", "builtin:deliver", ["implement"]),
     ]
+
+
+@pytest.mark.parametrize(
+    ("filename", "workflow_id", "expected_nodes"),
+    [
+        (
+            "code_quality_check_v1.yaml",
+            "code_quality_check",
+            [
+                ("intake", "builtin:intake", []),
+                ("lint", "builtin:run_lint", ["intake"]),
+                ("typecheck", "builtin:run_typecheck", ["lint"]),
+                ("test", "builtin:run_tests", ["typecheck"]),
+                ("deliver", "builtin:deliver", ["test"]),
+            ],
+        ),
+        (
+            "ci_test_v1.yaml",
+            "ci_test",
+            [
+                ("intake", "builtin:intake", []),
+                ("install", "builtin:run_command", ["intake"]),
+                ("lint", "builtin:run_lint", ["install"]),
+                ("typecheck", "builtin:run_typecheck", ["lint"]),
+                ("test", "builtin:run_tests", ["typecheck"]),
+                ("deliver", "builtin:deliver", ["test"]),
+            ],
+        ),
+        (
+            "agent_implement_v1.yaml",
+            "agent_implement",
+            [
+                ("intake", "builtin:intake", []),
+                ("explore", "builtin:explore", ["intake"]),
+                ("plan", "builtin:plan", ["explore"]),
+                ("implement", "builtin:agent_implement", ["plan"]),
+                ("verify", "builtin:run_tests", ["implement"]),
+                ("review", "builtin:agent_review", ["verify"]),
+                ("deliver", "builtin:deliver", ["review"]),
+            ],
+        ),
+        (
+            "pr_review_v1.yaml",
+            "pr_review",
+            [
+                ("intake", "builtin:intake", []),
+                ("explore", "builtin:explore", ["intake"]),
+                ("targeted_verify", "builtin:run_tests", ["explore"]),
+                ("review", "builtin:agent_review", ["targeted_verify"]),
+                ("deliver", "builtin:deliver", ["review"]),
+            ],
+        ),
+        (
+            "release_v1.yaml",
+            "release",
+            [
+                ("intake", "builtin:intake", []),
+                ("version_check", "builtin:run_command", ["intake"]),
+                ("changelog", "builtin:run_command", ["version_check"]),
+                ("full_test", "builtin:run_tests", ["changelog"]),
+                ("build", "builtin:run_command", ["full_test"]),
+                ("approval", "builtin:manual_approval", ["build"]),
+                ("deliver", "builtin:deliver", ["approval"]),
+            ],
+        ),
+    ],
+)
+def test_priority_software_workflows_validate_against_builtin_registry(
+    filename, workflow_id, expected_nodes
+):
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name(filename))
+
+    validate_workflow(workflow, build_default_registry())
+    assert workflow.metadata.id == workflow_id
+    assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == expected_nodes
+
+
+def test_builtin_workflow_catalog_paths_exist_and_validate():
+    registry = build_default_registry()
+    for workflow_path in BUILTIN_WORKFLOW_PATHS:
+        assert workflow_path.exists()
+        validate_workflow(load_workflow_yaml(workflow_path), registry)
 
 
 def test_agent_implement_cli_workflow_validates_with_command_permissions():

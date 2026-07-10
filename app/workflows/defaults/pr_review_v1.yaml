@@ -1,0 +1,61 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: pr_review
+  version: 1
+  name: PR Review
+  description: 运行目标验证并调用 Agent 生成只读 PR 审查报告
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      read:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+        - "README*"
+        - "pyproject.toml"
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: explore
+      uses: builtin:explore
+      needs: [intake]
+
+    - id: targeted_verify
+      uses: builtin:run_tests
+      needs: [explore]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "pytest"
+        timeout_seconds: 600
+
+    - id: review
+      uses: builtin:agent_review
+      needs: [targeted_verify]
+      with:
+        instruction: "Review the pull request or described change. Focus on correctness bugs, regressions, missing tests, and risky assumptions. Return a concise read-only review summary with actionable findings."
+        model: claude-opus-4-8
+        effort: high
+        include_paths:
+          - "app"
+          - "src"
+          - "tests"
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [review]

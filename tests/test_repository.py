@@ -285,8 +285,13 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     second = repository.ensure_builtin_workflow_definitions()
 
     assert {definition.id for definition in first} == {
+        "agent_implement",
         "agent_implement_preview",
+        "ci_test",
+        "code_quality_check",
         "default_builtin",
+        "pr_review",
+        "release",
         "static_file_generation",
     }
     assert [(definition.id, definition.version) for definition in second] == [

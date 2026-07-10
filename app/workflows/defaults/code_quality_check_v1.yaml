@@ -1,0 +1,36 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: code_quality_check
+  version: 1
+  name: 代码质量检查
+  description: 运行 lint、类型检查和测试，生成代码质量检查结果
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: lint
+      uses: builtin:run_lint
+      needs: [intake]
+
+    - id: typecheck
+      uses: builtin:run_typecheck
+      needs: [lint]
+
+    - id: test
+      uses: builtin:run_tests
+      needs: [typecheck]
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [test]

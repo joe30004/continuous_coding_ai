@@ -1,0 +1,81 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: agent_implement
+  version: 1
+  name: Agent 代码实现
+  description: 探索、规划并调用 Agent 生成 patch 提案，再运行测试和审查
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      read:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+        - "README*"
+        - "pyproject.toml"
+      write:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: explore
+      uses: builtin:explore
+      needs: [intake]
+
+    - id: plan
+      uses: builtin:plan
+      needs: [explore]
+
+    - id: implement
+      uses: builtin:agent_implement
+      needs: [plan]
+      with:
+        instruction: "{{ task.description }}"
+        allowed_paths:
+          - "app/**"
+          - "src/**"
+          - "tests/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: verify
+      uses: builtin:run_tests
+      needs: [implement]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "pytest"
+        timeout_seconds: 600
+
+    - id: review
+      uses: builtin:agent_review
+      needs: [verify]
+      with:
+        instruction: "Review the proposed implementation for correctness, regressions, and test coverage. Return a read-only review report."
+        model: claude-opus-4-8
+        effort: high
+        include_paths:
+          - "app"
+          - "src"
+          - "tests"
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [review]

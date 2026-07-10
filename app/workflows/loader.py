@@ -13,6 +13,11 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_PATH,
     DEFAULT_WORKFLOW_DIR / "static_file_generation_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "agent_implement_preview_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "code_quality_check_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "ci_test_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "agent_implement_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "pr_review_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "release_v1.yaml",
 )
 
 

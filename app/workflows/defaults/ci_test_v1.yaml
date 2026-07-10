@@ -1,0 +1,50 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: ci_test
+  version: 1
+  name: CI 测试
+  description: 安装依赖后运行 lint、类型检查和测试
+
+spec:
+  entrypoint: intake
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+
+    - id: install
+      uses: builtin:run_command
+      needs: [intake]
+      with:
+        cwd: "{{ project.repo_path }}"
+        argv:
+          - "python"
+          - "-m"
+          - "pip"
+          - "install"
+          - "-e"
+          - ".[dev]"
+        timeout_seconds: 600
+
+    - id: lint
+      uses: builtin:run_lint
+      needs: [install]
+
+    - id: typecheck
+      uses: builtin:run_typecheck
+      needs: [lint]
+
+    - id: test
+      uses: builtin:run_tests
+      needs: [typecheck]
+
+    - id: deliver
+      uses: builtin:deliver
+      needs: [test]
