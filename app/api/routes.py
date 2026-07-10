@@ -505,6 +505,38 @@ def ui() -> str:
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
       min-height: 28rem;
     }
+    .node-config-editor {
+      border-top: 1px solid var(--border);
+      padding-top: 1rem;
+    }
+    .node-config-form {
+      display: grid;
+      gap: 0.8rem;
+      margin-top: 0.75rem;
+    }
+    .node-config-field,
+    .node-config-nested {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      display: grid;
+      gap: 0.45rem;
+      padding: 0.75rem;
+    }
+    .node-config-nested {
+      background: #ffffff;
+    }
+    .node-config-field small,
+    .node-config-nested small {
+      font-weight: 500;
+    }
+    .node-config-required {
+      color: var(--bad);
+    }
+    .node-config-error {
+      color: var(--bad);
+      font-weight: 700;
+    }
     .heartbeat-details,
     .event-summary,
     .verify-output,
@@ -658,6 +690,26 @@ def ui() -> str:
               <textarea id="workflow-draft-text"
                 placeholder="选择 workflow 后会加载当前草稿或 active 版本 YAML"></textarea>
             </label>
+            <section class="node-config-editor stack" aria-label="节点配置表单">
+              <div class="row">
+                <div>
+                  <h3>节点配置表单</h3>
+                  <p class="muted">
+                    第二阶段：选择节点和 builtin 后，根据 config_schema 生成 with 表单。
+                  </p>
+                </div>
+                <span id="workflow-node-form-status" class="badge primary-soft">schema form</span>
+              </div>
+              <div class="detail-grid">
+                <label>Workflow 节点
+                  <select id="workflow-node-select"></select>
+                </label>
+                <label>Builtin
+                  <select id="workflow-node-builtin-select"></select>
+                </label>
+              </div>
+              <div id="workflow-node-config-form" class="node-config-form"></div>
+            </section>
             <div class="row">
               <button id="save-draft-button" type="submit">保存 Draft</button>
               <button id="validate-draft-button" type="button" class="secondary">Validate</button>
@@ -812,6 +864,7 @@ def ui() -> str:
       backends: [],
       editableWorkflow: null,
       draftValidation: null,
+      selectedWorkflowNodeId: null,
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedTaskDetail: null,
@@ -941,6 +994,57 @@ def ui() -> str:
 
     function nodeConfig(node) {
       return node?.with || node?.config || {};
+    }
+
+    function setNodeConfig(node, config) {
+      if (!node || typeof node !== 'object') return;
+      if (config && Object.keys(config).length) {
+        node.with = config;
+      } else {
+        delete node.with;
+      }
+      delete node.config;
+    }
+
+    function isObject(value) {
+      return value !== null && typeof value === 'object' && !Array.isArray(value);
+    }
+
+    function parseDraftDocument() {
+      const yamlText = document.querySelector('#workflow-draft-text').value.trim();
+      if (!yamlText) return null;
+      try {
+        return JSON.parse(yamlText);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function writeDraftDocument(documentValue) {
+      document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
+    }
+
+    function editableDraftNodes() {
+      const documentValue = parseDraftDocument();
+      return Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+    }
+
+    function selectedBuiltin(key) {
+      return state.builtins.find((node) => node.key === key) || null;
+    }
+
+    function schemaProperties(schema) {
+      if (!schema || typeof schema !== 'object') return {};
+      return schema.properties && typeof schema.properties === 'object' ? schema.properties : {};
+    }
+
+    function schemaRequired(schema) {
+      return Array.isArray(schema?.required) ? schema.required : [];
+    }
+
+    async function ensureBuiltinsLoaded() {
+      if (state.builtins.length) return;
+      state.builtins = await api('/builtins');
     }
 
     async function api(path, options = {}) {
@@ -1197,16 +1301,366 @@ def ui() -> str:
     function renderWorkflowDraftEditor(editable, fallbackDefinition) {
       const textarea = document.querySelector('#workflow-draft-text');
       const draft = editable?.draft;
-      textarea.value = draft?.yaml_text || fallbackDefinition?.yaml_text || '';
+      const fallbackJson = fallbackDefinition?.normalized_json
+        ? JSON.stringify(fallbackDefinition.normalized_json, null, 2)
+        : '';
+      textarea.value = draft?.yaml_text || fallbackJson || fallbackDefinition?.yaml_text || '';
       const statusText = draft
         ? `Draft updated: ${draft.updated_at}`
-        : '未保存 draft；编辑器加载当前 active/version YAML。';
+        : '未保存 draft；编辑器加载当前 active/version JSON，保存时仍走 YAML/JSON draft API。';
       document.querySelector('#workflow-draft-result').innerHTML = `
         <div class="callout">
           <strong>Draft 状态</strong>
           <p>${escapeHtml(statusText)}</p>
         </div>
       `;
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function resolveSchemaReference(schema, rootSchema) {
+      if (!schema || typeof schema !== 'object' || !schema.$ref) return schema;
+      const prefix = '#/$defs/';
+      if (!schema.$ref.startsWith(prefix)) return schema;
+      return rootSchema?.$defs?.[schema.$ref.slice(prefix.length)] || schema;
+    }
+
+    function normalizeFieldSchema(schema, rootSchema) {
+      const resolved = resolveSchemaReference(schema, rootSchema);
+      if (!resolved || typeof resolved !== 'object') return {};
+      const nullable = Array.isArray(resolved.anyOf)
+        ? resolved.anyOf.find((item) => item && item.type !== 'null')
+        : null;
+      if (!nullable) return resolved;
+      return {
+        ...resolveSchemaReference(nullable, rootSchema),
+        title: resolved.title || nullable.title,
+        description: resolved.description || nullable.description,
+        default: resolved.default,
+      };
+    }
+
+    function valueAtPath(value, path) {
+      return path.reduce((current, part) => (isObject(current) ? current[part] : undefined), value);
+    }
+
+    function setValueAtPath(target, path, value) {
+      let cursor = target;
+      path.slice(0, -1).forEach((part) => {
+        if (!isObject(cursor[part])) cursor[part] = {};
+        cursor = cursor[part];
+      });
+      cursor[path[path.length - 1]] = value;
+    }
+
+    function defaultValueForSchema(schema, rootSchema) {
+      const normalized = normalizeFieldSchema(schema, rootSchema);
+      if ('default' in normalized) return normalized.default;
+      if ('const' in normalized) return normalized.const;
+      if (normalized.type === 'object') return {};
+      if (normalized.type === 'array') return [];
+      if (normalized.type === 'boolean') return false;
+      return '';
+    }
+
+    function fieldDomId(path) {
+      return `node-config-${path.join('-').replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+    }
+
+    function renderSchemaField(name, schema, rootSchema, path, value, requiredFields) {
+      const normalized = normalizeFieldSchema(schema, rootSchema);
+      const label = normalized.title || name;
+      const description = normalized.description || '';
+      const required = requiredFields.includes(name);
+      const currentValue = value === undefined
+        ? defaultValueForSchema(normalized, rootSchema)
+        : value;
+      const domId = fieldDomId(path);
+      const pathValue = escapeHtml(path.join('.'));
+      const requiredMark = required ? '<span class="node-config-required">*</span>' : '';
+      const help = description ? `<small class="muted">${escapeHtml(description)}</small>` : '';
+      const common = `data-config-path="${pathValue}" data-config-required="${required}"`;
+
+      if (normalized.type === 'object' || normalized.properties) {
+        const properties = schemaProperties(normalized);
+        const nestedRequired = schemaRequired(normalized);
+        const nestedValue = isObject(currentValue) ? currentValue : {};
+        const fields = Object.entries(properties).map(([childName, childSchema]) => (
+          renderSchemaField(
+            childName,
+            childSchema,
+            rootSchema,
+            [...path, childName],
+            nestedValue[childName],
+            nestedRequired,
+          )
+        )).join('');
+        return `
+          <fieldset class="node-config-nested">
+            <legend>${escapeHtml(label)} ${requiredMark}</legend>
+            ${help}
+            ${fields || '<p class="muted">该对象没有可配置字段。</p>'}
+          </fieldset>
+        `;
+      }
+
+      if (Array.isArray(normalized.enum)) {
+        const blank = required ? '' : '<option value="">未设置</option>';
+        return `
+          <label class="node-config-field" for="${domId}">
+            <span>${escapeHtml(label)} ${requiredMark}</span>
+            <select id="${domId}" ${common} data-config-kind="string">
+              ${blank}
+              ${normalized.enum.map((item) => `
+                <option value="${escapeHtml(item)}" ${item === currentValue ? 'selected' : ''}>
+                  ${escapeHtml(item)}
+                </option>
+              `).join('')}
+            </select>
+            ${help}
+          </label>
+        `;
+      }
+
+      if ('const' in normalized) {
+        return `
+          <label class="node-config-field" for="${domId}">
+            <span>${escapeHtml(label)} ${requiredMark}</span>
+            <input id="${domId}" value="${escapeHtml(normalized.const)}" ${common}
+              data-config-kind="const" readonly>
+            ${help}
+          </label>
+        `;
+      }
+
+      if (normalized.type === 'boolean') {
+        return `
+          <label class="node-config-field" for="${domId}">
+            <span>${escapeHtml(label)} ${requiredMark}</span>
+            <input id="${domId}" type="checkbox" ${common} data-config-kind="boolean"
+              ${currentValue === true ? 'checked' : ''}>
+            ${help}
+          </label>
+        `;
+      }
+
+      if (normalized.type === 'integer' || normalized.type === 'number') {
+        const step = normalized.type === 'integer' ? '1' : 'any';
+        return `
+          <label class="node-config-field" for="${domId}">
+            <span>${escapeHtml(label)} ${requiredMark}</span>
+            <input id="${domId}" type="number" step="${step}" value="${escapeHtml(currentValue)}"
+              ${common} data-config-kind="${escapeHtml(normalized.type)}">
+            ${help}
+          </label>
+        `;
+      }
+
+      if (normalized.type === 'array') {
+        const itemSchema = normalizeFieldSchema(normalized.items || {}, rootSchema);
+        const complexItems = (
+          itemSchema.type === 'object' || itemSchema.properties || itemSchema.$ref
+        );
+        const serialized = complexItems
+          ? JSON.stringify(currentValue || [], null, 2)
+          : (Array.isArray(currentValue) ? currentValue.join('\n') : '');
+        const hint = complexItems ? '请输入 JSON 数组。' : '每行一个数组元素。';
+        const arrayControl = [
+          `<textarea id="${domId}" ${common}`,
+          ` data-config-kind="${complexItems ? 'json' : 'array'}">`,
+          escapeHtml(serialized),
+          '</textarea>',
+        ].join('');
+        return `
+          <label class="node-config-field" for="${domId}">
+            <span>${escapeHtml(label)} ${requiredMark}</span>
+            ${arrayControl}
+            <small class="muted">${escapeHtml(hint)}</small>
+            ${help}
+          </label>
+        `;
+      }
+
+      const longText = String(currentValue || '').length > 80;
+      const control = longText
+        ? [
+          `<textarea id="${domId}" ${common} data-config-kind="string">`,
+          escapeHtml(currentValue),
+          '</textarea>',
+        ].join('')
+        : `<input id="${domId}" value="${escapeHtml(currentValue)}" ${common}
+            data-config-kind="string">`;
+      return `
+        <label class="node-config-field" for="${domId}">
+          <span>${escapeHtml(label)} ${requiredMark}</span>
+          ${control}
+          ${help}
+        </label>
+      `;
+    }
+
+    function readConfigValue(control) {
+      const kind = control.dataset.configKind;
+      if (kind === 'boolean') return control.checked;
+      if (kind === 'integer') {
+        return control.value.trim() ? Number.parseInt(control.value, 10) : undefined;
+      }
+      if (kind === 'number') {
+        return control.value.trim() ? Number.parseFloat(control.value) : undefined;
+      }
+      if (kind === 'array') {
+        return control.value.split('\n').map((item) => item.trim()).filter(Boolean);
+      }
+      if (kind === 'json') return control.value.trim() ? JSON.parse(control.value) : undefined;
+      if (kind === 'const') return control.value;
+      return control.value.trim() ? control.value : undefined;
+    }
+
+    function readConfigFromForm(container) {
+      const config = {};
+      const errors = [];
+      container.querySelectorAll('[data-config-path]').forEach((control) => {
+        try {
+          const value = readConfigValue(control);
+          const required = control.dataset.configRequired === 'true';
+          if (value === undefined || (Array.isArray(value) && !value.length && !required)) return;
+          if (value === undefined && required) return;
+          setValueAtPath(config, control.dataset.configPath.split('.'), value);
+        } catch (error) {
+          errors.push(`${control.dataset.configPath}: ${error.message}`);
+        }
+      });
+      return { config, errors };
+    }
+
+    function renderWorkflowNodeConfigEditor() {
+      const nodeSelect = document.querySelector('#workflow-node-select');
+      const builtinSelect = document.querySelector('#workflow-node-builtin-select');
+      const target = document.querySelector('#workflow-node-config-form');
+      const status = document.querySelector('#workflow-node-form-status');
+      const documentValue = parseDraftDocument();
+      if (!documentValue) {
+        nodeSelect.innerHTML = '<option value="">需要 JSON draft</option>';
+        nodeSelect.disabled = true;
+        builtinSelect.innerHTML = '<option value="">需要 JSON draft</option>';
+        builtinSelect.disabled = true;
+        status.textContent = 'JSON required';
+        target.innerHTML = `
+          <p class="muted">
+            当前草稿不是 JSON。请先保存/加载 JSON draft，再使用 schema 表单编辑 node.with。
+          </p>
+        `;
+        return;
+      }
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      if (!nodes.length) {
+        nodeSelect.innerHTML = '<option value="">暂无节点</option>';
+        nodeSelect.disabled = true;
+        builtinSelect.innerHTML = '<option value="">暂无节点</option>';
+        builtinSelect.disabled = true;
+        status.textContent = '0 nodes';
+        target.innerHTML = '<p class="muted">spec.nodes 为空，暂无节点配置表单。</p>';
+        return;
+      }
+      if (!nodes.some((node) => node.id === state.selectedWorkflowNodeId)) {
+        state.selectedWorkflowNodeId = nodes[0].id;
+      }
+      const selectedNode = (
+        nodes.find((node) => node.id === state.selectedWorkflowNodeId) || nodes[0]
+      );
+      nodeSelect.disabled = false;
+      nodeSelect.innerHTML = nodes.map((node) => `
+        <option value="${escapeHtml(node.id)}" ${node.id === selectedNode.id ? 'selected' : ''}>
+          ${escapeHtml(node.id)} · ${escapeHtml(node.uses)}
+        </option>
+      `).join('');
+      builtinSelect.disabled = !state.builtins.length;
+      builtinSelect.innerHTML = state.builtins.length
+        ? state.builtins.map((builtin) => `
+          <option
+            value="${escapeHtml(builtin.key)}"
+            ${builtin.key === selectedNode.uses ? 'selected' : ''}
+          >
+            ${escapeHtml(builtin.title || builtin.key)} · ${escapeHtml(builtin.key)}
+          </option>
+        `).join('')
+        : '<option value="">正在加载 builtin...</option>';
+      const builtin = selectedBuiltin(selectedNode.uses);
+      status.textContent = builtin ? builtin.key : 'unknown builtin';
+      if (!builtin) {
+        target.innerHTML = `
+          <p class="node-config-error">未知 builtin：${escapeHtml(selectedNode.uses)}</p>
+        `;
+        return;
+      }
+      const schema = builtin.config_schema || {};
+      const properties = schemaProperties(schema);
+      const propertyEntries = Object.entries(properties);
+      if (!propertyEntries.length) {
+        target.innerHTML = `
+          <div class="callout">
+            <strong>${escapeHtml(builtin.title || builtin.key)}</strong>
+            <p>该 builtin 的 config_schema 为空，不需要 node.with 配置。</p>
+          </div>
+        `;
+        return;
+      }
+      const config = nodeConfig(selectedNode);
+      const required = schemaRequired(schema);
+      target.innerHTML = `
+        <div class="callout">
+          <strong>${escapeHtml(selectedNode.id)} uses ${escapeHtml(builtin.key)}</strong>
+          <p class="muted">
+            表单字段来自 builtin.config_schema；修改会同步写回 draft JSON 的 node.with。
+          </p>
+        </div>
+        ${propertyEntries.map(([name, fieldSchema]) => renderSchemaField(
+          name,
+          fieldSchema,
+          schema,
+          [name],
+          config[name],
+          required,
+        )).join('')}
+        <div class="node-config-error" id="workflow-node-config-errors"></div>
+      `;
+      target.querySelectorAll('[data-config-path]').forEach((control) => {
+        control.addEventListener('input', syncWorkflowNodeConfigFromForm);
+        control.addEventListener('change', syncWorkflowNodeConfigFromForm);
+      });
+    }
+
+    function syncWorkflowNodeConfigFromForm() {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const selectedNode = nodes.find((node) => node.id === state.selectedWorkflowNodeId);
+      if (!selectedNode) return;
+      const target = document.querySelector('#workflow-node-config-form');
+      const { config, errors } = readConfigFromForm(target);
+      const errorTarget = document.querySelector('#workflow-node-config-errors');
+      if (errorTarget) {
+        errorTarget.textContent = errors.length ? `配置解析失败：${errors.join('; ')}` : '';
+      }
+      if (errors.length) return;
+      setNodeConfig(selectedNode, config);
+      writeDraftDocument(documentValue);
+    }
+
+    function selectWorkflowNode(nodeId) {
+      state.selectedWorkflowNodeId = nodeId || null;
+      renderWorkflowNodeConfigEditor();
+    }
+
+    function replaceSelectedWorkflowNodeBuiltin(nextBuiltinKey) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue) return;
+      const nodes = Array.isArray(documentValue?.spec?.nodes) ? documentValue.spec.nodes : [];
+      const selectedNode = nodes.find((node) => node.id === state.selectedWorkflowNodeId);
+      if (!selectedNode || !nextBuiltinKey) return;
+      selectedNode.uses = nextBuiltinKey;
+      setNodeConfig(selectedNode, {});
+      writeDraftDocument(documentValue);
+      renderWorkflowNodeConfigEditor();
     }
 
     function renderWorkflowDetail(definition) {
@@ -1260,6 +1714,7 @@ def ui() -> str:
       const [definition, editable] = await Promise.all([
         getWorkflowDetail(selected.id, selected.version),
         getEditableWorkflow(selected.id),
+        ensureBuiltinsLoaded(),
       ]);
       renderWorkflowDetail(definition);
       renderWorkflowDraftEditor(editable, definition);
@@ -1982,6 +2437,7 @@ def ui() -> str:
 
     async function saveWorkflowDraft(event) {
       event.preventDefault();
+      syncWorkflowNodeConfigFromForm();
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
@@ -2011,6 +2467,7 @@ def ui() -> str:
     }
 
     async function validateWorkflowDraft() {
+      syncWorkflowNodeConfigFromForm();
       clearMessage();
       const workflowId = selectedEditableWorkflowId();
       const yamlText = document.querySelector('#workflow-draft-text').value.trim();
@@ -2172,6 +2629,7 @@ def ui() -> str:
     document.querySelector('#task-form').addEventListener('submit', createTask);
     document.querySelector('#workflow-select').addEventListener('change', async (event) => {
       state.selectedWorkflowKey = event.target.value || null;
+      state.selectedWorkflowNodeId = null;
       document.querySelector('#task-workflow-select').value = state.selectedWorkflowKey || '';
       try {
         await loadSelectedWorkflowDetail();
@@ -2184,6 +2642,16 @@ def ui() -> str:
       document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
     });
     document.querySelector('#workflow-draft-form').addEventListener('submit', saveWorkflowDraft);
+    document.querySelector('#workflow-draft-text').addEventListener(
+      'change',
+      renderWorkflowNodeConfigEditor,
+    );
+    document.querySelector('#workflow-node-select').addEventListener('change', (event) => {
+      selectWorkflowNode(event.target.value);
+    });
+    document.querySelector('#workflow-node-builtin-select').addEventListener('change', (event) => {
+      replaceSelectedWorkflowNodeBuiltin(event.target.value);
+    });
     document.querySelector('#validate-draft-button').addEventListener(
       'click',
       validateWorkflowDraft,

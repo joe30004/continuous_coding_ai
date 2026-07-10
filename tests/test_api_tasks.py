@@ -165,6 +165,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-draft-form" in response.text
     assert "workflow-draft-text" in response.text
     assert "workflow-draft-result" in response.text
+    assert "workflow-node-select" in response.text
+    assert "workflow-node-builtin-select" in response.text
+    assert "workflow-node-config-form" in response.text
+    assert "renderWorkflowNodeConfigEditor" in response.text
+    assert "syncWorkflowNodeConfigFromForm" in response.text
+    assert "replaceSelectedWorkflowNodeBuiltin" in response.text
+    assert "builtin.config_schema" in response.text
     assert "saveWorkflowDraft" in response.text
     assert "validateWorkflowDraft" in response.text
     assert "publishWorkflowDraft" in response.text
