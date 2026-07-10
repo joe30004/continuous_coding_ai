@@ -162,16 +162,20 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-panel" in response.text
     assert "workflow-select" in response.text
     assert "task-workflow-select" in response.text
-    assert "yaml-validate-form" in response.text
-    assert "yaml-validate-text" in response.text
-    assert "yaml-validate-result" in response.text
+    assert "workflow-draft-form" in response.text
+    assert "workflow-draft-text" in response.text
+    assert "workflow-draft-result" in response.text
+    assert "saveWorkflowDraft" in response.text
+    assert "validateWorkflowDraft" in response.text
+    assert "publishWorkflowDraft" in response.text
     assert "execution-graph" in response.text
     assert "loadWorkflows" in response.text
-    assert "validateYaml" in response.text
     assert "renderExecutionGraph" in response.text
     assert "workflow_definition_id" in response.text
     assert "workflow_definition_version" in response.text
-    assert "/workflows/validate" in response.text
+    assert "/workflows/${encodeURIComponent(workflowId)}/validate" in response.text
+    assert "/workflows/${encodeURIComponent(workflowId)}/draft" in response.text
+    assert "/workflows/${encodeURIComponent(workflowId)}/publish" in response.text
     assert "stdout" in response.text
     assert "stderr" in response.text
     assert "Patch 提案" in response.text
@@ -375,7 +379,10 @@ def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
     response = client.get("/builtins")
 
     assert response.status_code == 200
+    alias_response = client.get("/builtin-nodes")
+    assert alias_response.status_code == 200
     builtins = response.json()
+    assert alias_response.json() == builtins
     keys = {item["key"] for item in builtins}
     assert {
         "builtin:noop",
@@ -430,6 +437,11 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert validate_response.json()["valid"] is True
     assert validate_response.json()["workflow_id"] == "default_builtin"
 
+    editable_response = client.get("/workflows/default_builtin")
+    assert editable_response.status_code == 200
+    assert editable_response.json()["active_version"] == "1"
+    assert editable_response.json()["draft"] is None
+
     get_response = client.get("/workflows/default_builtin/versions/1")
     assert get_response.status_code == 200
     assert get_response.json()["normalized_json"]["metadata"]["id"] == "default_builtin"
@@ -448,6 +460,82 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},
     )
     assert conflict_response.status_code == 409
+
+
+def test_workflow_draft_validate_and_publish_api(sqlite_path):
+    client = build_client(sqlite_path)
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    draft_text = yaml_text.replace("version: 1", "version: 2", 1).replace(
+        "默认任务流程",
+        "Editable draft workflow",
+    )
+
+    save_response = client.put(
+        "/workflows/default_builtin/draft",
+        json={"yaml_text": draft_text},
+    )
+    assert save_response.status_code == 200
+    assert save_response.json()["workflow_id"] == "default_builtin"
+    assert "Editable draft workflow" in save_response.json()["yaml_text"]
+
+    editable_response = client.get("/workflows/default_builtin")
+    assert editable_response.status_code == 200
+    assert editable_response.json()["draft"]["workflow_id"] == "default_builtin"
+
+    validate_response = client.post("/workflows/default_builtin/validate", json={})
+    assert validate_response.status_code == 200
+    assert validate_response.json()["valid"] is True
+    assert validate_response.json()["workflow_version"] == "2"
+
+    mismatch_response = client.put(
+        "/workflows/other/draft",
+        json={"yaml_text": draft_text},
+    )
+    assert mismatch_response.status_code == 422
+
+    invalid_draft = draft_text.replace("name: Editable draft workflow", "")
+    invalid_save_response = client.put(
+        "/workflows/default_builtin/draft",
+        json={"yaml_text": invalid_draft},
+    )
+    assert invalid_save_response.status_code == 200
+    invalid_validate_response = client.post("/workflows/default_builtin/validate", json={})
+    assert invalid_validate_response.status_code == 200
+    assert invalid_validate_response.json()["valid"] is False
+
+    client.put("/workflows/default_builtin/draft", json={"yaml_text": draft_text})
+    publish_response = client.post("/workflows/default_builtin/publish")
+    assert publish_response.status_code == 200
+    published = publish_response.json()
+    assert published["id"] == "default_builtin"
+    assert published["version"] == "2"
+    assert published["is_active"] is True
+
+    after_publish = client.get("/workflows/default_builtin")
+    assert after_publish.status_code == 200
+    assert after_publish.json()["active_version"] == "2"
+    assert after_publish.json()["draft"] is None
+
+
+def test_workflow_publish_conflict_returns_409(sqlite_path):
+    client = build_client(sqlite_path)
+    assert client.get("/workflows").status_code == 200
+    yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    changed_same_version = yaml_text.replace(
+        "  version: 1",
+        "  version: 1\n  description: Changed same-version workflow",
+        1,
+    )
+
+    save_response = client.put(
+        "/workflows/default_builtin/draft",
+        json={"yaml_text": changed_same_version},
+    )
+    publish_response = client.post("/workflows/default_builtin/publish")
+
+    assert save_response.status_code == 200
+    assert publish_response.status_code == 409
+    assert "different content" in publish_response.json()["detail"]
 
 
 def test_global_task_collection_routes_require_project_scope(sqlite_path):

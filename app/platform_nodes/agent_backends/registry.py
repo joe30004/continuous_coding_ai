@@ -44,7 +44,10 @@ def list_agent_backend_catalog(
         BackendCatalogEntry(
             type="local_cli",
             title="Local CLI",
-            description="Run an allowlisted local agent CLI in non-interactive mode and read a unified diff from stdout.",
+            description=(
+                "Run an allowlisted local agent CLI in non-interactive mode and read a "
+                "unified diff from stdout."
+            ),
             capabilities=("llm.call", "process.exec"),
             builtin_node_key="builtin:agent_implement_cli",
             config_schema=config_schemas.get("local_cli", {}),

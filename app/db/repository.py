@@ -132,6 +132,14 @@ class WorkflowDefinitionRecord:
 
 
 @dataclass(frozen=True)
+class WorkflowDraftRecord:
+    workflow_id: str
+    yaml_text: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class WorkflowRunRecord:
     id: str
     task_id: str
@@ -215,6 +223,13 @@ def _format_optional_timestamp(value: str | None) -> str | None:
     return _format_timestamp(value) if value else None
 
 
+def _parse_version_sort_key(version: str) -> tuple[tuple[int, int | str], ...]:
+    return tuple(
+        (0, int(part)) if part.isdigit() else (1, part)
+        for part in str(version).replace("-", ".").split(".")
+    )
+
+
 def _decode_json(value: str | None) -> dict[str, Any] | None:
     if value is None:
         return None
@@ -293,6 +308,15 @@ def _workflow_definition_from_row(row: Any) -> WorkflowDefinitionRecord:
         normalized_json=normalized_json or {},
         sha256=row["sha256"],
         is_active=bool(row["is_active"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _workflow_draft_from_row(row: Any) -> WorkflowDraftRecord:
+    return WorkflowDraftRecord(
+        workflow_id=row["workflow_id"],
+        yaml_text=row["yaml_text"],
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -520,10 +544,12 @@ class TaskRepository:
         for path in BUILTIN_WORKFLOW_PATHS:
             workflow_path = Path(path)
             if workflow_path.exists():
+                yaml_text = workflow_path.read_text(encoding="utf-8")
+                workflow = load_workflow_yaml_text(yaml_text)
                 records.append(
                     self.create_workflow_definition(
-                        workflow_path.read_text(encoding="utf-8"),
-                        is_active=True,
+                        yaml_text,
+                        is_active=self.get_active_workflow_definition(workflow.metadata.id) is None,
                     )
                 )
         return records
@@ -539,6 +565,50 @@ class TaskRepository:
                 (workflow_id, str(version)),
             ).fetchone()
         return _workflow_definition_from_row(row) if row else None
+
+    def get_workflow_draft(self, workflow_id: str) -> WorkflowDraftRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM workflow_drafts WHERE workflow_id = ?",
+                (workflow_id,),
+            ).fetchone()
+        return _workflow_draft_from_row(row) if row else None
+
+    def save_workflow_draft(self, workflow_id: str, yaml_text: str) -> WorkflowDraftRecord:
+        try:
+            workflow = load_workflow_yaml_text(yaml_text)
+        except Exception:
+            workflow = None
+        if workflow is not None and workflow.metadata.id != workflow_id:
+            raise ValueError(
+                f"Draft workflow id mismatch: expected {workflow_id}, got {workflow.metadata.id}"
+            )
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO workflow_drafts (workflow_id, yaml_text, created_at, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(workflow_id) DO UPDATE SET
+                  yaml_text = excluded.yaml_text,
+                  updated_at = excluded.updated_at
+                """,
+                (workflow_id, yaml_text, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_drafts WHERE workflow_id = ?",
+                (workflow_id,),
+            ).fetchone()
+        return _workflow_draft_from_row(row)
+
+    def get_latest_workflow_definition(
+        self,
+        workflow_id: str,
+    ) -> WorkflowDefinitionRecord | None:
+        definitions = self.list_workflow_definitions(workflow_id=workflow_id, limit=200)
+        if not definitions:
+            return None
+        return max(definitions, key=lambda definition: _parse_version_sort_key(definition.version))
 
     def get_active_workflow_definition(self, workflow_id: str) -> WorkflowDefinitionRecord | None:
         with open_connection(self.sqlite_path) as connection:
@@ -580,6 +650,26 @@ class TaskRepository:
                 (*parameters, limit),
             ).fetchall()
         return [_workflow_definition_from_row(row) for row in rows]
+
+    def publish_workflow_draft(self, workflow_id: str) -> WorkflowDefinitionRecord:
+        draft = self.get_workflow_draft(workflow_id)
+        if draft is None:
+            raise WorkflowDefinitionNotFoundError(f"Workflow draft not found: {workflow_id}")
+        try:
+            workflow = load_workflow_yaml_text(draft.yaml_text)
+        except Exception as exc:
+            raise ValueError(f"Invalid workflow draft: {exc}") from exc
+        if workflow.metadata.id != workflow_id:
+            raise ValueError(
+                f"Draft workflow id mismatch: expected {workflow_id}, got {workflow.metadata.id}"
+            )
+        definition = self.create_workflow_definition(draft.yaml_text, is_active=True)
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                "DELETE FROM workflow_drafts WHERE workflow_id = ? AND yaml_text = ?",
+                (workflow_id, draft.yaml_text),
+            )
+        return definition
 
     def activate_workflow_definition(
         self,
@@ -1251,6 +1341,7 @@ class TaskRepository:
         self.ensure_builtin_workflow_definitions()
         resolved_workflow_id = workflow_id or DEFAULT_WORKFLOW_DEFINITION_ID
         if workflow_version is None:
+            self.ensure_builtin_workflow_definitions()
             workflow_definition = self.get_active_workflow_definition(resolved_workflow_id)
         else:
             workflow_definition = self.get_workflow_definition(

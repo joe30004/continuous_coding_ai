@@ -18,10 +18,13 @@ from app.api.schemas import (
     TaskEventResponse,
     TaskResponse,
     TaskSummary,
+    UpdateWorkflowDraftRequest,
     ValidateWorkflowRequest,
     ValidateWorkflowResponse,
     WorkflowDefinitionResponse,
     WorkflowDefinitionSummary,
+    WorkflowDraftResponse,
+    WorkflowEditableResponse,
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
@@ -33,7 +36,10 @@ from app.db.repository import (
     WorkflowDefinitionConflictError,
     WorkflowDefinitionNotFoundError,
 )
-from app.platform_nodes.agent_backends.registry import BackendCatalogEntry, list_agent_backend_catalog
+from app.platform_nodes.agent_backends.registry import (
+    BackendCatalogEntry,
+    list_agent_backend_catalog,
+)
 from app.platform_nodes.builtins import agent
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.registry import NodeRegistration
@@ -95,6 +101,14 @@ def to_workflow_definition_response(definition) -> WorkflowDefinitionResponse:
         **to_workflow_definition_summary(definition).model_dump(),
         yaml_text=definition.yaml_text,
         normalized_json=definition.normalized_json,
+    )
+
+
+def to_workflow_draft_response(draft) -> WorkflowDraftResponse:
+    return WorkflowDraftResponse(
+        workflow_id=draft.workflow_id,
+        yaml_text=draft.yaml_text,
+        updated_at=draft.updated_at,
     )
 
 
@@ -487,6 +501,10 @@ def ui() -> str:
     }
     .node-card.pending { border-style: dashed; color: var(--muted); }
     .yaml-box pre { max-height: 24rem; }
+    .workflow-editor textarea {
+      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      min-height: 28rem;
+    }
     .heartbeat-details,
     .event-summary,
     .verify-output,
@@ -619,7 +637,7 @@ def ui() -> str:
         <div class="page-header">
           <div>
             <h2>Workflow 配置</h2>
-            <p class="muted">查看模板、节点 DAG 和 YAML；校验 YAML 不会保存。</p>
+            <p class="muted">第一阶段支持 YAML/JSON 文本草稿、校验和发布。</p>
           </div>
         </div>
         <section id="workflow-panel" class="panel stack">
@@ -635,13 +653,17 @@ def ui() -> str:
           <div id="workflow-detail" class="stack">
             <p class="muted">正在加载 workflow definitions...</p>
           </div>
-          <form id="yaml-validate-form" class="stack">
-            <label>YAML 校验
-              <textarea id="yaml-validate-text"
-                placeholder="粘贴 workflow YAML，仅校验不保存"></textarea>
+          <form id="workflow-draft-form" class="stack workflow-editor">
+            <label>Workflow Draft YAML/JSON
+              <textarea id="workflow-draft-text"
+                placeholder="选择 workflow 后会加载当前草稿或 active 版本 YAML"></textarea>
             </label>
-            <button type="submit" class="secondary">校验 YAML</button>
-            <div id="yaml-validate-result" class="validation-result"></div>
+            <div class="row">
+              <button id="save-draft-button" type="submit">保存 Draft</button>
+              <button id="validate-draft-button" type="button" class="secondary">Validate</button>
+              <button id="publish-draft-button" type="button" class="secondary">Publish</button>
+            </div>
+            <div id="workflow-draft-result" class="validation-result"></div>
           </form>
         </section>
       </section>
@@ -669,14 +691,18 @@ def ui() -> str:
         <div class="page-header">
           <div>
             <h2>BACKEND</h2>
-            <p class="muted">查看可用 Agent Backend、权限能力、配置 schema 和 Workflow YAML 示例。</p>
+            <p class="muted">
+              查看可用 Agent Backend、权限能力、配置 schema 和 Workflow YAML 示例。
+            </p>
           </div>
         </div>
         <section class="panel stack">
           <div class="row">
             <div>
               <h3>Agent Backends</h3>
-              <p class="muted">此页面是只读 backend 目录；实际 backend 仍由 workflow 节点配置选择。</p>
+              <p class="muted">
+                此页面是只读 backend 目录；实际 backend 仍由 workflow 节点配置选择。
+              </p>
             </div>
             <span id="backends-count" class="badge primary-soft">0 backends</span>
           </div>
@@ -784,6 +810,8 @@ def ui() -> str:
       workflowDetailsByKey: {},
       builtins: [],
       backends: [],
+      editableWorkflow: null,
+      draftValidation: null,
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
       selectedTaskId: null,
       selectedTaskDetail: null,
@@ -1099,6 +1127,11 @@ def ui() -> str:
       return state.workflowDetailsByKey[key];
     }
 
+    async function getEditableWorkflow(id) {
+      state.editableWorkflow = await api(`/workflows/${encodeURIComponent(id)}`);
+      return state.editableWorkflow;
+    }
+
     function renderWorkflowNodeList(definition) {
       const nodes = definition?.normalized_json?.spec?.nodes || [];
       if (!nodes.length) return '<p class="muted">该 Workflow 没有节点。</p>';
@@ -1119,6 +1152,59 @@ def ui() -> str:
               </details>
             </article>
           `).join('')}
+        </div>
+      `;
+    }
+
+    function renderDraftValidation(targetSelector, result) {
+      const target = document.querySelector(targetSelector);
+      if (!result) {
+        target.innerHTML = '';
+        return;
+      }
+      if (result.valid) {
+        target.innerHTML = `
+          <div class="callout ok">
+            <strong>Workflow 有效</strong>
+            <div class="detail-grid">
+              <div class="detail-item">
+                <small class="muted">Workflow ID</small><div>${escapeHtml(result.workflow_id)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Version</small>
+                <div>${escapeHtml(result.workflow_version)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Name</small><div>${escapeHtml(result.name)}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">SHA256</small><div>${escapeHtml(result.sha256)}</div>
+              </div>
+            </div>
+          </div>
+        `;
+        return;
+      }
+      const errors = result.errors || ['Workflow 校验失败。'];
+      target.innerHTML = `
+        <div class="callout bad">
+          <strong>Workflow 无效</strong>
+          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
+        </div>
+      `;
+    }
+
+    function renderWorkflowDraftEditor(editable, fallbackDefinition) {
+      const textarea = document.querySelector('#workflow-draft-text');
+      const draft = editable?.draft;
+      textarea.value = draft?.yaml_text || fallbackDefinition?.yaml_text || '';
+      const statusText = draft
+        ? `Draft updated: ${draft.updated_at}`
+        : '未保存 draft；编辑器加载当前 active/version YAML。';
+      document.querySelector('#workflow-draft-result').innerHTML = `
+        <div class="callout">
+          <strong>Draft 状态</strong>
+          <p>${escapeHtml(statusText)}</p>
         </div>
       `;
     }
@@ -1171,8 +1257,12 @@ def ui() -> str:
         renderWorkflowDetail(null);
         return null;
       }
-      const definition = await getWorkflowDetail(selected.id, selected.version);
+      const [definition, editable] = await Promise.all([
+        getWorkflowDetail(selected.id, selected.version),
+        getEditableWorkflow(selected.id),
+      ]);
       renderWorkflowDetail(definition);
+      renderWorkflowDraftEditor(editable, definition);
       return definition;
     }
 
@@ -1885,60 +1975,86 @@ def ui() -> str:
       }
     }
 
-    function renderYamlValidation(result) {
-      const target = document.querySelector('#yaml-validate-result');
-      if (!result) {
-        target.innerHTML = '';
-        return;
-      }
-      if (result.valid) {
-        target.innerHTML = `
-          <div class="callout ok">
-            <strong>YAML 有效</strong>
-            <div class="detail-grid">
-              <div class="detail-item">
-                <small class="muted">Workflow ID</small><div>${escapeHtml(result.workflow_id)}</div>
-              </div>
-              <div class="detail-item">
-                <small class="muted">Version</small>
-                <div>${escapeHtml(result.workflow_version)}</div>
-              </div>
-              <div class="detail-item">
-                <small class="muted">Name</small><div>${escapeHtml(result.name)}</div>
-              </div>
-              <div class="detail-item">
-                <small class="muted">SHA256</small><div>${escapeHtml(result.sha256)}</div>
-              </div>
-            </div>
-          </div>
-        `;
-        return;
-      }
-      const errors = result.errors || ['YAML 校验失败。'];
-      target.innerHTML = `
-        <div class="callout bad">
-          <strong>YAML 无效</strong>
-          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
-        </div>
-      `;
+    function selectedEditableWorkflowId() {
+      const selected = selectedWorkflowSummary();
+      return selected?.id || state.editableWorkflow?.id || null;
     }
 
-    async function validateYaml(event) {
+    async function saveWorkflowDraft(event) {
       event.preventDefault();
       clearMessage();
-      const yamlText = document.querySelector('#yaml-validate-text').value.trim();
-      if (!yamlText) {
-        renderYamlValidation({ valid: false, errors: ['请输入 YAML 内容。'] });
+      const workflowId = selectedEditableWorkflowId();
+      const yamlText = document.querySelector('#workflow-draft-text').value.trim();
+      if (!workflowId || !yamlText) {
+        renderDraftValidation('#workflow-draft-result', {
+          valid: false,
+          errors: ['请选择 workflow 并输入 YAML/JSON 内容。'],
+        });
         return;
       }
       try {
-        const result = await api('/workflows/validate', {
+        const draft = await api(`/workflows/${encodeURIComponent(workflowId)}/draft`, {
+          method: 'PUT',
+          body: JSON.stringify({ yaml_text: yamlText }),
+        });
+        state.editableWorkflow = { ...(state.editableWorkflow || { id: workflowId }), draft };
+        showMessage(`Draft 已保存：${workflowId}`, 'ok');
+        document.querySelector('#workflow-draft-result').innerHTML = `
+          <div class="callout ok">
+            <strong>Draft 已保存</strong>
+            <p>${escapeHtml(draft.updated_at)}</p>
+          </div>
+        `;
+      } catch (error) {
+        renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
+      }
+    }
+
+    async function validateWorkflowDraft() {
+      clearMessage();
+      const workflowId = selectedEditableWorkflowId();
+      const yamlText = document.querySelector('#workflow-draft-text').value.trim();
+      if (!workflowId || !yamlText) {
+        renderDraftValidation('#workflow-draft-result', {
+          valid: false,
+          errors: ['请选择 workflow 并输入 YAML/JSON 内容。'],
+        });
+        return null;
+      }
+      try {
+        const result = await api(`/workflows/${encodeURIComponent(workflowId)}/validate`, {
           method: 'POST',
           body: JSON.stringify({ yaml_text: yamlText }),
         });
-        renderYamlValidation(result);
+        renderDraftValidation('#workflow-draft-result', result);
+        return result;
       } catch (error) {
-        renderYamlValidation({ valid: false, errors: [error.message] });
+        renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
+        return null;
+      }
+    }
+
+    async function publishWorkflowDraft() {
+      clearMessage();
+      const workflowId = selectedEditableWorkflowId();
+      if (!workflowId) return;
+      const validation = await validateWorkflowDraft();
+      if (!validation?.valid) return;
+      try {
+        const draftYamlText = document.querySelector('#workflow-draft-text').value.trim();
+        await api(`/workflows/${encodeURIComponent(workflowId)}/draft`, {
+          method: 'PUT',
+          body: JSON.stringify({ yaml_text: draftYamlText }),
+        });
+        const published = await api(`/workflows/${encodeURIComponent(workflowId)}/publish`, {
+          method: 'POST',
+        });
+        state.workflowDetailsByKey[workflowKey(published.id, published.version)] = published;
+        state.selectedWorkflowKey = workflowKey(published.id, published.version);
+        showMessage(`已发布 Workflow：${published.id}@${published.version}`, 'ok');
+        await loadWorkflows();
+      } catch (error) {
+        renderDraftValidation('#workflow-draft-result', { valid: false, errors: [error.message] });
       }
     }
 
@@ -2067,7 +2183,15 @@ def ui() -> str:
       state.selectedWorkflowKey = event.target.value || null;
       document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
     });
-    document.querySelector('#yaml-validate-form').addEventListener('submit', validateYaml);
+    document.querySelector('#workflow-draft-form').addEventListener('submit', saveWorkflowDraft);
+    document.querySelector('#validate-draft-button').addEventListener(
+      'click',
+      validateWorkflowDraft,
+    );
+    document.querySelector('#publish-draft-button').addEventListener(
+      'click',
+      publishWorkflowDraft,
+    );
     document.querySelector('#refresh-button').addEventListener('click', () => refreshCurrentPage());
     document.querySelector('#auto-refresh').addEventListener('change', (event) => {
       setAutoRefresh(event.target.checked);
@@ -2088,6 +2212,11 @@ def ui() -> str:
 def list_builtins() -> list[BuiltinNodeResponse]:
     registry = build_default_registry()
     return [to_builtin_node_response(registry.get(key)) for key in registry.keys()]
+
+
+@router.get("/builtin-nodes", response_model=list[BuiltinNodeResponse])
+def list_builtin_nodes() -> list[BuiltinNodeResponse]:
+    return list_builtins()
 
 
 @router.get("/backends", response_model=list[AgentBackendResponse])
@@ -2143,6 +2272,79 @@ def create_workflow(
     return to_workflow_definition_response(definition)
 
 
+@router.get("/workflows/{workflow_id}", response_model=WorkflowEditableResponse)
+def get_editable_workflow(
+    workflow_id: str,
+    repository: RepositoryDep,
+) -> WorkflowEditableResponse:
+    repository.ensure_builtin_workflow_definitions()
+    versions = repository.list_workflow_definitions(workflow_id=workflow_id, limit=200)
+    draft = repository.get_workflow_draft(workflow_id)
+    if not versions and draft is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found")
+    active = repository.get_active_workflow_definition(workflow_id)
+    return WorkflowEditableResponse(
+        id=workflow_id,
+        active_version=active.version if active else None,
+        active=to_workflow_definition_response(active) if active else None,
+        draft=to_workflow_draft_response(draft) if draft else None,
+        versions=[to_workflow_definition_summary(definition) for definition in versions],
+    )
+
+
+@router.put("/workflows/{workflow_id}/draft", response_model=WorkflowDraftResponse)
+def update_workflow_draft(
+    workflow_id: str,
+    request: UpdateWorkflowDraftRequest,
+    repository: RepositoryDep,
+) -> WorkflowDraftResponse:
+    try:
+        draft = repository.save_workflow_draft(workflow_id, request.yaml_text)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return to_workflow_draft_response(draft)
+
+
+@router.post("/workflows/{workflow_id}/validate", response_model=ValidateWorkflowResponse)
+def validate_editable_workflow(
+    workflow_id: str,
+    repository: RepositoryDep,
+    request: ValidateWorkflowRequest | None = None,
+) -> ValidateWorkflowResponse:
+    yaml_text = request.yaml_text if request and request.yaml_text else None
+    if yaml_text is None:
+        draft = repository.get_workflow_draft(workflow_id)
+        if draft is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workflow draft not found",
+            )
+        yaml_text = draft.yaml_text
+    return validate_workflow_text(yaml_text, expected_workflow_id=workflow_id)
+
+
+@router.post("/workflows/{workflow_id}/publish", response_model=WorkflowDefinitionResponse)
+def publish_workflow(
+    workflow_id: str,
+    repository: RepositoryDep,
+) -> WorkflowDefinitionResponse:
+    try:
+        definition = repository.publish_workflow_draft(workflow_id)
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkflowDefinitionConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (ValueError, WorkflowValidationError) as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return to_workflow_definition_response(definition)
+
+
 @router.get(
     "/workflows/{workflow_id}/versions/{version}",
     response_model=WorkflowDefinitionResponse,
@@ -2158,10 +2360,17 @@ def get_workflow(
     return to_workflow_definition_response(definition)
 
 
-@router.post("/workflows/validate", response_model=ValidateWorkflowResponse)
-def validate_workflow_definition(request: ValidateWorkflowRequest) -> ValidateWorkflowResponse:
+def validate_workflow_text(
+    yaml_text: str,
+    *,
+    expected_workflow_id: str | None = None,
+) -> ValidateWorkflowResponse:
     try:
-        workflow = load_workflow_yaml_text(request.yaml_text)
+        workflow = load_workflow_yaml_text(yaml_text)
+        if expected_workflow_id is not None and workflow.metadata.id != expected_workflow_id:
+            raise ValueError(
+                f"Workflow id mismatch: expected {expected_workflow_id}, got {workflow.metadata.id}"
+            )
         validate_workflow(workflow, build_default_registry())
     except Exception as exc:
         return ValidateWorkflowResponse(valid=False, errors=[str(exc)])
@@ -2172,6 +2381,13 @@ def validate_workflow_definition(request: ValidateWorkflowRequest) -> ValidateWo
         name=workflow.metadata.name,
         sha256=workflow_sha256(workflow),
     )
+
+
+@router.post("/workflows/validate", response_model=ValidateWorkflowResponse)
+def validate_workflow_definition(request: ValidateWorkflowRequest) -> ValidateWorkflowResponse:
+    if request.yaml_text is None:
+        return ValidateWorkflowResponse(valid=False, errors=["yaml_text is required"])
+    return validate_workflow_text(request.yaml_text)
 
 
 @router.post("/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)

@@ -106,8 +106,26 @@ class CreateWorkflowRequest(BaseModel):
     is_active: bool = False
 
 
-class ValidateWorkflowRequest(BaseModel):
+class UpdateWorkflowDraftRequest(BaseModel):
     yaml_text: str = Field(min_length=1)
+
+
+class WorkflowDraftResponse(BaseModel):
+    workflow_id: str
+    yaml_text: str
+    updated_at: str | None = None
+
+
+class WorkflowEditableResponse(BaseModel):
+    id: str
+    active_version: str | None
+    active: WorkflowDefinitionResponse | None
+    draft: WorkflowDraftResponse | None
+    versions: list[WorkflowDefinitionSummary]
+
+
+class ValidateWorkflowRequest(BaseModel):
+    yaml_text: str | None = Field(default=None, min_length=1)
 
 
 class ValidateWorkflowResponse(BaseModel):

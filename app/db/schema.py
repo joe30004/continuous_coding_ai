@@ -71,6 +71,13 @@ CREATE TABLE IF NOT EXISTS workflow_definitions (
   PRIMARY KEY (id, version)
 );
 
+CREATE TABLE IF NOT EXISTS workflow_drafts (
+  workflow_id TEXT PRIMARY KEY,
+  yaml_text TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workflow_runs (
   id TEXT PRIMARY KEY,
   task_id TEXT NOT NULL,
@@ -126,6 +133,8 @@ CREATE INDEX IF NOT EXISTS idx_workflow_definitions_active
   ON workflow_definitions(id, is_active);
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_sha256
   ON workflow_definitions(sha256);
+CREATE INDEX IF NOT EXISTS idx_workflow_drafts_updated_at
+  ON workflow_drafts(updated_at);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_id ON workflow_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
 CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_workflow_run_id
