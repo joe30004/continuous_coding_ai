@@ -542,52 +542,54 @@ while enabled:
 - 预算如果只在调用后记录，不能阻止超支。
 - autonomous policy 过宽会导致高风险动作绕过人工审查。
 
-## Phase 5：逐步开启受限 autonomous mode
+## Phase 5：Autonomous readiness / shadow mode
 
 ### 目标
 
-在 assisted mode 稳定后，只对低风险任务开启自动执行。
+在 assisted mode 稳定后，先不要直接开启真实自动执行，而是先让自治策略系统以 shadow mode 运行。
 
-### 自治范围建议
+这一阶段的目标是让系统能够回答：
 
-先允许：
+```text
+如果允许 autonomous，这个候选任务会不会被自动执行？为什么？
+```
 
-- 文档修正
-- 小型测试补充
-- lint / format 修复
-- 明确 isolated 的 bugfix
-- 非敏感区域的小型重构
-- 生成 proposal / PR，不自动 merge
+Phase 5 只做策略评估、风险分类、decision trace 和风暴控制，不自动改代码、不自动开 PR。
 
-默认禁止：
-
-- 自动 merge
-- 生产发布
-- DB migration
-- auth / payment 修改
-- 大范围重构
-- 删除数据
-- 修改 secret / infra / CI/CD 敏感配置
-- 未审批的依赖大版本升级
-
-### 执行模式
+### 范围
 
 每条 automation rule 可以设置：
 
 ```text
 propose-only
 approval-required
-auto-run-to-pr
+shadow-auto-run
 disabled
 ```
 
-建议第一批 autonomous 只使用：
+其中 `shadow-auto-run` 只记录 “would have run” 决策，不启动真实执行链路。
 
-```text
-auto-run-to-pr
-```
+需要实现或强化：
 
-即允许自动开 branch / PR，但不自动合并。
+- low-risk classifier
+- sensitive path denylist
+- command allowlist
+- diff / file / dependency / ownership 风险判断
+- backlog storm 控制
+- cooldown
+- daily auto candidate cap
+- project agent pause
+- rule pause
+- policy decision trace
+- would-run 记录
+
+### Phase 5 不做
+
+- 不自动创建 branch。
+- 不自动修改代码。
+- 不自动运行高成本 agent 执行链。
+- 不自动创建 PR。
+- 不自动 merge。
 
 ### Low-risk classifier
 
@@ -602,13 +604,119 @@ auto-run-to-pr
 - ownership
 - historical failure rate
 - sensitive path denylist
+- rule scope
+- recent failure / cooldown state
+
+### 决策记录
+
+建议新增或强化 `automation_decisions` 记录，用于审计 shadow mode 和后续真实自治执行。
+
+建议字段：
+
+- `id`
+- `project_id`
+- `rule_id`
+- `backlog_item_id`
+- `candidate_id`
+- `mode`
+- `decision`
+- `would_run`
+- `risk_level`
+- `risk_reasons`
+- `matched_allowlist`
+- `matched_denylist`
+- `budget_snapshot`
+- `concurrency_snapshot`
+- `created_at`
+
+### 验证门槛
+
+- 低风险样例会被判定为 `would_auto_run=true`。
+- 高风险样例稳定进入 `approval-required` 或 blocked。
+- sensitive paths 命中后不会被判定为自动执行。
+- 重复 TODO / CI failure / recurring scan 不会制造 backlog storm。
+- 达到预算、并发、daily cap 后，decision 变成 blocked / delayed。
+- operator 可以暂停 project agent 或某条 rule。
+- 每个 decision 都有 trace，能解释为什么会或不会自动执行。
+
+### 退出标准
+
+- 连续 shadow 运行一段时间，无明显高风险误判。
+- 高风险任务没有被判定为可自动执行。
+- classifier / policy decision 的误报和漏报可观察。
+- backlog storm 控制有效。
+- operator 能审计每个 would-run 决策。
+
+### 主要风险
+
+- 低风险分类本身是一个需要验证的系统，不能和真实自动执行混在同一阶段交付。
+- sensitive path denylist 如果不完整，可能把敏感区域的小改动误判为低风险。
+- recurring scans 和 monitoring feedback 如果没有强去重、优先级和 cooldown，会制造 backlog 噪声。
+- shadow mode 如果缺少真实 trace，后续开启 auto-run-to-PR 时仍然无法解释决策。
+
+## Phase 6：受限 auto-run-to-PR
+
+### 目标
+
+在 Phase 5 的 policy / classifier / controls 经 shadow mode 验证后，只对明确低风险任务开启真实自动执行。
+
+Phase 6 允许自动开 branch、执行有限任务、运行允许的验证命令并创建 PR，但仍然禁止自动 merge。
+
+### 自治范围建议
+
+第一批允许范围应保持很窄：
+
+- 文档修正
+- 小型测试补充
+- lint / format 修复
+- 明确 isolated 的 bugfix
+- 非敏感区域的小型重构
+- 生成 PR，不自动 merge
+
+默认禁止：
+
+- 自动 merge
+- 生产发布
+- DB migration
+- auth / payment 修改
+- 大范围重构
+- 删除数据
+- 修改 secret / infra / CI/CD 敏感配置
+- 未审批的依赖大版本升级
+
+### 执行模式
+
+Phase 6 才引入真实执行模式：
+
+```text
+auto-run-to-pr
+```
+
+即允许自动开 branch / PR，但不自动合并。
+
+### 必须具备的执行保护
+
+- 每个 autonomous task 使用独立 branch。
+- PR title / body 标明 autonomous source、policy decision 和 trace。
+- 限制 max changed files。
+- 限制 max diff lines。
+- 使用 command allowlist。
+- 使用 test command allowlist。
+- 限制 max runtime。
+- 限制 max tokens / cost。
+- 限制 max auto PR per day。
+- failing CI 后进入 cooldown。
+- reviewer 必须人工 review。
+- no auto merge。
+- kill switch / pause rule / pause project agent。
 
 ### 验证门槛
 
 - 低风险任务能自动生成 PR。
-- 高风险样例稳定进入 approval。
-- 不超过预算、不超过并发。
-- 重复 CI failure / TODO scan 不会制造 backlog storm。
+- 高风险样例仍然进入 approval，不会自动执行。
+- 不超过预算、不超过并发、不超过 daily cap。
+- 重复 CI failure / TODO scan 不会制造 backlog storm 或 PR storm。
+- CI failure 不会无限重试。
 - operator 能暂停 project agent 或某条 rule。
 
 ### 退出标准
@@ -616,10 +724,13 @@ auto-run-to-pr
 - 连续试运行一段时间无重复任务风暴。
 - 无预算超支。
 - 无高风险自动执行。
-- 每个 autonomous 任务都有完整 trace：
+- 自动 PR 数量可控，没有显著增加 review 噪声。
+- 每个 autonomous PR 都有完整 trace：
   - source
   - policy decision
+  - risk reasons
   - child workflow ID
+  - branch
   - artifacts
   - tests
   - usage
@@ -628,9 +739,9 @@ auto-run-to-pr
 ### 主要风险
 
 - 低风险分类可能误判，尤其是 auth、payment、migration、deployment 配置等敏感区域的小改动。
--  recurring scans 和 monitoring feedback 如果没有强去重、优先级和 cooldown，会制造 backlog 噪声。
 - 自治任务可能快速消耗预算。
 - 自动创建大量 PR 可能增加 review 负担而不是提升交付效率。
+- 如果 auto-run-to-PR 没有 daily cap / cooldown / kill switch，失败任务可能形成 PR storm。
 
 ## 5. 推荐实施优先级
 
@@ -641,7 +752,8 @@ auto-run-to-pr
 3. 实现幂等、reconciliation、atomic claim。
 4. 实现 `ProjectAgentWorkflow` assisted mode。
 5. 实现 durable approval、budget、concurrency、observability。
-6. 最后开启受限 autonomous mode。
+6. 先开启 autonomous readiness / shadow mode，只评估和记录 would-run 决策。
+7. 最后开启受限 auto-run-to-PR。
 
 对应优先级：
 
@@ -651,7 +763,8 @@ finite TaskWorkflow
   → idempotency / recovery
   → ProjectAgentWorkflow assisted mode
   → approval / budget / observability
-  → constrained autonomous mode
+  → autonomous readiness / shadow mode
+  → constrained auto-run-to-PR
 ```
 
 ## 6. 最小可行版本 MVP
@@ -720,7 +833,8 @@ MVP 不应包含：
 ```text
 manual
   → assisted
-  → constrained autonomous
+  → policy-evaluated shadow autonomy
+  → constrained auto-run-to-PR
 ```
 
 不要跳过 assisted 直接进入 autonomous。
