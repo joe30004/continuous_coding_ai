@@ -83,6 +83,70 @@ def create_project_task(
     return project, response.json()
 
 
+
+
+def test_project_task_api_accepts_pipeline_selection(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Pipeline Project", "repo_path": "/repo/pipeline"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Pipeline task",
+            "description": "Run three workflows",
+            "pipeline": {
+                "steps": [
+                    {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+                    {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+                    {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+                ]
+            },
+        },
+    )
+
+    assert response.status_code == 201
+    task = response.json()
+    detail_response = client.get(f"/tasks/{task['id']}")
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert [step["step_order"] for step in detail["pipeline_steps"]] == [1, 2, 3]
+    assert [step["step_key"] for step in detail["pipeline_steps"]] == [
+        "workflow_a",
+        "workflow_b",
+        "workflow_c",
+    ]
+    assert detail["workflow_runs"] == []
+
+
+def test_project_task_api_rejects_workflow_and_pipeline_selection(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Pipeline Project", "repo_path": "/repo/pipeline"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Ambiguous task",
+            "description": "Invalid selection",
+            "workflow_id": "default_builtin",
+            "pipeline": {
+                "steps": [
+                    {"workflow_id": "default_builtin"},
+                    {"workflow_id": "default_builtin"},
+                    {"workflow_id": "default_builtin"},
+                ]
+            },
+        },
+    )
+
+    assert response.status_code == 422
+
+
 def test_health_remains_ok(sqlite_path):
     client = build_client(sqlite_path)
 
@@ -190,6 +254,12 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-panel" in response.text
     assert "workflow-select" in response.text
     assert "task-workflow-select" in response.text
+    assert "task-execution-mode" in response.text
+    assert "task-pipeline-workflow-a-select" in response.text
+    assert "task-pipeline-workflow-b-select" in response.text
+    assert "task-pipeline-workflow-c-select" in response.text
+    assert "renderPipelineStages" in response.text
+    assert "pipeline-stage-list" in response.text
     assert "workflow-draft-form" in response.text
     assert "workflow-draft-text" in response.text
     assert "workflow-draft-result" in response.text

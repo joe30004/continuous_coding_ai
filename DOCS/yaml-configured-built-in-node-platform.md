@@ -780,27 +780,29 @@ ALTER TABLE artifacts ADD COLUMN node_run_id TEXT;
 
 ### 10.1 MVP1：一个 Temporal activity 执行整个 workflow
 
-当前系统是：
+单 Workflow 任务的兼容路径是：
 
 ```text
 TaskWorkflow.run
   → mark_task_running
+  → plan_task_execution(mode=single)
   → run_task_graph
   → finalize_task
 ```
 
-建议 MVP1 不动 Temporal Workflow 结构。
-
-只把 `run_task_graph` 内部改为：
+3 Workflow Pipeline 任务的路径是：
 
 ```text
-load workflow YAML
-validate workflow
-compile workflow
-run nodes serially / simple DAG
-record artifacts/events
-return result
+TaskWorkflow.run
+  → mark_task_running
+  → plan_task_execution(mode=pipeline)
+  → start_pipeline_step(A) → run_task_graph_for_workflow_run(A) → complete_pipeline_step(A)
+  → start_pipeline_step(B) → run_task_graph_for_workflow_run(B) → complete_pipeline_step(B)
+  → start_pipeline_step(C) → run_task_graph_for_workflow_run(C) → complete_pipeline_step(C)
+  → finalize_pipeline_task
 ```
+
+`run_task_graph_for_workflow_run` 仍然只执行一个 WorkflowDefinition：加载 YAML、校验 hash、编译、执行节点、记录 events/artifacts。Pipeline 编排发生在 TaskWorkflow / activities 层，而不是把三个 Workflow 合并成一个 LangGraph。
 
 优点：
 
@@ -1142,22 +1144,25 @@ YAML 校验
 ```
 
 
-多段式 workflow 使用 `spec.phases` 声明阶段，并在每个节点上用顶层 `phase` 字段归属阶段：
+多段式执行不使用 `spec.phases` 表达。`spec.phases` 仅可作为单个 Workflow 内部的节点分组 / legacy 展示元数据，不改变执行顺序。
 
-```yaml
-spec:
-  phases:
-    - id: understand
-      name: 需求理解
-      description: 标准化需求和验收标准
-      order: 1
-  nodes:
-    - id: intake
-      uses: builtin:intake
-      phase: understand
+真正的 3 段式配置发生在任务创建：
+
+```json
+{
+  "title": "实现一个需求",
+  "description": "...",
+  "pipeline": {
+    "steps": [
+      {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "requirements"},
+      {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "implementation"},
+      {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "integration"}
+    ]
+  }
+}
 ```
 
-UI 上，Workflow 列表的“配置阶段”入口会进入编辑页阶段配置面板；查看页、DAG 编辑器和任务执行图会按 phase 展示节点。Phase 不等于 runtime stage，不改变 artifact stage，也不改变 `needs` 决定的执行顺序；当前 validator 仍保留串行链限制。
+后端会把三个 step 引用的 WorkflowDefinition 快照到任务的 pipeline steps，并为每个 step 创建独立 `workflow_run`。任务详情按 stage 展示 run 状态、events 和 artifacts。
 
 再做完整编辑器：
 

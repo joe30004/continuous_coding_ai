@@ -34,6 +34,7 @@ class TaskWorkflowResult:
     task_id: str
     status: str
     artifact_count: int
+    workflow_run_id: str | None = None
 
 
 class GraphProgressRecorder:
@@ -195,26 +196,43 @@ async def mark_task_running(task_id: str) -> None:
 
 
 @activity.defn
-async def run_task_graph(task_id: str) -> dict:
+async def plan_task_execution(task_id: str) -> dict:
+    repository = TaskRepository()
+    steps = repository.list_task_pipeline_steps(task_id)
+    if steps:
+        return {
+            "mode": "pipeline",
+            "steps": [
+                {
+                    "step_order": step.step_order,
+                    "step_key": step.step_key,
+                    "step_name": step.step_name,
+                    "workflow_id": step.workflow_id,
+                    "workflow_version": step.workflow_version,
+                    "workflow_sha256": step.workflow_sha256,
+                }
+                for step in steps
+            ],
+        }
+    return {"mode": "single"}
+
+
+def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict:
     repository = TaskRepository()
     context = repository.get_task_execution_context(task_id)
     if context is None:
         raise ValueError(f"Task not found: {task_id}")
-
-    settings = get_settings()
-    task = repository.ensure_task_workflow_definition(task_id)
-    project = context.project
-    workflow_run = repository.get_or_create_workflow_run_for_task(
-        task_id=task_id,
-        input={
-            "title": task.title,
-            "description": task.description,
-            "project_id": task.project_id,
-        },
-        status=WORKFLOW_RUN_RUNNING,
-    )
+    workflow_run = repository.get_workflow_run(workflow_run_id)
+    if workflow_run is None:
+        raise ValueError(f"Workflow run not found: {workflow_run_id}")
+    if workflow_run.task_id != task_id:
+        raise ValueError(f"Workflow run {workflow_run_id} does not belong to task {task_id}")
     if workflow_run.status != WORKFLOW_RUN_RUNNING:
         workflow_run = repository.mark_workflow_run_running(workflow_run.id) or workflow_run
+
+    settings = get_settings()
+    task = context.task
+    project = context.project
     workflow_definition = repository.get_workflow_definition(
         workflow_run.workflow_id,
         workflow_run.workflow_version,
@@ -238,6 +256,15 @@ async def run_task_graph(task_id: str) -> dict:
         "verify_command": settings.verify_command,
         "verify_timeout_seconds": settings.verify_timeout_seconds,
     }
+    if workflow_run.pipeline_step_order is not None:
+        project_context.update(
+            {
+                "workflow_run_id": workflow_run.id,
+                "pipeline_step_order": workflow_run.pipeline_step_order,
+                "pipeline_step_key": workflow_run.pipeline_step_key,
+                "pipeline_step_name": workflow_run.pipeline_step_name,
+            }
+        )
     recorder = GraphProgressRecorder(repository, task_id, workflow_run.id)
     callbacks = GraphCallbacks(
         on_step_started=recorder.record_step_started,
@@ -261,8 +288,134 @@ async def run_task_graph(task_id: str) -> dict:
             task_id=task_id,
             status=result.status,
             artifact_count=len(result.artifacts),
+            workflow_run_id=workflow_run.id,
         )
     )
+
+
+@activity.defn
+async def run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict:
+    return _run_task_graph_for_workflow_run(task_id, workflow_run_id)
+
+
+@activity.defn
+async def run_task_graph(task_id: str) -> dict:
+    repository = TaskRepository()
+    context = repository.get_task_execution_context(task_id)
+    if context is None:
+        raise ValueError(f"Task not found: {task_id}")
+    task = repository.ensure_task_workflow_definition(task_id)
+    workflow_run = repository.get_or_create_workflow_run_for_task(
+        task_id=task_id,
+        input={
+            "title": task.title,
+            "description": task.description,
+            "project_id": task.project_id,
+        },
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    result = _run_task_graph_for_workflow_run(task_id, workflow_run.id)
+    result.pop("workflow_run_id", None)
+    return result
+
+
+@activity.defn
+async def start_pipeline_step(task_id: str, step_order: int, previous_results: list[dict] | None = None) -> dict:
+    repository = TaskRepository()
+    task = repository.get_task(task_id)
+    if task is None:
+        raise ValueError(f"Task not found: {task_id}")
+    workflow_run = repository.create_workflow_run_for_task_step(
+        task_id=task_id,
+        step_order=step_order,
+        input={
+            "title": task.title,
+            "description": task.description,
+            "project_id": task.project_id,
+            "pipeline_step_order": step_order,
+            "previous_results": previous_results or [],
+        },
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    if workflow_run.status != WORKFLOW_RUN_RUNNING:
+        workflow_run = repository.mark_workflow_run_running(workflow_run.id) or workflow_run
+    repository.append_event(
+        task_id,
+        "PIPELINE_STEP_STARTED",
+        f"Pipeline step started: {workflow_run.pipeline_step_name or step_order}",
+        {
+            "workflow_run_id": workflow_run.id,
+            "pipeline_step_order": workflow_run.pipeline_step_order,
+            "pipeline_step_key": workflow_run.pipeline_step_key,
+            "pipeline_step_name": workflow_run.pipeline_step_name,
+            "workflow_id": workflow_run.workflow_id,
+            "workflow_version": workflow_run.workflow_version,
+        },
+    )
+    return {"workflow_run_id": workflow_run.id, "step_order": step_order}
+
+
+@activity.defn
+async def complete_pipeline_step(result: dict) -> dict:
+    task_id = result["task_id"]
+    workflow_run_id = result["workflow_run_id"]
+    status = result.get("status", TASK_STATUS_SUCCEEDED)
+    repository = TaskRepository()
+    workflow_run = repository.get_workflow_run(workflow_run_id)
+    if workflow_run is None:
+        raise ValueError(f"Workflow run not found: {workflow_run_id}")
+    if status == TASK_STATUS_SUCCEEDED:
+        repository.complete_workflow_run(
+            workflow_run_id,
+            {"artifact_count": result.get("artifact_count", 0)},
+        )
+        repository.append_event(
+            task_id,
+            "PIPELINE_STEP_SUCCEEDED",
+            f"Pipeline step succeeded: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}",
+            {
+                "workflow_run_id": workflow_run_id,
+                "pipeline_step_order": workflow_run.pipeline_step_order,
+                "pipeline_step_key": workflow_run.pipeline_step_key,
+                "pipeline_step_name": workflow_run.pipeline_step_name,
+                "artifact_count": result.get("artifact_count", 0),
+            },
+        )
+        return result
+    repository.fail_workflow_run(workflow_run_id, result)
+    repository.update_task_status(task_id, TASK_STATUS_FAILED)
+    repository.append_event(
+        task_id,
+        "PIPELINE_STEP_FAILED",
+        f"Pipeline step failed: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}",
+        {
+            **result,
+            "pipeline_step_order": workflow_run.pipeline_step_order,
+            "pipeline_step_key": workflow_run.pipeline_step_key,
+            "pipeline_step_name": workflow_run.pipeline_step_name,
+        },
+    )
+    raise RuntimeError(f"Pipeline step failed: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}")
+
+
+@activity.defn
+async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
+    repository = TaskRepository()
+    artifact_count = sum(int(result.get("artifact_count", 0)) for result in results)
+    workflow_run_ids = [result.get("workflow_run_id") for result in results if result.get("workflow_run_id")]
+    repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
+    repository.append_event(
+        task_id,
+        "TASK_SUCCEEDED",
+        "Pipeline task completed successfully",
+        {"artifact_count": artifact_count, "workflow_run_ids": workflow_run_ids},
+    )
+    return {
+        "task_id": task_id,
+        "status": TASK_STATUS_SUCCEEDED,
+        "artifact_count": artifact_count,
+        "workflow_run_ids": workflow_run_ids,
+    }
 
 
 @activity.defn

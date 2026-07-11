@@ -680,34 +680,22 @@ else:
 
 ## 设计结论
 
-当前系统中确实更像“一个任务对应一个 workflow”。因此，三段式流程的推荐落地路径是：
+当前系统已支持任务级 3 Workflow Pipeline，因此三段式流程的推荐落地路径是：
 
 ```text
-短期：
 一个 Task
-  → 一个复合 WorkflowDefinition
-  → 内部节点表达需求理解、开发实现、集成合并
-
-长期：
-一个 Pipeline / Root Task
-  → 多个 Child Tasks
-  → 每个 Child Task 对应一个独立 WorkflowDefinition
+  → Pipeline steps
+      1. Workflow A: 需求理解与任务拆分
+      2. Workflow B: 开发实现
+      3. Workflow C: 集成合并
 ```
 
-建议优先实现短期方案：
+每个 step 引用一个独立 WorkflowDefinition，并在任务创建时快照 workflow id/version/sha256。运行时每段生成独立 `workflow_run`，任务详情按 A/B/C 展示状态、events 和 artifacts。
+
+`spec.phases` 不再作为三段式执行模型；它最多只是单个 Workflow 内部的节点分组展示。后续可以继续完善：
 
 ```text
-one_sentence_to_product workflow
-```
-
-先完成：
-
-```text
-需求理解拆分 → worktree 开发 → worktree 内测试 → feature branch commit → deliver
-```
-
-待这条链路稳定后，再加入：
-
-```text
-合并主分支 → 冲突处理 → 合并后测试 → worktree 清理
+- Workflow A/B/C 的默认模板
+- A → B → C 的 artifact contract
+- 合并主分支 → 冲突处理 → 合并后测试 → worktree 清理
 ```

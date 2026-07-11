@@ -505,3 +505,93 @@ async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatc
         "error_type": "RuntimeError",
         "error": "explore failed",
     }
+
+
+async def test_pipeline_activities_run_distinct_steps_in_order(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+    seen_steps = []
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+        workflow=None,
+    ):
+        seen_steps.append(project.get("pipeline_step_order"))
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    plan = await activities.plan_task_execution(task.id)
+    results = []
+    for step in plan["steps"]:
+        started = await activities.start_pipeline_step(task.id, step["step_order"], results)
+        result = await activities.run_task_graph_for_workflow_run(task.id, started["workflow_run_id"])
+        results.append(await activities.complete_pipeline_step(result))
+    final = await activities.finalize_pipeline_task(task.id, results)
+
+    assert seen_steps == [1, 2, 3]
+    assert final["status"] == TASK_STATUS_SUCCEEDED
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_SUCCEEDED
+    assert [run.pipeline_step_order for run in detail.workflow_runs] == [1, 2, 3]
+    assert {run.status for run in detail.workflow_runs} == {"SUCCEEDED"}
+
+
+async def test_pipeline_step_failure_stops_before_downstream_step(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+    calls = []
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+        workflow=None,
+    ):
+        calls.append(project.get("pipeline_step_order"))
+        status = TASK_STATUS_FAILED if project.get("pipeline_step_order") == 2 else TASK_STATUS_SUCCEEDED
+        return GraphResult(task_id=task_id, status=status, artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    first = await activities.start_pipeline_step(task.id, 1, [])
+    first_result = await activities.run_task_graph_for_workflow_run(task.id, first["workflow_run_id"])
+    await activities.complete_pipeline_step(first_result)
+    second = await activities.start_pipeline_step(task.id, 2, [first_result])
+    second_result = await activities.run_task_graph_for_workflow_run(task.id, second["workflow_run_id"])
+    with pytest.raises(RuntimeError, match="Pipeline step failed"):
+        await activities.complete_pipeline_step(second_result)
+
+    assert calls == [1, 2]
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert [run.pipeline_step_order for run in detail.workflow_runs] == [1, 2]
+    assert detail.workflow_runs[-1].status == "FAILED"

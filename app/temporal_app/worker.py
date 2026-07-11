@@ -12,10 +12,15 @@ from app.db.repository import (
 )
 from app.db.schema import init_db
 from app.temporal_app.activities import (
+    complete_pipeline_step,
+    finalize_pipeline_task,
     finalize_task,
     mark_task_failed,
     mark_task_running,
+    plan_task_execution,
     run_task_graph,
+    run_task_graph_for_workflow_run,
+    start_pipeline_step,
 )
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
@@ -45,7 +50,17 @@ async def main() -> None:
         client,
         task_queue=settings.temporal_task_queue,
         workflows=[TaskWorkflow],
-        activities=[mark_task_running, run_task_graph, finalize_task, mark_task_failed],
+        activities=[
+            mark_task_running,
+            plan_task_execution,
+            run_task_graph,
+            run_task_graph_for_workflow_run,
+            start_pipeline_step,
+            complete_pipeline_step,
+            finalize_pipeline_task,
+            finalize_task,
+            mark_task_failed,
+        ],
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

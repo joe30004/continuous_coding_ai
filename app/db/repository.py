@@ -105,10 +105,26 @@ class ArtifactRecord:
 
 
 @dataclass(frozen=True)
+class TaskPipelineStepRecord:
+    id: str
+    task_id: str
+    step_order: int
+    step_key: str
+    step_name: str
+    workflow_id: str
+    workflow_version: str
+    workflow_sha256: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class TaskDetail:
     task: TaskRecord
     events: list[EventRecord]
     artifacts: list[ArtifactRecord]
+    pipeline_steps: list[TaskPipelineStepRecord]
+    workflow_runs: list[WorkflowRunRecord]
 
 
 @dataclass(frozen=True)
@@ -155,6 +171,9 @@ class WorkflowRunRecord:
     input: dict[str, Any] | None
     output: dict[str, Any] | None
     error: dict[str, Any] | None
+    pipeline_step_order: int | None
+    pipeline_step_key: str | None
+    pipeline_step_name: str | None
     started_at: str | None
     completed_at: str | None
     created_at: str
@@ -373,8 +392,26 @@ def _workflow_run_from_row(row: Any) -> WorkflowRunRecord:
         input=_decode_json(row["input_json"]),
         output=_decode_json(row["output_json"]),
         error=_decode_json(row["error_json"]),
+        pipeline_step_order=row["pipeline_step_order"] if _row_has_column(row, "pipeline_step_order") else None,
+        pipeline_step_key=row["pipeline_step_key"] if _row_has_column(row, "pipeline_step_key") else None,
+        pipeline_step_name=row["pipeline_step_name"] if _row_has_column(row, "pipeline_step_name") else None,
         started_at=_format_optional_timestamp(row["started_at"]),
         completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _task_pipeline_step_from_row(row: Any) -> TaskPipelineStepRecord:
+    return TaskPipelineStepRecord(
+        id=row["id"],
+        task_id=row["task_id"],
+        step_order=row["step_order"],
+        step_key=row["step_key"],
+        step_name=row["step_name"],
+        workflow_id=row["workflow_id"],
+        workflow_version=row["workflow_version"],
+        workflow_sha256=row["workflow_sha256"],
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -850,46 +887,136 @@ class TaskRepository:
         project_id: str | None = None,
         workflow_id: str | None = None,
         workflow_version: str | int | None = None,
+        pipeline_steps: list[dict[str, Any]] | None = None,
     ) -> TaskRecord:
         if project_id is None:
             project_id = self.ensure_default_project().id
         elif self.get_project(project_id) is None:
             raise ValueError(f"Project not found: {project_id}")
 
-        workflow_definition = self._resolve_workflow_definition(workflow_id, workflow_version)
+        if pipeline_steps is not None and (workflow_id is not None or workflow_version is not None):
+            raise ValueError("Task cannot specify both workflow and pipeline")
+
+        resolved_pipeline_steps: list[tuple[int, str, str, WorkflowDefinitionRecord]] = []
+        workflow_definition: WorkflowDefinitionRecord | None = None
+        if pipeline_steps is not None:
+            if len(pipeline_steps) != 3:
+                raise ValueError("Pipeline tasks require exactly 3 workflow steps")
+            for index, step in enumerate(pipeline_steps, start=1):
+                step_workflow_id = str(step.get("workflow_id") or "").strip()
+                if not step_workflow_id:
+                    raise ValueError(f"Pipeline step {index} requires workflow_id")
+                step_key = str(step.get("step_key") or f"workflow_{index}").strip()
+                step_name = str(step.get("step_name") or f"Workflow {index}").strip()
+                definition = self._resolve_workflow_definition(
+                    step_workflow_id,
+                    step.get("workflow_version"),
+                )
+                resolved_pipeline_steps.append((index, step_key, step_name, definition))
+        else:
+            workflow_definition = self._resolve_workflow_definition(workflow_id, workflow_version)
+
         task_id = str(uuid4())
         now = current_timestamp()
-        event_payload = {"title": title, "project_id": project_id}
+        event_payload: dict[str, Any] = {"title": title, "project_id": project_id}
         with open_connection(self.sqlite_path) as connection:
-            connection.execute(
-                """
-                INSERT INTO tasks (
-                  id,
-                  project_id,
-                  title,
-                  description,
-                  status,
-                  workflow_definition_id,
-                  workflow_definition_version,
-                  workflow_definition_sha256,
-                  created_at,
-                  updated_at
+            if resolved_pipeline_steps:
+                connection.execute(
+                    """
+                    INSERT INTO tasks (
+                      id,
+                      project_id,
+                      title,
+                      description,
+                      status,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        task_id,
+                        project_id,
+                        title,
+                        description,
+                        TASK_STATUS_CREATED,
+                        now,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    task_id,
-                    project_id,
-                    title,
-                    description,
-                    TASK_STATUS_CREATED,
-                    workflow_definition.id,
-                    workflow_definition.version,
-                    workflow_definition.sha256,
-                    now,
-                    now,
-                ),
-            )
+                event_payload["execution_mode"] = "pipeline"
+                event_payload["pipeline_steps"] = [
+                    {
+                        "step_order": step_order,
+                        "step_key": step_key,
+                        "step_name": step_name,
+                        "workflow_id": definition.id,
+                        "workflow_version": definition.version,
+                        "workflow_sha256": definition.sha256,
+                    }
+                    for step_order, step_key, step_name, definition in resolved_pipeline_steps
+                ]
+                for step_order, step_key, step_name, definition in resolved_pipeline_steps:
+                    connection.execute(
+                        """
+                        INSERT INTO task_pipeline_steps (
+                          id,
+                          task_id,
+                          step_order,
+                          step_key,
+                          step_name,
+                          workflow_id,
+                          workflow_version,
+                          workflow_sha256,
+                          created_at,
+                          updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            task_id,
+                            step_order,
+                            step_key,
+                            step_name,
+                            definition.id,
+                            definition.version,
+                            definition.sha256,
+                            now,
+                            now,
+                        ),
+                    )
+            else:
+                assert workflow_definition is not None
+                connection.execute(
+                    """
+                    INSERT INTO tasks (
+                      id,
+                      project_id,
+                      title,
+                      description,
+                      status,
+                      workflow_definition_id,
+                      workflow_definition_version,
+                      workflow_definition_sha256,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        task_id,
+                        project_id,
+                        title,
+                        description,
+                        TASK_STATUS_CREATED,
+                        workflow_definition.id,
+                        workflow_definition.version,
+                        workflow_definition.sha256,
+                        now,
+                        now,
+                    ),
+                )
             self._append_event_in_connection(
                 connection,
                 task_id,
@@ -904,6 +1031,36 @@ class TaskRepository:
         with open_connection(self.sqlite_path) as connection:
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
+
+    def list_task_pipeline_steps(self, task_id: str) -> list[TaskPipelineStepRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM task_pipeline_steps
+                WHERE task_id = ?
+                ORDER BY step_order ASC
+                """,
+                (task_id,),
+            ).fetchall()
+        return [_task_pipeline_step_from_row(row) for row in rows]
+
+    def get_task_pipeline_step(
+        self,
+        task_id: str,
+        step_order: int,
+    ) -> TaskPipelineStepRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM task_pipeline_steps
+                WHERE task_id = ? AND step_order = ?
+                """,
+                (task_id, step_order),
+            ).fetchone()
+        return _task_pipeline_step_from_row(row) if row else None
+
+    def is_pipeline_task(self, task_id: str) -> bool:
+        return bool(self.list_task_pipeline_steps(task_id))
 
     def get_task_execution_context(self, task_id: str) -> TaskExecutionContext | None:
         task = self.get_task(task_id)
@@ -1088,6 +1245,108 @@ class TaskRepository:
                 (task_id,),
             ).fetchone()
         return _workflow_run_from_row(row) if row else None
+
+    def list_workflow_runs_for_task(self, task_id: str) -> list[WorkflowRunRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ?
+                ORDER BY
+                  CASE WHEN pipeline_step_order IS NULL THEN 1 ELSE 0 END,
+                  pipeline_step_order ASC,
+                  created_at ASC
+                """,
+                (task_id,),
+            ).fetchall()
+        return [_workflow_run_from_row(row) for row in rows]
+
+    def get_workflow_run_for_task_step(
+        self,
+        task_id: str,
+        step_order: int,
+    ) -> WorkflowRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ? AND pipeline_step_order = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id, step_order),
+            ).fetchone()
+        return _workflow_run_from_row(row) if row else None
+
+    def create_workflow_run_for_task_step(
+        self,
+        *,
+        task_id: str,
+        step_order: int,
+        temporal_workflow_id: str | None = None,
+        temporal_run_id: str | None = None,
+        input: dict[str, Any] | None = None,
+        status: str = WORKFLOW_RUN_QUEUED,
+    ) -> WorkflowRunRecord:
+        step = self.get_task_pipeline_step(task_id, step_order)
+        if step is None:
+            raise ValueError(f"Pipeline step not found: {task_id}#{step_order}")
+        existing = self.get_workflow_run_for_task_step(task_id, step_order)
+        if existing and existing.status != WORKFLOW_RUN_FAILED:
+            if temporal_workflow_id or temporal_run_id:
+                return self.set_workflow_run_temporal_metadata(
+                    existing.id,
+                    temporal_workflow_id=temporal_workflow_id,
+                    temporal_run_id=temporal_run_id,
+                )
+            return existing
+        run_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO workflow_runs (
+                  id,
+                  task_id,
+                  workflow_id,
+                  workflow_version,
+                  workflow_sha256,
+                  temporal_workflow_id,
+                  temporal_run_id,
+                  status,
+                  input_json,
+                  pipeline_step_order,
+                  pipeline_step_key,
+                  pipeline_step_name,
+                  started_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    task_id,
+                    step.workflow_id,
+                    step.workflow_version,
+                    step.workflow_sha256,
+                    temporal_workflow_id,
+                    temporal_run_id,
+                    status,
+                    _json_dumps(input),
+                    step.step_order,
+                    step.step_key,
+                    step.step_name,
+                    now if status == WORKFLOW_RUN_RUNNING else None,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return _workflow_run_from_row(row)
 
     def get_or_create_workflow_run_for_task(
         self,
@@ -1368,10 +1627,31 @@ class TaskRepository:
                 "SELECT * FROM artifacts WHERE task_id = ? ORDER BY id ASC",
                 (task_id,),
             ).fetchall()
+            pipeline_step_rows = connection.execute(
+                """
+                SELECT * FROM task_pipeline_steps
+                WHERE task_id = ?
+                ORDER BY step_order ASC
+                """,
+                (task_id,),
+            ).fetchall()
+            workflow_run_rows = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ?
+                ORDER BY
+                  CASE WHEN pipeline_step_order IS NULL THEN 1 ELSE 0 END,
+                  pipeline_step_order ASC,
+                  created_at ASC
+                """,
+                (task_id,),
+            ).fetchall()
         return TaskDetail(
             task=_task_from_row(task_row),
             events=[_event_from_row(row) for row in event_rows],
             artifacts=[_artifact_from_row(row) for row in artifact_rows],
+            pipeline_steps=[_task_pipeline_step_from_row(row) for row in pipeline_step_rows],
+            workflow_runs=[_workflow_run_from_row(row) for row in workflow_run_rows],
         )
 
     def record_runtime_component_heartbeat(

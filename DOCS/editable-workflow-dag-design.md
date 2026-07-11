@@ -421,23 +421,18 @@ POST /workflows/{id}/publish
 优点是实现快，能尽早验证 workflow 配置和编译链路。
 
 
-### 第四阶段：多段式 Workflow 配置与展示
+### 第四阶段：节点分组与 3 Workflow Pipeline
 
-在 Workflow 列表提供“配置阶段”入口，跳转到编辑页并定位到阶段配置面板。阶段配置面板编辑 `spec.phases`，节点配置面板负责把单个节点的顶层 `phase` 字段绑定到某个阶段。
+`spec.phases` 只表示单个 Workflow 内部的节点分组 / legacy 展示元数据，不能表示真正的三段式执行。真正的“3 段式 Workflow”应在任务创建时配置为三个独立 Workflow 串联：
 
-```yaml
-spec:
-  phases:
-    - id: understand
-      name: 需求理解
-      order: 1
-  nodes:
-    - id: intake
-      uses: builtin:intake
-      phase: understand
+```text
+Task
+  → Workflow A run
+  → Workflow B run
+  → Workflow C run
 ```
 
-阶段只影响配置和展示：查看页、DAG 节点卡和任务执行图可以按 workflow phase 分组或显示 badge；实际执行顺序仍由 `needs` 决定，当前后端 MVP 仍只支持串行 node chain。
+UI 上，任务创建支持“单 Workflow”和“3 Workflow Pipeline”两种模式；Pipeline 模式用三个有序 selector 选择现有 Workflow 定义。任务详情按 pipeline stage 展示各自的 `workflow_run`、状态、事件和 artifacts。单个 Workflow 的 DAG 编辑器仍只负责编辑该 Workflow 自己的节点、依赖和权限。
 
 ### 第二阶段：节点配置表单
 

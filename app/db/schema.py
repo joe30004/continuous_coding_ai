@@ -93,11 +93,29 @@ CREATE TABLE IF NOT EXISTS workflow_runs (
   input_json TEXT,
   output_json TEXT,
   error_json TEXT,
+  pipeline_step_order INTEGER,
+  pipeline_step_key TEXT,
+  pipeline_step_name TEXT,
   started_at TEXT,
   completed_at TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS task_pipeline_steps (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL,
+  step_order INTEGER NOT NULL,
+  step_key TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  workflow_version TEXT NOT NULL,
+  workflow_sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  UNIQUE(task_id, step_order)
 );
 
 CREATE TABLE IF NOT EXISTS workflow_node_runs (
@@ -138,6 +156,8 @@ CREATE INDEX IF NOT EXISTS idx_workflow_drafts_updated_at
   ON workflow_drafts(updated_at);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_id ON workflow_runs(task_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status);
+CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_task_order
+  ON task_pipeline_steps(task_id, step_order);
 CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_workflow_run_id
   ON workflow_node_runs(workflow_run_id);
 CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_status ON workflow_node_runs(status);
@@ -269,6 +289,45 @@ def _migrate_workflow_definition_display_columns(connection) -> None:
         "ON workflow_definitions(pinned, category)"
     )
 
+def _migrate_workflow_runs_pipeline_columns(connection) -> None:
+    for column_name, column_type in (
+        ("pipeline_step_order", "INTEGER"),
+        ("pipeline_step_key", "TEXT"),
+        ("pipeline_step_name", "TEXT"),
+    ):
+        if not _table_has_column(connection, "workflow_runs", column_name):
+            connection.execute(f"ALTER TABLE workflow_runs ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_pipeline_step "
+        "ON workflow_runs(task_id, pipeline_step_order)"
+    )
+
+
+def _migrate_task_pipeline_steps_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_pipeline_steps (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL,
+          step_order INTEGER NOT NULL,
+          step_key TEXT NOT NULL,
+          step_name TEXT NOT NULL,
+          workflow_id TEXT NOT NULL,
+          workflow_version TEXT NOT NULL,
+          workflow_sha256 TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          UNIQUE(task_id, step_order)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_task_order "
+        "ON task_pipeline_steps(task_id, step_order)"
+    )
+
+
 
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
@@ -296,6 +355,9 @@ def _migrate_workflow_runs_definition_foreign_key(connection) -> None:
               input_json TEXT,
               output_json TEXT,
               error_json TEXT,
+              pipeline_step_order INTEGER,
+              pipeline_step_key TEXT,
+              pipeline_step_name TEXT,
               started_at TEXT,
               completed_at TEXT,
               created_at TEXT NOT NULL,
@@ -318,6 +380,9 @@ def _migrate_workflow_runs_definition_foreign_key(connection) -> None:
               input_json,
               output_json,
               error_json,
+              pipeline_step_order,
+              pipeline_step_key,
+              pipeline_step_name,
               started_at,
               completed_at,
               created_at,
@@ -335,6 +400,9 @@ def _migrate_workflow_runs_definition_foreign_key(connection) -> None:
               input_json,
               output_json,
               error_json,
+              pipeline_step_order,
+              pipeline_step_key,
+              pipeline_step_name,
               started_at,
               completed_at,
               created_at,
@@ -350,6 +418,10 @@ def _migrate_workflow_runs_definition_foreign_key(connection) -> None:
         connection.execute(
             "CREATE INDEX IF NOT EXISTS idx_workflow_runs_status ON workflow_runs(status)"
         )
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS idx_workflow_runs_task_pipeline_step "
+            "ON workflow_runs(task_id, pipeline_step_order)"
+        )
         connection.commit()
     finally:
         connection.execute("PRAGMA foreign_keys=ON")
@@ -363,4 +435,6 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_artifact_workflow_columns(connection)
         _migrate_workflow_definition_builtin_column(connection)
         _migrate_workflow_definition_display_columns(connection)
+        _migrate_workflow_runs_pipeline_columns(connection)
+        _migrate_task_pipeline_steps_table(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

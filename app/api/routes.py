@@ -16,8 +16,10 @@ from app.api.schemas import (
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
+    TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
+    WorkflowRunResponse,
     UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
     ValidateWorkflowRequest,
@@ -83,6 +85,14 @@ def to_task_summary(task) -> TaskSummary:
         created_at=task.created_at,
         updated_at=task.updated_at,
     )
+
+
+def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
+    return TaskPipelineStepResponse(**step.__dict__)
+
+
+def to_workflow_run_response(workflow_run) -> WorkflowRunResponse:
+    return WorkflowRunResponse(**workflow_run.__dict__)
 
 
 def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
@@ -1158,9 +1168,29 @@ def ui() -> str:
             <textarea id="task-description" required
               placeholder="描述这次长任务需要完成什么"></textarea>
           </label>
-          <label>Workflow
-            <select id="task-workflow-select"></select>
+          <label>执行模式
+            <select id="task-execution-mode">
+              <option value="single">单 Workflow</option>
+              <option value="pipeline">3 Workflow Pipeline</option>
+            </select>
           </label>
+          <div id="task-single-workflow-fields">
+            <label>Workflow
+              <select id="task-workflow-select"></select>
+            </label>
+          </div>
+          <div id="task-pipeline-workflow-fields" class="stack" hidden>
+            <p class="muted">三段式配置会按 Stage 1 → Stage 2 → Stage 3 顺序串联执行三个独立 Workflow。</p>
+            <label>Stage 1 Workflow
+              <select id="task-pipeline-workflow-a-select" data-task-pipeline-stage="1"></select>
+            </label>
+            <label>Stage 2 Workflow
+              <select id="task-pipeline-workflow-b-select" data-task-pipeline-stage="2"></select>
+            </label>
+            <label>Stage 3 Workflow
+              <select id="task-pipeline-workflow-c-select" data-task-pipeline-stage="3"></select>
+            </label>
+          </div>
           <div class="row">
             <button id="cancel-task-create-dialog" class="secondary" type="button">取消</button>
             <button type="submit">创建任务</button>
@@ -2250,7 +2280,9 @@ def ui() -> str:
         }).join('')
         : '<option value="">暂无 Workflow</option>';
       document.querySelector('#workflow-select').innerHTML = options;
-      document.querySelector('#task-workflow-select').innerHTML = options;
+      document.querySelectorAll('#task-workflow-select, [data-task-pipeline-stage]').forEach((select) => {
+        select.innerHTML = options;
+      });
     }
 
     function workflowVersionSummary(workflow) {
@@ -2309,7 +2341,7 @@ def ui() -> str:
                 <button type="button" class="secondary"
                   data-workflow-edit="${escapeHtml(key)}">编辑</button>
                 <button type="button" class="secondary"
-                  data-workflow-phases="${escapeHtml(key)}">配置阶段</button>
+                  data-workflow-phases="${escapeHtml(key)}">节点分组</button>
                 <button type="button" class="secondary"
                   data-workflow-copy="${escapeHtml(key)}">复制</button>
                 ${workflow.can_delete ? `
@@ -4259,6 +4291,75 @@ def ui() -> str:
       return getWorkflowDetail(task.workflow_definition_id, task.workflow_definition_version);
     }
 
+    function renderPipelineStages(detail) {
+      const steps = detail.pipeline_steps || [];
+      if (!steps.length) return '';
+      const runs = detail.workflow_runs || [];
+      const artifacts = detail.artifacts || [];
+      const events = detail.events || [];
+      const stageCards = steps.map((step) => {
+        const run = runs.find((item) => item.pipeline_step_order === step.step_order) || null;
+        const runArtifacts = run
+          ? artifacts.filter((artifact) => artifact.workflow_run_id === run.id)
+          : [];
+        const runEvents = run
+          ? events.filter((event) => event.payload?.workflow_run_id === run.id)
+          : [];
+        const status = run?.status || 'PENDING';
+        return `
+          <article class="artifact stage-card ${status.toLowerCase()}">
+            <div class="row">
+              <div>
+                <strong>${escapeHtml(step.step_order)}. ${escapeHtml(step.step_name)}</strong>
+                <p class="muted">
+                  ${escapeHtml(step.workflow_id)}@${escapeHtml(step.workflow_version)}
+                </p>
+                <small class="muted">sha256: ${escapeHtml(step.workflow_sha256)}</small>
+              </div>
+              <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
+            </div>
+            <div class="detail-grid">
+              <div class="detail-item">
+                <small class="muted">Workflow Run</small>
+                <div>${escapeHtml(run?.id || '未创建')}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Started</small>
+                <div>${escapeHtml(run?.started_at || '未开始')}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Completed</small>
+                <div>${escapeHtml(run?.completed_at || '未完成')}</div>
+              </div>
+              <div class="detail-item">
+                <small class="muted">Artifacts</small>
+                <div>${escapeHtml(runArtifacts.length)}</div>
+              </div>
+            </div>
+            ${run?.error ? `<div class="callout bad"><pre>${escapeHtml(formatPayload(run.error))}</pre></div>` : ''}
+            ${runArtifacts.length ? `
+              <details>
+                <summary>Stage artifacts</summary>
+                <div class="artifact-list">${runArtifacts.map(renderArtifact).join('')}</div>
+              </details>
+            ` : '<p class="muted">该阶段暂无产物。</p>'}
+            ${runEvents.length ? `
+              <details>
+                <summary>Stage events</summary>
+                <div class="timeline">${runEvents.map(renderEvent).join('')}</div>
+              </details>
+            ` : ''}
+          </article>
+        `;
+      }).join('');
+      return `
+        <h3>Pipeline 执行阶段</h3>
+        <div id="pipeline-stage-list" class="artifact-list pipeline-stage-list">
+          ${stageCards}
+        </div>
+      `;
+    }
+
     function renderStageArtifact(stage, artifact, artifacts, events) {
       const status = stageStatusFromDetail(stage, artifacts, events);
       if (!artifact) {
@@ -4301,9 +4402,12 @@ def ui() -> str:
       const artifactsHtml = STAGE_ORDER.map((stage) => (
         renderStageArtifact(stage, artifactForStage(stage, artifacts), artifacts, events)
       )).join('');
-      const workflowDefinitionText = task.workflow_definition_id
-        ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
-        : '未设置';
+      const pipelineStagesHtml = renderPipelineStages(detail);
+      const workflowDefinitionText = (detail.pipeline_steps || []).length
+        ? '3 Workflow Pipeline'
+        : task.workflow_definition_id
+          ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
+          : '未设置';
       document.querySelector('#task-detail').innerHTML = `
         <div class="row">
           <div>
@@ -4348,8 +4452,9 @@ def ui() -> str:
           <small class="muted">${escapeHtml(helper)}</small>
           <button id="start-task-button" type="button" ${startDisabled}>启动任务</button>
         </div>
+        ${pipelineStagesHtml}
         <h3>执行图</h3>
-        ${renderExecutionGraph(detail, workflowDefinition)}
+        ${pipelineStagesHtml ? '<p class="muted">Pipeline 任务的节点执行图按各阶段 Workflow Run 记录在上方阶段卡片中。</p>' : renderExecutionGraph(detail, workflowDefinition)}
         <h3>事件时间线</h3>
         <div class="timeline">
           ${eventsHtml}
@@ -4377,6 +4482,14 @@ def ui() -> str:
       if (navigateToDetail) navigate('task-detail');
     }
 
+    function updateTaskExecutionMode() {
+      const mode = document.querySelector('#task-execution-mode')?.value || 'single';
+      const singleFields = document.querySelector('#task-single-workflow-fields');
+      const pipelineFields = document.querySelector('#task-pipeline-workflow-fields');
+      if (singleFields) singleFields.hidden = mode !== 'single';
+      if (pipelineFields) pipelineFields.hidden = mode !== 'pipeline';
+    }
+
     async function createTask(event) {
       event.preventDefault();
       clearMessage();
@@ -4386,12 +4499,31 @@ def ui() -> str:
       }
       const title = document.querySelector('#task-title').value.trim();
       const description = document.querySelector('#task-description').value.trim();
-      const selectedTaskWorkflowKey = document.querySelector('#task-workflow-select').value;
+      const executionMode = document.querySelector('#task-execution-mode').value;
       const payload = { title, description };
-      if (selectedTaskWorkflowKey) {
-        const workflow = parseWorkflowKey(selectedTaskWorkflowKey);
-        payload.workflow_id = workflow.id;
-        payload.workflow_version = workflow.version;
+      if (executionMode === 'pipeline') {
+        const stageSelectors = Array.from(document.querySelectorAll('[data-task-pipeline-stage]'));
+        const steps = stageSelectors.map((select, index) => {
+          const workflow = parseWorkflowKey(select.value);
+          return {
+            step_key: `workflow_${index + 1}`,
+            step_name: `Workflow ${index + 1}`,
+            workflow_id: workflow.id,
+            workflow_version: workflow.version,
+          };
+        });
+        if (steps.some((step) => !step.workflow_id)) {
+          showMessage('请选择三个 Pipeline Stage Workflow。', 'warn');
+          return;
+        }
+        payload.pipeline = { steps };
+      } else {
+        const selectedTaskWorkflowKey = document.querySelector('#task-workflow-select').value;
+        if (selectedTaskWorkflowKey) {
+          const workflow = parseWorkflowKey(selectedTaskWorkflowKey);
+          payload.workflow_id = workflow.id;
+          payload.workflow_version = workflow.version;
+        }
       }
       try {
         const task = await api(`/projects/${state.selectedProjectId}/tasks`, {
@@ -4725,6 +4857,7 @@ def ui() -> str:
         if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#task-execution-mode', 'change', updateTaskExecutionMode);
       bindRequired('#workflow-search', 'input', (event) => {
         state.workflowSearch = event.target.value;
         renderWorkflowList();
@@ -4754,6 +4887,9 @@ def ui() -> str:
       bindRequired('#task-workflow-select', 'change', (event) => {
         state.selectedWorkflowKey = event.target.value || null;
         document.querySelector('#workflow-select').value = state.selectedWorkflowKey || '';
+      });
+      document.querySelectorAll('[data-task-pipeline-stage]').forEach((select) => {
+        select.addEventListener('change', () => {});
       });
       bindRequired('#workflow-view-edit-button', 'click', () => navigateWorkflowEdit());
       bindRequired('#workflow-edit-view-button', 'click', () => navigateWorkflowView());
@@ -5063,15 +5199,23 @@ def create_project_task(
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     try:
+        pipeline_steps = (
+            [step.model_dump() for step in request.pipeline.steps]
+            if request.pipeline is not None
+            else None
+        )
         task = repository.create_task(
             request.title,
             request.description,
             project_id=project_id,
             workflow_id=request.workflow_id,
             workflow_version=request.workflow_version,
+            pipeline_steps=pipeline_steps,
         )
     except WorkflowDefinitionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_task_response(task)
 
 
@@ -5127,6 +5271,8 @@ def get_task(task_id: str, repository: RepositoryDep) -> TaskDetailResponse:
         task=to_task_response(detail.task),
         events=[TaskEventResponse(**event.__dict__) for event in detail.events],
         artifacts=[ArtifactResponse(**artifact.__dict__) for artifact in detail.artifacts],
+        pipeline_steps=[to_task_pipeline_step_response(step) for step in detail.pipeline_steps],
+        workflow_runs=[to_workflow_run_response(run) for run in detail.workflow_runs],
     )
 
 
@@ -5169,17 +5315,18 @@ async def start_task(
         workflow_run_id=run_id,
         status=TASK_STATUS_QUEUED,
     )
-    repository.get_or_create_workflow_run_for_task(
-        task_id=task_id,
-        temporal_workflow_id=workflow_id,
-        temporal_run_id=run_id,
-        input={
-            "title": task.title,
-            "description": task.description,
-            "project_id": task.project_id,
-        },
-        status=TASK_STATUS_QUEUED,
-    )
+    if not repository.is_pipeline_task(task_id):
+        repository.get_or_create_workflow_run_for_task(
+            task_id=task_id,
+            temporal_workflow_id=workflow_id,
+            temporal_run_id=run_id,
+            input={
+                "title": task.title,
+                "description": task.description,
+                "project_id": task.project_id,
+            },
+            status=TASK_STATUS_QUEUED,
+        )
     repository.append_event(
         task_id,
         "WORKFLOW_STARTED",

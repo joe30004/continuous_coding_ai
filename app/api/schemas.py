@@ -1,6 +1,6 @@
 from typing import Any
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class CreateProjectRequest(BaseModel):
@@ -20,11 +20,29 @@ class ProjectResponse(BaseModel):
     updated_at: str
 
 
+class CreateTaskPipelineStepRequest(BaseModel):
+    workflow_id: str = Field(min_length=1, max_length=200)
+    workflow_version: str | int | None = None
+    step_key: str | None = Field(default=None, min_length=1, max_length=100)
+    step_name: str | None = Field(default=None, min_length=1, max_length=200)
+
+
+class CreateTaskPipelineRequest(BaseModel):
+    steps: list[CreateTaskPipelineStepRequest] = Field(min_length=3, max_length=3)
+
+
 class CreateTaskRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1)
     workflow_id: str | None = Field(default=None, min_length=1, max_length=200)
     workflow_version: str | int | None = None
+    pipeline: CreateTaskPipelineRequest | None = None
+
+    @model_validator(mode="after")
+    def ensure_workflow_or_pipeline(self) -> "CreateTaskRequest":
+        if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
+            raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
+        return self
 
 
 class TaskResponse(BaseModel):
@@ -73,10 +91,46 @@ class ArtifactResponse(BaseModel):
     created_at: str
 
 
+class TaskPipelineStepResponse(BaseModel):
+    id: str
+    task_id: str
+    step_order: int
+    step_key: str
+    step_name: str
+    workflow_id: str
+    workflow_version: str
+    workflow_sha256: str
+    created_at: str
+    updated_at: str
+
+
+class WorkflowRunResponse(BaseModel):
+    id: str
+    task_id: str
+    workflow_id: str
+    workflow_version: str
+    workflow_sha256: str
+    temporal_workflow_id: str | None
+    temporal_run_id: str | None
+    status: str
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    error: dict[str, Any] | None
+    pipeline_step_order: int | None = None
+    pipeline_step_key: str | None = None
+    pipeline_step_name: str | None = None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
 class TaskDetailResponse(BaseModel):
     task: TaskResponse
     events: list[TaskEventResponse]
     artifacts: list[ArtifactResponse]
+    pipeline_steps: list[TaskPipelineStepResponse] = Field(default_factory=list)
+    workflow_runs: list[WorkflowRunResponse] = Field(default_factory=list)
 
 
 class StartTaskResponse(BaseModel):

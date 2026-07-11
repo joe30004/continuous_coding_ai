@@ -75,6 +75,57 @@ def test_repository_legacy_task_creation_uses_default_project(sqlite_path):
     assert detail.events[0].payload == {"title": "Legacy", "project_id": DEFAULT_PROJECT_ID}
 
 
+
+
+def test_repository_creates_pipeline_task_with_three_steps(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.workflow_definition_id is None
+    assert [step.step_order for step in detail.pipeline_steps] == [1, 2, 3]
+    assert [step.step_key for step in detail.pipeline_steps] == [
+        "workflow_a",
+        "workflow_b",
+        "workflow_c",
+    ]
+    assert {step.workflow_id for step in detail.pipeline_steps} == {"default_builtin"}
+    assert detail.events[0].payload["execution_mode"] == "pipeline"
+
+
+def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+
+    first = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=1, status="RUNNING")
+    second = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=2, status="RUNNING")
+
+    assert first.id != second.id
+    assert first.pipeline_step_order == 1
+    assert first.pipeline_step_key == "workflow_a"
+    assert second.pipeline_step_order == 2
+    assert second.pipeline_step_key == "workflow_b"
+    assert [run.id for run in repository.list_workflow_runs_for_task(task.id)] == [first.id, second.id]
+
+
 def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     path = tmp_path / "legacy.db"
     with open_connection(str(path)) as connection:

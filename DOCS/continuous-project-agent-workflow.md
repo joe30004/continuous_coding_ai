@@ -59,10 +59,11 @@ Backlog / Task Generator           自动发现或生成任务
   ↓
 Task Queue                         待办任务队列
   ↓
-TaskWorkflow                       单个任务的三段式 workflow
-      ├── 需求理解 / 拆分
-      ├── worktree 开发 / 自测
-      └── 集成合并 / 验证
+TaskWorkflow                       单个任务的有限运行父 workflow
+      └── Pipeline steps（可选）
+          ├── Workflow A：需求理解 / 拆分
+          ├── Workflow B：worktree 开发 / 自测
+          └── Workflow C：集成合并 / 验证
   ↓
 Result / Artifact / Learning       结果沉淀，更新项目状态
   ↓
