@@ -41,37 +41,46 @@ async def record_worker_heartbeats(
         await asyncio.sleep(settings.worker_heartbeat_interval_seconds)
 
 
+async def run_reconciler_loop(
+    repository: TaskRepository,
+    temporal_client: object,
+    settings: Settings,
+) -> None:
+    while True:
+        try:
+            result = await reconcile_once(
+                repository=repository,
+                temporal_client=temporal_client,
+                settings=settings,
+                claimed_by=settings.worker_runtime_component_name,
+            )
+            if result.errors:
+                repository.record_runtime_component_heartbeat(
+                    settings.worker_runtime_component_name,
+                    status=RUNTIME_COMPONENT_OK,
+                    detail={
+                        "task_queue": settings.temporal_task_queue,
+                        "reconciler_errors": result.errors,
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001 - keep worker alive while isolating recovery failures.
+            repository.record_runtime_component_heartbeat(
+                settings.worker_runtime_component_name,
+                status=RUNTIME_COMPONENT_OK,
+                detail={
+                    "task_queue": settings.temporal_task_queue,
+                    "reconciler_error": str(exc),
+                },
+            )
+        await asyncio.sleep(settings.worker_reconcile_interval_seconds)
+
+
 async def main() -> None:
     settings = get_settings()
     init_db(settings.sqlite_path)
     repository = TaskRepository(settings.sqlite_path)
     repository.ensure_builtin_workflow_definitions()
     client = await get_temporal_client()
-    try:
-        reconcile_result = await reconcile_once(
-            repository=repository,
-            temporal_client=client,
-            settings=settings,
-            claimed_by=settings.worker_runtime_component_name,
-        )
-        if reconcile_result.errors:
-            repository.record_runtime_component_heartbeat(
-                settings.worker_runtime_component_name,
-                status=RUNTIME_COMPONENT_OK,
-                detail={
-                    "task_queue": settings.temporal_task_queue,
-                    "reconciler_errors": reconcile_result.errors,
-                },
-            )
-    except Exception as exc:
-        repository.record_runtime_component_heartbeat(
-            settings.worker_runtime_component_name,
-            status=RUNTIME_COMPONENT_OK,
-            detail={
-                "task_queue": settings.temporal_task_queue,
-                "reconciler_error": str(exc),
-            },
-        )
     worker = Worker(
         client,
         task_queue=settings.temporal_task_queue,
@@ -94,6 +103,7 @@ async def main() -> None:
         detail={"task_queue": settings.temporal_task_queue},
     )
     heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings))
+    reconciler_task = asyncio.create_task(run_reconciler_loop(repository, client, settings))
     try:
         await worker.run()
     except asyncio.CancelledError:
@@ -118,8 +128,11 @@ async def main() -> None:
         )
     finally:
         heartbeat_task.cancel()
+        reconciler_task.cancel()
         with suppress(asyncio.CancelledError):
             await heartbeat_task
+        with suppress(asyncio.CancelledError):
+            await reconciler_task
 
 
 if __name__ == "__main__":

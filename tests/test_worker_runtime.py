@@ -22,7 +22,7 @@ from app.temporal_app.activities import (
     run_task_graph_for_workflow_run,
     start_pipeline_step,
 )
-from app.temporal_app.worker import record_worker_heartbeats
+from app.temporal_app.worker import record_worker_heartbeats, run_reconciler_loop
 from app.temporal_app.workflows import TaskWorkflow
 
 
@@ -48,6 +48,38 @@ async def test_record_worker_heartbeats_writes_runtime_status(sqlite_path):
 
 
 @pytest.mark.asyncio
+async def test_run_reconciler_loop_repeats_and_isolates_errors(sqlite_path, monkeypatch):
+    settings = Settings(
+        sqlite_path=sqlite_path,
+        worker_reconcile_interval_seconds=0.01,
+    )
+    repository = TaskRepository(sqlite_path)
+    calls = []
+
+    async def fake_reconcile_once(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("reconciler down")
+        return type("Result", (), {"errors": []})()
+
+    monkeypatch.setattr(worker_module, "reconcile_once", fake_reconcile_once)
+
+    task = asyncio.create_task(run_reconciler_loop(repository, object(), settings))
+    await asyncio.sleep(0.04)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    assert len(calls) >= 2
+    component = repository.get_runtime_component(settings.worker_runtime_component_name)
+    assert component is not None
+    assert component.status == RUNTIME_COMPONENT_OK
+    assert component.detail == {
+        "task_queue": settings.temporal_task_queue,
+        "reconciler_error": "reconciler down",
+    }
+
+
 async def test_worker_main_registers_workflow_and_activities_and_records_stopped(
     sqlite_path,
     monkeypatch,
@@ -69,9 +101,19 @@ async def test_worker_main_registers_workflow_and_activities_and_records_stopped
         async def run(self):
             return None
 
+    created_reconciler_tasks = []
+    original_create_task = worker_module.asyncio.create_task
+
+    def fake_create_task(coro):
+        task = original_create_task(coro)
+        if getattr(coro, "cr_code", None) is worker_module.run_reconciler_loop.__code__:
+            created_reconciler_tasks.append(task)
+        return task
+
     monkeypatch.setattr(worker_module, "get_settings", lambda: settings)
     monkeypatch.setattr(worker_module, "get_temporal_client", fake_get_temporal_client)
     monkeypatch.setattr(worker_module, "Worker", FakeWorker)
+    monkeypatch.setattr(worker_module.asyncio, "create_task", fake_create_task)
 
     await worker_module.main()
 

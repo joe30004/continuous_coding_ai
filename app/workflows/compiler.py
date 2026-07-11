@@ -4,7 +4,7 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from app.graph.schemas import GraphArtifact
-from app.graph.task_graph import GraphCallbacks, GraphStepEvent, TaskGraphState
+from app.graph.task_graph import GraphCallbacks, GraphSideEffectEvent, GraphStepEvent, TaskGraphState
 from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 from app.workflows.validator import resolve_node_config, validate_workflow
@@ -30,6 +30,7 @@ def compile_workflow(
                 runtime=runtime,
                 stage=registration.stage,
                 artifact_type=registration.artifact_type,
+                side_effect_level=registration.side_effect_level,
                 node_id=node.id,
                 node_type=node.uses,
                 callbacks=callbacks,
@@ -101,6 +102,45 @@ def _step_event(
     )
 
 
+def _side_effect_event(
+    state: TaskGraphState,
+    *,
+    node_id: str,
+    node_type: str,
+    side_effect_level: str,
+    config: Any,
+) -> GraphSideEffectEvent | None:
+    if side_effect_level == "none":
+        return None
+    workflow_run_id = state.get("project", {}).get("workflow_run_id")
+    if not isinstance(workflow_run_id, str) or not workflow_run_id:
+        return None
+    input_payload = {
+        "node_type": node_type,
+        "config": config.model_dump(mode="json") if hasattr(config, "model_dump") else str(config),
+    }
+    return GraphSideEffectEvent(
+        task_id=state["task_id"],
+        workflow_run_id=workflow_run_id,
+        node_id=node_id,
+        node_type=node_type,
+        side_effect_type=node_type,
+        idempotency_key=":".join((workflow_run_id, node_id, "1", node_type)),
+        attempt=1,
+        input=input_payload,
+    )
+
+
+def _state_from_completed_side_effect(
+    state: TaskGraphState,
+    result: dict[str, Any],
+) -> TaskGraphState:
+    stored_state = result.get("state") if isinstance(result, dict) else None
+    if isinstance(stored_state, dict):
+        return stored_state
+    return state
+
+
 def _wrap_registered_node(
     node_fn,
     *,
@@ -108,6 +148,7 @@ def _wrap_registered_node(
     runtime: dict[str, Any],
     stage: str,
     artifact_type: str,
+    side_effect_level: str,
     node_id: str,
     node_type: str,
     callbacks: GraphCallbacks | None,
@@ -125,9 +166,28 @@ def _wrap_registered_node(
             callbacks.on_step_started(started_event)
 
         artifact_count = len(state["artifacts"])
+        side_effect_event = _side_effect_event(
+            state,
+            node_id=node_id,
+            node_type=node_type,
+            side_effect_level=side_effect_level,
+            config=config,
+        )
+        completed_side_effect = None
         try:
-            next_state = node_fn(state, config, runtime)
+            if side_effect_event and callbacks and callbacks.on_side_effect_started:
+                callbacks.on_side_effect_started(side_effect_event)
+            if side_effect_event and callbacks and callbacks.get_completed_side_effect:
+                completed_side_effect = callbacks.get_completed_side_effect(side_effect_event)
+            if completed_side_effect is not None:
+                next_state = _state_from_completed_side_effect(state, completed_side_effect)
+            else:
+                next_state = node_fn(state, config, runtime)
+                if side_effect_event and callbacks and callbacks.on_side_effect_completed:
+                    callbacks.on_side_effect_completed(side_effect_event, {"state": next_state})
         except BaseException as exc:
+            if side_effect_event and callbacks and callbacks.on_side_effect_failed:
+                callbacks.on_side_effect_failed(side_effect_event, exc)
             failed_event = GraphStepEvent(
                 task_id=started_event.task_id,
                 stage=started_event.stage,

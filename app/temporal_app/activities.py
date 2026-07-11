@@ -23,6 +23,7 @@ from app.graph.schemas import (
 )
 from app.graph.task_graph import (
     GraphCallbacks,
+    GraphSideEffectEvent,
     GraphStepEvent,
 )
 from app.graph.task_graph import (
@@ -120,11 +121,21 @@ class GraphProgressRecorder:
             "GRAPH_STEP_STARTED",
             f"Graph step started: {event.stage}",
             payload,
+            idempotency_key=(
+                f"graph-step-started:{self.workflow_run_id}:{event.node_id}:{event.sequence}"
+                if self.workflow_run_id and event.node_id
+                else None
+            ),
         )
 
     def record_artifact_completed(self, artifact: GraphArtifact) -> None:
         node_id = artifact.payload.get("node_id")
         node_run_id = self.node_runs.get(node_id) if isinstance(node_id, str) else None
+        artifact_key = (
+            f"artifact:{self.workflow_run_id}:{node_id}:{artifact.sequence}:{artifact.type}"
+            if self.workflow_run_id and isinstance(node_id, str)
+            else None
+        )
         persisted_artifact = self.repository.create_artifact(
             self.task_id,
             artifact.type,
@@ -132,6 +143,7 @@ class GraphProgressRecorder:
             artifact.payload,
             workflow_run_id=self.workflow_run_id,
             node_run_id=node_run_id,
+            idempotency_key=artifact_key,
         )
         completed_payload = {
             "schema_version": GRAPH_SCHEMA_VERSION,
@@ -156,6 +168,11 @@ class GraphProgressRecorder:
             "GRAPH_STEP_COMPLETED",
             f"Graph produced artifact: {artifact.type}",
             completed_payload,
+            idempotency_key=(
+                f"graph-step-completed:{self.workflow_run_id}:{node_id}:{artifact.sequence}:{artifact.type}"
+                if self.workflow_run_id and isinstance(node_id, str)
+                else None
+            ),
         )
         if artifact.type == "VERIFY_RESULT":
             passed = bool(artifact.payload.get("passed"))
@@ -178,7 +195,36 @@ class GraphProgressRecorder:
                 "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
                 "Verification command completed" if passed else "Verification command failed",
                 verify_payload,
+                idempotency_key=(
+                    f"verify-completed:{self.workflow_run_id}:{node_id}:{artifact.sequence}"
+                    if self.workflow_run_id and isinstance(node_id, str)
+                    else None
+                ),
             )
+
+    def get_completed_side_effect(self, event: GraphSideEffectEvent) -> dict | None:
+        completed = self.repository.get_completed_side_effect(event.idempotency_key)
+        return completed.result if completed else None
+
+    def record_side_effect_started(self, event: GraphSideEffectEvent) -> None:
+        self.repository.start_side_effect(
+            workflow_run_id=event.workflow_run_id,
+            node_id=event.node_id,
+            side_effect_type=event.side_effect_type,
+            node_run_id=self.node_runs.get(event.node_id),
+            attempt=event.attempt,
+            input=event.input,
+            idempotency_key=event.idempotency_key,
+        )
+
+    def record_side_effect_completed(self, event: GraphSideEffectEvent, result: dict) -> None:
+        self.repository.complete_side_effect(event.idempotency_key, result=result)
+
+    def record_side_effect_failed(self, event: GraphSideEffectEvent, exc: BaseException) -> None:
+        self.repository.fail_side_effect(
+            event.idempotency_key,
+            error={"error_type": type(exc).__name__, "error": str(exc)},
+        )
 
     def record_step_completed(self, event: GraphStepEvent) -> None:
         if self.workflow_run_id and event.node_id:
@@ -222,6 +268,11 @@ class GraphProgressRecorder:
             "GRAPH_STEP_FAILED",
             f"Graph step failed: {event.stage}",
             failed_payload,
+            idempotency_key=(
+                f"graph-step-failed:{self.workflow_run_id}:{event.node_id}:{event.sequence}"
+                if self.workflow_run_id and event.node_id
+                else None
+            ),
         )
 
 
@@ -313,6 +364,10 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
         on_artifact_completed=recorder.record_artifact_completed,
         on_step_failed=recorder.record_step_failed,
         on_step_completed=recorder.record_step_completed,
+        get_completed_side_effect=recorder.get_completed_side_effect,
+        on_side_effect_started=recorder.record_side_effect_started,
+        on_side_effect_completed=recorder.record_side_effect_completed,
+        on_side_effect_failed=recorder.record_side_effect_failed,
     )
     graph_kwargs = {
         "task_id": task.id,

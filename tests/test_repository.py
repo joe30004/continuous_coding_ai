@@ -9,6 +9,8 @@ from app.db.repository import (
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_SUCCEEDED,
     NODE_RUN_SUCCEEDED,
+    SIDE_EFFECT_COMPLETED,
+    SIDE_EFFECT_RUNNING,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
@@ -1073,6 +1075,141 @@ def test_repository_records_workflow_run_and_node_run_lifecycle(sqlite_path):
     assert completed_run is not None
     assert completed_run.status == WORKFLOW_RUN_SUCCEEDED
     assert completed_run.output == {"artifact_count": 1}
+
+
+def test_repository_outbox_claim_includes_failed_but_respects_starting_lease(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    failed_task = repository.create_task("Failed", "Retry start")
+    starting_task = repository.create_task("Starting", "Locked start")
+    repository.prepare_task_start(
+        failed_task.id,
+        workflow_id=f"task-{failed_task.id}",
+        task_queue="task-manager",
+    )
+    repository.prepare_task_start(
+        starting_task.id,
+        workflow_id=f"task-{starting_task.id}",
+        task_queue="task-manager",
+    )
+    repository.fail_workflow_start_outbox(
+        task_id=failed_task.id,
+        reason="temporary outage",
+        retry_later=True,
+    )
+    first_claim = repository.claim_workflow_start_outbox(claimed_by="first")
+    second_claim = repository.claim_workflow_start_outbox(claimed_by="first")
+    assert first_claim is not None
+    assert second_claim is not None
+    assert {first_claim.task_id, second_claim.task_id} == {failed_task.id, starting_task.id}
+    claimed_failed = first_claim if first_claim.task_id == failed_task.id else second_claim
+    claimed_pending = first_claim if first_claim.task_id == starting_task.id else second_claim
+    repository.ack_workflow_start_outbox(
+        task_id=claimed_failed.task_id,
+        workflow_id=f"task-{claimed_failed.task_id}",
+        workflow_run_id="failed-run-recovered",
+    )
+
+    assert repository.claim_workflow_start_outbox(claimed_by="second") is None
+    reclaimed = repository.claim_workflow_start_outbox(claimed_by="second", stale_before=claimed_pending.locked_at)
+    assert reclaimed is not None
+    assert reclaimed.task_id == starting_task.id
+
+
+def test_repository_side_effect_completed_idempotency_prevents_duplicate_execution(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status="RUNNING")
+
+    started = repository.start_side_effect(
+        workflow_run_id=workflow_run.id,
+        node_id="write",
+        side_effect_type="builtin:write_files",
+        input={"config": {"path": "README.md"}},
+    )
+    completed = repository.complete_side_effect(
+        started.idempotency_key,
+        result={"state": {"status": "SUCCEEDED", "artifacts": []}},
+        external_ref="README.md",
+    )
+    repeated = repository.start_side_effect(
+        workflow_run_id=workflow_run.id,
+        node_id="write",
+        side_effect_type="builtin:write_files",
+        input={"config": {"path": "README.md"}},
+    )
+
+    assert completed is not None
+    assert completed.status == SIDE_EFFECT_COMPLETED
+    assert repeated.status == SIDE_EFFECT_COMPLETED
+    assert repeated.result == {"state": {"status": "SUCCEEDED", "artifacts": []}}
+
+    with pytest.raises(ValueError, match="different input"):
+        repository.start_side_effect(
+            workflow_run_id=workflow_run.id,
+            node_id="write",
+            side_effect_type="builtin:write_files",
+            input={"config": {"path": "different.md"}},
+        )
+
+    failed = repository.fail_side_effect(started.idempotency_key, error={"reason": "late failure"})
+    assert failed is not None
+    assert failed.status == SIDE_EFFECT_COMPLETED
+
+
+def test_repository_failed_side_effect_can_retry(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status="RUNNING")
+    started = repository.start_side_effect(
+        workflow_run_id=workflow_run.id,
+        node_id="verify",
+        side_effect_type="builtin:run_command",
+        input={"argv": ["pytest"]},
+    )
+    repository.fail_side_effect(started.idempotency_key, error={"reason": "boom"})
+
+    retried = repository.start_side_effect(
+        workflow_run_id=workflow_run.id,
+        node_id="verify",
+        side_effect_type="builtin:run_command",
+        input={"argv": ["pytest"]},
+    )
+
+    assert retried.status == SIDE_EFFECT_RUNNING
+    assert retried.error is None
+
+
+def test_repository_bounds_large_artifact_event_and_output_payloads(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Large", "Persist bounded output")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status="RUNNING")
+    huge_text = "x" * 20000
+
+    artifact = repository.create_artifact(
+        task.id,
+        "COMMAND_OUTPUT",
+        "Command output",
+        {"stdout": huge_text, "stderr": huge_text},
+        workflow_run_id=workflow_run.id,
+    )
+    event = repository.append_event(task.id, "DEBUG", "Large event", {"output": huge_text})
+    completed = repository.complete_workflow_run(workflow_run.id, output={"stdout": huge_text})
+
+    assert artifact.payload["stdout"].endswith("original_bytes=20000]")
+    assert event.payload["output"].endswith("original_bytes=20000]")
+    assert completed is not None
+    assert completed.output["stdout"].endswith("original_bytes=20000]")
+
+
+def test_repository_terminal_task_status_is_not_regressed(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Terminal", "Do not regress")
+
+    repository.update_task_status(task.id, "SUCCEEDED")
+    updated = repository.update_task_status(task.id, "FAILED")
+
+    assert updated is not None
+    assert updated.status == "SUCCEEDED"
 
 
 def test_repository_reports_failed_runtime_component(sqlite_path):

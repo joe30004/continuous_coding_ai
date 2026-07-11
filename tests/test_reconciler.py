@@ -1,0 +1,148 @@
+import pytest
+from temporalio.exceptions import WorkflowAlreadyStartedError
+
+from app.config import Settings
+from app.db.repository import (
+    BACKLOG_STATUS_DEAD_LETTER,
+    BACKLOG_STATUS_QUEUED,
+    TASK_STATUS_DEAD_LETTER,
+    WORKFLOW_START_OUTBOX_ACKED,
+    TaskRepository,
+)
+from app.services.reconciler import reconcile_once
+
+
+class FakeWorkflowHandle:
+    def __init__(self, run_id: str | None = "run-id") -> None:
+        self.run_id = run_id
+
+    async def describe(self):
+        return self
+
+
+class RecordingTemporalClient:
+    def __init__(
+        self,
+        *,
+        exc: Exception | None = None,
+        existing_run_id: str | None = None,
+        describe_run_ids: list[str | None] | None = None,
+    ) -> None:
+        self.exc = exc
+        self.existing_run_id = existing_run_id
+        self.describe_run_ids = list(describe_run_ids or [])
+        self.calls = []
+
+    async def start_workflow(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        if self.exc is not None:
+            raise self.exc
+        return FakeWorkflowHandle("started-run-id")
+
+    def get_workflow_handle(self, workflow_id: str):
+        if self.describe_run_ids:
+            return FakeWorkflowHandle(self.describe_run_ids.pop(0))
+        return FakeWorkflowHandle(self.existing_run_id)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_starts_pending_outbox_and_repairs_backlog(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Demo",
+        description="Run workflow",
+        source_type="manual",
+        source_id="demo",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    repository.mark_backlog_item_status(
+        item.id,
+        status="RETRY_LATER",
+        reason="Workflow start is queued for reconciliation",
+        error={"reason": "queued"},
+    )
+    repository.prepare_task_start(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.started == 1
+    assert result.acked == 1
+    outbox = repository.get_workflow_start_outbox(task.id)
+    assert outbox is not None
+    assert outbox.status == WORKFLOW_START_OUTBOX_ACKED
+    assert outbox.temporal_run_id == "started-run-id"
+    updated_item = repository.get_backlog_item(item.id)
+    assert updated_item is not None
+    assert updated_item.status == BACKLOG_STATUS_QUEUED
+    assert updated_item.workflow_run_id == "started-run-id"
+    assert updated_item.error is None
+
+
+@pytest.mark.asyncio
+async def test_reconciler_recovers_already_started_workflow_from_describe(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    repository.prepare_task_start(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient(
+        exc=WorkflowAlreadyStartedError("already-started-workflow", "TaskWorkflow"),
+        describe_run_ids=[None, "existing-run-id"],
+    )
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.started == 1
+    assert result.acked == 1
+    assert repository.get_task(task.id).workflow_run_id == "existing-run-id"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_dead_letters_after_repeated_start_failures(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Demo",
+        description="Run workflow",
+        source_type="manual",
+        source_id="demo-dead-letter",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    repository.prepare_task_start(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient(exc=RuntimeError("Temporal down"))
+
+    for _ in range(5):
+        await reconcile_once(
+            repository=repository,
+            temporal_client=temporal,
+            settings=Settings(sqlite_path=sqlite_path),
+        )
+
+    updated_task = repository.get_task(task.id)
+    updated_item = repository.get_backlog_item(item.id)
+    assert updated_task is not None
+    assert updated_task.status == TASK_STATUS_DEAD_LETTER
+    assert updated_item is not None
+    assert updated_item.status == BACKLOG_STATUS_DEAD_LETTER

@@ -39,11 +39,27 @@ class GraphStepEvent:
 
 
 @dataclass(frozen=True)
+class GraphSideEffectEvent:
+    task_id: str
+    workflow_run_id: str
+    node_id: str
+    node_type: str
+    side_effect_type: str
+    idempotency_key: str
+    attempt: int
+    input: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class GraphCallbacks:
     on_step_started: Callable[[GraphStepEvent], None] | None = None
     on_artifact_completed: Callable[[GraphArtifact], None] | None = None
     on_step_failed: Callable[[GraphStepEvent, BaseException], None] | None = None
     on_step_completed: Callable[[GraphStepEvent], None] | None = None
+    get_completed_side_effect: Callable[[GraphSideEffectEvent], dict[str, Any] | None] | None = None
+    on_side_effect_started: Callable[[GraphSideEffectEvent], None] | None = None
+    on_side_effect_completed: Callable[[GraphSideEffectEvent, dict[str, Any]], None] | None = None
+    on_side_effect_failed: Callable[[GraphSideEffectEvent, BaseException], None] | None = None
 
 
 def preview_field(label: str, value: Any) -> dict[str, Any]:

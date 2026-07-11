@@ -97,6 +97,12 @@ SIDE_EFFECT_COMPLETED = "COMPLETED"
 SIDE_EFFECT_FAILED = "FAILED"
 
 DEFAULT_BACKLOG_CLAIM_LEASE_SECONDS = 300
+DEFAULT_WORKFLOW_START_OUTBOX_LOCK_SECONDS = 60
+DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS = 5
+MAX_PERSISTED_TEXT_BYTES = 16_384
+MAX_PERSISTED_JSON_BYTES = 65_536
+MAX_PERSISTED_LIST_ITEMS = 200
+MAX_PERSISTED_DICT_ITEMS = 200
 
 SCHEDULER_FIRING_RUNNING = "RUNNING"
 SCHEDULER_FIRING_SUCCEEDED = "SUCCEEDED"
@@ -437,8 +443,57 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
     return decoded
 
 
+def _truncate_text(value: str, *, max_bytes: int = MAX_PERSISTED_TEXT_BYTES) -> str:
+    encoded = value.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return value
+    truncated = encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return (
+        f"{truncated}\n...[truncated {len(encoded) - max_bytes} bytes; "
+        f"original_bytes={len(encoded)}]"
+    )
+
+
+def _bound_json(value: Any) -> Any:
+    if isinstance(value, str):
+        return _truncate_text(value)
+    if isinstance(value, list):
+        bounded = [_bound_json(item) for item in value[:MAX_PERSISTED_LIST_ITEMS]]
+        if len(value) > MAX_PERSISTED_LIST_ITEMS:
+            bounded.append(
+                {
+                    "truncated": True,
+                    "omitted_items": len(value) - MAX_PERSISTED_LIST_ITEMS,
+                }
+            )
+        return bounded
+    if isinstance(value, dict):
+        items = list(value.items())
+        bounded = {
+            str(key): _bound_json(item_value)
+            for key, item_value in items[:MAX_PERSISTED_DICT_ITEMS]
+        }
+        if len(items) > MAX_PERSISTED_DICT_ITEMS:
+            bounded["__truncated__"] = {
+                "omitted_keys": len(items) - MAX_PERSISTED_DICT_ITEMS,
+            }
+        encoded = json.dumps(bounded, ensure_ascii=False, sort_keys=True)
+        if len(encoded.encode("utf-8")) <= MAX_PERSISTED_JSON_BYTES:
+            return bounded
+        return {
+            "truncated": True,
+            "original_bytes": len(encoded.encode("utf-8")),
+            "preview": _truncate_text(encoded, max_bytes=MAX_PERSISTED_JSON_BYTES),
+        }
+    return value
+
+
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(value, ensure_ascii=False) if value is not None else None
+
+
+def _bounded_json_dumps(value: dict[str, Any] | None) -> str | None:
+    return json.dumps(_bound_json(value), ensure_ascii=False) if value is not None else None
 
 
 def _stable_json_sha256(value: dict[str, Any] | None) -> str | None:
@@ -2033,8 +2088,24 @@ class TaskRepository:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                (status, now, task_id),
+                """
+                UPDATE tasks
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+                  AND (
+                    status = ?
+                    OR status NOT IN (?, ?, ?)
+                  )
+                """,
+                (
+                    status,
+                    now,
+                    task_id,
+                    status,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                ),
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
@@ -2073,20 +2144,28 @@ class TaskRepository:
         *,
         claimed_by: str,
         stale_before: str | None = None,
+        lock_seconds: int = DEFAULT_WORKFLOW_START_OUTBOX_LOCK_SECONDS,
     ) -> WorkflowStartOutboxRecord | None:
         now = current_timestamp()
-        stale_cutoff = stale_before or now
+        stale_cutoff = stale_before or _add_seconds(now, -max(1, lock_seconds))
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
                 SELECT * FROM workflow_start_outbox
                 WHERE status = ?
+                  OR (status = ? AND attempt_count < ?)
                   OR (status = ? AND (locked_at IS NULL OR locked_at <= ?))
                 ORDER BY updated_at ASC
                 LIMIT 1
                 """,
-                (WORKFLOW_START_OUTBOX_PENDING, WORKFLOW_START_OUTBOX_STARTING, stale_cutoff),
+                (
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_FAILED,
+                    DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    stale_cutoff,
+                ),
             ).fetchone()
             if row is None:
                 return None
@@ -2101,6 +2180,7 @@ class TaskRepository:
                 WHERE id = ?
                   AND (
                     status = ?
+                    OR (status = ? AND attempt_count < ?)
                     OR (status = ? AND (locked_at IS NULL OR locked_at <= ?))
                   )
                 """,
@@ -2111,6 +2191,8 @@ class TaskRepository:
                     now,
                     row["id"],
                     WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_FAILED,
+                    DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS,
                     WORKFLOW_START_OUTBOX_STARTING,
                     stale_cutoff,
                 ),
@@ -2155,10 +2237,26 @@ class TaskRepository:
             connection.execute(
                 """
                 UPDATE tasks
-                SET workflow_id = ?, workflow_run_id = COALESCE(?, workflow_run_id), status = ?, updated_at = ?
+                SET workflow_id = ?,
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    status = CASE
+                      WHEN status IN (?, ?, ?, ?) THEN status
+                      ELSE ?
+                    END,
+                    updated_at = ?
                 WHERE id = ?
                 """,
-                (workflow_id, workflow_run_id, TASK_STATUS_QUEUED, now, task_id),
+                (
+                    workflow_id,
+                    workflow_run_id,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_RUNNING,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                    TASK_STATUS_QUEUED,
+                    now,
+                    task_id,
+                ),
             )
             connection.execute(
                 """
@@ -2196,6 +2294,43 @@ class TaskRepository:
                 WHERE task_id = ?
                 """,
                 (WORKFLOW_START_OUTBOX_ACKED, workflow_run_id, now, task_id),
+            )
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = CASE
+                      WHEN status IN (?, ?, ?, ?) THEN status
+                      ELSE ?
+                    END,
+                    workflow_id = COALESCE(?, workflow_id),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    result_summary = CASE
+                      WHEN status IN (?, ?) THEN NULL
+                      ELSE result_summary
+                    END,
+                    error_json = CASE
+                      WHEN status IN (?, ?) THEN NULL
+                      ELSE error_json
+                    END,
+                    claim_expires_at = NULL,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_RUNNING,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
+                    BACKLOG_STATUS_QUEUED,
+                    workflow_id,
+                    workflow_run_id,
+                    BACKLOG_STATUS_RETRY_LATER,
+                    BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_RETRY_LATER,
+                    BACKLOG_STATUS_FAILED,
+                    now,
+                    task_id,
+                ),
             )
             self._append_event_in_connection(
                 connection,
@@ -2261,7 +2396,7 @@ class TaskRepository:
                 "WORKFLOW_START_FAILED",
                 "Temporal workflow start failed",
                 {"reason": reason, "retry_later": retry_later},
-                idempotency_key=f"workflow-start-failed:{task_id}:{now}",
+                idempotency_key=f"workflow-start-failed:{task_id}:{'retry' if retry_later else 'final'}",
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
@@ -2460,7 +2595,7 @@ class TaskRepository:
                 "WORKFLOW_START_FAILED",
                 "Temporal workflow start failed",
                 {"reason": reason},
-                idempotency_key=f"workflow-start-failed:{task_id}:{now}",
+                idempotency_key=f"workflow-start-failed:{task_id}:{status}",
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
@@ -2953,7 +3088,7 @@ class TaskRepository:
                     task_id,
                     artifact_type,
                     name,
-                    json.dumps(payload, ensure_ascii=False),
+                    _bounded_json_dumps(payload) or "{}",
                     workflow_run_id,
                     node_run_id,
                     idempotency_key,
@@ -3218,13 +3353,24 @@ class TaskRepository:
                 (key,),
             ).fetchone()
             if existing:
+                existing_input_sha256 = existing["input_sha256"]
+                if (
+                    existing_input_sha256 is not None
+                    and input_sha256 is not None
+                    and existing_input_sha256 != input_sha256
+                ):
+                    raise ValueError(
+                        "Side effect idempotency key reused with different input: "
+                        f"{key}"
+                    )
                 if existing["status"] != SIDE_EFFECT_COMPLETED:
                     connection.execute(
                         """
                         UPDATE side_effects
                         SET status = ?,
                             node_run_id = COALESCE(?, node_run_id),
-                            input_sha256 = COALESCE(?, input_sha256),
+                            input_sha256 = COALESCE(input_sha256, ?),
+                            error_json = NULL,
                             started_at = COALESCE(started_at, ?),
                             updated_at = ?
                         WHERE id = ?
@@ -3302,7 +3448,7 @@ class TaskRepository:
                     updated_at = ?
                 WHERE idempotency_key = ?
                 """,
-                (SIDE_EFFECT_COMPLETED, _json_dumps(result), external_ref, now, now, idempotency_key),
+                (SIDE_EFFECT_COMPLETED, _bounded_json_dumps(result), external_ref, now, now, idempotency_key),
             )
             row = connection.execute(
                 "SELECT * FROM side_effects WHERE idempotency_key = ?",
@@ -3365,7 +3511,7 @@ class TaskRepository:
                 """,
                 (
                     status,
-                    _json_dumps(output),
+                    _bounded_json_dumps(output),
                     _json_dumps(error),
                     started_at,
                     completed_at,
@@ -3414,7 +3560,7 @@ class TaskRepository:
                 """,
                 (
                     status,
-                    _json_dumps(output),
+                    _bounded_json_dumps(output),
                     _json_dumps(error),
                     completed_at,
                     now,
@@ -3461,7 +3607,7 @@ class TaskRepository:
                 task_id,
                 event_type,
                 message,
-                json.dumps(payload, ensure_ascii=False) if payload is not None else None,
+                _bounded_json_dumps(payload),
                 now,
                 idempotency_key,
             ),

@@ -7,9 +7,10 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from app.config import Settings
 from app.db.repository import (
+    BACKLOG_STATUS_DEAD_LETTER,
     BACKLOG_STATUS_RETRY_LATER,
+    DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS,
     TASK_STATUS_DEAD_LETTER,
-    TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RETRY_LATER,
     WORKFLOW_START_OUTBOX_ACKED,
     WORKFLOW_START_OUTBOX_FAILED,
@@ -119,21 +120,22 @@ async def reconcile_once(
             failed += 1
             reason = f"Workflow start reconciliation failed: {exc}"
             errors.append(reason)
-            retry_later = item.attempt_count < 5
+            retry_later = item.attempt_count < DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS
+            error = {"reason": reason, "attempt_count": item.attempt_count}
             repository.fail_workflow_start_outbox(
                 task_id=item.task_id,
                 reason=reason,
-                error={"reason": reason, "attempt_count": item.attempt_count},
+                error=error,
                 retry_later=retry_later,
             )
-            task_status = TASK_STATUS_RETRY_LATER if retry_later else TASK_STATUS_NEEDS_HUMAN
-            if not retry_later:
-                task_status = TASK_STATUS_DEAD_LETTER
+            task_status = TASK_STATUS_RETRY_LATER if retry_later else TASK_STATUS_DEAD_LETTER
+            backlog_status = BACKLOG_STATUS_RETRY_LATER if retry_later else BACKLOG_STATUS_DEAD_LETTER
             repository.update_task_status(item.task_id, task_status)
             repository.fail_backlog_item_for_task(
                 item.task_id,
                 reason=reason,
-                error={"reason": reason, "attempt_count": item.attempt_count},
+                error=error,
+                status=backlog_status,
             )
 
     return ReconcilerResult(
