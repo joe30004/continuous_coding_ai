@@ -245,12 +245,15 @@ def ui() -> str:
   <style>
     :root {
       color-scheme: light;
-      --bg: #f6f8fb;
-      --panel: #ffffff;
-      --text: #162033;
-      --muted: #65758b;
-      --border: #d9e1ec;
+      --bg: #f8fafc;
+      --panel: rgba(255, 255, 255, 0.92);
+      --panel-soft: #f1f5f9;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
       --primary: #2563eb;
+      --primary-dark: #1d4ed8;
       --ok: #15803d;
       --warn: #b45309;
       --bad: #b91c1c;
@@ -258,88 +261,118 @@ def ui() -> str:
       --soft-warn: #fef3c7;
       --soft-bad: #fee2e2;
       --soft-primary: #dbeafe;
+      --shadow: 0 12px 34px rgb(15 23 42 / 0.07);
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      background: var(--bg);
+      background:
+        radial-gradient(circle at top left, rgb(37 99 235 / 0.08), transparent 28rem),
+        linear-gradient(135deg, #fbfdff 0%, var(--bg) 46%, #eef4ff 100%);
       color: var(--text);
       font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont,
         "Segoe UI", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
     }
-    h1, h2, h3 { margin: 0; }
+    h1, h2, h3 { margin: 0; letter-spacing: -0.02em; }
+    h1 { font-size: 1.25rem; }
+    h2 { font-size: 1.35rem; }
+    h3 { font-size: 1rem; }
+    p { margin-top: 0.35rem; margin-bottom: 0; }
     button {
-      border: 0;
-      border-radius: 0.6rem;
+      border: 1px solid transparent;
+      border-radius: 0.55rem;
       background: var(--primary);
       color: white;
       cursor: pointer;
       font-weight: 700;
-      padding: 0.7rem 1rem;
+      padding: 0.48rem 0.78rem;
+      transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease,
+        transform 0.16s ease;
+    }
+    button:hover:not(:disabled) {
+      background: var(--primary-dark);
+      box-shadow: 0 8px 18px rgb(37 99 235 / 0.18);
+      transform: translateY(-1px);
     }
     button:disabled { cursor: not-allowed; opacity: 0.55; }
     button.secondary {
-      background: #e2e8f0;
+      background: #f8fafc;
+      border-color: var(--border);
       color: #334155;
+    }
+    button.secondary:hover:not(:disabled) {
+      background: #eef2f7;
+      box-shadow: none;
     }
     button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
     a:focus-visible {
-      outline: 3px solid #93c5fd;
+      outline: 3px solid rgb(147 197 253 / 0.75);
       outline-offset: 2px;
     }
     input, select, textarea {
       width: 100%;
+      background: #fff;
       border: 1px solid var(--border);
-      border-radius: 0.6rem;
+      border-radius: 0.55rem;
+      color: var(--text);
       font: inherit;
-      padding: 0.7rem 0.8rem;
+      padding: 0.5rem 0.65rem;
+      transition: border-color 0.16s ease, box-shadow 0.16s ease;
     }
-    input[type="checkbox"] { width: auto; }
-    textarea { min-height: 7rem; resize: vertical; }
-    label { display: grid; gap: 0.4rem; font-weight: 700; }
+    input:hover, select:hover, textarea:hover { border-color: var(--border-strong); }
+    input[type="checkbox"] { width: auto; accent-color: var(--primary); }
+    textarea { min-height: 6rem; resize: vertical; }
+    label { color: #334155; display: grid; gap: 0.32rem; font-size: 0.88rem; font-weight: 700; }
     .app-shell {
       display: grid;
-      grid-template-columns: 280px minmax(0, 1fr);
+      grid-template-columns: 238px minmax(0, 1fr);
       min-height: 100vh;
       transition: grid-template-columns 0.18s ease;
     }
     .app-shell.sidebar-collapsed {
-      grid-template-columns: 88px minmax(0, 1fr);
+      grid-template-columns: 72px minmax(0, 1fr);
     }
     .sidebar {
       align-content: start;
-      background: #0f172a;
+      background: linear-gradient(180deg, #0f172a 0%, #111827 58%, #172033 100%);
       color: white;
       display: grid;
-      gap: 1.5rem;
+      gap: 1rem;
       min-height: 100vh;
-      padding: 1.4rem;
+      padding: 1rem;
       position: sticky;
       top: 0;
     }
-    .brand { display: grid; gap: 0.75rem; }
-    .brand p { margin: 0; color: #cbd5e1; }
+    .brand { display: grid; gap: 0.55rem; }
+    .brand p { margin: 0; color: #94a3b8; font-size: 0.86rem; line-height: 1.45; }
     .sidebar-toggle {
-      background: rgb(255 255 255 / 0.12);
-      border: 1px solid rgb(255 255 255 / 0.18);
+      background: rgb(255 255 255 / 0.08);
+      border: 1px solid rgb(255 255 255 / 0.14);
       justify-self: start;
-      padding: 0.55rem 0.7rem;
+      padding: 0.42rem 0.58rem;
     }
-    .sidebar-nav { display: grid; gap: 0.45rem; }
+    .sidebar-toggle:hover:not(:disabled) {
+      background: rgb(255 255 255 / 0.14);
+      box-shadow: none;
+    }
+    .sidebar-nav { display: grid; gap: 0.28rem; }
     .nav-link {
       align-items: center;
-      border-radius: 0.75rem;
+      border-radius: 0.65rem;
       color: #cbd5e1;
       display: flex;
-      font-weight: 800;
-      gap: 0.65rem;
-      padding: 0.8rem 0.9rem;
+      font-weight: 750;
+      gap: 0.58rem;
+      padding: 0.58rem 0.68rem;
       text-decoration: none;
+      transition: background 0.16s ease, color 0.16s ease;
     }
-    .nav-icon { width: 1.2rem; text-align: center; }
+    .nav-icon { color: #93c5fd; width: 1.05rem; text-align: center; }
     .nav-link:hover,
     .nav-link.active {
-      background: rgb(37 99 235 / 0.22);
+      background: rgb(37 99 235 / 0.24);
       color: white;
     }
     .app-shell.sidebar-collapsed .brand h1,
@@ -350,7 +383,7 @@ def ui() -> str:
     }
     .app-shell.sidebar-collapsed .sidebar {
       justify-items: center;
-      padding: 1.1rem 0.7rem;
+      padding: 0.9rem 0.55rem;
     }
     .app-shell.sidebar-collapsed .sidebar-toggle,
     .app-shell.sidebar-collapsed .nav-link {
@@ -359,76 +392,82 @@ def ui() -> str:
     }
     .toolbar {
       align-items: stretch;
+      border-top: 1px solid rgb(255 255 255 / 0.1);
       display: grid;
-      gap: 0.75rem;
+      gap: 0.55rem;
+      padding-top: 0.85rem;
     }
     .auto-refresh {
       align-items: center;
       color: #cbd5e1;
       display: inline-flex;
       font-weight: 700;
-      gap: 0.45rem;
+      gap: 0.42rem;
     }
     .main-content {
       min-width: 0;
-      padding: 1.5rem 2rem 2rem;
+      padding: 1.25rem 1.5rem 1.75rem;
     }
-    .page { display: grid; gap: 1rem; }
+    .page { display: grid; gap: 0.85rem; }
     .page[hidden] { display: none; }
     .page-header {
       align-items: flex-start;
       display: flex;
       justify-content: space-between;
-      gap: 1rem;
+      gap: 0.85rem;
+      padding: 0.1rem 0.1rem 0.2rem;
     }
     .grid {
       display: grid;
-      grid-template-columns: minmax(0, 1fr) 420px;
-      gap: 1rem;
+      grid-template-columns: minmax(0, 1fr) 360px;
+      gap: 0.85rem;
     }
     .task-page-layout {
       display: grid;
-      gap: 1rem;
+      gap: 0.85rem;
     }
     dialog.modal {
       border: 0;
-      border-radius: 1rem;
-      box-shadow: 0 24px 80px rgb(15 23 42 / 0.28);
-      max-width: 560px;
+      border-radius: 0.9rem;
+      box-shadow: 0 24px 80px rgb(15 23 42 / 0.24);
+      max-width: 540px;
       padding: 0;
-      width: min(560px, calc(100vw - 2rem));
+      width: min(540px, calc(100vw - 2rem));
     }
     dialog.modal::backdrop {
-      background: rgb(15 23 42 / 0.45);
+      background: rgb(15 23 42 / 0.38);
     }
     dialog.modal form {
-      padding: 1rem;
+      padding: 0.9rem;
     }
     .panel {
       background: var(--panel);
-      border: 1px solid var(--border);
-      border-radius: 1rem;
-      box-shadow: 0 10px 30px rgb(15 23 42 / 0.06);
-      padding: 1rem;
+      border: 1px solid rgb(226 232 240 / 0.9);
+      border-radius: 0.85rem;
+      box-shadow: var(--shadow);
+      padding: 0.85rem;
     }
     .status-grid, .summary-grid {
       display: grid;
-      gap: 0.75rem;
-      margin-bottom: 1rem;
+      gap: 0.65rem;
+      margin-bottom: 0.85rem;
     }
     .status-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .summary-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
-    .status-card, .summary-card { display: grid; gap: 0.3rem; }
-    .summary-card strong { font-size: 1.6rem; }
+    .status-card, .summary-card { display: grid; gap: 0.22rem; }
+    .summary-card strong { font-size: 1.45rem; letter-spacing: -0.04em; }
     .muted { color: var(--muted); }
-    .stack { display: grid; gap: 1rem; }
-    .row { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; }
+    .stack { display: grid; gap: 0.8rem; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 0.65rem; }
     .badge {
+      align-items: center;
       border-radius: 999px;
       display: inline-flex;
-      font-size: 0.78rem;
+      font-size: 0.72rem;
       font-weight: 800;
-      padding: 0.2rem 0.55rem;
+      line-height: 1;
+      padding: 0.18rem 0.48rem;
+      white-space: nowrap;
     }
     .ok { background: var(--soft-ok); color: var(--ok); }
     .warn { background: var(--soft-warn); color: var(--warn); }
@@ -436,15 +475,15 @@ def ui() -> str:
     .neutral { background: #e2e8f0; color: #334155; }
     .primary-soft { background: var(--soft-primary); color: #1d4ed8; }
     .message {
-      border-radius: 0.75rem;
-      margin-bottom: 1rem;
-      padding: 0.8rem 1rem;
+      border-radius: 0.7rem;
+      margin-bottom: 0.8rem;
+      padding: 0.65rem 0.8rem;
     }
     .callout {
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      margin: 0.8rem 0;
-      padding: 0.8rem 1rem;
+      border-radius: 0.7rem;
+      margin: 0.65rem 0;
+      padding: 0.65rem 0.8rem;
     }
     .callout.bad {
       background: var(--soft-bad);
@@ -455,13 +494,14 @@ def ui() -> str:
     .status-filter {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.5rem;
-      margin-bottom: 1rem;
+      gap: 0.4rem;
+      margin-bottom: 0.75rem;
     }
     .filter-button {
-      background: #e2e8f0;
+      background: #f1f5f9;
+      border-color: var(--border);
       color: #334155;
-      padding: 0.5rem 0.8rem;
+      padding: 0.4rem 0.65rem;
     }
     .filter-button.active {
       background: var(--primary);
@@ -469,53 +509,69 @@ def ui() -> str:
     }
     .task-board {
       display: grid;
-      gap: 0.75rem;
-      grid-template-columns: repeat(5, minmax(180px, 1fr));
+      gap: 0.65rem;
+      grid-template-columns: repeat(5, minmax(164px, 1fr));
       overflow-x: auto;
-      padding-bottom: 0.25rem;
+      padding-bottom: 0.2rem;
     }
     .lane {
-      background: #f8fafc;
-      border: 1px solid var(--border);
-      border-radius: 1rem;
-      min-width: 180px;
-      padding: 0.75rem;
+      background: rgb(248 250 252 / 0.78);
+      border: 1px solid rgb(226 232 240 / 0.9);
+      border-radius: 0.85rem;
+      min-width: 164px;
+      padding: 0.58rem;
     }
-    .lane-header { margin-bottom: 0.7rem; }
-    .task-stack { display: grid; gap: 0.6rem; }
+    .lane-header { margin-bottom: 0.55rem; }
+    .lane-header h3 { color: #334155; font-size: 0.82rem; text-transform: uppercase; }
+    .task-stack { display: grid; gap: 0.48rem; }
     .task-card {
       background: white;
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
+      border-radius: 0.7rem;
       color: var(--text);
       cursor: pointer;
-      padding: 0.75rem;
+      padding: 0.58rem;
       text-align: left;
       width: 100%;
     }
-    .task-card:hover, .task-card.selected { border-color: var(--primary); }
-    .task-card strong { display: block; margin-bottom: 0.4rem; }
-    .task-meta { display: grid; gap: 0.2rem; margin-top: 0.55rem; }
+    .task-card:hover, .task-card.selected {
+      border-color: var(--primary);
+      box-shadow: 0 8px 18px rgb(15 23 42 / 0.06);
+    }
+    .task-card strong {
+      display: block;
+      line-height: 1.35;
+      margin-bottom: 0.4rem;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .task-card-head { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
+    .task-card-head strong { margin-bottom: 0; min-width: 0; }
+    .task-meta { display: grid; gap: 0.15rem; margin-top: 0.45rem; }
+    .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
+    .task-meta-line span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .detail-grid {
       display: grid;
-      grid-template-columns: 1fr 1fr;
-      gap: 0.6rem;
-      margin: 0.75rem 0;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 0.5rem;
+      margin: 0.65rem 0;
     }
     .detail-item {
-      background: #f8fafc;
+      background: var(--panel-soft);
       border: 1px solid var(--border);
-      border-radius: 0.65rem;
-      padding: 0.6rem;
+      border-radius: 0.6rem;
+      padding: 0.52rem 0.58rem;
       word-break: break-word;
     }
-    .timeline, .artifact-list { display: grid; gap: 0.6rem; margin-top: 0.75rem; }
+    .detail-item div { margin-top: 0.16rem; }
+    .timeline, .artifact-list { display: grid; gap: 0.5rem; margin-top: 0.6rem; }
     .event, .artifact {
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
-      padding: 0.75rem;
+      border-radius: 0.68rem;
+      padding: 0.62rem;
     }
-    .event { border-left: 4px solid var(--primary); }
+    .event { border-left: 3px solid var(--primary); }
     .stage-card { background: #fbfdff; }
     .stage-card.pending { border-style: dashed; color: var(--muted); }
     .config-grid, .workflow-node-list, .execution-graph, .validation-result {
@@ -538,14 +594,15 @@ def ui() -> str:
     .workflow-definition-table th,
     .workflow-definition-table td {
       border-bottom: 1px solid var(--border);
-      padding: 0.75rem;
+      padding: 0.58rem 0.65rem;
       text-align: left;
       vertical-align: top;
     }
     .workflow-definition-table th {
       background: #f8fafc;
       color: var(--muted);
-      font-size: 0.78rem;
+      font-size: 0.72rem;
+      letter-spacing: 0.03em;
       text-transform: uppercase;
     }
     .workflow-definition-table tr.selected td {
@@ -569,15 +626,15 @@ def ui() -> str:
     .workflow-phase-list,
     .workflow-phase-groups {
       display: grid;
-      gap: 0.75rem;
-      margin-top: 0.75rem;
+      gap: 0.6rem;
+      margin-top: 0.65rem;
     }
     .workflow-phase-card,
     .workflow-phase-node-group {
       background: #fbfdff;
       border: 1px solid var(--border);
-      border-radius: 0.9rem;
-      padding: 0.75rem;
+      border-radius: 0.75rem;
+      padding: 0.62rem;
     }
     .workflow-phase-card.referenced {
       border-color: #bfdbfe;
@@ -647,31 +704,31 @@ def ui() -> str:
     .workflow-dag-editor {
       align-items: start;
       display: grid;
-      gap: 1rem;
-      grid-template-columns: minmax(220px, 0.8fr) minmax(420px, 1.6fr) minmax(300px, 1fr);
+      gap: 0.8rem;
+      grid-template-columns: minmax(210px, 0.8fr) minmax(420px, 1.6fr) minmax(280px, 1fr);
     }
     .workflow-dag-library,
     .workflow-dag-canvas-panel,
     .workflow-dag-inspector {
       background: #fbfdff;
       border: 1px solid var(--border);
-      border-radius: 1rem;
-      padding: 0.9rem;
+      border-radius: 0.85rem;
+      padding: 0.72rem;
     }
     .workflow-node-library {
       display: grid;
-      gap: 0.6rem;
+      gap: 0.5rem;
       max-height: 38rem;
       overflow: auto;
     }
     .workflow-library-card {
       background: white;
       border: 1px solid var(--border);
-      border-radius: 0.75rem;
+      border-radius: 0.68rem;
       cursor: grab;
       display: grid;
-      gap: 0.35rem;
-      padding: 0.7rem;
+      gap: 0.28rem;
+      padding: 0.58rem;
       text-align: left;
       width: 100%;
     }
@@ -680,10 +737,10 @@ def ui() -> str:
       background:
         linear-gradient(#eef2f7 1px, transparent 1px),
         linear-gradient(90deg, #eef2f7 1px, transparent 1px);
-      background-size: 24px 24px;
+      background-size: 22px 22px;
       border: 1px solid var(--border);
-      border-radius: 0.9rem;
-      min-height: 36rem;
+      border-radius: 0.78rem;
+      min-height: 34rem;
       overflow: auto;
       position: relative;
     }
@@ -705,15 +762,15 @@ def ui() -> str:
     .workflow-dag-node {
       background: white;
       border: 1px solid var(--border);
-      border-radius: 0.8rem;
-      box-shadow: 0 8px 18px rgb(15 23 42 / 0.08);
+      border-radius: 0.7rem;
+      box-shadow: 0 8px 18px rgb(15 23 42 / 0.07);
       cursor: grab;
       display: grid;
-      gap: 0.45rem;
-      padding: 0.7rem;
+      gap: 0.35rem;
+      padding: 0.58rem;
       position: absolute;
       text-align: left;
-      width: 190px;
+      width: 184px;
     }
     .workflow-dag-node:active { cursor: grabbing; }
     .workflow-dag-node.selected {
@@ -730,8 +787,8 @@ def ui() -> str:
     .workflow-dag-node-actions button,
     .workflow-edge-remove,
     .workflow-dependency-button {
-      font-size: 0.78rem;
-      padding: 0.35rem 0.5rem;
+      font-size: 0.72rem;
+      padding: 0.28rem 0.44rem;
     }
     .workflow-dag-edge-path {
       fill: none;
@@ -780,18 +837,20 @@ def ui() -> str:
     details { margin-top: 0.5rem; }
     pre {
       background: #0f172a;
-      border-radius: 0.6rem;
+      border-radius: 0.58rem;
       color: #dbeafe;
+      font-size: 0.82rem;
       overflow: auto;
-      padding: 0.75rem;
+      padding: 0.62rem;
       white-space: pre-wrap;
     }
     @media (max-width: 1100px) {
-      .app-shell { grid-template-columns: 230px minmax(0, 1fr); }
-      .app-shell.sidebar-collapsed { grid-template-columns: 82px minmax(0, 1fr); }
+      .app-shell { grid-template-columns: 216px minmax(0, 1fr); }
+      .app-shell.sidebar-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
       .grid,
       .workflow-dag-editor { grid-template-columns: 1fr; }
-      .task-board { grid-template-columns: repeat(5, minmax(220px, 1fr)); }
+      .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .task-board { grid-template-columns: repeat(5, minmax(190px, 1fr)); }
       .workflow-dag-canvas { min-height: 30rem; }
     }
     @media (max-width: 900px) {
@@ -803,9 +862,9 @@ def ui() -> str:
       .sidebar-nav {
         grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
       }
-      .main-content { padding: 1rem; }
+      .main-content { padding: 0.9rem; }
       .page-header { display: grid; }
-      .status-grid, .summary-grid { grid-template-columns: 1fr; }
+      .status-grid, .summary-grid, .detail-grid { grid-template-columns: 1fr; }
     }
   </style>
 </head>
@@ -3873,14 +3932,14 @@ def ui() -> str:
         : '默认 Workflow';
       return `
         <button type="button" class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}">
-          <strong>${escapeHtml(task.title)}</strong>
-          <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
+          <div class="task-card-head">
+            <strong title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</strong>
+            <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
+          </div>
           <div class="task-meta">
-            <small class="muted">创建：${escapeHtml(task.created_at)}</small>
-            <small class="muted">更新：${escapeHtml(task.updated_at)}</small>
-            <small class="muted">Workflow Definition：${escapeHtml(definitionText)}</small>
-            <small class="muted">${escapeHtml(runtimeText)}</small>
-            <small class="muted">${escapeHtml(task.id.slice(0, 8))}</small>
+            <small class="muted task-meta-line"><span>更新</span><span>${escapeHtml(task.updated_at)}</span></small>
+            <small class="muted task-meta-line"><span>Workflow</span><span>${escapeHtml(definitionText)}</span></small>
+            <small class="muted task-meta-line"><span>${escapeHtml(runtimeText)}</span><span>${escapeHtml(task.id.slice(0, 8))}</span></small>
           </div>
         </button>
       `;
