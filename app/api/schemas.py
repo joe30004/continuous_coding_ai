@@ -208,6 +208,24 @@ class ValidateWorkflowResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class UpdateBackendProfilesRequest(BaseModel):
+    yaml_text: str = Field(min_length=1)
+
+
+class BackendProfilesResponse(BaseModel):
+    path: str
+    exists: bool
+    yaml_text: str
+    profiles: dict[str, Any] = Field(default_factory=dict)
+    errors: list[str] = Field(default_factory=list)
+
+
+class ValidateBackendProfilesResponse(BaseModel):
+    valid: bool
+    profiles: dict[str, Any] = Field(default_factory=dict)
+    errors: list[str] = Field(default_factory=list)
+
+
 class BuiltinNodeResponse(BaseModel):
     key: str
     title: str | None

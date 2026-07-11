@@ -47,10 +47,11 @@ def build_client(
     sqlite_path: str,
     override_temporal: bool = True,
     temporal_dependency=None,
+    settings_override=None,
 ) -> TestClient:
     init_db(sqlite_path)
     app = create_app()
-    app.dependency_overrides[get_settings] = lambda: Settings(sqlite_path=sqlite_path)
+    app.dependency_overrides[get_settings] = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
     app.dependency_overrides[get_repository] = lambda: TaskRepository(sqlite_path)
     if override_temporal:
         app.dependency_overrides[get_temporal_client] = temporal_dependency or (
@@ -314,6 +315,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "task-pipeline-workflow-a-select" in response.text
     assert "task-pipeline-workflow-b-select" in response.text
     assert "task-pipeline-workflow-c-select" in response.text
+    assert "workflowExecutionMode" in response.text
+    assert "taskWorkflowOptionsForMode('single')" in response.text
+    assert "taskWorkflowOptionsForMode('pipeline')" in response.text
+    assert "暂无单 Workflow" in response.text
+    assert "暂无多 Workflow" in response.text
     assert "renderPipelineStages" in response.text
     assert "pipeline-stage-list" in response.text
     assert "workflow-draft-form" in response.text
@@ -414,6 +420,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "loadBackends" in response.text
     assert "renderBackends" in response.text
     assert "/backends" in response.text
+    assert "page-backend-profiles" in response.text
+    assert "backend-profiles-text" in response.text
+    assert "loadBackendProfiles" in response.text
+    assert "validateBackendProfiles" in response.text
+    assert "saveBackendProfiles" in response.text
+    assert "/backend-profiles" in response.text
+    assert "profile: claude_code" in response.text
     assert "page-tasks" in response.text
     assert "page-task-detail" in response.text
     assert 'data-route="overview"' in response.text
@@ -421,6 +434,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert 'data-route="workflows"' in response.text
     assert 'data-route="builtins"' in response.text
     assert 'data-route="backends"' in response.text
+    assert 'data-route="backend-profiles"' in response.text
     assert 'data-route="tasks"' in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
     assert "'task-detail'" in response.text
@@ -460,6 +474,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         "workflows",
         "builtins",
         "backends",
+        "backend-profiles",
         "tasks",
     ]
     for route in sidebar_routes:
@@ -610,7 +625,59 @@ def test_task_detail_exposes_artifact_workflow_and_node_links(sqlite_path):
     assert artifact["node_run_id"] == "node-run-1"
 
 
-def test_backends_api_lists_agent_backend_catalog(sqlite_path):
+def test_backend_profiles_api_reads_template_validates_and_saves(sqlite_path, tmp_path):
+    profiles_path = tmp_path / "agent_backend_profiles.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            agent_backend_profiles_path=str(profiles_path),
+        ),
+    )
+
+    response = client.get("/backend-profiles")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["exists"] is False
+    assert payload["path"] == str(profiles_path)
+    assert "claude_code" in payload["yaml_text"]
+    assert payload["errors"] == []
+
+    valid_yaml = """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude
+      - -p
+"""
+    validate_response = client.post("/backend-profiles/validate", json={"yaml_text": valid_yaml})
+    assert validate_response.status_code == 200
+    assert validate_response.json()["valid"] is True
+    assert validate_response.json()["profiles"]["claude_code"]["command"] == ["claude", "-p"]
+
+    invalid_response = client.post(
+        "/backend-profiles/validate",
+        json={"yaml_text": "version: 1\nprofiles:\n  bad:\n    type: local_cli\n    command: []\n"},
+    )
+    assert invalid_response.status_code == 200
+    assert invalid_response.json()["valid"] is False
+    assert invalid_response.json()["errors"]
+
+    save_response = client.put("/backend-profiles", json={"yaml_text": valid_yaml})
+    assert save_response.status_code == 200
+    saved = save_response.json()
+    assert saved["exists"] is True
+    assert profiles_path.read_text(encoding="utf-8") == valid_yaml
+
+    reject_response = client.put(
+        "/backend-profiles",
+        json={"yaml_text": "version: 1\nprofiles:\n  bad:\n    type: local_cli\n    command: []\n"},
+    )
+    assert reject_response.status_code == 400
+
+
     client = build_client(sqlite_path)
 
     response = client.get("/backends")
@@ -631,11 +698,12 @@ def test_backends_api_lists_agent_backend_catalog(sqlite_path):
     assert local_cli["builtin_node_key"] == "builtin:agent_implement"
     assert local_cli["example_config"] == {
         "type": "local_cli",
-        "command": ["claude", "-p"],
+        "profile": "claude_code",
         "timeout_seconds": 600,
     }
+    assert "profile" in local_cli["config_schema"]["properties"]
     assert "command" in local_cli["config_schema"]["properties"]
-    assert "builtin:agent_implement" in local_cli["workflow_example"]
+    assert "profile: claude_code" in local_cli["workflow_example"]
 
 
 def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):

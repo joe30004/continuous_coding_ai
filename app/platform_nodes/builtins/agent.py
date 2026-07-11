@@ -13,6 +13,7 @@ from app.platform_nodes.agent_backends import (
     build_agent_patch_backend,
     build_agent_text_backend,
 )
+from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import generic
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
@@ -633,8 +634,20 @@ def _generate_backend_response(
 
 def _ensure_backend_command_allowed(config: Any, permissions: dict[str, Any]) -> None:
     backend = getattr(config, "backend", None)
-    if getattr(backend, "type", None) == "local_cli":
-        generic._ensure_command_allowed(backend.command, permissions)
+    if getattr(backend, "type", None) != "local_cli":
+        return
+    profile = getattr(backend, "profile", None)
+    if profile and getattr(backend, "command", None) is None and _profile_command_allowed(profile, permissions):
+        return
+    resolved = resolve_local_cli_backend_config(backend)
+    generic._ensure_command_allowed(resolved.command, permissions)
+
+
+def _profile_command_allowed(profile: str, permissions: dict[str, Any]) -> bool:
+    for entry in permissions.get("commands", {}).get("allow", []):
+        if isinstance(entry, dict) and entry.get("profile") == profile:
+            return True
+    return False
 
 
 def _extract_unified_diff(text: str) -> str:

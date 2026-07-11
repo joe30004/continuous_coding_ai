@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     claude_model: str = "claude-opus-4-8"
     claude_max_tokens: int = 64000
     claude_effort: str = "high"
+    agent_backend_profiles_path: str = "./agent_backend_profiles.yaml"
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

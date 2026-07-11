@@ -4,6 +4,7 @@ from typing import Any
 from app.platform_nodes.agent_backends.anthropic_sdk import AnthropicSdkBackend
 from app.platform_nodes.agent_backends.base import AgentBackendError, AgentPatchBackend, AgentTextBackend
 from app.platform_nodes.agent_backends.local_cli import LocalCliBackend
+from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 
 
 @dataclass(frozen=True)
@@ -45,30 +46,34 @@ def list_agent_backend_catalog(
             type="local_cli",
             title="Local CLI",
             description=(
-                "Run an allowlisted local agent CLI in non-interactive mode and read "
-                "the generated text from stdout."
+                "Run an allowlisted local agent CLI profile or command in non-interactive "
+                "mode and read the generated text from stdout."
             ),
             capabilities=("llm.call", "process.exec"),
             builtin_node_key="builtin:agent_implement",
             config_schema=config_schemas.get("local_cli", {}),
             example_config={
                 "type": "local_cli",
-                "command": ["claude", "-p"],
+                "profile": "claude_code",
                 "timeout_seconds": 600,
             },
-            workflow_example='''- id: implement
-  uses: builtin:agent_implement
-  with:
-    backend:
+            workflow_example='''spec:
+  defaults:
+    agent_backend:
       type: local_cli
-      command:
-        - claude
-        - -p
-      timeout_seconds: 600
-    instruction: "{{ task.description }}"
-    allowed_paths:
-      - "src/**"
-      - "tests/**"''',
+      profile: claude_code
+  permissions:
+    commands:
+      allow:
+        - profile: claude_code
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        instruction: "{{ task.description }}"
+        allowed_paths:
+          - "src/**"
+          - "tests/**"''',
         ),
     ]
 
@@ -90,9 +95,10 @@ def build_agent_text_backend(
             output_label=output_label,
         )
     if backend_type == "local_cli":
+        resolved = resolve_local_cli_backend_config(backend_config)
         return LocalCliBackend(
-            command=backend_config.command,
-            timeout_seconds=backend_config.timeout_seconds,
+            command=resolved.command,
+            timeout_seconds=resolved.timeout_seconds,
             system_prompt=system_prompt,
         )
     raise AgentBackendError(f"Unknown agent backend type: {backend_type}")

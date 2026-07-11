@@ -8,6 +8,7 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from app.api.schemas import (
     AgentBackendResponse,
     ArtifactResponse,
+    BackendProfilesResponse,
     BuiltinNodeResponse,
     CreateProjectRequest,
     CreateTaskRequest,
@@ -20,8 +21,10 @@ from app.api.schemas import (
     TaskResponse,
     TaskSummary,
     WorkflowRunResponse,
+    UpdateBackendProfilesRequest,
     UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
+    ValidateBackendProfilesResponse,
     ValidateWorkflowRequest,
     ValidateWorkflowResponse,
     WorkflowDefinitionResponse,
@@ -41,6 +44,12 @@ from app.db.repository import (
     WorkflowDefinitionNotFoundError,
 )
 from app.platform_nodes.agent_backends import AnthropicSdkBackendConfig, LocalCliBackendConfig
+from app.platform_nodes.agent_backends.profiles import (
+    read_backend_profiles_text,
+    summarize_backend_profiles,
+    validate_backend_profiles_yaml,
+    write_backend_profiles_text,
+)
 from app.platform_nodes.agent_backends.registry import (
     BackendCatalogEntry,
     list_agent_backend_catalog,
@@ -154,6 +163,19 @@ def to_agent_backend_response(entry: BackendCatalogEntry) -> AgentBackendRespons
         config_schema=entry.config_schema,
         example_config=entry.example_config,
         workflow_example=entry.workflow_example,
+    )
+
+
+def backend_profiles_response(settings: Settings) -> BackendProfilesResponse:
+    path, exists, yaml_text = read_backend_profiles_text(settings)
+    config, errors = validate_backend_profiles_yaml(yaml_text)
+    profiles = summarize_backend_profiles(config) if config else {}
+    return BackendProfilesResponse(
+        path=str(path),
+        exists=exists,
+        yaml_text=yaml_text,
+        profiles=profiles,
+        errors=errors,
     )
 
 
@@ -946,6 +968,9 @@ def ui() -> str:
         <a class="nav-link" data-route="backends" href="#/backends">
           <span class="nav-icon">⚙</span><span class="nav-label">BACKEND</span>
         </a>
+        <a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">
+          <span class="nav-icon">⌘</span><span class="nav-label">Backend 配置</span>
+        </a>
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
@@ -1235,6 +1260,45 @@ def ui() -> str:
         </section>
       </section>
 
+      <section id="page-backend-profiles" class="page" data-page="backend-profiles" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Backend 配置</h2>
+            <p class="muted">编辑本机 Agent CLI profiles，让 workflow 只引用 profile 名称而不是完整路径。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Local CLI Backend Profiles</h3>
+              <p class="muted">
+                此配置文件属于本机信任边界；修改 profile 会影响所有通过该 profile 授权的 workflow 实际执行命令。
+              </p>
+            </div>
+            <span id="backend-profiles-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="backend-profiles-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Workflow 示例</small>
+              <code>backend: { type: local_cli, profile: claude_code }</code>
+            </div>
+          </div>
+          <label class="workflow-editor">Profiles YAML
+            <textarea id="backend-profiles-text" placeholder="正在加载 backend profiles..."></textarea>
+          </label>
+          <div class="row">
+            <button id="save-backend-profiles-button" type="button">保存配置</button>
+            <button id="validate-backend-profiles-button" type="button" class="secondary">Validate</button>
+            <button id="reload-backend-profiles-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="backend-profiles-result" class="validation-result"></div>
+        </section>
+      </section>
+
       <section id="page-tasks" class="page" data-page="tasks" hidden>
         <div class="page-header">
           <div>
@@ -1357,6 +1421,12 @@ def ui() -> str:
     const STAGE_ARTIFACT_TYPE_BY_STAGE = Object.fromEntries(
       Object.entries(ARTIFACT_STAGE_BY_TYPE).map(([type, stage]) => [stage, type])
     );
+    const PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER = [
+      'requirement_breakdown',
+      'development_implementation',
+      'integration_merge',
+    ];
+    const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const state = {
       route: 'overview',
       projects: [],
@@ -1370,6 +1440,7 @@ def ui() -> str:
       builtins: [],
       selectedBuiltinKey: null,
       backends: [],
+      backendProfiles: null,
       editableWorkflow: null,
       draftValidation: null,
       selectedWorkflowNodeId: null,
@@ -1476,7 +1547,7 @@ def ui() -> str:
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'workflows', 'workflow-view', 'workflow-edit',
-        'builtins', 'builtin-detail', 'backends', 'tasks', 'task-detail',
+        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
@@ -1645,6 +1716,29 @@ def ui() -> str:
 
     function sortedWorkflows(workflows = state.workflows) {
       return [...workflows].sort(compareWorkflows);
+    }
+
+    function workflowExecutionMode(workflow) {
+      return PIPELINE_STAGE_WORKFLOW_IDS.has(workflow?.id) ? 'pipeline' : 'single';
+    }
+
+    function workflowExecutionModeLabel(mode) {
+      return mode === 'pipeline' ? '多 Workflow' : '单 Workflow';
+    }
+
+    function taskWorkflowOptionsForMode(mode) {
+      return sortedWorkflows().filter((workflow) => workflowExecutionMode(workflow) === mode);
+    }
+
+    function pipelineStageWorkflows() {
+      const workflowsById = new Map();
+      sortedWorkflows().forEach((workflow) => {
+        if (!PIPELINE_STAGE_WORKFLOW_IDS.has(workflow.id) || workflowsById.has(workflow.id)) return;
+        workflowsById.set(workflow.id, workflow);
+      });
+      return PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER
+        .map((workflowId) => workflowsById.get(workflowId))
+        .filter(Boolean);
     }
 
     function workflowMatchesFilters(workflow) {
@@ -2373,28 +2467,67 @@ def ui() -> str:
       renderTaskProjectScope();
     }
 
+    function renderWorkflowSelectOptions(workflows, emptyText, { selectedKey = null, groupByMode = false } = {}) {
+      if (!workflows.length) return `<option value="">${escapeHtml(emptyText)}</option>`;
+      const groupedOptions = (groupLabel, groupWorkflows) => {
+        const optionHtml = groupWorkflows.map((workflow) => {
+          const key = workflowKey(workflow.id, workflow.version);
+          const selected = key === selectedKey ? 'selected' : '';
+          return `
+            <option value="${escapeHtml(key)}" ${selected}>
+              ${escapeHtml(workflowLabel(workflow))}
+            </option>
+          `;
+        }).join('');
+        return `<optgroup label="${escapeHtml(groupLabel)}">${optionHtml}</optgroup>`;
+      };
+      if (groupByMode) {
+        return ['single', 'pipeline'].map((mode) => {
+          const modeWorkflows = workflows.filter((workflow) => workflowExecutionMode(workflow) === mode);
+          return modeWorkflows.length
+            ? groupedOptions(workflowExecutionModeLabel(mode), modeWorkflows)
+            : '';
+        }).join('');
+      }
+      return [...new Set(workflows.map(workflowCategory))]
+        .sort((a, b) => a.localeCompare(b))
+        .map((category) => {
+          const categoryWorkflows = workflows.filter((workflow) => workflowCategory(workflow) === category);
+          return groupedOptions(category, categoryWorkflows);
+        }).join('');
+    }
+
+    function renderTaskWorkflowSelectors() {
+      const singleSelect = document.querySelector('#task-workflow-select');
+      if (singleSelect) {
+        singleSelect.innerHTML = renderWorkflowSelectOptions(
+          taskWorkflowOptionsForMode('single'),
+          '暂无单 Workflow',
+        );
+      }
+      const pipelineOptions = renderWorkflowSelectOptions(
+        taskWorkflowOptionsForMode('pipeline'),
+        '暂无多 Workflow',
+      );
+      document.querySelectorAll('[data-task-pipeline-stage]').forEach((select) => {
+        select.innerHTML = pipelineOptions;
+      });
+      const pipelineDefaults = pipelineStageWorkflows();
+      document.querySelectorAll('[data-task-pipeline-stage]').forEach((select, index) => {
+        const defaultWorkflow = pipelineDefaults[index];
+        if (defaultWorkflow) select.value = workflowKey(defaultWorkflow.id, defaultWorkflow.version);
+      });
+    }
+
     function renderWorkflowSelectors() {
       const workflows = sortedWorkflows();
-      const options = workflows.length
-        ? workflowCategories().map((category) => {
-          const categoryOptions = workflows
-            .filter((workflow) => workflowCategory(workflow) === category)
-            .map((workflow) => {
-              const key = workflowKey(workflow.id, workflow.version);
-              const selected = key === state.selectedWorkflowKey ? 'selected' : '';
-              return `
-                <option value="${escapeHtml(key)}" ${selected}>
-                  ${escapeHtml(workflowLabel(workflow))}
-                </option>
-              `;
-            }).join('');
-          return `<optgroup label="${escapeHtml(category)}">${categoryOptions}</optgroup>`;
-        }).join('')
-        : '<option value="">暂无 Workflow</option>';
+      const options = renderWorkflowSelectOptions(
+        workflows,
+        '暂无 Workflow',
+        { selectedKey: state.selectedWorkflowKey },
+      );
       document.querySelector('#workflow-select').innerHTML = options;
-      document.querySelectorAll('#task-workflow-select, [data-task-pipeline-stage]').forEach((select) => {
-        select.innerHTML = options;
-      });
+      renderTaskWorkflowSelectors();
     }
 
     function workflowVersionSummary(workflow) {
@@ -3896,6 +4029,9 @@ def ui() -> str:
             <span class="badge primary-soft">${escapeHtml(backend.type)}</span>
           </div>
           <p class="muted">${escapeHtml(backend.description || 'No description')}</p>
+          ${backend.type === 'local_cli' ? `
+            <p><a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">编辑 Local CLI Backend Profiles</a></p>
+          ` : ''}
           <div class="detail-grid">
             <div class="detail-item">
               <small class="muted">Builtin node</small>
@@ -3935,6 +4071,65 @@ def ui() -> str:
       ].join('');
       state.backends = await api('/backends');
       renderBackends();
+    }
+
+    function backendProfilesResultHtml(result) {
+      if (!result) return '<p class="muted">加载后可校验或保存配置。</p>';
+      const errors = result.errors || [];
+      if (errors.length) {
+        return `
+          <div class="message bad">Backend profiles 配置无效</div>
+          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
+        `;
+      }
+      const profileNames = Object.keys(result.profiles || {});
+      return `
+        <div class="message ok">Backend profiles 配置有效</div>
+        <p class="muted">Profiles: ${escapeHtml(profileNames.join(', ') || '无')}</p>
+      `;
+    }
+
+    function renderBackendProfiles() {
+      const data = state.backendProfiles;
+      document.querySelector('#backend-profiles-path').textContent = data?.path || '-';
+      document.querySelector('#backend-profiles-status').textContent = data
+        ? (data.exists ? '已保存' : '使用默认模板')
+        : '未加载';
+      document.querySelector('#backend-profiles-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
+      document.querySelector('#backend-profiles-text').value = data?.yaml_text || '';
+      document.querySelector('#backend-profiles-result').innerHTML = backendProfilesResultHtml(data);
+    }
+
+    async function loadBackendProfiles() {
+      document.querySelector('#backend-profiles-result').innerHTML = '<p class="muted">正在加载 backend profiles...</p>';
+      state.backendProfiles = await api('/backend-profiles');
+      renderBackendProfiles();
+    }
+
+    async function validateBackendProfiles() {
+      const yamlText = document.querySelector('#backend-profiles-text').value;
+      const result = await api('/backend-profiles/validate', {
+        method: 'POST',
+        body: JSON.stringify({ yaml_text: yamlText }),
+      });
+      state.backendProfiles = {
+        ...(state.backendProfiles || {}),
+        yaml_text: yamlText,
+        profiles: result.profiles || {},
+        errors: result.errors || [],
+      };
+      renderBackendProfiles();
+      showMessage(result.valid ? 'Backend profiles 校验通过。' : 'Backend profiles 校验失败。', result.valid ? 'ok' : 'bad');
+    }
+
+    async function saveBackendProfiles() {
+      const yamlText = document.querySelector('#backend-profiles-text').value;
+      state.backendProfiles = await api('/backend-profiles', {
+        method: 'PUT',
+        body: JSON.stringify({ yaml_text: yamlText }),
+      });
+      renderBackendProfiles();
+      showMessage('Backend profiles 已保存。', 'ok');
     }
 
     function renderSummary() {
@@ -4600,6 +4795,7 @@ def ui() -> str:
       const pipelineFields = document.querySelector('#task-pipeline-workflow-fields');
       if (singleFields) singleFields.hidden = mode !== 'single';
       if (pipelineFields) pipelineFields.hidden = mode !== 'pipeline';
+      renderTaskWorkflowSelectors();
     }
 
     async function createTask(event) {
@@ -4903,6 +5099,8 @@ def ui() -> str:
           await loadSelectedBuiltinDetail();
         } else if (state.route === 'backends') {
           await loadBackends();
+        } else if (state.route === 'backend-profiles') {
+          await loadBackendProfiles();
         } else if (state.route === 'tasks') {
           await loadProjects();
           await loadWorkflows({ mode: 'list' });
@@ -5030,6 +5228,9 @@ def ui() -> str:
       });
       bindRequired('#validate-draft-button', 'click', validateWorkflowDraft);
       bindRequired('#publish-draft-button', 'click', publishWorkflowDraft);
+      bindRequired('#validate-backend-profiles-button', 'click', validateBackendProfiles);
+      bindRequired('#save-backend-profiles-button', 'click', saveBackendProfiles);
+      bindRequired('#reload-backend-profiles-button', 'click', loadBackendProfiles);
       bindRequired('#refresh-button', 'click', () => refreshCurrentPage());
       bindRequired('#auto-refresh', 'change', (event) => {
         setAutoRefresh(event.target.checked);
@@ -5072,6 +5273,38 @@ def list_agent_backends() -> list[AgentBackendResponse]:
         }
     )
     return [to_agent_backend_response(entry) for entry in catalog]
+
+
+@router.get("/backend-profiles", response_model=BackendProfilesResponse)
+def get_backend_profiles(settings: SettingsDep) -> BackendProfilesResponse:
+    return backend_profiles_response(settings)
+
+
+@router.post("/backend-profiles/validate", response_model=ValidateBackendProfilesResponse)
+def validate_backend_profiles(
+    request: UpdateBackendProfilesRequest,
+) -> ValidateBackendProfilesResponse:
+    config, errors = validate_backend_profiles_yaml(request.yaml_text)
+    return ValidateBackendProfilesResponse(
+        valid=not errors,
+        profiles=summarize_backend_profiles(config) if config else {},
+        errors=errors,
+    )
+
+
+@router.put("/backend-profiles", response_model=BackendProfilesResponse)
+def update_backend_profiles(
+    request: UpdateBackendProfilesRequest,
+    settings: SettingsDep,
+) -> BackendProfilesResponse:
+    try:
+        write_backend_profiles_text(request.yaml_text, settings)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return backend_profiles_response(settings)
 
 
 @router.get("/workflows", response_model=list[WorkflowDefinitionSummary])

@@ -2,7 +2,9 @@ import subprocess
 
 import pytest
 
-from app.platform_nodes.agent_backends import base, local_cli
+from app.config import Settings
+from app.platform_nodes.agent_backends import base, local_cli, profiles as backend_profiles
+from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
 from app.workflows.compiler import compile_workflow
 from app.workflows.models import WorkflowDefinition
@@ -271,8 +273,9 @@ def test_agent_configs_default_to_local_cli_backend():
     requirement = agent.RequirementBreakdownConfig()
 
     assert implement.backend.type == "local_cli"
-    assert implement.backend.command == ["claude", "-p"]
-    assert implement.backend.timeout_seconds == 600
+    resolved = resolve_local_cli_backend_config(implement.backend)
+    assert resolved.command == ["claude", "-p"]
+    assert resolved.timeout_seconds == 600
     assert review.backend.type == "local_cli"
     assert requirement.backend.type == "local_cli"
 
@@ -523,7 +526,217 @@ def test_workflow_default_agent_backend_uses_default_command():
         {"agent_backend": {"type": "local_cli"}},
     )
 
-    assert workflow.spec.defaults.agent_backend.command == ["claude", "-p"]
+    resolved = resolve_local_cli_backend_config(workflow.spec.defaults.agent_backend)
+    assert resolved.command == ["claude", "-p"]
+
+
+def test_agent_implement_cli_uses_profile_backend_config(tmp_path, monkeypatch):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude.cmd
+      - -p
+    timeout_seconds: 222
+""",
+        encoding="utf-8",
+    )
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        backend_profiles,
+        "get_settings",
+        lambda: Settings(agent_backend_profiles_path=str(profiles_path)),
+    )
+
+    result = agent.agent_implement_cli(
+        make_state(tmp_path),
+        agent.AgentImplementCliConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "local_cli", "profile": "claude_code"},
+        ),
+        {
+            "permissions": {
+                "commands": {"allow": [{"profile": "claude_code"}]},
+                "filesystem": {"write": ["src/**"]},
+            }
+        },
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert captured["argv"][0:2] == ["claude.cmd", "-p"]
+    assert captured["timeout"] == 222
+
+
+def test_agent_implement_cli_profile_timeout_can_be_overridden(tmp_path, monkeypatch):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude
+      - -p
+    timeout_seconds: 222
+""",
+        encoding="utf-8",
+    )
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        backend_profiles,
+        "get_settings",
+        lambda: Settings(agent_backend_profiles_path=str(profiles_path)),
+    )
+
+    agent.agent_implement_cli(
+        make_state(tmp_path),
+        agent.AgentImplementCliConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "local_cli", "profile": "claude_code", "timeout_seconds": 333},
+        ),
+        {
+            "permissions": {
+                "commands": {"allow": [{"profile": "claude_code"}]},
+                "filesystem": {"write": ["src/**"]},
+            }
+        },
+    )
+
+    assert captured["timeout"] == 333
+
+
+def test_agent_implement_cli_profile_can_use_argv_permission(tmp_path, monkeypatch):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude
+      - -p
+""",
+        encoding="utf-8",
+    )
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    monkeypatch.setattr(
+        local_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=diff, stderr=""),
+    )
+    monkeypatch.setattr(
+        backend_profiles,
+        "get_settings",
+        lambda: Settings(agent_backend_profiles_path=str(profiles_path)),
+    )
+
+    result = agent.agent_implement_cli(
+        make_state(tmp_path),
+        agent.AgentImplementCliConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "local_cli", "profile": "claude_code"},
+        ),
+        {
+            "permissions": {
+                "commands": {"allow": [{"argv": ["claude"]}]},
+                "filesystem": {"write": ["src/**"]},
+            }
+        },
+    )
+
+    assert result["status"] == "SUCCEEDED"
+
+
+def test_agent_implement_cli_profile_rejects_unknown_profile(tmp_path, monkeypatch):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text("version: 1\nprofiles: {}\n", encoding="utf-8")
+    monkeypatch.setattr(
+        backend_profiles,
+        "get_settings",
+        lambda: Settings(agent_backend_profiles_path=str(profiles_path)),
+    )
+
+    with pytest.raises(base.AgentBackendError, match="profile not found: missing"):
+        agent.agent_implement_cli(
+            make_state(tmp_path),
+            agent.AgentImplementCliConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "local_cli", "profile": "missing"},
+            ),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"profile": "missing"}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )
+
+
+def test_agent_implement_cli_profile_override_command_requires_argv_permission(tmp_path, monkeypatch):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude
+      - -p
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        backend_profiles,
+        "get_settings",
+        lambda: Settings(agent_backend_profiles_path=str(profiles_path)),
+    )
+
+    with pytest.raises(generic.PermissionError, match="Command is not allowed"):
+        agent.agent_implement_cli(
+            make_state(tmp_path),
+            agent.AgentImplementCliConfig(
+                allowed_paths=["src/**"],
+                backend={
+                    "type": "local_cli",
+                    "profile": "claude_code",
+                    "command": ["evil"],
+                },
+            ),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"profile": "claude_code"}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )
 
 
 def test_local_cli_backend_raises_on_failures(tmp_path, monkeypatch):

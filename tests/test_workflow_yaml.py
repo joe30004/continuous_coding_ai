@@ -637,6 +637,83 @@ def test_workflow_default_agent_backend_merges_into_backend_aware_nodes():
         validate_workflow(workflow, registry)
 
 
+def test_workflow_default_agent_backend_profile_merges_into_backend_aware_nodes():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: profile-default
+  version: 1
+  name: Profile Default
+spec:
+  entrypoint: implement
+  defaults:
+    agent_backend:
+      type: local_cli
+      profile: claude_code
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - profile: claude_code
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_cli
+      with:
+        allowed_paths:
+          - "src/**"
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+    assert workflow.spec.defaults.agent_backend.profile == "claude_code"
+
+
+def test_workflow_node_backend_profile_can_override_default_profile():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: profile-override
+  version: 1
+  name: Profile Override
+spec:
+  entrypoint: implement
+  defaults:
+    agent_backend:
+      type: local_cli
+      profile: claude_code
+      timeout_seconds: 321
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - profile: codex
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_cli
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: local_cli
+          profile: codex
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+
+
 def test_workflow_node_backend_type_override_skips_default_backend_merge():
     workflow = load_workflow_yaml_text(
         """
