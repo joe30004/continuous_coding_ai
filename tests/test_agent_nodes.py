@@ -24,17 +24,20 @@ def make_state(tmp_path):
     }
 
 
-def make_workflow(nodes, permissions):
+def make_workflow(nodes, permissions, defaults=None):
+    spec = {
+        "entrypoint": nodes[0]["id"],
+        "permissions": permissions,
+        "nodes": nodes,
+    }
+    if defaults is not None:
+        spec["defaults"] = defaults
     return WorkflowDefinition.model_validate(
         {
             "apiVersion": "task-manager/v1",
             "kind": "Workflow",
             "metadata": {"id": "test", "version": 1, "name": "Test"},
-            "spec": {
-                "entrypoint": nodes[0]["id"],
-                "permissions": permissions,
-                "nodes": nodes,
-            },
+            "spec": spec,
         }
     )
 
@@ -304,6 +307,165 @@ def test_agent_implement_cli_rejects_unallowlisted_command(tmp_path):
                     "filesystem": {"write": ["src/**"]},
                 }
             },
+        )
+
+
+def test_agent_implement_cli_inherits_default_backend_from_compiled_workflow(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    workflow = make_workflow(
+        [
+            {
+                "id": "implement",
+                "uses": "builtin:agent_implement_cli",
+                "with": {"allowed_paths": ["src/**"]},
+            },
+        ],
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["claude"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
+        {
+            "agent_backend": {
+                "type": "local_cli",
+                "command": ["claude", "-p"],
+                "timeout_seconds": 321,
+            }
+        },
+    )
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+
+    result = compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
+
+    assert result["status"] == "SUCCEEDED"
+    assert captured["argv"][0:2] == ["claude", "-p"]
+    assert captured["timeout"] == 321
+    assert source.read_text(encoding="utf-8") == "old\n"
+    assert result["artifacts"][0]["payload"]["backend_type"] == "local_cli"
+
+
+def test_agent_implement_cli_backend_overrides_default_backend(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    workflow = make_workflow(
+        [
+            {
+                "id": "implement",
+                "uses": "builtin:agent_implement_cli",
+                "with": {
+                    "allowed_paths": ["src/**"],
+                    "backend": {"type": "local_cli", "command": ["codex", "exec"]},
+                },
+            },
+        ],
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["codex"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
+        {
+            "agent_backend": {
+                "type": "local_cli",
+                "command": ["claude", "-p"],
+                "timeout_seconds": 321,
+            }
+        },
+    )
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+
+    compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
+
+    assert captured["argv"][0:2] == ["codex", "exec"]
+    assert captured["timeout"] == 321
+
+
+def test_agent_implement_cli_without_backend_or_default_is_invalid():
+    workflow = make_workflow(
+        [
+            {
+                "id": "implement",
+                "uses": "builtin:agent_implement_cli",
+                "with": {"allowed_paths": ["src/**"]},
+            },
+        ],
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["claude"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
+    )
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+    from app.workflows.validator import WorkflowValidationError, validate_workflow
+
+    with pytest.raises(WorkflowValidationError, match="backend"):
+        validate_workflow(workflow, build_default_registry())
+
+
+def test_agent_implement_ignores_default_local_cli_backend(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    stub_patch(monkeypatch, diff)
+    workflow = make_workflow(
+        [
+            {
+                "id": "implement",
+                "uses": "builtin:agent_implement",
+                "with": {"allowed_paths": ["src/**"]},
+            },
+        ],
+        {"llm": {"allow": True}, "filesystem": {"write": ["src/**"]}},
+        {"agent_backend": {"type": "local_cli", "command": ["claude", "-p"]}},
+    )
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+
+    result = compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
+
+    assert result["artifacts"][0]["payload"]["backend_type"] == "anthropic_sdk"
+
+
+def test_workflow_default_agent_backend_rejects_missing_command():
+    with pytest.raises(ValueError, match="command"):
+        make_workflow(
+            [
+                {
+                    "id": "implement",
+                    "uses": "builtin:agent_implement_cli",
+                    "with": {"allowed_paths": ["src/**"]},
+                },
+            ],
+            {
+                "llm": {"allow": True},
+                "commands": {"allow": [{"argv": ["claude"]}]},
+                "filesystem": {"write": ["src/**"]},
+            },
+            {"agent_backend": {"type": "local_cli"}},
         )
 
 

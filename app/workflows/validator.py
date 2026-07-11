@@ -1,4 +1,5 @@
 from collections import defaultdict, deque
+from typing import Any
 
 from pydantic import ValidationError
 
@@ -34,7 +35,7 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
             )
         registration = registry.get(node.uses)
         try:
-            registration.config_schema.model_validate(node.config)
+            registration.config_schema.model_validate(resolve_node_config(workflow, node))
         except ValidationError as exc:
             raise WorkflowValidationError(f"Invalid config for node {node.id}: {exc}") from exc
         _ensure_capability_permissions(node, registration.capabilities, workflow.spec.permissions)
@@ -43,6 +44,25 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
     _ensure_acyclic(nodes)
     _ensure_serial(nodes)
     _ensure_reachable_from_entrypoint(workflow.spec.entrypoint, nodes)
+
+
+def resolve_node_config(workflow: WorkflowDefinition, node: WorkflowNodeSpec) -> dict[str, Any]:
+    config = dict(node.config)
+    default_backend = workflow.spec.defaults.agent_backend
+    if node.uses != "builtin:agent_implement_cli" or default_backend is None:
+        return config
+
+    node_backend = config.get("backend")
+    if node_backend is not None and not isinstance(node_backend, dict):
+        return config
+    if node_backend is not None and node_backend.get("type", "local_cli") != "local_cli":
+        return config
+
+    merged_backend = default_backend.model_dump(mode="json")
+    if node_backend is not None:
+        merged_backend.update(node_backend)
+    config["backend"] = merged_backend
+    return config
 
 
 def _ensure_phase_references(workflow: WorkflowDefinition) -> None:

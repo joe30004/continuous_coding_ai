@@ -7,7 +7,7 @@ from app.graph.schemas import GraphArtifact
 from app.graph.task_graph import GraphCallbacks, GraphStepEvent, TaskGraphState
 from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
-from app.workflows.validator import validate_workflow
+from app.workflows.validator import resolve_node_config, validate_workflow
 
 
 def compile_workflow(
@@ -21,7 +21,7 @@ def compile_workflow(
     runtime = {"permissions": workflow.spec.permissions}
     for node in workflow.spec.nodes:
         registration = registry.get(node.uses)
-        config = registration.config_schema.model_validate(node.config)
+        config = registration.config_schema.model_validate(resolve_node_config(workflow, node))
         graph.add_node(
             node.id,
             _wrap_registered_node(

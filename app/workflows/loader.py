@@ -57,6 +57,9 @@ def workflow_normalized_json(workflow: WorkflowDefinition) -> str:
     if isinstance(metadata, dict):
         metadata.pop("category", None)
         metadata.pop("pinned", None)
+    spec = normalized.get("spec")
+    if isinstance(spec, dict) and spec.get("defaults") == {"agent_backend": None}:
+        spec.pop("defaults", None)
     return json.dumps(
         normalized,
         ensure_ascii=False,

@@ -41,11 +41,26 @@ class WorkflowNodeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
+class WorkflowAgentBackendDefault(BaseModel):
+    type: Literal["local_cli"] = "local_cli"
+    command: list[str] = Field(min_length=1)
+    timeout_seconds: int = Field(default=600, gt=0, le=3600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class WorkflowDefaultsSpec(BaseModel):
+    agent_backend: WorkflowAgentBackendDefault | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class WorkflowSpec(BaseModel):
     entrypoint: str
     nodes: list[WorkflowNodeSpec]
     inputs: dict[str, Any] = Field(default_factory=dict)
     permissions: dict[str, Any] = Field(default_factory=dict)
+    defaults: WorkflowDefaultsSpec = Field(default_factory=WorkflowDefaultsSpec)
     phases: list[WorkflowPhaseSpec] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="forbid")
