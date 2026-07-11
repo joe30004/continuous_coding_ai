@@ -122,6 +122,57 @@ def test_project_task_api_accepts_pipeline_selection(sqlite_path):
     assert detail["workflow_runs"] == []
 
 
+def test_task_detail_api_includes_workflow_node_runs(sqlite_path):
+    client = build_client(sqlite_path)
+    _project, task = create_project_task(
+        client,
+        title="Node Output",
+        description="Expose workflow node output",
+    )
+    repository = TaskRepository(sqlite_path)
+    workflow_run = repository.create_workflow_run(task_id=task["id"], status="RUNNING")
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="explore",
+        node_type="builtin:agent_explore",
+        input={"prompt": "inspect code"},
+    )
+    repository.complete_workflow_node_run(
+        workflow_run.id,
+        "explore",
+        output={"summary": "found files", "files": ["app/api/routes.py"]},
+    )
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="verify",
+        node_type="builtin:run_command",
+    )
+    repository.fail_workflow_node_run(
+        workflow_run.id,
+        "verify",
+        error={"error_type": "RuntimeError", "error": "command failed"},
+    )
+
+    response = client.get(f"/tasks/{task['id']}")
+
+    assert response.status_code == 200
+    detail = response.json()
+    assert [node_run["node_id"] for node_run in detail["workflow_node_runs"]] == [
+        "explore",
+        "verify",
+    ]
+    assert detail["workflow_node_runs"][0]["workflow_run_id"] == workflow_run.id
+    assert detail["workflow_node_runs"][0]["input"] == {"prompt": "inspect code"}
+    assert detail["workflow_node_runs"][0]["output"] == {
+        "summary": "found files",
+        "files": ["app/api/routes.py"],
+    }
+    assert detail["workflow_node_runs"][1]["error"] == {
+        "error_type": "RuntimeError",
+        "error": "command failed",
+    }
+
+
 def test_project_task_api_accepts_real_three_stage_pipeline_selection(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(

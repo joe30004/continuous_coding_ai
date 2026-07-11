@@ -20,6 +20,7 @@ from app.api.schemas import (
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
+    WorkflowNodeRunResponse,
     WorkflowRunResponse,
     UpdateBackendProfilesRequest,
     UpdateWorkflowDisplayRequest,
@@ -103,6 +104,10 @@ def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
 
 def to_workflow_run_response(workflow_run) -> WorkflowRunResponse:
     return WorkflowRunResponse(**workflow_run.__dict__)
+
+
+def to_workflow_node_run_response(workflow_node_run) -> WorkflowNodeRunResponse:
+    return WorkflowNodeRunResponse(**workflow_node_run.__dict__)
 
 
 def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
@@ -4607,6 +4612,90 @@ def ui() -> str:
       return artifacts.filter((artifact) => artifact.payload?.node_id === nodeId);
     }
 
+    function nodeRunsForWorkflowRun(workflowRunId, detail) {
+      if (!workflowRunId) return [];
+      return (detail.workflow_node_runs || []).filter(
+        (nodeRun) => nodeRun.workflow_run_id === workflowRunId,
+      );
+    }
+
+    function nodeRunsForNode(nodeId, workflowRunId, detail) {
+      return nodeRunsForWorkflowRun(workflowRunId, detail).filter(
+        (nodeRun) => nodeRun.node_id === nodeId,
+      );
+    }
+
+    function latestNodeRunForNode(nodeId, workflowRunId, detail) {
+      return [...nodeRunsForNode(nodeId, workflowRunId, detail)].reverse()[0] || null;
+    }
+
+    function artifactsForNodeRun(nodeRun, artifacts) {
+      if (!nodeRun) return [];
+      return artifacts.filter((artifact) => (
+        artifact.node_run_id === nodeRun.id || (
+          !artifact.node_run_id &&
+          artifact.workflow_run_id === nodeRun.workflow_run_id &&
+          artifact.payload?.node_id === nodeRun.node_id
+        )
+      ));
+    }
+
+    function renderNodeRunPayloadBlocks(nodeRun, linkedArtifacts) {
+      const blocks = [
+        renderOutputBlock('Node input JSON', formatPayload(nodeRun.input)),
+        renderOutputBlock('Node output JSON', formatPayload(nodeRun.output), Boolean(nodeRun.output)),
+        renderOutputBlock('Node error JSON', formatPayload(nodeRun.error), Boolean(nodeRun.error)),
+      ];
+      if (linkedArtifacts.length) {
+        blocks.push(`
+          <details>
+            <summary>Linked artifacts (${escapeHtml(linkedArtifacts.length)})</summary>
+            <div class="artifact-list">${linkedArtifacts.map(renderArtifact).join('')}</div>
+          </details>
+        `);
+      }
+      const rendered = blocks.filter(Boolean).join('');
+      return rendered || '<p class="muted">暂无节点输出。</p>';
+    }
+
+    function renderNodeRunDetails(nodeRun, artifacts) {
+      const linkedArtifacts = artifactsForNodeRun(nodeRun, artifacts);
+      return `
+        <article class="artifact stage-card ${String(nodeRun.status || '').toLowerCase()}">
+          <div class="row">
+            <div>
+              <strong>${escapeHtml(nodeRun.node_id)}</strong>
+              <p class="muted">${escapeHtml(nodeRun.node_type)} · attempt ${escapeHtml(nodeRun.attempt)}</p>
+              <small class="muted">node_run_id: ${escapeHtml(nodeRun.id)}</small>
+            </div>
+            <span class="badge ${badgeClass(nodeRun.status)}">${escapeHtml(nodeRun.status)}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">Started</small>
+              <div>${escapeHtml(nodeRun.started_at || '未开始')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Completed</small>
+              <div>${escapeHtml(nodeRun.completed_at || '未完成')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Artifacts</small>
+              <div>${escapeHtml(linkedArtifacts.length)}</div>
+            </div>
+          </div>
+          ${renderNodeRunPayloadBlocks(nodeRun, linkedArtifacts)}
+        </article>
+      `;
+    }
+
+    function primaryWorkflowRun(detail) {
+      const runs = detail.workflow_runs || [];
+      return runs.find((run) => run.pipeline_step_order === null || run.pipeline_step_order === undefined)
+        || runs[0]
+        || null;
+    }
+
     function nodeStatus(nodeId, events, artifacts) {
       const nodeEvents = eventsForNode(nodeId, events);
       if (nodeEvents.some((event) => event.type === 'GRAPH_STEP_FAILED')) return 'FAILED';
@@ -4647,6 +4736,7 @@ def ui() -> str:
           </div>
         `;
       }
+      const workflowRun = primaryWorkflowRun(detail);
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
       return `
@@ -4662,12 +4752,18 @@ def ui() -> str:
               </div>
               <div class="execution-graph">
                 ${group.nodes.map((node) => {
-                  const status = nodeStatus(node.id, events, artifacts);
+                  const latestRun = latestNodeRunForNode(node.id, workflowRun?.id, detail);
+                  const nodeRuns = nodeRunsForNode(node.id, workflowRun?.id, detail);
+                  const status = latestRun?.status || nodeStatus(node.id, events, artifacts);
                   const latestEvent = latestNodeEvent(node.id, events);
-                  const failure = nodeFailureMessage(node.id, events);
-                  const nodeArtifacts = artifactsForNode(node.id, artifacts);
+                  const failure = latestRun?.error
+                    ? formatPayload(latestRun.error)
+                    : nodeFailureMessage(node.id, events);
+                  const nodeArtifacts = latestRun
+                    ? artifactsForNodeRun(latestRun, artifacts)
+                    : artifactsForNode(node.id, artifacts);
                   return `
-                    <article class="node-card ${status.toLowerCase()}">
+                    <article class="node-card ${String(status).toLowerCase()}">
                       <div class="row">
                         <strong>${escapeHtml(node.id)}</strong>
                         <span class="badge ${badgeClass(status)}">${escapeHtml(status)}</span>
@@ -4677,6 +4773,15 @@ def ui() -> str:
                       <small class="muted">
                         needs: ${escapeHtml((node.needs || []).join(', ') || '-')}
                       </small>
+                      ${latestRun ? `
+                        <small class="muted">
+                          node_run_id: ${escapeHtml(latestRun.id)} · attempt ${escapeHtml(latestRun.attempt)}
+                        </small>
+                        <small class="muted">
+                          started: ${escapeHtml(latestRun.started_at || '未开始')} ·
+                          completed: ${escapeHtml(latestRun.completed_at || '未完成')}
+                        </small>
+                      ` : '<small class="muted">暂无 node run 记录。</small>'}
                       ${latestEvent ? `
                         <small class="muted">
                           最近事件：${escapeHtml(latestEvent.type)} ·
@@ -4691,8 +4796,16 @@ def ui() -> str:
                         </small>
                       ` : ''}
                       ${failure ? `
-                        <div class="callout bad"><strong>失败：</strong>${escapeHtml(failure)}</div>
+                        <div class="callout bad"><strong>失败：</strong><pre>${escapeHtml(failure)}</pre></div>
                       ` : ''}
+                      ${nodeRuns.length ? `
+                        <details open>
+                          <summary>节点输出 (${escapeHtml(nodeRuns.length)} run${nodeRuns.length > 1 ? 's' : ''})</summary>
+                          <div class="artifact-list">
+                            ${nodeRuns.map((nodeRun) => renderNodeRunDetails(nodeRun, artifacts)).join('')}
+                          </div>
+                        </details>
+                      ` : '<p class="muted">暂无节点输出。</p>'}
                       <details>
                         <summary>节点配置</summary>
                         <pre>${escapeHtml(formatPayload(nodeConfig(node)))}</pre>
@@ -4726,6 +4839,7 @@ def ui() -> str:
         const runEvents = run
           ? events.filter((event) => event.payload?.workflow_run_id === run.id)
           : [];
+        const runNodeRuns = run ? nodeRunsForWorkflowRun(run.id, detail) : [];
         const status = run?.status || 'PENDING';
         return `
           <article class="artifact stage-card ${status.toLowerCase()}">
@@ -4756,8 +4870,20 @@ def ui() -> str:
                 <small class="muted">Artifacts</small>
                 <div>${escapeHtml(runArtifacts.length)}</div>
               </div>
+              <div class="detail-item">
+                <small class="muted">Node runs</small>
+                <div>${escapeHtml(runNodeRuns.length)}</div>
+              </div>
             </div>
             ${run?.error ? `<div class="callout bad"><pre>${escapeHtml(formatPayload(run.error))}</pre></div>` : ''}
+            ${runNodeRuns.length ? `
+              <details open>
+                <summary>Node runs</summary>
+                <div class="artifact-list">
+                  ${runNodeRuns.map((nodeRun) => renderNodeRunDetails(nodeRun, artifacts)).join('')}
+                </div>
+              </details>
+            ` : '<p class="muted">该阶段暂无 node run 输出。</p>'}
             ${runArtifacts.length ? `
               <details>
                 <summary>Stage artifacts</summary>
@@ -5733,6 +5859,9 @@ def get_task(task_id: str, repository: RepositoryDep) -> TaskDetailResponse:
         artifacts=[ArtifactResponse(**artifact.__dict__) for artifact in detail.artifacts],
         pipeline_steps=[to_task_pipeline_step_response(step) for step in detail.pipeline_steps],
         workflow_runs=[to_workflow_run_response(run) for run in detail.workflow_runs],
+        workflow_node_runs=[
+            to_workflow_node_run_response(node_run) for node_run in detail.workflow_node_runs
+        ],
     )
 
 

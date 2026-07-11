@@ -125,6 +125,7 @@ class TaskDetail:
     artifacts: list[ArtifactRecord]
     pipeline_steps: list[TaskPipelineStepRecord]
     workflow_runs: list[WorkflowRunRecord]
+    workflow_node_runs: list[WorkflowNodeRunRecord]
 
 
 @dataclass(frozen=True)
@@ -1673,12 +1674,30 @@ class TaskRepository:
                 """,
                 (task_id,),
             ).fetchall()
+            workflow_node_run_rows = connection.execute(
+                """
+                SELECT workflow_node_runs.*
+                FROM workflow_node_runs
+                JOIN workflow_runs ON workflow_runs.id = workflow_node_runs.workflow_run_id
+                WHERE workflow_runs.task_id = ?
+                ORDER BY
+                  CASE WHEN workflow_runs.pipeline_step_order IS NULL THEN 1 ELSE 0 END,
+                  workflow_runs.pipeline_step_order ASC,
+                  workflow_runs.created_at ASC,
+                  workflow_node_runs.created_at ASC,
+                  workflow_node_runs.attempt ASC
+                """,
+                (task_id,),
+            ).fetchall()
         return TaskDetail(
             task=_task_from_row(task_row),
             events=[_event_from_row(row) for row in event_rows],
             artifacts=[_artifact_from_row(row) for row in artifact_rows],
             pipeline_steps=[_task_pipeline_step_from_row(row) for row in pipeline_step_rows],
             workflow_runs=[_workflow_run_from_row(row) for row in workflow_run_rows],
+            workflow_node_runs=[
+                _workflow_node_run_from_row(row) for row in workflow_node_run_rows
+            ],
         )
 
     def record_runtime_component_heartbeat(

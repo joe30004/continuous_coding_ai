@@ -167,6 +167,45 @@ def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_pat
     assert [run.id for run in repository.list_workflow_runs_for_task(task.id)] == [first.id, second.id]
 
 
+def test_task_detail_includes_workflow_node_runs(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Node output", "Show node output")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status="RUNNING")
+
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement",
+        node_type="builtin:write_files",
+        config={"path": "README.md"},
+        input={"request": "update docs"},
+    )
+    completed = repository.complete_workflow_node_run(
+        workflow_run.id,
+        "implement",
+        output={"summary": "wrote README", "files": ["README.md"]},
+    )
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="verify",
+        node_type="builtin:run_command",
+    )
+    failed = repository.fail_workflow_node_run(
+        workflow_run.id,
+        "verify",
+        error={"error_type": "RuntimeError", "error": "tests failed"},
+    )
+
+    detail = repository.get_task_detail(task.id)
+
+    assert detail is not None
+    assert [node_run.node_id for node_run in detail.workflow_node_runs] == ["implement", "verify"]
+    assert detail.workflow_node_runs[0].workflow_run_id == workflow_run.id
+    assert detail.workflow_node_runs[0].config == {"path": "README.md"}
+    assert detail.workflow_node_runs[0].input == {"request": "update docs"}
+    assert detail.workflow_node_runs[0].output == completed.output
+    assert detail.workflow_node_runs[1].error == failed.error
+
+
 def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     path = tmp_path / "legacy.db"
     with open_connection(str(path)) as connection:

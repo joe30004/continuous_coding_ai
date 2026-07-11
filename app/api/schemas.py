@@ -125,12 +125,30 @@ class WorkflowRunResponse(BaseModel):
     updated_at: str
 
 
+class WorkflowNodeRunResponse(BaseModel):
+    id: str
+    workflow_run_id: str
+    node_id: str
+    node_type: str
+    status: str
+    attempt: int
+    config: dict[str, Any] | None
+    input: dict[str, Any] | None
+    output: dict[str, Any] | None
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
 class TaskDetailResponse(BaseModel):
     task: TaskResponse
     events: list[TaskEventResponse]
     artifacts: list[ArtifactResponse]
     pipeline_steps: list[TaskPipelineStepResponse] = Field(default_factory=list)
     workflow_runs: list[WorkflowRunResponse] = Field(default_factory=list)
+    workflow_node_runs: list[WorkflowNodeRunResponse] = Field(default_factory=list)
 
 
 class StartTaskResponse(BaseModel):
