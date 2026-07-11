@@ -384,6 +384,7 @@ def run_task_graph(
     project: dict[str, Any] | None = None,
     workflow: WorkflowDefinition | None = None,
     callbacks: GraphCallbacks | None = None,
+    initial_artifacts: list[dict[str, Any]] | None = None,
 ) -> GraphResult:
     initial_state: TaskGraphState = {
         "task_id": task_id,
@@ -391,7 +392,7 @@ def run_task_graph(
         "description": description,
         "project": project or {},
         "current_stage": "START",
-        "artifacts": [],
+        "artifacts": list(initial_artifacts or []),
         "status": "RUNNING",
     }
     result = build_task_graph(callbacks=callbacks, workflow=workflow).invoke(initial_state)

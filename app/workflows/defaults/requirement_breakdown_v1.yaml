@@ -1,0 +1,49 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: requirement_breakdown
+  version: 1
+  name: 需求理解与任务拆分
+  description: 将一句话需求拆解为结构化 requirement package。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: intake
+
+  phases:
+    - id: understand
+      name: 需求理解
+      description: 标准化一句话需求，产出验收标准、任务拆分、风险和测试计划。
+      order: 1
+
+  permissions:
+    llm:
+      allow: true
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: understand
+
+    - id: requirement_breakdown
+      uses: builtin:requirement_breakdown
+      phase: understand
+      needs: [intake]
+      with:
+        instruction: |
+          Analyze the user's one-line requirement and produce a structured requirement package.
+          Include:
+          - normalized requirement
+          - assumptions
+          - acceptance criteria
+          - implementation tasks with dependencies
+          - risks
+          - test plan
+          - merge policy and whether human approval is required
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: understand
+      needs: [requirement_breakdown]

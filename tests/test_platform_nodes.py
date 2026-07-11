@@ -177,6 +177,30 @@ def test_http_request_rejects_disallowed_scheme(tmp_path):
         )
 
 
+def test_run_verify_uses_project_verify_command_by_default(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(*args, **kwargs):
+        calls.append((args, kwargs))
+        return subprocess.CompletedProcess(args[0], 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["verify_command"] = "python -m pytest tests/test_demo.py"
+
+    result = platform.run_verify(
+        state,
+        platform.RunVerifyConfig(),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "VERIFY_RESULT"
+    assert payload["argv"] == ["python", "-m", "pytest", "tests/test_demo.py"]
+    assert calls[0][1]["shell"] is False
+
+
 def test_run_tests_uses_shell_false_and_command_permissions(tmp_path, monkeypatch):
     calls = []
 
@@ -250,6 +274,103 @@ def test_git_worktree_create_rejects_dirty_repository(tmp_path, monkeypatch):
         platform.git_worktree_create(
             make_state(tmp_path),
             platform.GitWorktreeCreateConfig(),
+            {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+        )
+
+
+def test_git_merge_worktree_branch_merges_source_branch(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[:3] == ["git", "rev-parse", "--verify"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="abc123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="merge123\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["default_branch"] = "main"
+
+    result = platform.git_merge_worktree_branch(
+        state,
+        platform.GitMergeWorktreeBranchConfig(
+            target_branch="{{ project.default_branch }}",
+            source_branch="feature/task",
+        ),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["type"] == "MERGE_RESULT"
+    assert payload["merged"] is True
+    assert payload["target_branch"] == "main"
+    assert payload["source_branch"] == "feature/task"
+    assert payload["merge_commit_sha"] == "merge123"
+    assert [call[0][:2] for call in calls] == [
+        ["git", "status"],
+        ["git", "rev-parse"],
+        ["git", "checkout"],
+        ["git", "merge"],
+        ["git", "rev-parse"],
+    ]
+
+
+def test_git_merge_worktree_branch_records_conflicts_and_aborts(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[:3] == ["git", "rev-parse", "--verify"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="abc123\n", stderr="")
+        if argv[:2] == ["git", "merge"] and argv[2:3] != ["--abort"]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="conflict")
+        if argv[:3] == ["git", "diff", "--name-only"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="app/demo.py\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.git_merge_worktree_branch(
+        make_state(tmp_path),
+        platform.GitMergeWorktreeBranchConfig(target_branch="main", source_branch="feature/task"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "FAILED"
+    assert payload["merged"] is False
+    assert payload["conflicts"] == ["app/demo.py"]
+    assert payload["aborted"] is True
+    assert ["git", "merge", "--abort"] in [call[0] for call in calls]
+
+
+def test_git_merge_worktree_branch_rejects_dirty_target(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=" M app.py\n", stderr=""),
+    )
+
+    with pytest.raises(RuntimeError, match="dirty repository"):
+        platform.git_merge_worktree_branch(
+            make_state(tmp_path),
+            platform.GitMergeWorktreeBranchConfig(target_branch="main", source_branch="feature/task"),
+            {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+        )
+
+
+def test_git_merge_worktree_branch_rejects_unsafe_branch(tmp_path):
+    with pytest.raises(generic.PermissionError, match="cannot start"):
+        platform.git_merge_worktree_branch(
+            make_state(tmp_path),
+            platform.GitMergeWorktreeBranchConfig(target_branch="--help", source_branch="feature/task"),
             {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
         )
 

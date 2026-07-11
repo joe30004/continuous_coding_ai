@@ -121,6 +121,60 @@ def test_project_task_api_accepts_pipeline_selection(sqlite_path):
     assert detail["workflow_runs"] == []
 
 
+def test_project_task_api_accepts_real_three_stage_pipeline_selection(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Pipeline Project", "repo_path": "/repo/pipeline"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={
+            "title": "Pipeline task",
+            "description": "Run one-sentence product pipeline",
+            "pipeline": {
+                "steps": [
+                    {
+                        "step_key": "requirements",
+                        "step_name": "需求理解与任务拆分",
+                        "workflow_id": "requirement_breakdown",
+                    },
+                    {
+                        "step_key": "development",
+                        "step_name": "开发实现",
+                        "workflow_id": "development_implementation",
+                    },
+                    {
+                        "step_key": "integration",
+                        "step_name": "集成合并",
+                        "workflow_id": "integration_merge",
+                    },
+                ]
+            },
+        },
+    )
+
+    assert response.status_code == 201
+    task = response.json()
+    detail_response = client.get(f"/tasks/{task['id']}")
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert detail["task"]["workflow_definition_id"] is None
+    assert [step["step_key"] for step in detail["pipeline_steps"]] == [
+        "requirements",
+        "development",
+        "integration",
+    ]
+    assert [step["workflow_id"] for step in detail["pipeline_steps"]] == [
+        "requirement_breakdown",
+        "development_implementation",
+        "integration_merge",
+    ]
+    assert all(step["workflow_version"] == "1" for step in detail["pipeline_steps"])
+    assert all(step["workflow_sha256"].startswith("sha256:") for step in detail["pipeline_steps"])
+
+
 def test_project_task_api_rejects_workflow_and_pipeline_selection(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(
@@ -605,6 +659,8 @@ def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
         "builtin:git_checkout",
         "builtin:upload_artifact",
         "builtin:download_artifact",
+        "builtin:git_merge_worktree_branch",
+        "builtin:run_verify",
         "builtin:run_tests",
         "builtin:run_lint",
         "builtin:run_typecheck",
@@ -636,9 +692,12 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         "docs_publish",
         "infra_plan_apply",
         "issue_triage",
+        "development_implementation",
+        "integration_merge",
         "one_sentence_to_product",
         "pr_review",
         "release",
+        "requirement_breakdown",
         "scheduled_maintenance",
         "security_scan",
         "static_file_generation",

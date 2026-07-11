@@ -14,7 +14,9 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.graph.schemas import (
+    ARTIFACT_STAGE_BY_TYPE,
     GRAPH_SCHEMA_VERSION,
+    STAGE_STATUS_COMPLETED,
     STAGE_STATUS_FAILED,
     STAGE_STATUS_STARTED,
     GraphArtifact,
@@ -35,6 +37,44 @@ class TaskWorkflowResult:
     status: str
     artifact_count: int
     workflow_run_id: str | None = None
+
+
+def _previous_workflow_run_ids(workflow_run_input: dict | None) -> list[str]:
+    previous_results = (workflow_run_input or {}).get("previous_results", [])
+    if not isinstance(previous_results, list):
+        return []
+    workflow_run_ids = []
+    for result in previous_results:
+        if not isinstance(result, dict):
+            continue
+        workflow_run_id = result.get("workflow_run_id")
+        if result.get("status") == TASK_STATUS_SUCCEEDED and isinstance(workflow_run_id, str):
+            workflow_run_ids.append(workflow_run_id)
+    return workflow_run_ids
+
+
+def _artifact_record_to_graph_artifact(record, sequence: int) -> dict:
+    payload = dict(record.payload or {})
+    stage = payload.get("stage") or ARTIFACT_STAGE_BY_TYPE.get(record.type, "PLAN")
+    stage_status = payload.get("stage_status") or STAGE_STATUS_COMPLETED
+    return {
+        "schema_version": payload.get("schema_version", GRAPH_SCHEMA_VERSION),
+        "stage": stage,
+        "stage_status": stage_status,
+        "sequence": sequence,
+        "type": record.type,
+        "name": record.name,
+        "payload": payload,
+    }
+
+
+def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -> list[dict]:
+    workflow_run_ids = _previous_workflow_run_ids(workflow_run.input)
+    records = repository.list_artifacts_for_workflow_runs(workflow_run_ids)
+    return [
+        _artifact_record_to_graph_artifact(record, sequence=index)
+        for index, record in enumerate(records, start=1)
+    ]
 
 
 class GraphProgressRecorder:
@@ -265,6 +305,7 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
                 "pipeline_step_name": workflow_run.pipeline_step_name,
             }
         )
+    initial_artifacts = _load_pipeline_initial_artifacts(repository, workflow_run)
     recorder = GraphProgressRecorder(repository, task_id, workflow_run.id)
     callbacks = GraphCallbacks(
         on_step_started=recorder.record_step_started,
@@ -279,15 +320,18 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
         "project": project_context,
         "callbacks": callbacks,
     }
-    if "workflow" in signature(run_langgraph_task).parameters:
+    graph_parameters = signature(run_langgraph_task).parameters
+    if "workflow" in graph_parameters:
         graph_kwargs["workflow"] = workflow
+    if "initial_artifacts" in graph_parameters:
+        graph_kwargs["initial_artifacts"] = initial_artifacts
     result = run_langgraph_task(**graph_kwargs)
 
     return asdict(
         TaskWorkflowResult(
             task_id=task_id,
             status=result.status,
-            artifact_count=len(result.artifacts),
+            artifact_count=max(0, len(result.artifacts) - len(initial_artifacts)),
             workflow_run_id=workflow_run.id,
         )
     )

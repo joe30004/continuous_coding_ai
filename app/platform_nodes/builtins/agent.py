@@ -61,6 +61,7 @@ class AgentImplementInWorktreeConfig(AgentImplementConfig):
 
 class AgentReviewConfig(BaseModel):
     instruction: str | None = None
+    cwd: str | None = None
     model: str = "claude-opus-4-8"
     effort: EffortLevel = "high"
     max_tokens: int = Field(default=64000, gt=0, le=128000)
@@ -494,7 +495,8 @@ def _build_review_prompt(
                 "status": payload.get("status") if isinstance(payload, dict) else None,
             }
         )
-    included_files = _read_review_files(state, config, permissions)
+    review_state = _review_state(state, config)
+    included_files = _read_review_files(review_state, config, permissions)
     return "\n".join(
         [
             "Task title:",
@@ -507,9 +509,9 @@ def _build_review_prompt(
             instruction,
             "",
             "Project:",
-            f"- id: {state['project'].get('id', '')}",
-            f"- name: {state['project'].get('name', '')}",
-            f"- repo_path: {state['project'].get('repo_path', '')}",
+            f"- id: {review_state['project'].get('id', '')}",
+            f"- name: {review_state['project'].get('name', '')}",
+            f"- repo_path: {review_state['project'].get('repo_path', '')}",
             "",
             "Recent workflow artifacts:",
             repr(artifact_summaries),
@@ -520,6 +522,15 @@ def _build_review_prompt(
             "Return a read-only review report. Do not produce a patch. Do not write files.",
         ]
     )
+
+
+def _review_state(state: TaskGraphState, config: AgentReviewConfig) -> TaskGraphState:
+    if config.cwd is None:
+        return state
+    cwd_text = generic._render_template(config.cwd, state)
+    repo_root = generic._project_root(state)
+    review_root = generic._resolve_cwd(repo_root, cwd_text)
+    return {**state, "project": {**state["project"], "repo_path": str(review_root)}}
 
 
 def _read_review_files(
@@ -533,28 +544,48 @@ def _read_review_files(
     included = []
     for raw_path in config.include_paths:
         relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
+        if not target_path.exists():
+            included.append({"path": relative_path, "skipped": "not found"})
+            continue
+        if target_path.is_dir():
+            for child in sorted(path for path in target_path.rglob("*") if path.is_file()):
+                child_relative = child.relative_to(repo_root).as_posix()
+                if not _read_allowed(child_relative, permissions):
+                    continue
+                included.append(_read_review_file(child_relative, child, config))
+            continue
         _ensure_read_allowed(relative_path, permissions)
         if not target_path.is_file():
             included.append({"path": relative_path, "skipped": "not a file"})
             continue
-        size = target_path.stat().st_size
-        if size > config.max_file_bytes:
-            included.append({"path": relative_path, "size_bytes": size, "skipped": "too large"})
-            continue
-        try:
-            content = target_path.read_text(encoding="utf-8")
-        except UnicodeDecodeError:
-            included.append({"path": relative_path, "size_bytes": size, "skipped": "binary"})
-            continue
-        included.append({"path": relative_path, "size_bytes": size, "content": content})
+        included.append(_read_review_file(relative_path, target_path, config))
     return included
 
 
-def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
+def _read_review_file(
+    relative_path: str,
+    target_path: Path,
+    config: AgentReviewConfig,
+) -> dict[str, Any]:
+    size = target_path.stat().st_size
+    if size > config.max_file_bytes:
+        return {"path": relative_path, "size_bytes": size, "skipped": "too large"}
+    try:
+        content = target_path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return {"path": relative_path, "size_bytes": size, "skipped": "binary"}
+    return {"path": relative_path, "size_bytes": size, "content": content}
+
+
+def _read_allowed(relative_path: str, permissions: dict[str, Any]) -> bool:
     read_patterns = permissions.get("filesystem", {}).get("read", [])
-    if not read_patterns:
+    return bool(read_patterns) and generic._matches_any(relative_path, read_patterns)
+
+
+def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
+    if not permissions.get("filesystem", {}).get("read", []):
         raise generic.PermissionError("Workflow does not allow filesystem reads")
-    if not generic._matches_any(relative_path, read_patterns):
+    if not _read_allowed(relative_path, permissions):
         raise generic.PermissionError(
             f"Path is not allowed by workflow filesystem.read permissions: {relative_path}"
         )

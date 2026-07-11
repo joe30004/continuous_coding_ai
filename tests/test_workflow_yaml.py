@@ -81,7 +81,9 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:requirement_breakdown" in registry.keys()
     assert "builtin:agent_implement_in_worktree" in registry.keys()
     assert "builtin:git_worktree_create" in registry.keys()
+    assert "builtin:git_merge_worktree_branch" in registry.keys()
     assert "builtin:git_commit" in registry.keys()
+    assert "builtin:run_verify" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
@@ -314,6 +316,40 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("deliver", "builtin:deliver", ["commit_feature_branch"]),
             ],
         ),
+        (
+            "requirement_breakdown_v1.yaml",
+            "requirement_breakdown",
+            [
+                ("intake", "builtin:intake", []),
+                ("requirement_breakdown", "builtin:requirement_breakdown", ["intake"]),
+                ("deliver", "builtin:deliver", ["requirement_breakdown"]),
+            ],
+        ),
+        (
+            "development_implementation_v1.yaml",
+            "development_implementation",
+            [
+                ("create_worktree", "builtin:git_worktree_create", []),
+                (
+                    "implement_in_worktree",
+                    "builtin:agent_implement_in_worktree",
+                    ["create_worktree"],
+                ),
+                ("verify_in_worktree", "builtin:run_verify", ["implement_in_worktree"]),
+                ("review", "builtin:agent_review", ["verify_in_worktree"]),
+                ("commit_feature_branch", "builtin:git_commit", ["review"]),
+                ("deliver", "builtin:deliver", ["commit_feature_branch"]),
+            ],
+        ),
+        (
+            "integration_merge_v1.yaml",
+            "integration_merge",
+            [
+                ("merge_to_main", "builtin:git_merge_worktree_branch", []),
+                ("verify_after_merge", "builtin:run_verify", ["merge_to_main"]),
+                ("deliver", "builtin:deliver", ["verify_after_merge"]),
+            ],
+        ),
     ],
 )
 def test_priority_software_workflows_validate_against_builtin_registry(
@@ -343,6 +379,20 @@ def test_one_sentence_to_product_workflow_declares_three_phases():
     assert {node.phase for node in workflow.spec.nodes} == {"understand", "implement", "integrate"}
     assert workflow.metadata.category == "engineering"
     assert workflow.metadata.pinned is True
+
+
+def test_three_stage_pipeline_workflows_are_engineering_pinned_workflows():
+    for filename, phase_id in [
+        ("requirement_breakdown_v1.yaml", "understand"),
+        ("development_implementation_v1.yaml", "implement"),
+        ("integration_merge_v1.yaml", "integrate"),
+    ]:
+        workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name(filename))
+
+        assert workflow.metadata.category == "engineering"
+        assert workflow.metadata.pinned is True
+        assert [phase.id for phase in workflow.spec.phases] == [phase_id]
+        assert {node.phase for node in workflow.spec.nodes} == {phase_id}
 
 
 def test_workflow_validation_rejects_duplicate_phase_ids():

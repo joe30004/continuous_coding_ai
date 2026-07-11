@@ -103,6 +103,47 @@ def test_repository_creates_pipeline_task_with_three_steps(sqlite_path):
     assert detail.events[0].payload["execution_mode"] == "pipeline"
 
 
+def test_repository_creates_real_three_stage_pipeline_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    task = repository.create_task(
+        "Pipeline",
+        "Run one-sentence pipeline",
+        pipeline_steps=[
+            {
+                "step_key": "requirements",
+                "step_name": "需求理解与任务拆分",
+                "workflow_id": "requirement_breakdown",
+            },
+            {
+                "step_key": "development",
+                "step_name": "开发实现",
+                "workflow_id": "development_implementation",
+            },
+            {
+                "step_key": "integration",
+                "step_name": "集成合并",
+                "workflow_id": "integration_merge",
+            },
+        ],
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert [step.step_key for step in detail.pipeline_steps] == [
+        "requirements",
+        "development",
+        "integration",
+    ]
+    assert [step.workflow_id for step in detail.pipeline_steps] == [
+        "requirement_breakdown",
+        "development_implementation",
+        "integration_merge",
+    ]
+    assert all(step.workflow_version == "1" for step in detail.pipeline_steps)
+    assert all(step.workflow_sha256.startswith("sha256:") for step in detail.pipeline_steps)
+
+
 def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(
@@ -405,6 +446,39 @@ def test_repository_creates_and_reads_task_detail(sqlite_path):
     assert detail.artifacts == [artifact]
 
 
+def test_repository_lists_artifacts_for_workflow_runs_in_requested_order(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+    first = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=1)
+    second = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=2)
+    first_artifact = repository.create_artifact(
+        task.id,
+        "REQUIREMENT_PACKAGE",
+        "Requirement package",
+        {"summary": "first"},
+        workflow_run_id=first.id,
+    )
+    second_artifact = repository.create_artifact(
+        task.id,
+        "WORKTREE_CREATED",
+        "Worktree created",
+        {"summary": "second"},
+        workflow_run_id=second.id,
+    )
+
+    artifacts = repository.list_artifacts_for_workflow_runs([second.id, first.id])
+
+    assert [artifact.id for artifact in artifacts] == [second_artifact.id, first_artifact.id]
+
+
 def test_repository_copies_artifact_stage_metadata_to_event(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Persist artifact metadata")
@@ -534,10 +608,13 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "deploy",
         "docs_publish",
         "infra_plan_apply",
+        "development_implementation",
+        "integration_merge",
         "issue_triage",
         "one_sentence_to_product",
         "pr_review",
         "release",
+        "requirement_breakdown",
         "scheduled_maintenance",
         "security_scan",
         "static_file_generation",
@@ -556,16 +633,20 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     by_id = {definition.id: definition for definition in first}
     assert by_id["one_sentence_to_product"].category == "engineering"
     assert by_id["one_sentence_to_product"].pinned is True
+    engineering_ids = {
+        "one_sentence_to_product",
+        "requirement_breakdown",
+        "development_implementation",
+        "integration_merge",
+    }
     assert all(
-        definition.category == "default"
+        definition.category == "engineering"
         for definition in first
-        if definition.id != "one_sentence_to_product"
+        if definition.id in engineering_ids
     )
-    assert all(
-        definition.pinned is False
-        for definition in first
-        if definition.id != "one_sentence_to_product"
-    )
+    assert all(definition.category == "default" for definition in first if definition.id not in engineering_ids)
+    assert all(definition.pinned is True for definition in first if definition.id in engineering_ids)
+    assert all(definition.pinned is False for definition in first if definition.id not in engineering_ids)
 
 
 def test_repository_persists_and_updates_workflow_display_metadata(sqlite_path):

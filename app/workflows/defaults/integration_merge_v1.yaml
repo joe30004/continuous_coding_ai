@@ -1,0 +1,48 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: integration_merge
+  version: 1
+  name: 集成合并
+  description: 将 feature branch 合并回默认分支，并在合并后运行验证。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: merge_to_main
+
+  phases:
+    - id: integrate
+      name: 集成合并
+      description: 合并 feature branch，记录冲突并在合并后验证。
+      order: 1
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["git"]
+        - argv: ["python"]
+
+  nodes:
+    - id: merge_to_main
+      uses: builtin:git_merge_worktree_branch
+      phase: integrate
+      with:
+        target_branch: "{{ project.default_branch }}"
+        source_branch: "{{ artifacts.commit_feature_branch.branch_name }}"
+        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
+        timeout_seconds: 300
+
+    - id: verify_after_merge
+      uses: builtin:run_verify
+      phase: integrate
+      needs: [merge_to_main]
+      with:
+        cwd: "{{ project.repo_path }}"
+        timeout_seconds: 600
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: integrate
+      needs: [verify_after_merge]

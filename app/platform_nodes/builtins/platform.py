@@ -2,6 +2,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import subprocess
 import urllib.error
 import urllib.request
@@ -119,6 +120,17 @@ class GitCommitConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class GitMergeWorktreeBranchConfig(BaseModel):
+    target_branch: str
+    source_branch: str | None = None
+    worktree_path: str | None = None
+    message: str | None = None
+    abort_on_conflict: bool = True
+    timeout_seconds: float = Field(default=300, gt=0, le=600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class UploadArtifactConfig(BaseModel):
     path: str
     artifact_name: str | None = None
@@ -151,6 +163,10 @@ class CommandWrapperConfig(BaseModel):
     timeout_seconds: float = Field(default=300, gt=0, le=600)
 
     model_config = ConfigDict(extra="forbid")
+
+
+class RunVerifyConfig(CommandWrapperConfig):
+    pass
 
 
 class RunTestsConfig(CommandWrapperConfig):
@@ -501,6 +517,131 @@ def git_worktree_create(
     return {**next_state, "status": "SUCCEEDED"}
 
 
+def git_merge_worktree_branch(
+    state: TaskGraphState,
+    config: GitMergeWorktreeBranchConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = generic._project_root(state)
+    permissions = runtime.get("permissions", {})
+    target_branch = _sanitize_branch_name(generic._render_template(config.target_branch, state))
+    source_branch = (
+        _sanitize_branch_name(generic._render_template(config.source_branch, state))
+        if config.source_branch
+        else None
+    )
+    worktree_path_text = (
+        generic._render_template(config.worktree_path, state) if config.worktree_path else None
+    )
+    worktree_path = _resolve_git_cwd(repo_root, worktree_path_text) if worktree_path_text else None
+    message = (
+        generic._render_template(config.message, state)
+        if config.message
+        else f"Merge {source_branch or 'feature branch'} into {target_branch}"
+    )
+    _ensure_command_allowed_by_name("git", permissions)
+    _ensure_clean_git_worktree(repo_root, config.timeout_seconds)
+
+    if source_branch is None:
+        if worktree_path is None:
+            raise generic.PermissionError("source_branch or worktree_path is required")
+        branch_result = _run_subprocess(
+            ["git", "branch", "--show-current"],
+            cwd=worktree_path,
+            timeout_seconds=config.timeout_seconds,
+        )
+        if branch_result["exit_code"] != 0 or branch_result["timed_out"]:
+            raise RuntimeError(branch_result["stderr"] or "git branch --show-current failed")
+        source_branch = _sanitize_branch_name(branch_result["stdout"].strip())
+        message = (
+            generic._render_template(config.message, state)
+            if config.message
+            else f"Merge {source_branch} into {target_branch}"
+        )
+
+    verify_source = _run_subprocess(
+        ["git", "rev-parse", "--verify", source_branch],
+        cwd=repo_root,
+        timeout_seconds=config.timeout_seconds,
+    )
+    if verify_source["exit_code"] != 0 or verify_source["timed_out"]:
+        raise RuntimeError(verify_source["stderr"] or f"Source branch not found: {source_branch}")
+
+    checkout_result = _run_subprocess(
+        ["git", "checkout", target_branch],
+        cwd=repo_root,
+        timeout_seconds=config.timeout_seconds,
+    )
+    if checkout_result["exit_code"] != 0 or checkout_result["timed_out"]:
+        raise RuntimeError(checkout_result["stderr"] or f"git checkout failed: {target_branch}")
+
+    merge_result = _run_subprocess(
+        ["git", "merge", "--no-ff", source_branch, "-m", message],
+        cwd=repo_root,
+        timeout_seconds=config.timeout_seconds,
+    )
+    merged = merge_result["exit_code"] == 0 and not merge_result["timed_out"]
+    conflicts: list[str] = []
+    aborted = False
+    merge_commit_sha = None
+    if merged:
+        sha_result = _run_subprocess(
+            ["git", "rev-parse", "HEAD"], cwd=repo_root, timeout_seconds=config.timeout_seconds
+        )
+        merge_commit_sha = sha_result["stdout"].strip() if sha_result["exit_code"] == 0 else None
+    else:
+        conflict_result = _run_subprocess(
+            ["git", "diff", "--name-only", "--diff-filter=U"],
+            cwd=repo_root,
+            timeout_seconds=config.timeout_seconds,
+        )
+        if conflict_result["exit_code"] == 0 and not conflict_result["timed_out"]:
+            conflicts = [line for line in conflict_result["stdout"].splitlines() if line.strip()]
+        if config.abort_on_conflict:
+            abort_result = _run_subprocess(
+                ["git", "merge", "--abort"], cwd=repo_root, timeout_seconds=config.timeout_seconds
+            )
+            aborted = abort_result["exit_code"] == 0 and not abort_result["timed_out"]
+
+    stage_status = STAGE_STATUS_COMPLETED if merged else STAGE_STATUS_FAILED
+    payload = _artifact_payload(
+        stage="DELIVER",
+        stage_status=stage_status,
+        summary="Merged feature branch into target branch." if merged else "Git merge failed.",
+        ui_title="Git merge result",
+        values={
+            "type": "MERGE_RESULT",
+            "merged": merged,
+            "target_branch": target_branch,
+            "source_branch": source_branch,
+            "merge_commit_sha": merge_commit_sha,
+            "worktree_path": str(worktree_path) if worktree_path else None,
+            "conflicts": conflicts,
+            "aborted": aborted,
+            "message": message,
+            "stdout": merge_result["stdout"],
+            "stderr": merge_result["stderr"],
+            "exit_code": merge_result["exit_code"],
+            "timed_out": merge_result["timed_out"],
+        },
+        preview_fields=[
+            preview_field("Merged", merged),
+            preview_field("Source", source_branch),
+            preview_field("Target", target_branch),
+            preview_field("Conflicts", len(conflicts)),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="DELIVER",
+        stage_status=stage_status,
+        artifact_type="MERGE_RESULT",
+        name="Git merge result",
+        payload=payload,
+    )
+    return {**next_state, "status": "SUCCEEDED" if merged else "FAILED"}
+
+
 def git_commit(
     state: TaskGraphState,
     config: GitCommitConfig,
@@ -670,6 +811,21 @@ def download_artifact(
     return {**next_state, "status": "SUCCEEDED"}
 
 
+def run_verify(
+    state: TaskGraphState, config: RunVerifyConfig, runtime: dict[str, Any]
+) -> TaskGraphState:
+    default_command = state["project"].get("verify_command") or "python -m pytest"
+    return _run_quality_command(
+        state,
+        config,
+        runtime,
+        default_argv=shlex.split(default_command),
+        artifact_type="VERIFY_RESULT",
+        name="Verification result",
+        ui_title="Verification result",
+    )
+
+
 def run_tests(
     state: TaskGraphState, config: RunTestsConfig, runtime: dict[str, Any]
 ) -> TaskGraphState:
@@ -822,6 +978,17 @@ def _run_subprocess(argv: list[str], *, cwd: Path, timeout_seconds: float) -> di
         "passed": exit_code == 0 and not timed_out,
         "timed_out": timed_out,
     }
+
+
+def _sanitize_branch_name(value: str) -> str:
+    branch_name = value.strip()
+    if not branch_name:
+        raise generic.PermissionError("Git branch name is required")
+    if branch_name.startswith("-"):
+        raise generic.PermissionError(f"Git branch name cannot start with '-': {value}")
+    if any(part in {"", ".", ".."} for part in branch_name.split("/")):
+        raise generic.PermissionError(f"Invalid git branch name: {value}")
+    return branch_name
 
 
 def _sanitize_branch_segment(value: str) -> str:

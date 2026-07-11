@@ -269,6 +269,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Git",
     )
     registry.register(
+        key="builtin:git_merge_worktree_branch",
+        stage="DELIVER",
+        artifact_type="MERGE_RESULT",
+        node_fn=platform.git_merge_worktree_branch,
+        config_schema=platform.GitMergeWorktreeBranchConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=("MERGE_RESULT",),
+        title="Git merge worktree branch",
+        description="Merge a committed worktree feature branch into the target branch.",
+        category="Git",
+    )
+    registry.register(
         key="builtin:git_commit",
         stage="DELIVER",
         artifact_type="GIT_COMMIT_CREATED",
@@ -306,6 +319,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         title="Download artifact",
         description="Write selected artifact payload data to a permitted project file.",
         category="Artifacts",
+    )
+    registry.register(
+        key="builtin:run_verify",
+        stage="VERIFY",
+        artifact_type="VERIFY_RESULT",
+        node_fn=platform.run_verify,
+        config_schema=platform.RunVerifyConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=("VERIFY_RESULT",),
+        title="Run verify",
+        description="Run the project verification command.",
+        category="Verification",
     )
     registry.register(
         key="builtin:run_tests",

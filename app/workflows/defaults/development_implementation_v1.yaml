@@ -1,0 +1,113 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: development_implementation
+  version: 1
+  name: 开发实现
+  description: 基于 requirement package 创建 worktree，完成实现、自测、review 并提交 feature branch。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: create_worktree
+
+  phases:
+    - id: implement
+      name: 开发实现
+      description: 创建需求级 worktree，在隔离分支中实现、验证、审查并提交。
+      order: 1
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      read:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+        - "README*"
+        - "pyproject.toml"
+      write:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+    commands:
+      allow:
+        - argv: ["git"]
+        - argv: ["python"]
+
+  nodes:
+    - id: create_worktree
+      uses: builtin:git_worktree_create
+      phase: implement
+      with:
+        branch_prefix: feature
+        base_branch: "{{ project.default_branch }}"
+        worktree_dir: ".task-manager/worktrees"
+        timeout_seconds: 300
+
+    - id: implement_in_worktree
+      uses: builtin:agent_implement_in_worktree
+      phase: implement
+      needs: [create_worktree]
+      with:
+        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Implement this requirement package in the created worktree:
+
+          {{ artifacts.requirement_breakdown.package }}
+
+          Follow the acceptance criteria and task dependencies.
+          Add or update tests where appropriate.
+        allowed_paths:
+          - "app/**"
+          - "src/**"
+          - "tests/**"
+          - "DOCS/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: verify_in_worktree
+      uses: builtin:run_verify
+      phase: implement
+      needs: [implement_in_worktree]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        timeout_seconds: 600
+
+    - id: review
+      uses: builtin:agent_review
+      phase: implement
+      needs: [verify_in_worktree]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Review the worktree implementation against the requirement package:
+
+          {{ artifacts.requirement_breakdown.package }}
+
+          Check correctness, missing acceptance criteria, test coverage, and merge risk.
+        model: claude-opus-4-8
+        effort: high
+        include_paths:
+          - "app"
+          - "src"
+          - "tests"
+          - "DOCS"
+
+    - id: commit_feature_branch
+      uses: builtin:git_commit
+      phase: implement
+      needs: [review]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        message: "Implement {{ task.title }}"
+        timeout_seconds: 300
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: implement
+      needs: [commit_feature_branch]

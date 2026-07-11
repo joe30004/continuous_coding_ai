@@ -552,6 +552,72 @@ async def test_pipeline_activities_run_distinct_steps_in_order(sqlite_path, monk
     assert {run.status for run in detail.workflow_runs} == {"SUCCEEDED"}
 
 
+async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run three workflows",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_c", "step_name": "Workflow C", "workflow_id": "default_builtin"},
+        ],
+    )
+    captured_initial_artifacts = []
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+        workflow=None,
+        initial_artifacts=None,
+    ):
+        initial_artifacts = list(initial_artifacts or [])
+        captured_initial_artifacts.append(initial_artifacts)
+        if project.get("pipeline_step_order") == 1:
+            artifact = graph_artifact(
+                artifact_type="REQUIREMENT_PACKAGE",
+                name="Requirement package",
+                stage="PLAN",
+                payload={"node_id": "requirement_breakdown", "package": "Goal: ship it"},
+            )
+            emit_artifact(callbacks, task_id, artifact)
+            return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[artifact])
+        artifact = graph_artifact(
+            artifact_type="IMPLEMENT_RESULT",
+            name="Implementation result",
+            stage="IMPLEMENT",
+            sequence=len(initial_artifacts) + 1,
+            payload={"node_id": "implement_in_worktree", "status": "ok"},
+        )
+        emit_artifact(callbacks, task_id, artifact)
+        return GraphResult(
+            task_id=task_id,
+            status="SUCCEEDED",
+            artifacts=[*initial_artifacts, artifact],
+        )
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    first = await activities.start_pipeline_step(task.id, 1, [])
+    first_result = await activities.run_task_graph_for_workflow_run(task.id, first["workflow_run_id"])
+    await activities.complete_pipeline_step(first_result)
+    second = await activities.start_pipeline_step(task.id, 2, [first_result])
+    second_result = await activities.run_task_graph_for_workflow_run(task.id, second["workflow_run_id"])
+
+    assert first_result["artifact_count"] == 1
+    assert second_result["artifact_count"] == 1
+    assert captured_initial_artifacts[0] == []
+    assert captured_initial_artifacts[1][0]["type"] == "REQUIREMENT_PACKAGE"
+    assert captured_initial_artifacts[1][0]["sequence"] == 1
+    assert captured_initial_artifacts[1][0]["payload"]["node_id"] == "requirement_breakdown"
+    assert captured_initial_artifacts[1][0]["payload"]["package"] == "Goal: ship it"
+
+
 async def test_pipeline_step_failure_stops_before_downstream_step(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(

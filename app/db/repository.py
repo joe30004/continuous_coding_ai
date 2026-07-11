@@ -641,13 +641,22 @@ class TaskRepository:
             if workflow_path.exists():
                 yaml_text = workflow_path.read_text(encoding="utf-8")
                 workflow = load_workflow_yaml_text(yaml_text)
-                records.append(
-                    self.create_workflow_definition(
-                        yaml_text,
-                        is_active=self.get_active_workflow_definition(workflow.metadata.id) is None,
-                        is_builtin=True,
+                try:
+                    records.append(
+                        self.create_workflow_definition(
+                            yaml_text,
+                            is_active=self.get_active_workflow_definition(workflow.metadata.id) is None,
+                            is_builtin=True,
+                        )
                     )
-                )
+                except WorkflowDefinitionConflictError:
+                    existing = self.get_workflow_definition(
+                        workflow.metadata.id,
+                        workflow.metadata.version,
+                    )
+                    if existing is None:
+                        raise
+                    records.append(existing)
         return records
 
     def get_workflow_definition(
@@ -1552,6 +1561,24 @@ class TaskRepository:
                 (event_id,),
             ).fetchone()
         return _event_from_row(row)
+
+    def list_artifacts_for_workflow_runs(self, workflow_run_ids: list[str]) -> list[ArtifactRecord]:
+        if not workflow_run_ids:
+            return []
+        placeholders = ", ".join("?" for _ in workflow_run_ids)
+        order_expression = "CASE workflow_run_id " + " ".join(
+            f"WHEN ? THEN {index}" for index, _workflow_run_id in enumerate(workflow_run_ids)
+        ) + " END"
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM artifacts
+                WHERE workflow_run_id IN ({placeholders})
+                ORDER BY {order_expression}, id ASC
+                """,
+                (*workflow_run_ids, *workflow_run_ids),
+            ).fetchall()
+        return [_artifact_from_row(row) for row in rows]
 
     def create_artifact(
         self,
