@@ -760,13 +760,19 @@ def test_repository_publish_same_version_draft_bumps_version(sqlite_path):
         "  version: 1",
         "  version: 1\n  description: Changed same-version workflow",
         1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: Renamed same-version workflow",
+        1,
     )
 
     repository.save_workflow_draft("default_builtin", changed_same_version)
     published = repository.publish_workflow_draft("default_builtin")
 
     assert published.version == "2"
+    assert published.name == "Renamed same-version workflow"
     assert published.description == "Changed same-version workflow"
+    assert published.normalized_json["metadata"]["name"] == "Renamed same-version workflow"
     assert published.normalized_json["metadata"]["version"] == 2
     assert published.is_active is True
     assert repository.get_workflow_draft("default_builtin") is None

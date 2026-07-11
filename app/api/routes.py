@@ -619,6 +619,24 @@ def ui() -> str:
       overflow-x: auto;
       overflow-y: hidden;
     }
+    .table-pagination {
+      align-items: center;
+      background: #f8fafc;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      justify-content: flex-end;
+      padding: 0.65rem 0.72rem;
+    }
+    .table-pagination-summary {
+      color: var(--muted);
+      font-size: 0.82rem;
+      margin-right: auto;
+    }
+    .table-pagination button {
+      padding: 0.36rem 0.62rem;
+    }
     .workflow-definition-table {
       border-collapse: separate;
       border-spacing: 0;
@@ -1445,6 +1463,7 @@ def ui() -> str:
       'integration_merge',
     ];
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
+    const DEFAULT_TABLE_PAGE_SIZE = 20;
     const state = {
       route: 'overview',
       projects: [],
@@ -1454,9 +1473,11 @@ def ui() -> str:
       workflowSearch: '',
       workflowCategoryFilter: '',
       workflowPinnedFilter: 'all',
+      workflowPage: 1,
       workflowDetailsByKey: {},
       builtins: [],
       selectedBuiltinKey: null,
+      builtinPage: 1,
       backends: [],
       backendProfiles: null,
       editableWorkflow: null,
@@ -1775,6 +1796,47 @@ def ui() -> str:
       return sortedWorkflows(state.workflows).filter(workflowMatchesFilters);
     }
 
+    function totalPagesFor(totalRows, pageSize = DEFAULT_TABLE_PAGE_SIZE) {
+      if (!totalRows) return 1;
+      return Math.max(1, Math.ceil(totalRows / pageSize));
+    }
+
+    function clampPage(page, totalRows, pageSize = DEFAULT_TABLE_PAGE_SIZE) {
+      const numericPage = Number.parseInt(page, 10);
+      const safePage = Number.isFinite(numericPage) && numericPage > 0 ? numericPage : 1;
+      return Math.min(safePage, totalPagesFor(totalRows, pageSize));
+    }
+
+    function pageSlice(rows, page, pageSize = DEFAULT_TABLE_PAGE_SIZE) {
+      const start = (clampPage(page, rows.length, pageSize) - 1) * pageSize;
+      return rows.slice(start, start + pageSize);
+    }
+
+    function paginationRangeLabel(page, totalRows, pageSize = DEFAULT_TABLE_PAGE_SIZE) {
+      if (!totalRows) return '0 / 0';
+      const safePage = clampPage(page, totalRows, pageSize);
+      const start = (safePage - 1) * pageSize + 1;
+      const end = Math.min(start + pageSize - 1, totalRows);
+      return `${start}-${end} / ${totalRows}`;
+    }
+
+    function renderPaginationControls(kind, page, totalRows, pageSize = DEFAULT_TABLE_PAGE_SIZE) {
+      const safePage = clampPage(page, totalRows, pageSize);
+      const totalPages = totalPagesFor(totalRows, pageSize);
+      const previousDisabled = safePage <= 1 ? 'disabled' : '';
+      const nextDisabled = safePage >= totalPages ? 'disabled' : '';
+      return `
+        <div class="table-pagination" aria-label="${escapeHtml(kind)} pagination">
+          <span class="table-pagination-summary">
+            ${escapeHtml(paginationRangeLabel(safePage, totalRows, pageSize))}
+            · 第 ${escapeHtml(safePage)} / ${escapeHtml(totalPages)} 页
+          </span>
+          <button type="button" class="secondary" data-${escapeHtml(kind)}-page="previous" ${previousDisabled}>上一页</button>
+          <button type="button" class="secondary" data-${escapeHtml(kind)}-page="next" ${nextDisabled}>下一页</button>
+        </div>
+      `;
+    }
+
     function workflowCategories() {
       return [...new Set(state.workflows.map(workflowCategory))].sort((a, b) => a.localeCompare(b));
     }
@@ -1902,18 +1964,113 @@ def ui() -> str:
       document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
     }
 
+    function yamlStringScalar(value) {
+      return JSON.stringify(String(value));
+    }
+
+    function readYamlScalar(value) {
+      const withoutComment = String(value || '').replace(/\\s+#.*$/, '').trim();
+      if (!withoutComment) return '';
+      if (withoutComment.startsWith('"')) {
+        try {
+          return JSON.parse(withoutComment);
+        } catch (_) {
+          return withoutComment.slice(1, withoutComment.endsWith('"') ? -1 : undefined);
+        }
+      }
+      if (withoutComment.startsWith("'")) {
+        const body = withoutComment.endsWith("'")
+          ? withoutComment.slice(1, -1)
+          : withoutComment.slice(1);
+        return body.replace(/''/g, "'");
+      }
+      return withoutComment;
+    }
+
+    function readDraftYamlMetadataName(yamlText) {
+      const lines = String(yamlText || '').split(/\\r?\\n/);
+      let metadataIndent = null;
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const indent = line.match(/^\\s*/)[0].length;
+        if (metadataIndent === null) {
+          if (/^metadata\\s*:\\s*(?:#.*)?$/.test(trimmed)) metadataIndent = indent;
+          continue;
+        }
+        if (indent <= metadataIndent) break;
+        const nameMatch = line.match(/^\\s*name\\s*:\\s*(.*)$/);
+        if (nameMatch) return readYamlScalar(nameMatch[1]);
+      }
+      return null;
+    }
+
+    function writeDraftYamlMetadataName(yamlText, nextName) {
+      const source = String(yamlText || '');
+      const newline = source.includes('\r\n') ? '\r\n' : '\n';
+      const lines = source.split(/\\r?\\n/);
+      let metadataLineIndex = -1;
+      let metadataIndent = 0;
+      let insertIndex = -1;
+      let childIndent = null;
+      let nameLineIndex = -1;
+      for (let index = 0; index < lines.length; index += 1) {
+        const line = lines[index];
+        const trimmed = line.trim();
+        if (!trimmed || trimmed.startsWith('#')) continue;
+        const indent = line.match(/^\\s*/)[0].length;
+        if (metadataLineIndex < 0) {
+          if (/^metadata\\s*:\\s*(?:#.*)?$/.test(trimmed)) {
+            metadataLineIndex = index;
+            metadataIndent = indent;
+            insertIndex = index + 1;
+          }
+          continue;
+        }
+        if (indent <= metadataIndent) break;
+        if (childIndent === null) childIndent = line.match(/^\\s*/)[0];
+        insertIndex = index + 1;
+        if (/^\\s*name\\s*:/.test(line)) {
+          nameLineIndex = index;
+          childIndent = line.match(/^\\s*/)[0];
+          break;
+        }
+      }
+      if (metadataLineIndex < 0) return null;
+      const indentText = childIndent || `${' '.repeat(metadataIndent)}  `;
+      const nameLine = `${indentText}name: ${yamlStringScalar(nextName)}`;
+      if (nameLineIndex >= 0) {
+        lines[nameLineIndex] = nameLine;
+      } else {
+        lines.splice(insertIndex, 0, nameLine);
+      }
+      return lines.join(newline);
+    }
+
     function draftWorkflowTitle(fallbackDefinition = null) {
       const documentValue = parseDraftDocument();
-      return documentValue?.metadata?.name || fallbackDefinition?.name || 'Workflow Draft';
+      const yamlText = document.querySelector('#workflow-draft-text').value;
+      return documentValue?.metadata?.name
+        || readDraftYamlMetadataName(yamlText)
+        || fallbackDefinition?.name
+        || 'Workflow Draft';
     }
 
     function updateDraftWorkflowTitle(nextName) {
       const documentValue = parseDraftDocument();
       const title = String(nextName || '').trim();
-      if (!documentValue || !title) return false;
-      if (!isObject(documentValue.metadata)) documentValue.metadata = {};
-      documentValue.metadata.name = title;
-      writeDraftDocument(documentValue);
+      if (!title) return false;
+      if (documentValue) {
+        if (!isObject(documentValue.metadata)) documentValue.metadata = {};
+        documentValue.metadata.name = title;
+        writeDraftDocument(documentValue);
+        renderDraftValidation('#workflow-draft-result', null);
+        return true;
+      }
+      const textarea = document.querySelector('#workflow-draft-text');
+      const updatedYaml = writeDraftYamlMetadataName(textarea.value, title);
+      if (updatedYaml === null) return false;
+      textarea.value = updatedYaml;
       renderDraftValidation('#workflow-draft-result', null);
       return true;
     }
@@ -1939,7 +2096,7 @@ def ui() -> str:
       input.addEventListener('change', () => {
         if (!updateDraftWorkflowTitle(input.value)) {
           input.value = draftWorkflowTitle(fallbackDefinition);
-          showMessage('当前草稿不是 JSON，无法通过标题输入更新 metadata.name。', 'warn');
+          showMessage('无法更新当前草稿的 metadata.name；请检查 Workflow YAML/JSON。', 'warn');
           return;
         }
         renderWorkflowTitleEditor(fallbackDefinition);
@@ -2657,7 +2814,9 @@ def ui() -> str:
         listTarget.innerHTML = '<p class="muted">没有匹配当前筛选条件的 Workflow。</p>';
         return;
       }
-      const rows = workflows.map((workflow) => {
+      state.workflowPage = clampPage(state.workflowPage, workflows.length);
+      const pageWorkflows = pageSlice(workflows, state.workflowPage);
+      const rows = pageWorkflows.map((workflow) => {
         const key = workflowKey(workflow.id, workflow.version);
         const selected = key === state.selectedWorkflowKey ? 'selected' : '';
         const activeStatus = workflow.is_active ? 'SUCCEEDED' : 'PENDING';
@@ -2719,6 +2878,7 @@ def ui() -> str:
           </thead>
           <tbody>${rows}</tbody>
         </table>
+        ${renderPaginationControls('workflow', state.workflowPage, workflows.length)}
       `;
       listTarget.querySelectorAll('[data-workflow-pin]').forEach((button) => {
         button.addEventListener('click', () => toggleWorkflowPinned(button.dataset.workflowPin));
@@ -2737,6 +2897,17 @@ def ui() -> str:
       });
       listTarget.querySelectorAll('[data-workflow-delete]').forEach((button) => {
         button.addEventListener('click', () => deleteWorkflow(button.dataset.workflowDelete));
+      });
+      listTarget.querySelectorAll('[data-workflow-page]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const totalPages = totalPagesFor(workflows.length);
+          if (button.dataset.workflowPage === 'previous') {
+            state.workflowPage = clampPage(state.workflowPage - 1, workflows.length);
+          } else if (button.dataset.workflowPage === 'next') {
+            state.workflowPage = Math.min(state.workflowPage + 1, totalPages);
+          }
+          renderWorkflowList();
+        });
       });
     }
 
@@ -3986,7 +4157,7 @@ def ui() -> str:
     }
 
     async function loadWorkflows({ mode = 'list' } = {}) {
-      state.workflows = await api('/workflows?limit=100');
+      state.workflows = await api('/workflows?limit=200');
       const selectedExists = state.workflows.some(
         (workflow) => workflowKey(workflow.id, workflow.version) === state.selectedWorkflowKey
       );
@@ -4066,7 +4237,9 @@ def ui() -> str:
         listTarget.innerHTML = '<p class="muted">暂无 builtin 节点。</p>';
         return;
       }
-      const rows = state.builtins.map((node) => {
+      state.builtinPage = clampPage(state.builtinPage, state.builtins.length);
+      const pageBuiltins = pageSlice(state.builtins, state.builtinPage);
+      const rows = pageBuiltins.map((node) => {
         const selected = node.key === state.selectedBuiltinKey ? 'selected' : '';
         return `
           <tr class="${selected}" data-builtin-key="${escapeHtml(node.key)}">
@@ -4106,6 +4279,7 @@ def ui() -> str:
           </thead>
           <tbody>${rows}</tbody>
         </table>
+        ${renderPaginationControls('builtin', state.builtinPage, state.builtins.length)}
       `;
       listTarget.querySelectorAll('[data-builtin-key]').forEach((row) => {
         row.addEventListener('click', () => navigateBuiltinDetail(row.dataset.builtinKey));
@@ -4116,10 +4290,22 @@ def ui() -> str:
           navigateBuiltinDetail(button.dataset.builtinView);
         });
       });
+      listTarget.querySelectorAll('[data-builtin-page]').forEach((button) => {
+        button.addEventListener('click', () => {
+          const totalPages = totalPagesFor(state.builtins.length);
+          if (button.dataset.builtinPage === 'previous') {
+            state.builtinPage = clampPage(state.builtinPage - 1, state.builtins.length);
+          } else if (button.dataset.builtinPage === 'next') {
+            state.builtinPage = Math.min(state.builtinPage + 1, totalPages);
+          }
+          renderBuiltins();
+        });
+      });
     }
 
     async function loadBuiltins() {
       state.builtins = await api('/builtins');
+      state.builtinPage = 1;
       renderBuiltins();
       if (state.route === 'builtin-detail') renderBuiltinDetail(selectedBuiltin());
     }
@@ -5410,14 +5596,17 @@ def ui() -> str:
       bindRequired('#task-execution-mode', 'change', updateTaskExecutionMode);
       bindRequired('#workflow-search', 'input', (event) => {
         state.workflowSearch = event.target.value;
+        state.workflowPage = 1;
         renderWorkflowList();
       });
       bindRequired('#workflow-category-filter', 'change', (event) => {
         state.workflowCategoryFilter = event.target.value;
+        state.workflowPage = 1;
         renderWorkflowList();
       });
       bindRequired('#workflow-pinned-filter', 'change', (event) => {
         state.workflowPinnedFilter = event.target.value || 'all';
+        state.workflowPage = 1;
         renderWorkflowList();
       });
       bindRequired('#workflow-select', 'change', async (event) => {

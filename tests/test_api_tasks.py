@@ -339,6 +339,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "page-workflow-edit" in response.text
     assert "workflow-list" in response.text
     assert "workflow-count" in response.text
+    assert "DEFAULT_TABLE_PAGE_SIZE" in response.text
+    assert "renderPaginationControls" in response.text
+    assert "data-workflow-page" in response.text
+    assert "data-builtin-page" in response.text
     assert "workflow-definition-table" in response.text
     assert "workflow-definition-table--workflows" in response.text
     assert "workflow-definition-table--builtins" in response.text
@@ -378,6 +382,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-draft-result" in response.text
     assert "workflow-title-input" in response.text
     assert "updateDraftWorkflowTitle" in response.text
+    assert "readDraftYamlMetadataName" in response.text
+    assert "writeDraftYamlMetadataName" in response.text
+    assert "无法更新当前草稿的 metadata.name；请检查 Workflow YAML/JSON。" in response.text
     assert "workflow-node-select" in response.text
     assert "workflow-node-builtin-select" in response.text
     assert "workflow-node-config-form" in response.text
@@ -1038,11 +1045,13 @@ def test_workflow_draft_validate_and_publish_api(sqlite_path):
     published = publish_response.json()
     assert published["id"] == "default_builtin"
     assert published["version"] == "2"
+    assert published["name"] == "Editable draft workflow"
     assert published["is_active"] is True
 
     after_publish = client.get("/workflows/default_builtin")
     assert after_publish.status_code == 200
     assert after_publish.json()["active_version"] == "2"
+    assert after_publish.json()["active"]["name"] == "Editable draft workflow"
     assert after_publish.json()["draft"] is None
 
 
@@ -1053,6 +1062,10 @@ def test_workflow_publish_same_version_draft_bumps_version(sqlite_path):
     changed_same_version = yaml_text.replace(
         "  version: 1",
         "  version: 1\n  description: Changed same-version workflow",
+        1,
+    ).replace(
+        "name: 默认任务流程",
+        "name: Renamed same-version workflow",
         1,
     )
 
@@ -1067,7 +1080,9 @@ def test_workflow_publish_same_version_draft_bumps_version(sqlite_path):
     published = publish_response.json()
     assert published["id"] == "default_builtin"
     assert published["version"] == "2"
+    assert published["name"] == "Renamed same-version workflow"
     assert published["description"] == "Changed same-version workflow"
+    assert published["normalized_json"]["metadata"]["name"] == "Renamed same-version workflow"
     assert published["normalized_json"]["metadata"]["version"] == 2
 
 
