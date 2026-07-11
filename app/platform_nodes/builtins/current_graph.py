@@ -110,7 +110,7 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         side_effect_level="external",
         output_artifacts=("DIFF_PREVIEW", "IMPLEMENT_RESULT"),
         title="Agent implement",
-        description="Ask Claude for a patch proposal without writing files.",
+        description="Ask the configured agent backend for a patch proposal without writing files.",
         category="Agent",
     )
     registry.register(
@@ -136,7 +136,7 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         side_effect_level="external",
         output_artifacts=("REQUIREMENT_PACKAGE",),
         title="Requirement breakdown",
-        description="Turn a one-line request into a structured requirement package.",
+        description="Ask the configured agent backend to turn a request into a requirement package.",
         category="Agent",
     )
     registry.register(
@@ -149,7 +149,7 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         side_effect_level="external",
         output_artifacts=("DIFF_PREVIEW", "IMPLEMENT_RESULT"),
         title="Agent implement in worktree",
-        description="Ask Claude for a patch and apply it inside an isolated worktree.",
+        description="Ask the configured agent backend for a patch and apply it inside an isolated worktree.",
         category="Agent",
     )
     registry.register(
@@ -382,7 +382,7 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         side_effect_level="external",
         output_artifacts=("AGENT_REVIEW_RESULT",),
         title="Agent review",
-        description="Ask Claude for a read-only review report.",
+        description="Ask the configured agent backend for a read-only review report.",
         category="Agent",
     )
 

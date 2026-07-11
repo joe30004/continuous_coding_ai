@@ -628,14 +628,14 @@ def test_backends_api_lists_agent_backend_catalog(sqlite_path):
     assert "builtin:agent_implement" in anthropic["workflow_example"]
     local_cli = by_type["local_cli"]
     assert local_cli["capabilities"] == ["llm.call", "process.exec"]
-    assert local_cli["builtin_node_key"] == "builtin:agent_implement_cli"
+    assert local_cli["builtin_node_key"] == "builtin:agent_implement"
     assert local_cli["example_config"] == {
         "type": "local_cli",
         "command": ["claude", "-p"],
         "timeout_seconds": 600,
     }
     assert "command" in local_cli["config_schema"]["properties"]
-    assert "builtin:agent_implement_cli" in local_cli["workflow_example"]
+    assert "builtin:agent_implement" in local_cli["workflow_example"]
 
 
 def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):

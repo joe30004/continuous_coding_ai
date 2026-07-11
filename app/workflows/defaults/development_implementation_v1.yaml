@@ -12,6 +12,14 @@ metadata:
 spec:
   entrypoint: create_worktree
 
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
   phases:
     - id: implement
       name: 开发实现
@@ -36,6 +44,7 @@ spec:
         - "DOCS/**"
     commands:
       allow:
+        - argv: ["claude"]
         - argv: ["git"]
         - argv: ["python"]
 

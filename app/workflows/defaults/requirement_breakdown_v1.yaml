@@ -12,6 +12,14 @@ metadata:
 spec:
   entrypoint: intake
 
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
   phases:
     - id: understand
       name: 需求理解
@@ -21,6 +29,9 @@ spec:
   permissions:
     llm:
       allow: true
+    commands:
+      allow:
+        - argv: ["claude"]
 
   nodes:
     - id: intake

@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.platform_nodes.agent_backends.anthropic_sdk import AnthropicSdkBackend
-from app.platform_nodes.agent_backends.base import AgentBackendError, AgentPatchBackend
+from app.platform_nodes.agent_backends.base import AgentBackendError, AgentPatchBackend, AgentTextBackend
 from app.platform_nodes.agent_backends.local_cli import LocalCliBackend
 
 
@@ -26,7 +26,7 @@ def list_agent_backend_catalog(
         BackendCatalogEntry(
             type="anthropic_sdk",
             title="Anthropic SDK",
-            description="Call Claude through the Anthropic Python SDK to generate patch proposals.",
+            description="Call Claude through the Anthropic Python SDK for agent text generation.",
             capabilities=("llm.call",),
             builtin_node_key="builtin:agent_implement",
             config_schema=config_schemas.get("anthropic_sdk", {}),
@@ -45,11 +45,11 @@ def list_agent_backend_catalog(
             type="local_cli",
             title="Local CLI",
             description=(
-                "Run an allowlisted local agent CLI in non-interactive mode and read a "
-                "unified diff from stdout."
+                "Run an allowlisted local agent CLI in non-interactive mode and read "
+                "the generated text from stdout."
             ),
             capabilities=("llm.call", "process.exec"),
-            builtin_node_key="builtin:agent_implement_cli",
+            builtin_node_key="builtin:agent_implement",
             config_schema=config_schemas.get("local_cli", {}),
             example_config={
                 "type": "local_cli",
@@ -57,7 +57,7 @@ def list_agent_backend_catalog(
                 "timeout_seconds": 600,
             },
             workflow_example='''- id: implement
-  uses: builtin:agent_implement_cli
+  uses: builtin:agent_implement
   with:
     backend:
       type: local_cli
@@ -73,12 +73,12 @@ def list_agent_backend_catalog(
     ]
 
 
-def build_agent_patch_backend(
+def build_agent_text_backend(
     config: Any,
     *,
     system_prompt: str,
     output_label: str,
-) -> AgentPatchBackend:
+) -> AgentTextBackend:
     backend_config = config.backend
     backend_type = backend_config.type
     if backend_type == "anthropic_sdk":
@@ -93,5 +93,20 @@ def build_agent_patch_backend(
         return LocalCliBackend(
             command=backend_config.command,
             timeout_seconds=backend_config.timeout_seconds,
+            system_prompt=system_prompt,
         )
     raise AgentBackendError(f"Unknown agent backend type: {backend_type}")
+
+
+def build_agent_patch_backend(
+    config: Any,
+    *,
+    system_prompt: str,
+    output_label: str,
+) -> AgentPatchBackend:
+    backend = build_agent_text_backend(
+        config,
+        system_prompt=system_prompt,
+        output_label=output_label,
+    )
+    return backend

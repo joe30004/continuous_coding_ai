@@ -6,6 +6,7 @@ from app.platform_nodes.agent_backends.base import (
     AgentBackendError,
     AgentBackendTimeoutError,
     AgentPatchResponse,
+    AgentTextResponse,
 )
 
 _MAX_ERROR_CHARS = 4000
@@ -18,25 +19,39 @@ def _limit_message(text: str) -> str:
     return stripped[:_MAX_ERROR_CHARS] + "... [truncated]"
 
 
+def _combine_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
+    return "\n\n".join(
+        [
+            "System instructions:",
+            system_prompt,
+            "User prompt:",
+            prompt,
+        ]
+    )
+
+
 class LocalCliBackend:
     def __init__(
         self,
         *,
         command: list[str],
         timeout_seconds: int,
+        system_prompt: str,
     ) -> None:
         self.command = command
         self.timeout_seconds = timeout_seconds
+        self.system_prompt = system_prompt
 
-    def generate_patch(
+    def generate(
         self,
         *,
         prompt: str,
         repo_root: Path,
-    ) -> AgentPatchResponse:
+    ) -> AgentTextResponse:
+        full_prompt = _combine_system_and_user_prompt(self.system_prompt, prompt)
         try:
             completed = subprocess.run(
-                [*self.command, prompt],
+                [*self.command, full_prompt],
                 cwd=str(repo_root),
                 text=True,
                 capture_output=True,
@@ -61,4 +76,12 @@ class LocalCliBackend:
         if not text:
             raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
 
-        return AgentPatchResponse(text=text)
+        return AgentTextResponse(text=text)
+
+    def generate_patch(
+        self,
+        *,
+        prompt: str,
+        repo_root: Path,
+    ) -> AgentPatchResponse:
+        return self.generate(prompt=prompt, repo_root=repo_root)

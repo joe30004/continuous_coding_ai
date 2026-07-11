@@ -7,6 +7,15 @@ from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 
 
+BACKEND_AWARE_NODE_KEYS = {
+    "builtin:agent_implement",
+    "builtin:agent_implement_cli",
+    "builtin:agent_implement_in_worktree",
+    "builtin:agent_review",
+    "builtin:requirement_breakdown",
+}
+
+
 class WorkflowValidationError(ValueError):
     pass
 
@@ -15,6 +24,8 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
     nodes = workflow.spec.nodes
     if not nodes:
         raise WorkflowValidationError("Workflow must define at least one node")
+
+    resolved_configs = {node.id: resolve_node_config(workflow, node) for node in nodes}
 
     by_id: dict[str, WorkflowNodeSpec] = {}
     for node in nodes:
@@ -34,11 +45,17 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
                 f"Node {node.id} depends on missing nodes: {', '.join(missing_needs)}"
             )
         registration = registry.get(node.uses)
+        resolved_config = resolved_configs[node.id]
         try:
-            registration.config_schema.model_validate(resolve_node_config(workflow, node))
+            parsed_config = registration.config_schema.model_validate(resolved_config)
         except ValidationError as exc:
             raise WorkflowValidationError(f"Invalid config for node {node.id}: {exc}") from exc
-        _ensure_capability_permissions(node, registration.capabilities, workflow.spec.permissions)
+        _ensure_capability_permissions(
+            node,
+            registration.capabilities,
+            workflow.spec.permissions,
+            parsed_config=parsed_config,
+        )
 
     _ensure_phase_references(workflow)
     _ensure_acyclic(nodes)
@@ -49,16 +66,22 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
 def resolve_node_config(workflow: WorkflowDefinition, node: WorkflowNodeSpec) -> dict[str, Any]:
     config = dict(node.config)
     default_backend = workflow.spec.defaults.agent_backend
-    if node.uses != "builtin:agent_implement_cli" or default_backend is None:
+    if node.uses not in BACKEND_AWARE_NODE_KEYS or default_backend is None:
         return config
 
     node_backend = config.get("backend")
     if node_backend is not None and not isinstance(node_backend, dict):
         return config
-    if node_backend is not None and node_backend.get("type", "local_cli") != "local_cli":
+
+    default_backend_payload = default_backend.model_dump(mode="json")
+    default_backend_type = default_backend_payload.get("type")
+    node_backend_type = (
+        node_backend.get("type", default_backend_type) if node_backend is not None else default_backend_type
+    )
+    if node_backend_type != default_backend_type:
         return config
 
-    merged_backend = default_backend.model_dump(mode="json")
+    merged_backend = default_backend_payload
     if node_backend is not None:
         merged_backend.update(node_backend)
     config["backend"] = merged_backend
@@ -94,6 +117,8 @@ def _ensure_capability_permissions(
     node: WorkflowNodeSpec,
     capabilities: tuple[str, ...],
     permissions: dict,
+    *,
+    parsed_config: Any,
 ) -> None:
     filesystem_permissions = permissions.get("filesystem", {})
     command_permissions = permissions.get("commands", {})
@@ -103,7 +128,8 @@ def _ensure_capability_permissions(
         raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.filesystem.read")
     if "filesystem.write" in capabilities and not filesystem_permissions.get("write"):
         raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.filesystem.write")
-    if "process.exec" in capabilities and not command_permissions.get("allow"):
+    requires_command = "process.exec" in capabilities or _resolved_backend_type(parsed_config) == "local_cli"
+    if requires_command and not command_permissions.get("allow"):
         raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.commands.allow")
     if "network.http" in capabilities and not network_permissions.get("http", {}).get("allow"):
         raise WorkflowValidationError(
@@ -111,6 +137,11 @@ def _ensure_capability_permissions(
         )
     if "llm.call" in capabilities and llm_permissions.get("allow") is not True:
         raise WorkflowValidationError(f"Node {node.id} requires spec.permissions.llm.allow")
+
+
+def _resolved_backend_type(parsed_config: Any) -> str | None:
+    backend = getattr(parsed_config, "backend", None)
+    return getattr(backend, "type", None)
 
 
 def _ensure_acyclic(nodes: list[WorkflowNodeSpec]) -> None:

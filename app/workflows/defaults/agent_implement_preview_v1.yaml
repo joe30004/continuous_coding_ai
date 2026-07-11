@@ -10,6 +10,14 @@ metadata:
 spec:
   entrypoint: intake
 
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
   permissions:
     llm:
       allow: true
@@ -17,6 +25,9 @@ spec:
       write:
         - "src/**"
         - "tests/**"
+    commands:
+      allow:
+        - argv: ["claude"]
 
   nodes:
     - id: intake

@@ -4,6 +4,7 @@ from app.platform_nodes.agent_backends.base import (
     AgentBackendEmptyOutputError,
     AgentBackendError,
     AgentPatchResponse,
+    AgentTextResponse,
 )
 
 
@@ -23,18 +24,18 @@ class AnthropicSdkBackend:
         self.system_prompt = system_prompt
         self.output_label = output_label
 
-    def generate_patch(
+    def generate(
         self,
         *,
         prompt: str,
         repo_root: Path,
-    ) -> AgentPatchResponse:
+    ) -> AgentTextResponse:
         del repo_root
         try:
             import anthropic
         except ImportError as exc:  # pragma: no cover - exercised only without dependency installed
             raise AgentBackendError(
-                "The anthropic package is required for builtin:agent_implement"
+                "The anthropic package is required for Claude agent builtins"
             ) from exc
 
         client = anthropic.Anthropic()
@@ -55,4 +56,12 @@ class AnthropicSdkBackend:
         text = "\n".join(text_blocks).strip()
         if not text:
             raise AgentBackendEmptyOutputError(f"Claude did not return a {self.output_label}")
-        return AgentPatchResponse(text=text, request_id=getattr(message, "_request_id", None))
+        return AgentTextResponse(text=text, request_id=getattr(message, "_request_id", None))
+
+    def generate_patch(
+        self,
+        *,
+        prompt: str,
+        repo_root: Path,
+    ) -> AgentPatchResponse:
+        return self.generate(prompt=prompt, repo_root=repo_root)

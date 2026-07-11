@@ -40,6 +40,7 @@ from app.db.repository import (
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
 )
+from app.platform_nodes.agent_backends import AnthropicSdkBackendConfig, LocalCliBackendConfig
 from app.platform_nodes.agent_backends.registry import (
     BackendCatalogEntry,
     list_agent_backend_catalog,
@@ -5066,8 +5067,8 @@ def list_builtin_nodes() -> list[BuiltinNodeResponse]:
 def list_agent_backends() -> list[AgentBackendResponse]:
     catalog = list_agent_backend_catalog(
         config_schemas={
-            "anthropic_sdk": agent.AnthropicSdkBackendConfig.model_json_schema(),
-            "local_cli": agent.LocalCliBackendConfig.model_json_schema(),
+            "anthropic_sdk": AnthropicSdkBackendConfig.model_json_schema(),
+            "local_cli": LocalCliBackendConfig.model_json_schema(),
         }
     )
     return [to_agent_backend_response(entry) for entry in catalog]

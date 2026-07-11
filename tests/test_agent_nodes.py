@@ -62,11 +62,15 @@ def review_response(text: str) -> agent.AgentReviewResponse:
     return agent.AgentReviewResponse(text=text, request_id="req_review")
 
 
-def stub_review(monkeypatch, text: str) -> None:
+def stub_text(monkeypatch, text: str) -> None:
+    class StubBackend:
+        def generate(self, *, prompt, repo_root):
+            return review_response(text)
+
     monkeypatch.setattr(
         agent,
-        "_invoke_claude_for_review",
-        lambda _prompt, _config: review_response(text),
+        "build_agent_text_backend",
+        lambda _config, **_kwargs: StubBackend(),
     )
 
 
@@ -74,11 +78,14 @@ def test_agent_review_emits_review_artifact_without_writing(tmp_path, monkeypatc
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
     source.write_text("print('old')\n", encoding="utf-8")
-    stub_review(monkeypatch, "Looks safe.")
+    stub_text(monkeypatch, "Looks safe.")
 
     result = agent.agent_review(
         make_state(tmp_path),
-        agent.AgentReviewConfig(include_paths=["src/hello.py"]),
+        agent.AgentReviewConfig(
+            include_paths=["src/hello.py"],
+            backend={"type": "anthropic_sdk"},
+        ),
         {"permissions": {"filesystem": {"read": ["src/**"]}}},
     )
 
@@ -100,7 +107,10 @@ def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, mon
 
     result = agent.agent_implement(
         make_state(tmp_path),
-        agent.AgentImplementConfig(allowed_paths=["src/**"]),
+        agent.AgentImplementConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
         {"permissions": {"filesystem": {"write": ["src/**"]}}},
     )
 
@@ -138,7 +148,10 @@ def test_agent_implement_accepts_fenced_diff(tmp_path, monkeypatch):
 
     result = agent.agent_implement(
         make_state(tmp_path),
-        agent.AgentImplementConfig(allowed_paths=["tests/**"]),
+        agent.AgentImplementConfig(
+            allowed_paths=["tests/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
         {"permissions": {"filesystem": {"write": ["tests/**"]}}},
     )
 
@@ -152,7 +165,10 @@ def test_agent_implement_rejects_response_without_diff(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="unified diff"):
         agent.agent_implement(
             make_state(tmp_path),
-            agent.AgentImplementConfig(allowed_paths=["src/**"]),
+            agent.AgentImplementConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
             {"permissions": {"filesystem": {"write": ["src/**"]}}},
         )
 
@@ -166,7 +182,10 @@ def test_agent_implement_rejects_path_outside_allowed_paths(tmp_path, monkeypatc
     with pytest.raises(generic.PermissionError, match="allowed_paths"):
         agent.agent_implement(
             make_state(tmp_path),
-            agent.AgentImplementConfig(allowed_paths=["tests/**"]),
+            agent.AgentImplementConfig(
+                allowed_paths=["tests/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
             {"permissions": {"filesystem": {"write": ["src/**", "tests/**"]}}},
         )
 
@@ -180,7 +199,10 @@ def test_agent_implement_rejects_path_outside_workflow_permissions(tmp_path, mon
     with pytest.raises(generic.PermissionError, match="filesystem.write"):
         agent.agent_implement(
             make_state(tmp_path),
-            agent.AgentImplementConfig(allowed_paths=["src/**"]),
+            agent.AgentImplementConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
             {"permissions": {"filesystem": {"write": ["tests/**"]}}},
         )
 
@@ -192,21 +214,23 @@ def test_agent_implement_rejects_unsafe_allowed_paths(tmp_path, monkeypatch):
     with pytest.raises(generic.PermissionError, match="cannot contain"):
         agent.agent_implement(
             make_state(tmp_path),
-            agent.AgentImplementConfig.model_construct(allowed_paths=["../src/**"]),
+            agent.AgentImplementConfig.model_construct(
+                allowed_paths=["../src/**"],
+                backend=agent.LocalCliBackendConfig(),
+            ),
             {"permissions": {"filesystem": {"write": ["src/**"]}}},
         )
 
 
 def test_requirement_breakdown_emits_requirement_package(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        agent,
-        "_invoke_claude_for_requirement_breakdown",
-        lambda _prompt, _config: review_response("Goal: ship it"),
-    )
+    stub_text(monkeypatch, "Goal: ship it")
 
     result = agent.requirement_breakdown(
         make_state(tmp_path),
-        agent.RequirementBreakdownConfig(instruction="Break it down"),
+        agent.RequirementBreakdownConfig(
+            instruction="Break it down",
+            backend={"type": "anthropic_sdk"},
+        ),
         {},
     )
 
@@ -230,6 +254,7 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
         agent.AgentImplementInWorktreeConfig(
             worktree_path=str(worktree),
             allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
         ),
         {"permissions": {"filesystem": {"write": ["src/**"]}}},
     )
@@ -240,14 +265,27 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
     assert result["artifacts"][0]["payload"]["worktree_path"] == str(worktree.resolve())
 
 
-def test_agent_implement_config_rejects_local_cli_backend():
-    with pytest.raises(ValueError, match="anthropic_sdk"):
-        agent.AgentImplementConfig.model_validate(
-            {
-                "allowed_paths": ["src/**"],
-                "backend": {"type": "local_cli", "command": ["claude", "-p"]},
-            }
-        )
+def test_agent_configs_default_to_local_cli_backend():
+    implement = agent.AgentImplementConfig(allowed_paths=["src/**"])
+    review = agent.AgentReviewConfig()
+    requirement = agent.RequirementBreakdownConfig()
+
+    assert implement.backend.type == "local_cli"
+    assert implement.backend.command == ["claude", "-p"]
+    assert implement.backend.timeout_seconds == 600
+    assert review.backend.type == "local_cli"
+    assert requirement.backend.type == "local_cli"
+
+
+def test_agent_implement_config_accepts_explicit_anthropic_sdk_backend():
+    config = agent.AgentImplementConfig.model_validate(
+        {
+            "allowed_paths": ["src/**"],
+            "backend": {"type": "anthropic_sdk"},
+        }
+    )
+
+    assert config.backend.type == "anthropic_sdk"
 
 
 def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
@@ -402,7 +440,19 @@ def test_agent_implement_cli_backend_overrides_default_backend(tmp_path, monkeyp
     assert captured["timeout"] == 321
 
 
-def test_agent_implement_cli_without_backend_or_default_is_invalid():
+def test_agent_implement_cli_without_backend_uses_default_local_cli(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
     workflow = make_workflow(
         [
             {
@@ -419,13 +469,15 @@ def test_agent_implement_cli_without_backend_or_default_is_invalid():
     )
 
     from app.platform_nodes.builtins.current_graph import build_default_registry
-    from app.workflows.validator import WorkflowValidationError, validate_workflow
 
-    with pytest.raises(WorkflowValidationError, match="backend"):
-        validate_workflow(workflow, build_default_registry())
+    result = compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
+
+    assert result["status"] == "SUCCEEDED"
+    assert captured["argv"][0:2] == ["claude", "-p"]
+    assert result["artifacts"][0]["payload"]["backend_type"] == "local_cli"
 
 
-def test_agent_implement_ignores_default_local_cli_backend(tmp_path, monkeypatch):
+def test_agent_implement_honors_default_local_cli_backend(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
     source.write_text("old\n", encoding="utf-8")
@@ -439,7 +491,11 @@ def test_agent_implement_ignores_default_local_cli_backend(tmp_path, monkeypatch
                 "with": {"allowed_paths": ["src/**"]},
             },
         ],
-        {"llm": {"allow": True}, "filesystem": {"write": ["src/**"]}},
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["claude"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
         {"agent_backend": {"type": "local_cli", "command": ["claude", "-p"]}},
     )
 
@@ -447,30 +503,35 @@ def test_agent_implement_ignores_default_local_cli_backend(tmp_path, monkeypatch
 
     result = compile_workflow(workflow, build_default_registry()).invoke(make_state(tmp_path))
 
-    assert result["artifacts"][0]["payload"]["backend_type"] == "anthropic_sdk"
+    assert result["artifacts"][0]["payload"]["backend_type"] == "local_cli"
 
 
-def test_workflow_default_agent_backend_rejects_missing_command():
-    with pytest.raises(ValueError, match="command"):
-        make_workflow(
-            [
-                {
-                    "id": "implement",
-                    "uses": "builtin:agent_implement_cli",
-                    "with": {"allowed_paths": ["src/**"]},
-                },
-            ],
+def test_workflow_default_agent_backend_uses_default_command():
+    workflow = make_workflow(
+        [
             {
-                "llm": {"allow": True},
-                "commands": {"allow": [{"argv": ["claude"]}]},
-                "filesystem": {"write": ["src/**"]},
+                "id": "implement",
+                "uses": "builtin:agent_implement_cli",
+                "with": {"allowed_paths": ["src/**"]},
             },
-            {"agent_backend": {"type": "local_cli"}},
-        )
+        ],
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["claude"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
+        {"agent_backend": {"type": "local_cli"}},
+    )
+
+    assert workflow.spec.defaults.agent_backend.command == ["claude", "-p"]
 
 
 def test_local_cli_backend_raises_on_failures(tmp_path, monkeypatch):
-    backend = local_cli.LocalCliBackend(command=["agent"], timeout_seconds=10)
+    backend = local_cli.LocalCliBackend(
+        command=["agent"],
+        timeout_seconds=10,
+        system_prompt="system",
+    )
 
     monkeypatch.setattr(
         local_cli.subprocess,
@@ -510,7 +571,11 @@ def test_agent_node_runs_from_compiled_workflow(tmp_path, monkeypatch):
                 "with": {"allowed_paths": ["src/**"]},
             },
         ],
-        {"llm": {"allow": True}, "filesystem": {"write": ["src/**"]}},
+        {
+            "llm": {"allow": True},
+            "commands": {"allow": [{"argv": ["claude"]}]},
+            "filesystem": {"write": ["src/**"]},
+        },
     )
 
     from app.platform_nodes.builtins.current_graph import build_default_registry

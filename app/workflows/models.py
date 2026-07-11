@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.platform_nodes.agent_backends import AgentBackendConfig
+
 
 class WorkflowMetadata(BaseModel):
     id: str
@@ -41,16 +43,8 @@ class WorkflowNodeSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
 
-class WorkflowAgentBackendDefault(BaseModel):
-    type: Literal["local_cli"] = "local_cli"
-    command: list[str] = Field(min_length=1)
-    timeout_seconds: int = Field(default=600, gt=0, le=3600)
-
-    model_config = ConfigDict(extra="forbid")
-
-
 class WorkflowDefaultsSpec(BaseModel):
-    agent_backend: WorkflowAgentBackendDefault | None = None
+    agent_backend: AgentBackendConfig | None = None
 
     model_config = ConfigDict(extra="forbid")
 

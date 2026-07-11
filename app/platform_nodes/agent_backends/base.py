@@ -16,12 +16,25 @@ class AgentBackendEmptyOutputError(AgentBackendError):
 
 
 @dataclass(frozen=True)
-class AgentPatchResponse:
+class AgentTextResponse:
     text: str
     request_id: str | None = None
 
 
-class AgentPatchBackend(Protocol):
+AgentPatchResponse = AgentTextResponse
+
+
+class AgentTextBackend(Protocol):
+    def generate(
+        self,
+        *,
+        prompt: str,
+        repo_root: Path,
+    ) -> AgentTextResponse:
+        ...
+
+
+class AgentPatchBackend(AgentTextBackend, Protocol):
     def generate_patch(
         self,
         *,

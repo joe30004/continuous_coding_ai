@@ -509,39 +509,52 @@ def test_workflow_validation_requires_llm_permission_for_agent_node():
     workflow = load_workflow_yaml(
         DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
     )
-    workflow.spec.permissions = {"filesystem": {"write": ["src/**", "tests/**"]}}
+    workflow.spec.permissions = {
+        "commands": {"allow": [{"argv": ["claude"]}]},
+        "filesystem": {"write": ["src/**", "tests/**"]},
+    }
 
     with pytest.raises(WorkflowValidationError, match="llm.allow"):
         validate_workflow(workflow, build_default_registry())
 
 
-def test_workflow_validation_requires_command_permission_for_agent_cli_node():
+@pytest.mark.parametrize(
+    ("uses", "config"),
+    [
+        ("builtin:agent_implement", {"allowed_paths": ["src/**"]}),
+        ("builtin:agent_implement_cli", {"allowed_paths": ["src/**"]}),
+        (
+            "builtin:agent_implement_in_worktree",
+            {"allowed_paths": ["src/**"], "worktree_path": "{{ task.project.repo_path }}"},
+        ),
+        ("builtin:agent_review", {}),
+        ("builtin:requirement_breakdown", {}),
+    ],
+)
+def test_workflow_validation_requires_command_permission_for_local_cli_agent_nodes(uses, config):
     workflow = load_workflow_yaml_text(
-        """
-apiVersion: task-manager/v1
-kind: Workflow
-metadata:
-  id: cli-agent
-  version: 1
-  name: CLI Agent
-spec:
-  entrypoint: implement
-  permissions:
-    llm:
-      allow: true
-    filesystem:
-      write:
-        - "src/**"
-  nodes:
-    - id: implement
-      uses: builtin:agent_implement_cli
-      with:
-        allowed_paths:
-          - "src/**"
-        backend:
-          type: local_cli
-          command: ["claude", "-p"]
-"""
+        "\n".join(
+            [
+                "apiVersion: task-manager/v1",
+                "kind: Workflow",
+                "metadata:",
+                "  id: cli-agent",
+                "  version: 1",
+                "  name: CLI Agent",
+                "spec:",
+                "  entrypoint: step",
+                "  permissions:",
+                "    llm:",
+                "      allow: true",
+                "    filesystem:",
+                "      write:",
+                "        - \"src/**\"",
+                "  nodes:",
+                "    - id: step",
+                f"      uses: {uses}",
+                f"      with: {config}",
+            ]
+        )
     )
 
     with pytest.raises(WorkflowValidationError, match="commands.allow"):
@@ -558,7 +571,7 @@ def test_workflow_validation_rejects_invalid_agent_node_config():
         validate_workflow(workflow, build_default_registry())
 
 
-def test_workflow_validation_rejects_local_cli_backend_on_sdk_agent_node():
+def test_workflow_validation_accepts_local_cli_backend_on_agent_node():
     workflow = load_workflow_yaml(
         DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")
     )
@@ -566,9 +579,130 @@ def test_workflow_validation_rejects_local_cli_backend_on_sdk_agent_node():
         "allowed_paths": ["src/**"],
         "backend": {"type": "local_cli", "command": ["claude", "-p"]},
     }
+    workflow.spec.permissions = {
+        "llm": {"allow": True},
+        "commands": {"allow": [{"argv": ["claude"]}]},
+        "filesystem": {"write": ["src/**"]},
+    }
 
-    with pytest.raises(WorkflowValidationError, match="Invalid config"):
-        validate_workflow(workflow, build_default_registry())
+    validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_default_agent_backend_merges_into_backend_aware_nodes():
+    registry = build_default_registry()
+    cases = [
+        ("builtin:agent_implement", {"allowed_paths": ["src/**"]}),
+        ("builtin:agent_implement_cli", {"allowed_paths": ["src/**"]}),
+        (
+            "builtin:agent_implement_in_worktree",
+            {"allowed_paths": ["src/**"], "worktree_path": "{{ task.project.repo_path }}"},
+        ),
+        ("builtin:agent_review", {}),
+        ("builtin:requirement_breakdown", {}),
+    ]
+    for uses, config in cases:
+        workflow = load_workflow_yaml_text(
+            "\n".join(
+                [
+                    "apiVersion: task-manager/v1",
+                    "kind: Workflow",
+                    "metadata:",
+                    "  id: default-backend",
+                    "  version: 1",
+                    "  name: Default Backend",
+                    "spec:",
+                    "  entrypoint: step",
+                    "  defaults:",
+                    "    agent_backend:",
+                    "      type: local_cli",
+                    "      command: [\"codex\", \"exec\"]",
+                    "      timeout_seconds: 321",
+                    "  permissions:",
+                    "    llm:",
+                    "      allow: true",
+                    "    commands:",
+                    "      allow:",
+                    "        - argv: [\"codex\"]",
+                    "    filesystem:",
+                    "      write:",
+                    "        - \"src/**\"",
+                    "  nodes:",
+                    "    - id: step",
+                    f"      uses: {uses}",
+                    f"      with: {config}",
+                ]
+            )
+        )
+
+        validate_workflow(workflow, registry)
+
+
+def test_workflow_node_backend_type_override_skips_default_backend_merge():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: sdk-override
+  version: 1
+  name: SDK Override
+spec:
+  entrypoint: implement
+  defaults:
+    agent_backend:
+      type: local_cli
+      command: ["claude", "-p"]
+      timeout_seconds: 321
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: anthropic_sdk
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+
+
+def test_workflow_anthropic_sdk_default_backend_does_not_require_command_permission():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: sdk-default
+  version: 1
+  name: SDK Default
+spec:
+  entrypoint: implement
+  defaults:
+    agent_backend:
+      type: anthropic_sdk
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        allowed_paths:
+          - "src/**"
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
 
 
 def test_workflow_validation_rejects_invalid_agent_cli_node_config():
@@ -655,7 +789,7 @@ def test_workflow_validation_requires_new_buildin_permissions():
         ),
         (
             "builtin:agent_review",
-            {},
+            {"backend": {"type": "anthropic_sdk"}},
             {},
             "llm.allow",
         ),

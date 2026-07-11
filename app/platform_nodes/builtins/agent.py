@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -6,24 +5,17 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.graph.schemas import STAGE_STATUS_COMPLETED
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
-from app.platform_nodes.agent_backends import AgentPatchResponse, build_agent_patch_backend
+from app.platform_nodes.agent_backends import (
+    AgentBackendConfig,
+    AgentPatchResponse,
+    AgentTextResponse,
+    LocalCliBackendConfig,
+    build_agent_patch_backend,
+    build_agent_text_backend,
+)
 from app.platform_nodes.builtins import generic
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
-
-
-class AnthropicSdkBackendConfig(BaseModel):
-    type: Literal["anthropic_sdk"] = "anthropic_sdk"
-
-    model_config = ConfigDict(extra="forbid")
-
-
-class LocalCliBackendConfig(BaseModel):
-    type: Literal["local_cli"] = "local_cli"
-    command: list[str] = Field(min_length=1)
-    timeout_seconds: int = Field(default=600, gt=0, le=3600)
-
-    model_config = ConfigDict(extra="forbid")
 
 
 class AgentImplementBaseConfig(BaseModel):
@@ -43,16 +35,17 @@ class RequirementBreakdownConfig(BaseModel):
     effort: EffortLevel = "high"
     max_tokens: int = Field(default=16000, gt=0, le=128000)
     context_artifact_limit: int = Field(default=5, ge=0, le=20)
+    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
 
     model_config = ConfigDict(extra="forbid")
 
 
 class AgentImplementConfig(AgentImplementBaseConfig):
-    backend: AnthropicSdkBackendConfig = Field(default_factory=AnthropicSdkBackendConfig)
+    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
 
 
 class AgentImplementCliConfig(AgentImplementBaseConfig):
-    backend: LocalCliBackendConfig
+    backend: LocalCliBackendConfig = Field(default_factory=LocalCliBackendConfig)
 
 
 class AgentImplementInWorktreeConfig(AgentImplementConfig):
@@ -68,14 +61,12 @@ class AgentReviewConfig(BaseModel):
     context_artifact_limit: int = Field(default=10, ge=0, le=20)
     include_paths: list[str] = Field(default_factory=list)
     max_file_bytes: int = Field(default=65536, gt=0, le=262144)
+    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
 
     model_config = ConfigDict(extra="forbid")
 
 
-@dataclass(frozen=True)
-class AgentReviewResponse:
-    text: str
-    request_id: str | None = None
+AgentReviewResponse = AgentTextResponse
 
 
 SYSTEM_PROMPT = """You are an implementation agent for a YAML-configured task workflow platform.
@@ -101,14 +92,21 @@ def requirement_breakdown(
     config: RequirementBreakdownConfig,
     runtime: dict[str, Any],
 ) -> TaskGraphState:
-    del runtime
+    permissions = runtime.get("permissions", {})
     instruction = (
         generic._render_template(config.instruction, state)
         if config.instruction is not None
         else state["description"]
     )
     prompt = _build_requirement_prompt(state, config, instruction)
-    response = _invoke_claude_for_requirement_breakdown(prompt, config)
+    response = _generate_backend_response(
+        prompt,
+        config,
+        generic._project_root(state),
+        permissions,
+        system_prompt=REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT,
+        output_label="requirement package",
+    )
     next_state = _append_artifact(
         state,
         stage="PLAN",
@@ -121,11 +119,13 @@ def requirement_breakdown(
             ui_title="Requirement package",
             values={
                 "package": response.text,
+                "backend_type": config.backend.type,
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
             },
             preview_fields=[
+                preview_field("Backend", config.backend.type),
                 preview_field("Model", config.model),
                 preview_field("Effort", config.effort),
                 preview_field("Package chars", len(response.text)),
@@ -153,8 +153,6 @@ def agent_implement_cli(
     config: AgentImplementCliConfig,
     runtime: dict[str, Any],
 ) -> TaskGraphState:
-    permissions = runtime.get("permissions", {})
-    generic._ensure_command_allowed(config.backend.command, permissions)
     return _run_agent_implement(
         state,
         config,
@@ -182,7 +180,7 @@ def agent_implement_in_worktree(
         else state["description"]
     )
     prompt = _build_patch_prompt(worktree_state, config, instruction)
-    response = _generate_patch_response(prompt, config, worktree_root)
+    response = _generate_patch_response(prompt, config, worktree_root, permissions)
     patch_text = _extract_unified_diff(response.text)
     patched_files = generic._parse_unified_patch(patch_text, worktree_root)
     touched_files = sorted(patched_files)
@@ -276,7 +274,7 @@ def _run_agent_implement(
         else state["description"]
     )
     prompt = _build_patch_prompt(state, config, instruction)
-    response = _generate_patch_response(prompt, config, repo_root)
+    response = _generate_patch_response(prompt, config, repo_root, permissions)
     patch_text = _extract_unified_diff(response.text)
     patched_files = generic._parse_unified_patch(patch_text, repo_root)
     touched_files = sorted(patched_files)
@@ -356,7 +354,14 @@ def agent_review(
         else state["description"]
     )
     prompt = _build_review_prompt(state, config, instruction, permissions)
-    response = _invoke_claude_for_review(prompt, config)
+    response = _generate_backend_response(
+        prompt,
+        config,
+        generic._project_root(_review_state(state, config)),
+        permissions,
+        system_prompt=REVIEW_SYSTEM_PROMPT,
+        output_label="review report",
+    )
     next_state = _append_artifact(
         state,
         stage="VERIFY",
@@ -369,12 +374,14 @@ def agent_review(
             ui_title="Agent review result",
             values={
                 "review": response.text,
+                "backend_type": config.backend.type,
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "include_paths": config.include_paths,
             },
             preview_fields=[
+                preview_field("Backend", config.backend.type),
                 preview_field("Model", config.model),
                 preview_field("Effort", config.effort),
                 preview_field("Files", len(config.include_paths)),
@@ -595,69 +602,39 @@ def _generate_patch_response(
     prompt: str,
     config: AgentImplementConfig | AgentImplementCliConfig,
     repo_root: Path,
+    permissions: dict[str, Any],
 ) -> AgentPatchResponse:
     backend = build_agent_patch_backend(
         config,
         system_prompt=SYSTEM_PROMPT,
         output_label="implementation patch",
     )
+    _ensure_backend_command_allowed(config, permissions)
     return backend.generate_patch(prompt=prompt, repo_root=repo_root)
 
 
-def _invoke_claude_for_patch(prompt: str, config: AgentImplementConfig) -> AgentPatchResponse:
-    backend = build_agent_patch_backend(
-        config,
-        system_prompt=SYSTEM_PROMPT,
-        output_label="implementation patch",
-    )
-    return backend.generate_patch(prompt=prompt, repo_root=Path.cwd())
-
-
-def _invoke_claude_for_requirement_breakdown(
-    prompt: str, config: RequirementBreakdownConfig
-) -> AgentReviewResponse:
-    return _invoke_claude(
-        prompt,
-        config,
-        REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT,
-        "requirement package",
-    )
-
-
-def _invoke_claude_for_review(prompt: str, config: AgentReviewConfig) -> AgentReviewResponse:
-    return _invoke_claude(prompt, config, REVIEW_SYSTEM_PROMPT, "review report")
-
-
-def _invoke_claude(
+def _generate_backend_response(
     prompt: str,
-    config: AgentImplementBaseConfig | AgentReviewConfig,
+    config: RequirementBreakdownConfig | AgentReviewConfig,
+    repo_root: Path,
+    permissions: dict[str, Any],
+    *,
     system_prompt: str,
     output_label: str,
-) -> AgentReviewResponse:
-    try:
-        import anthropic
-    except ImportError as exc:  # pragma: no cover - exercised only without dependency installed
-        raise RuntimeError("The anthropic package is required for Claude agent builtins") from exc
+) -> AgentTextResponse:
+    backend = build_agent_text_backend(
+        config,
+        system_prompt=system_prompt,
+        output_label=output_label,
+    )
+    _ensure_backend_command_allowed(config, permissions)
+    return backend.generate(prompt=prompt, repo_root=repo_root)
 
-    client = anthropic.Anthropic()
-    with client.messages.stream(
-        model=config.model,
-        max_tokens=config.max_tokens,
-        system=system_prompt,
-        thinking={"type": "adaptive"},
-        output_config={"effort": config.effort},
-        messages=[{"role": "user", "content": prompt}],
-    ) as stream:
-        message = stream.get_final_message()
 
-    if message.stop_reason == "refusal":
-        raise RuntimeError(f"Claude refused to generate a {output_label}")
-
-    text_blocks = [block.text for block in message.content if block.type == "text"]
-    text = "\n".join(text_blocks).strip()
-    if not text:
-        raise RuntimeError(f"Claude did not return a {output_label}")
-    return AgentReviewResponse(text=text, request_id=getattr(message, "_request_id", None))
+def _ensure_backend_command_allowed(config: Any, permissions: dict[str, Any]) -> None:
+    backend = getattr(config, "backend", None)
+    if getattr(backend, "type", None) == "local_cli":
+        generic._ensure_command_allowed(backend.command, permissions)
 
 
 def _extract_unified_diff(text: str) -> str:
