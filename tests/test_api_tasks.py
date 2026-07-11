@@ -288,9 +288,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-list" in response.text
     assert "workflow-count" in response.text
     assert "workflow-definition-table" in response.text
-    assert "<th>Workflow</th>" in response.text
-    assert "<th>Category</th>" in response.text
-    assert "<th>Pinned</th>" in response.text
+    assert "workflow-definition-table--workflows" in response.text
+    assert "workflow-definition-table--builtins" in response.text
+    assert "<th class=\"workflow-table-main\">Workflow</th>" in response.text
+    assert "<th class=\"workflow-table-compact\">Category</th>" in response.text
+    assert "<th class=\"workflow-table-pin\">Pinned</th>" in response.text
     assert "workflow-search" in response.text
     assert "workflow-category-filter" in response.text
     assert "workflow-pinned-filter" in response.text
@@ -401,9 +403,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "renderBuiltinDetail" in response.text
     assert "data-builtin-key" in response.text
     assert "data-builtin-view" in response.text
-    assert "<th>Builtin</th>" in response.text
-    assert "<th>Stage</th>" in response.text
-    assert "<th>Artifact</th>" in response.text
+    assert "<th class=\"workflow-table-main\">Builtin</th>" in response.text
+    assert "<th class=\"workflow-table-compact\">Stage</th>" in response.text
+    assert "<th class=\"workflow-table-list\">Artifact</th>" in response.text
     assert "loadBuiltins" in response.text
     assert "renderBuiltins" in response.text
     assert "/builtins" in response.text

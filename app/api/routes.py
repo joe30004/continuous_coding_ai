@@ -584,44 +584,93 @@ def ui() -> str:
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
     }
     .workflow-definition-list {
+      background: rgb(255 255 255 / 0.86);
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.75);
       overflow-x: auto;
+      overflow-y: hidden;
     }
     .workflow-definition-table {
-      border-collapse: collapse;
-      min-width: 900px;
+      border-collapse: separate;
+      border-spacing: 0;
+      min-width: 980px;
+      table-layout: fixed;
       width: 100%;
     }
+    .workflow-definition-table--workflows { min-width: 1080px; }
+    .workflow-definition-table--builtins { min-width: 1120px; }
     .workflow-definition-table th,
     .workflow-definition-table td {
       border-bottom: 1px solid var(--border);
-      padding: 0.58rem 0.65rem;
+      line-height: 1.38;
+      padding: 0.62rem 0.68rem;
       text-align: left;
       vertical-align: top;
     }
     .workflow-definition-table th {
       background: #f8fafc;
       color: var(--muted);
-      font-size: 0.72rem;
-      letter-spacing: 0.03em;
+      font-size: 0.7rem;
+      letter-spacing: 0.045em;
+      position: sticky;
       text-transform: uppercase;
+      top: 0;
+      z-index: 1;
     }
+    .workflow-definition-table tbody tr:last-child td { border-bottom: 0; }
+    .workflow-definition-table tbody tr:hover td { background: #f8fafc; }
     .workflow-definition-table tr.selected td {
       background: var(--soft-primary);
+    }
+    .workflow-definition-table tr.selected:hover td {
+      background: #bfdbfe;
     }
     .workflow-definition-table tr[data-builtin-key] {
       cursor: pointer;
     }
-    .workflow-definition-table tr[data-builtin-key]:hover td {
-      background: #f8fafc;
+    .workflow-table-main { width: 18%; }
+    .workflow-table-description { width: 24%; }
+    .workflow-table-compact { width: 8%; }
+    .workflow-table-pin { width: 8.5%; }
+    .workflow-table-tiny { width: 6%; }
+    .workflow-table-time { width: 11%; }
+    .workflow-definition-table .workflow-table-actions-cell { text-align: right; width: 15%; }
+    .workflow-table-list { width: 14%; }
+    .workflow-table-title {
+      display: block;
+      line-height: 1.3;
+      margin-bottom: 0.18rem;
+    }
+    .workflow-table-key,
+    .workflow-table-mono,
+    .workflow-table-time {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.78rem;
+      overflow-wrap: anywhere;
+    }
+    .workflow-table-key,
+    .workflow-table-time { color: var(--muted); }
+    .workflow-table-clamp {
+      display: -webkit-box;
+      max-width: 100%;
+      overflow: hidden;
+      -webkit-box-orient: vertical;
+      -webkit-line-clamp: 2;
+    }
+    .workflow-table-list,
+    .workflow-table-description {
+      overflow-wrap: anywhere;
     }
     .workflow-definition-actions {
       display: flex;
       flex-wrap: wrap;
-      gap: 0.5rem;
+      gap: 0.38rem;
       justify-content: flex-end;
     }
     .workflow-definition-actions button {
-      padding: 0.5rem 0.75rem;
+      border-radius: 0.48rem;
+      padding: 0.38rem 0.58rem;
     }
     .workflow-phase-list,
     .workflow-phase-groups {
@@ -865,6 +914,9 @@ def ui() -> str:
       .main-content { padding: 0.9rem; }
       .page-header { display: grid; }
       .status-grid, .summary-grid, .detail-grid { grid-template-columns: 1fr; }
+      .workflow-definition-list { border-radius: 0.7rem; }
+      .workflow-definition-table th,
+      .workflow-definition-table td { padding: 0.52rem 0.56rem; }
     }
   </style>
 </head>
@@ -2376,25 +2428,25 @@ def ui() -> str:
         const versionSummary = workflowVersionSummary(workflow);
         return `
           <tr class="${selected}" data-workflow-card-key="${escapeHtml(key)}">
-            <td>
-              <strong>${escapeHtml(workflow.name)}</strong>
-              <div class="muted">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</div>
+            <td class="workflow-table-main">
+              <strong class="workflow-table-title">${escapeHtml(workflow.name)}</strong>
+              <div class="workflow-table-key">${escapeHtml(workflow.id)}@${escapeHtml(workflow.version)}</div>
             </td>
-            <td><span class="badge neutral">${escapeHtml(workflowCategory(workflow))}</span></td>
-            <td>
+            <td class="workflow-table-compact"><span class="badge neutral">${escapeHtml(workflowCategory(workflow))}</span></td>
+            <td class="workflow-table-pin">
               <button type="button" class="secondary" data-workflow-pin="${escapeHtml(key)}"
                 aria-label="${pinned ? '取消置顶' : '置顶'} ${escapeHtml(workflow.name)}">
                 ${pinned ? '★ 已置顶' : '☆ 置顶'}
               </button>
             </td>
-            <td>${escapeHtml(workflow.description || '未设置描述')}</td>
-            <td>
+            <td class="workflow-table-description"><span class="workflow-table-clamp">${escapeHtml(workflow.description || '未设置描述')}</span></td>
+            <td class="workflow-table-compact">
               <span class="badge ${badgeClass(activeStatus)}">${escapeHtml(activeLabel)}</span>
             </td>
-            <td>${escapeHtml(versionSummary.count)}</td>
-            <td>${escapeHtml(versionSummary.activeLabel)}</td>
-            <td>${escapeHtml(workflow.updated_at)}</td>
-            <td>
+            <td class="workflow-table-tiny">${escapeHtml(versionSummary.count)}</td>
+            <td class="workflow-table-compact"><span class="workflow-table-key">${escapeHtml(versionSummary.activeLabel)}</span></td>
+            <td class="workflow-table-time">${escapeHtml(workflow.updated_at)}</td>
+            <td class="workflow-table-actions-cell">
               <div class="workflow-definition-actions">
                 <button type="button" data-workflow-view="${escapeHtml(key)}">查看</button>
                 <button type="button" class="secondary"
@@ -2413,18 +2465,18 @@ def ui() -> str:
         `;
       }).join('');
       listTarget.innerHTML = `
-        <table class="workflow-definition-table">
+        <table class="workflow-definition-table workflow-definition-table--workflows">
           <thead>
             <tr>
-              <th>Workflow</th>
-              <th>Category</th>
-              <th>Pinned</th>
-              <th>Description</th>
-              <th>Status</th>
-              <th>Versions</th>
-              <th>Active</th>
-              <th>Updated</th>
-              <th>Actions</th>
+              <th class="workflow-table-main">Workflow</th>
+              <th class="workflow-table-compact">Category</th>
+              <th class="workflow-table-pin">Pinned</th>
+              <th class="workflow-table-description">Description</th>
+              <th class="workflow-table-compact">Status</th>
+              <th class="workflow-table-tiny">Versions</th>
+              <th class="workflow-table-compact">Active</th>
+              <th class="workflow-table-time">Updated</th>
+              <th class="workflow-table-actions-cell">Actions</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
@@ -3765,18 +3817,18 @@ def ui() -> str:
         const selected = node.key === state.selectedBuiltinKey ? 'selected' : '';
         return `
           <tr class="${selected}" data-builtin-key="${escapeHtml(node.key)}">
-            <td>
-              <strong>${escapeHtml(node.title || node.key)}</strong>
-              <div class="muted">${escapeHtml(node.key)}</div>
+            <td class="workflow-table-main">
+              <strong class="workflow-table-title">${escapeHtml(node.title || node.key)}</strong>
+              <div class="workflow-table-key">${escapeHtml(node.key)}</div>
             </td>
-            <td>${escapeHtml(node.description || 'No description')}</td>
-            <td><span class="badge neutral">${escapeHtml(node.category || '-')}</span></td>
-            <td>${escapeHtml(node.stage)}</td>
-            <td>${escapeHtml(node.artifact_type)}</td>
-            <td>${escapeHtml(node.side_effect_level)}</td>
-            <td>${escapeHtml((node.capabilities || []).join(', ') || '-')}</td>
-            <td>${escapeHtml((node.output_artifacts || []).join(', ') || '-')}</td>
-            <td>
+            <td class="workflow-table-description"><span class="workflow-table-clamp">${escapeHtml(node.description || 'No description')}</span></td>
+            <td class="workflow-table-compact"><span class="badge neutral">${escapeHtml(node.category || '-')}</span></td>
+            <td class="workflow-table-compact">${escapeHtml(node.stage)}</td>
+            <td class="workflow-table-list workflow-table-mono">${escapeHtml(node.artifact_type)}</td>
+            <td class="workflow-table-compact">${escapeHtml(node.side_effect_level)}</td>
+            <td class="workflow-table-list workflow-table-mono">${escapeHtml((node.capabilities || []).join(', ') || '-')}</td>
+            <td class="workflow-table-list workflow-table-mono">${escapeHtml((node.output_artifacts || []).join(', ') || '-')}</td>
+            <td class="workflow-table-actions-cell">
               <div class="workflow-definition-actions">
                 <button type="button" data-builtin-view="${escapeHtml(node.key)}">查看</button>
               </div>
@@ -3785,18 +3837,18 @@ def ui() -> str:
         `;
       }).join('');
       listTarget.innerHTML = `
-        <table class="workflow-definition-table">
+        <table class="workflow-definition-table workflow-definition-table--builtins">
           <thead>
             <tr>
-              <th>Builtin</th>
-              <th>Description</th>
-              <th>Category</th>
-              <th>Stage</th>
-              <th>Artifact</th>
-              <th>Side effects</th>
-              <th>Capabilities</th>
-              <th>Output artifacts</th>
-              <th>Actions</th>
+              <th class="workflow-table-main">Builtin</th>
+              <th class="workflow-table-description">Description</th>
+              <th class="workflow-table-compact">Category</th>
+              <th class="workflow-table-compact">Stage</th>
+              <th class="workflow-table-list">Artifact</th>
+              <th class="workflow-table-compact">Side effects</th>
+              <th class="workflow-table-list">Capabilities</th>
+              <th class="workflow-table-list">Output artifacts</th>
+              <th class="workflow-table-actions-cell">Actions</th>
             </tr>
           </thead>
           <tbody>${rows}</tbody>
