@@ -675,6 +675,48 @@ profiles:
     assert result["status"] == "SUCCEEDED"
 
 
+def test_local_cli_backend_tries_claude_cmd_when_claude_is_missing(tmp_path, monkeypatch):
+    attempts = []
+
+    def fake_run(argv, **kwargs):
+        attempts.append(argv)
+        if argv[0] == "claude":
+            raise FileNotFoundError("claude")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["claude", "-p"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    result = backend.generate(prompt="prompt", repo_root=tmp_path)
+
+    assert result.text == "ok"
+    assert [attempt[0:2] for attempt in attempts] == [["claude", "-p"], ["claude.cmd", "-p"]]
+
+
+def test_local_cli_backend_does_not_fallback_for_other_commands(tmp_path, monkeypatch):
+    attempts = []
+
+    def fake_run(argv, **kwargs):
+        attempts.append(argv)
+        raise FileNotFoundError(argv[0])
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["codex", "exec"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    with pytest.raises(base.AgentBackendError, match="Agent CLI failed to start"):
+        backend.generate(prompt="prompt", repo_root=tmp_path)
+
+    assert [attempt[0:2] for attempt in attempts] == [["codex", "exec"]]
+
+
 def test_agent_implement_cli_profile_rejects_unknown_profile(tmp_path, monkeypatch):
     profiles_path = tmp_path / "profiles.yaml"
     profiles_path.write_text("version: 1\nprofiles: {}\n", encoding="utf-8")

@@ -30,6 +30,27 @@ def _combine_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
     )
 
 
+def _candidate_commands(command: list[str]) -> list[list[str]]:
+    if command and command[0] == "claude":
+        return [command, ["claude.cmd", *command[1:]]]
+    return [command]
+
+
+def _run_with_executable_fallback(
+    command: list[str],
+    **kwargs,
+) -> subprocess.CompletedProcess[str]:
+    last_error: FileNotFoundError | None = None
+    for candidate in _candidate_commands(command):
+        try:
+            return subprocess.run(candidate, **kwargs)
+        except FileNotFoundError as exc:
+            last_error = exc
+    if last_error is not None:
+        raise last_error
+    raise FileNotFoundError(command[0] if command else "")
+
+
 class LocalCliBackend:
     def __init__(
         self,
@@ -50,7 +71,7 @@ class LocalCliBackend:
     ) -> AgentTextResponse:
         full_prompt = _combine_system_and_user_prompt(self.system_prompt, prompt)
         try:
-            completed = subprocess.run(
+            completed = _run_with_executable_fallback(
                 [*self.command, full_prompt],
                 cwd=str(repo_root),
                 text=True,
