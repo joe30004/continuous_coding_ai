@@ -22,9 +22,20 @@ from app.temporal_app.activities import (
     run_task_graph_for_workflow_run,
     start_pipeline_step,
 )
+from app.temporal_app.project_agent_activities import (
+    apply_project_agent_enabled,
+    complete_project_agent_cycle,
+    create_project_agent_backlog_proposals,
+    create_task_for_backlog_item,
+    fail_project_agent_cycle,
+    load_project_agent_context,
+    observe_project,
+    record_project_child_completed,
+    select_runnable_project_backlog,
+)
 from app.services.reconciler import reconcile_once
 from app.temporal_app.client import get_temporal_client
-from app.temporal_app.workflows import TaskWorkflow
+from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
 
 
 async def record_worker_heartbeats(
@@ -84,7 +95,7 @@ async def main() -> None:
     worker = Worker(
         client,
         task_queue=settings.temporal_task_queue,
-        workflows=[TaskWorkflow],
+        workflows=[TaskWorkflow, ProjectAgentWorkflow],
         activities=[
             mark_task_running,
             plan_task_execution,
@@ -95,6 +106,15 @@ async def main() -> None:
             finalize_pipeline_task,
             finalize_task,
             mark_task_failed,
+            apply_project_agent_enabled,
+            load_project_agent_context,
+            observe_project,
+            create_project_agent_backlog_proposals,
+            select_runnable_project_backlog,
+            create_task_for_backlog_item,
+            record_project_child_completed,
+            complete_project_agent_cycle,
+            fail_project_agent_cycle,
         ],
     )
     repository.record_runtime_component_heartbeat(

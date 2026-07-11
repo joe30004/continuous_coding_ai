@@ -5,6 +5,9 @@ from temporalio.common import RetryPolicy
 
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=30)
 GRAPH_ACTIVITY_TIMEOUT = timedelta(minutes=5)
+PROJECT_AGENT_ACTIVITY_TIMEOUT = timedelta(minutes=2)
+PROJECT_AGENT_IDLE_TIMEOUT = timedelta(minutes=15)
+PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)
 GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
 
@@ -76,3 +79,137 @@ class TaskWorkflow:
                 retry_policy=SHORT_RETRY,
             )
             raise
+
+
+@workflow.defn
+class ProjectAgentWorkflow:
+    def __init__(self) -> None:
+        self._pending_triggers: list[dict] = []
+        self._enabled_override: bool | None = None
+
+    @workflow.signal
+    async def wake(self, trigger: dict | None = None) -> None:
+        self._pending_triggers.append(trigger or {"type": "signal"})
+
+    @workflow.signal
+    async def set_enabled(self, enabled: bool) -> None:
+        self._enabled_override = enabled
+        self._pending_triggers.append({"type": "config", "enabled": enabled})
+
+    @workflow.signal
+    async def run_backlog_now(self) -> None:
+        self._pending_triggers.append({"type": "manual", "source": "run_backlog_now"})
+
+    @workflow.run
+    async def run(self, project_agent_id: str, pending_triggers: list[dict] | None = None, cycle_count: int = 0) -> dict:
+        self._pending_triggers.extend(pending_triggers or [{"type": "started"}])
+        cycles = cycle_count
+        last_result: dict = {"project_agent_id": project_agent_id, "status": "STARTED"}
+
+        while True:
+            if cycles >= PROJECT_AGENT_MAX_CYCLES:
+                return workflow.continue_as_new(
+                    args=[project_agent_id, self._pending_triggers, 0]
+                )
+
+            if not self._pending_triggers:
+                await workflow.wait_condition(
+                    lambda: bool(self._pending_triggers) or self._enabled_override is not None,
+                    timeout=PROJECT_AGENT_IDLE_TIMEOUT,
+                )
+
+            trigger = self._pending_triggers.pop(0) if self._pending_triggers else {"type": "timer"}
+            if self._enabled_override is not None:
+                enabled = self._enabled_override
+                self._enabled_override = None
+                await workflow.execute_activity(
+                    "apply_project_agent_enabled",
+                    args=[project_agent_id, enabled],
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
+            run_id = None
+            try:
+                context = await workflow.execute_activity(
+                    "load_project_agent_context",
+                    args=[project_agent_id, trigger],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                run_id = context["run_id"]
+                if not context.get("enabled", False):
+                    last_result = await workflow.execute_activity(
+                        "complete_project_agent_cycle",
+                        args=[project_agent_id, run_id, {"disabled": True}, {"skipped": "disabled"}, []],
+                        start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                        retry_policy=SHORT_RETRY,
+                    )
+                    cycles += 1
+                    continue
+
+                observation = await workflow.execute_activity(
+                    "observe_project",
+                    args=[project_agent_id, run_id],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                decision = await workflow.execute_activity(
+                    "create_project_agent_backlog_proposals",
+                    args=[project_agent_id, run_id, observation],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                runnable = await workflow.execute_activity(
+                    "select_runnable_project_backlog",
+                    args=[project_agent_id, run_id, context.get("max_concurrent_tasks", 1)],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
+                child_results = []
+                for item in runnable:
+                    child = await workflow.execute_activity(
+                        "create_task_for_backlog_item",
+                        args=[project_agent_id, run_id, item["backlog_item_id"]],
+                        start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                        retry_policy=SHORT_RETRY,
+                    )
+                    try:
+                        result = await workflow.execute_child_workflow(
+                            TaskWorkflow.run,
+                            child["task_id"],
+                            id=child["workflow_id"],
+                        )
+                        child_summary = await workflow.execute_activity(
+                            "record_project_child_completed",
+                            args=[project_agent_id, run_id, child, result, None],
+                            start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
+                    except Exception as child_exc:
+                        child_summary = await workflow.execute_activity(
+                            "record_project_child_completed",
+                            args=[project_agent_id, run_id, child, None, {"reason": str(child_exc)}],
+                            start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
+                    child_results.append(child_summary)
+
+                last_result = await workflow.execute_activity(
+                    "complete_project_agent_cycle",
+                    args=[project_agent_id, run_id, observation, decision, child_results],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                cycles += 1
+            except Exception as exc:
+                last_result = await workflow.execute_activity(
+                    "fail_project_agent_cycle",
+                    args=[project_agent_id, run_id, str(exc)],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                cycles += 1
+
+        return last_result

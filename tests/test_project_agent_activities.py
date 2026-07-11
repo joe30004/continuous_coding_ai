@@ -1,0 +1,184 @@
+import pytest
+
+from app.db.repository import (
+    BACKLOG_STATUS_PENDING,
+    BACKLOG_STATUS_QUEUED,
+    BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+    PROJECT_AGENT_RUN_FAILED,
+    PROJECT_AGENT_RUN_SUCCEEDED,
+    PROJECT_AGENT_STATE_DISABLED,
+    PROJECT_AGENT_STATE_IDLE,
+    TaskRepository,
+)
+from app.temporal_app import project_agent_activities as activities
+
+
+def patch_activity_repository(monkeypatch, sqlite_path: str) -> None:
+    def fake_repository():
+        return TaskRepository(sqlite_path)
+
+    monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+
+
+async def test_load_project_agent_context_creates_run_and_handles_disabled(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id, enabled=False)
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    context = await activities.load_project_agent_context(agent.id, {"type": "signal", "id": "wake-1"})
+
+    assert context["enabled"] is False
+    assert context["run_id"]
+    updated_agent = repository.get_project_agent(agent.id)
+    assert updated_agent is not None
+    assert updated_agent.state == PROJECT_AGENT_STATE_DISABLED
+
+
+async def test_observation_and_proposals_are_idempotent(sqlite_path, monkeypatch, tmp_path):
+    (tmp_path / "module.py").write_text("# TODO: add coverage\n", encoding="utf-8")
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", str(tmp_path))
+    agent = repository.create_project_agent(project_id=project.id)
+    run = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="signal",
+        trigger_id="wake-1",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    observation = await activities.observe_project(agent.id, run.id)
+    first = await activities.create_project_agent_backlog_proposals(agent.id, run.id, observation)
+    second = await activities.create_project_agent_backlog_proposals(agent.id, run.id, observation)
+
+    assert observation["candidate_count"] == 1
+    assert first["proposal_first"] is True
+    assert first["proposal_ids"] == second["proposal_ids"]
+    items = repository.list_backlog_items(project_id=project.id, status=BACKLOG_STATUS_PENDING)
+    assert len(items) == 1
+    assert items[0].source_type == "todo-scan"
+
+
+async def test_assisted_mode_returns_no_runnable_work_by_default(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Low risk",
+        description="Low risk proposal",
+        source_type="manual-approved",
+        source_id="approved-1",
+        risk_level="LOW",
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=1)
+
+    assert runnable == []
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
+async def test_low_risk_opt_in_claims_and_creates_task(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        max_concurrent_tasks=1,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    runnable_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Approved",
+        description="Approved low-risk work",
+        source_type="manual-approved",
+        source_id="approved-1",
+        risk_level="LOW",
+        priority=10,
+    )
+    blocked_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="High risk",
+        description="Needs approval",
+        source_type="manual-approved",
+        source_id="high-1",
+        risk_level="HIGH",
+        priority=5,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=2)
+    child = await activities.create_task_for_backlog_item(agent.id, run.id, runnable[0]["backlog_item_id"])
+
+    assert runnable == [{"backlog_item_id": runnable_item.id, "title": "Approved"}]
+    updated_runnable = repository.get_backlog_item(runnable_item.id)
+    assert updated_runnable is not None
+    assert updated_runnable.status == BACKLOG_STATUS_QUEUED
+    assert updated_runnable.task_id == child["task_id"]
+    assert child["workflow_id"] == f"task-{child['task_id']}"
+    assert repository.get_backlog_item(blocked_item.id).status == BACKLOG_STATUS_PENDING
+
+
+async def test_high_risk_opt_in_is_moved_to_waiting_for_approval(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="High risk",
+        description="Needs approval",
+        source_type="manual-approved",
+        source_id="high-1",
+        risk_level="HIGH",
+        priority=10,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=1)
+
+    assert runnable == []
+    updated = repository.get_backlog_item(item.id)
+    assert updated is not None
+    assert updated.status == BACKLOG_STATUS_WAITING_FOR_APPROVAL
+
+
+async def test_complete_and_fail_project_agent_cycle_update_run_and_agent(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    completed = await activities.complete_project_agent_cycle(
+        agent.id,
+        run.id,
+        {"candidate_count": 0},
+        {"proposals_created": 0},
+        [],
+    )
+    updated_run = repository.get_project_agent_run(run.id)
+    updated_agent = repository.get_project_agent(agent.id)
+
+    assert completed["status"] == PROJECT_AGENT_RUN_SUCCEEDED
+    assert updated_run is not None
+    assert updated_run.status == PROJECT_AGENT_RUN_SUCCEEDED
+    assert updated_agent is not None
+    assert updated_agent.state == PROJECT_AGENT_STATE_IDLE
+    assert updated_agent.next_wakeup_at is not None
+    assert updated_agent.last_observed_at is not None
+
+    failed_run = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="timer",
+        trigger_id="timer-1",
+    )
+    failed = await activities.fail_project_agent_cycle(agent.id, failed_run.id, "boom")
+
+    assert failed["status"] == PROJECT_AGENT_RUN_FAILED
+    assert repository.get_project_agent_run(failed_run.id).status == PROJECT_AGENT_RUN_FAILED

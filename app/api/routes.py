@@ -12,20 +12,28 @@ from app.api.schemas import (
     BuiltinNodeResponse,
     CreateAutomationRuleRequest,
     CreateBacklogItemRequest,
+    CreateProjectAgentRequest,
     CreateProjectRequest,
     CreateTaskRequest,
     CreateWorkflowRequest,
     FireAutomationRuleRequest,
+    ProjectAgentResponse,
+    ProjectAgentRunResponse,
     ProjectResponse,
+    ProjectStateResponse,
     RunSchedulerRequest,
     RunSchedulerResponse,
     SchedulerFiringResponse,
+    SignalProjectAgentRequest,
+    SignalProjectAgentResponse,
+    StartProjectAgentResponse,
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
+    UpdateProjectAgentRequest,
     WorkflowNodeRunResponse,
     WorkflowRunResponse,
     UpdateBackendProfilesRequest,
@@ -64,6 +72,12 @@ from app.platform_nodes.builtins import agent
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.registry import NodeRegistration
 from app.services.backlog_scheduler import run_backlog_scheduler_once
+from app.services.project_agent_starter import (
+    ProjectAgentStartNotFoundError,
+    ProjectAgentStartTemporalError,
+    ensure_project_agent_workflow,
+    signal_project_agent_workflow,
+)
 from app.services.task_starter import (
     TaskStartConflictError,
     TaskStartNotFoundError,
@@ -134,6 +148,18 @@ def to_scheduler_firing_response(firing, backlog_item=None) -> SchedulerFiringRe
         **firing.__dict__,
         backlog_item=to_backlog_item_response(backlog_item) if backlog_item else None,
     )
+
+
+def to_project_agent_response(agent) -> ProjectAgentResponse:
+    return ProjectAgentResponse(**agent.__dict__)
+
+
+def to_project_agent_run_response(run) -> ProjectAgentRunResponse:
+    return ProjectAgentRunResponse(**run.__dict__)
+
+
+def to_project_state_response(state_record) -> ProjectStateResponse:
+    return ProjectStateResponse(**state_record.__dict__)
 
 
 def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
@@ -1021,6 +1047,9 @@ def ui() -> str:
         <a class="nav-link" data-route="projects" href="#/projects">
           <span class="nav-icon">▣</span><span class="nav-label">项目</span>
         </a>
+        <a class="nav-link" data-route="project-agent" href="#/project-agent">
+          <span class="nav-icon">◉</span><span class="nav-label">Project Agent</span>
+        </a>
         <a class="nav-link" data-route="workflows" href="#/workflows">
           <span class="nav-icon">◇</span><span class="nav-label">Workflow</span>
         </a>
@@ -1093,6 +1122,55 @@ def ui() -> str:
             </label>
             <button type="submit">创建项目</button>
           </form>
+        </section>
+      </section>
+
+      <section id="page-project-agent" class="page" data-page="project-agent" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Project Agent</h2>
+            <p class="muted">长期运行的项目监督者；默认 assisted mode，只创建 backlog proposal，不自动执行高风险任务。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <button id="project-agent-create-button" type="button">创建/获取 Agent</button>
+            <button id="project-agent-start-button" type="button" class="secondary">启动 Supervisor</button>
+            <button id="project-agent-wake-button" type="button" class="secondary">Wake Now</button>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Assisted ProjectAgentWorkflow</h3>
+              <p class="muted">proposal-first；只有明确允许的低风险 backlog 才会调度有限 TaskWorkflow。</p>
+            </div>
+            <span id="project-agent-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div id="project-agent-config" class="config-grid"></div>
+          <div class="row">
+            <button id="project-agent-enable-button" type="button" class="secondary">Enable</button>
+            <button id="project-agent-disable-button" type="button" class="secondary">Disable</button>
+          </div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>最近运行</h3>
+            <span class="badge primary-soft">project_agent_runs</span>
+          </div>
+          <div id="project-agent-runs" class="artifact-list"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>项目状态 / Memory</h3>
+            <span class="badge primary-soft">project_state</span>
+          </div>
+          <div id="project-agent-state" class="artifact-list"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>Backlog Proposals</h3>
+            <span class="badge primary-soft">assisted mode proposals</span>
+          </div>
+          <div id="project-agent-backlog" class="artifact-list"></div>
         </section>
       </section>
 
@@ -1515,6 +1593,10 @@ def ui() -> str:
       dagDragOffset: null,
       dagLibraryFilter: '',
       tasksByStatus: Object.fromEntries(STATUSES.map((status) => [status, []])),
+      projectAgent: null,
+      projectAgentRuns: [],
+      projectAgentState: [],
+      projectAgentBacklog: [],
       selectedTaskId: null,
       selectedTaskDetail: null,
       selectedFilter: 'ALL',
@@ -2738,6 +2820,157 @@ def ui() -> str:
       if (!target) return;
       const project = selectedProject();
       target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
+    }
+
+    function renderProjectAgentPanel() {
+      const statusTarget = document.querySelector('#project-agent-status');
+      const configTarget = document.querySelector('#project-agent-config');
+      const runsTarget = document.querySelector('#project-agent-runs');
+      const stateTarget = document.querySelector('#project-agent-state');
+      const backlogTarget = document.querySelector('#project-agent-backlog');
+      const agent = state.projectAgent;
+      if (!selectedProject()) {
+        statusTarget.textContent = '未选择项目';
+        configTarget.innerHTML = '<p class="muted">请先创建或选择项目。</p>';
+        runsTarget.innerHTML = '';
+        stateTarget.innerHTML = '';
+        backlogTarget.innerHTML = '';
+        return;
+      }
+      if (!agent) {
+        statusTarget.textContent = '未创建';
+        configTarget.innerHTML = '<p class="muted">当前项目还没有 Project Agent。点击“创建/获取 Agent”创建默认 assisted supervisor。</p>';
+      } else {
+        statusTarget.textContent = `${agent.mode} · ${agent.enabled ? 'enabled' : 'disabled'} · ${agent.state}`;
+        const rows = [
+          ['Agent ID', agent.id],
+          ['Mode', agent.mode],
+          ['Enabled', agent.enabled ? 'true' : 'false'],
+          ['State', agent.state],
+          ['Max concurrency', agent.max_concurrent_tasks],
+          ['Daily budget', agent.daily_budget ?? '未设置'],
+          ['Last observed', agent.last_observed_at || '未观察'],
+          ['Next wakeup', agent.next_wakeup_at || '未设置'],
+          ['Settings', formatPayload(agent.settings || {})],
+        ];
+        configTarget.innerHTML = rows.map(([label, value]) => `
+          <div class="detail-item">
+            <small class="muted">${escapeHtml(label)}</small>
+            <div>${escapeHtml(value)}</div>
+          </div>
+        `).join('');
+      }
+      runsTarget.innerHTML = state.projectAgentRuns.length
+        ? state.projectAgentRuns.map((run) => `
+          <article class="artifact-card">
+            <div class="row">
+              <strong>${escapeHtml(run.trigger_type)}</strong>
+              <span class="badge ${badgeClass(run.status)}">${escapeHtml(run.status)}</span>
+            </div>
+            <small class="muted">created ${escapeHtml(run.created_at)} · proposals ${run.proposals_created} · tasks ${run.tasks_started}</small>
+            ${run.error ? `<pre>${escapeHtml(formatPayload(run.error))}</pre>` : ''}
+          </article>
+        `).join('')
+        : '<p class="muted">暂无 project agent runs。</p>';
+      stateTarget.innerHTML = state.projectAgentState.length
+        ? state.projectAgentState.map((item) => `
+          <article class="artifact-card">
+            <strong>${escapeHtml(item.key)}</strong>
+            <small class="muted">source run ${escapeHtml(item.source_run_id || '-')} · ${escapeHtml(item.updated_at)}</small>
+            <pre>${escapeHtml(formatPayload(item.value || {}))}</pre>
+          </article>
+        `).join('')
+        : '<p class="muted">暂无 durable project state。</p>';
+      backlogTarget.innerHTML = state.projectAgentBacklog.length
+        ? state.projectAgentBacklog.map((item) => `
+          <article class="artifact-card">
+            <div class="row">
+              <strong>${escapeHtml(item.title)}</strong>
+              <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
+            </div>
+            <small class="muted">${escapeHtml(item.source_type)} · risk ${escapeHtml(item.risk_level)} · ${escapeHtml(item.created_at)}</small>
+            <p>${escapeHtml(item.description)}</p>
+          </article>
+        `).join('')
+        : '<p class="muted">暂无 backlog proposals。</p>';
+    }
+
+    async function loadProjectAgent() {
+      if (!state.selectedProjectId) {
+        state.projectAgent = null;
+        state.projectAgentRuns = [];
+        state.projectAgentState = [];
+        state.projectAgentBacklog = [];
+        renderProjectAgentPanel();
+        return;
+      }
+      try {
+        state.projectAgent = await api(`/projects/${state.selectedProjectId}/agent`);
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        state.projectAgent = null;
+      }
+      state.projectAgentRuns = state.projectAgent
+        ? await api(`/projects/${state.selectedProjectId}/agent/runs?limit=10`)
+        : [];
+      state.projectAgentState = state.projectAgent
+        ? await api(`/projects/${state.selectedProjectId}/agent/state?limit=20`)
+        : [];
+      state.projectAgentBacklog = await api(`/projects/${state.selectedProjectId}/backlog-items?limit=10`);
+      renderProjectAgentPanel();
+    }
+
+    async function createOrGetProjectAgent() {
+      if (!state.selectedProjectId) return showMessage('请先选择项目。', 'warn');
+      try {
+        state.projectAgent = await api(`/projects/${state.selectedProjectId}/agent`, {
+          method: 'POST',
+          body: JSON.stringify({ mode: 'ASSISTED', enabled: true, max_concurrent_tasks: 1 }),
+        });
+        showMessage('Project Agent 已就绪（assisted mode）。', 'ok');
+        await loadProjectAgent();
+      } catch (error) {
+        showMessage(`Project Agent 创建失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function startProjectAgent() {
+      if (!state.selectedProjectId) return showMessage('请先选择项目。', 'warn');
+      try {
+        const result = await api(`/projects/${state.selectedProjectId}/agent/start`, { method: 'POST' });
+        showMessage(`ProjectAgentWorkflow 已启动：${result.workflow_id}`, 'ok');
+        await loadProjectAgent();
+      } catch (error) {
+        showMessage(`Project Agent 启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      }
+    }
+
+    async function wakeProjectAgent() {
+      if (!state.selectedProjectId) return showMessage('请先选择项目。', 'warn');
+      try {
+        const result = await api(`/projects/${state.selectedProjectId}/agent/wake`, {
+          method: 'POST',
+          body: JSON.stringify({ trigger: { type: 'manual', source: 'ui-wake' } }),
+        });
+        showMessage(`Project Agent 已唤醒：${result.workflow_id}`, 'ok');
+        await loadProjectAgent();
+      } catch (error) {
+        showMessage(`Project Agent wake 失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      }
+    }
+
+    async function setProjectAgentEnabled(enabled) {
+      if (!state.selectedProjectId || !state.projectAgent) return showMessage('请先创建 Project Agent。', 'warn');
+      try {
+        await api(`/projects/${state.selectedProjectId}/agent`, {
+          method: 'PATCH',
+          body: JSON.stringify({ enabled }),
+        });
+        showMessage(enabled ? 'Project Agent 已启用。' : 'Project Agent 已禁用。', 'ok');
+        await loadProjectAgent();
+      } catch (error) {
+        showMessage(`Project Agent 更新失败：${error.message}`, 'bad');
+      }
     }
 
     async function loadProjects() {
@@ -5539,6 +5772,9 @@ def ui() -> str:
           await loadBoard();
         } else if (state.route === 'projects') {
           await loadProjects();
+        } else if (state.route === 'project-agent') {
+          await loadProjects();
+          await loadProjectAgent();
         } else if (state.route === 'workflows') {
           await loadWorkflows({ mode: 'list' });
         } else if (state.route === 'workflow-view') {
@@ -5587,9 +5823,15 @@ def ui() -> str:
     async function changeSelectedProject(projectId) {
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
+      state.projectAgent = null;
+      state.projectAgentRuns = [];
+      state.projectAgentState = [];
+      state.projectAgentBacklog = [];
       renderProjects();
       renderProjectConfig();
       renderTaskProjectScope();
+      renderProjectAgentPanel();
+      if (state.route === 'project-agent') await loadProjectAgent();
       await loadBoard();
       renderEmptyTaskDetail();
     }
@@ -5607,6 +5849,11 @@ def ui() -> str:
       applySidebarState();
 
       bindRequired('#project-form', 'submit', createProject);
+      bindRequired('#project-agent-create-button', 'click', createOrGetProjectAgent);
+      bindRequired('#project-agent-start-button', 'click', startProjectAgent);
+      bindRequired('#project-agent-wake-button', 'click', wakeProjectAgent);
+      bindRequired('#project-agent-enable-button', 'click', () => setProjectAgentEnabled(true));
+      bindRequired('#project-agent-disable-button', 'click', () => setProjectAgentEnabled(false));
       document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
         select.addEventListener('change', async (event) => {
           await changeSelectedProject(event.target.value);
@@ -5985,6 +6232,146 @@ def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return to_project_response(project)
+
+
+@router.post(
+    "/projects/{project_id}/agent",
+    response_model=ProjectAgentResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_agent(
+    project_id: str,
+    request: CreateProjectAgentRequest,
+    repository: RepositoryDep,
+) -> ProjectAgentResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    try:
+        agent = repository.create_project_agent(
+            project_id=project_id,
+            mode=request.mode,
+            enabled=request.enabled,
+            max_concurrent_tasks=request.max_concurrent_tasks,
+            daily_budget=request.daily_budget,
+            next_wakeup_at=request.next_wakeup_at,
+            settings=request.settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_project_agent_response(agent)
+
+
+@router.get("/projects/{project_id}/agent", response_model=ProjectAgentResponse)
+def get_project_agent(project_id: str, repository: RepositoryDep) -> ProjectAgentResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    agent = repository.get_project_agent_for_project(project_id)
+    if agent is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project agent not found")
+    return to_project_agent_response(agent)
+
+
+@router.patch("/projects/{project_id}/agent", response_model=ProjectAgentResponse)
+def update_project_agent(
+    project_id: str,
+    request: UpdateProjectAgentRequest,
+    repository: RepositoryDep,
+) -> ProjectAgentResponse:
+    agent = repository.get_project_agent_for_project(project_id)
+    if agent is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project agent not found")
+    updated = repository.update_project_agent(
+        agent.id,
+        mode=request.mode,
+        enabled=request.enabled,
+        max_concurrent_tasks=request.max_concurrent_tasks,
+        daily_budget=request.daily_budget,
+        next_wakeup_at=request.next_wakeup_at,
+        state=request.state,
+        settings=request.settings,
+    )
+    if updated is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project agent not found")
+    return to_project_agent_response(updated)
+
+
+@router.post("/projects/{project_id}/agent/start", response_model=StartProjectAgentResponse)
+async def start_project_agent(
+    project_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+) -> StartProjectAgentResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    agent = repository.get_project_agent_for_project(project_id)
+    if agent is None:
+        agent = repository.create_project_agent(project_id=project_id)
+    try:
+        result = await ensure_project_agent_workflow(
+            project_agent_id=agent.id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+        )
+    except ProjectAgentStartNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ProjectAgentStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return StartProjectAgentResponse(**result.__dict__)
+
+
+@router.post("/projects/{project_id}/agent/wake", response_model=SignalProjectAgentResponse)
+async def wake_project_agent(
+    project_id: str,
+    request: SignalProjectAgentRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> SignalProjectAgentResponse:
+    agent = repository.get_project_agent_for_project(project_id)
+    if agent is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project agent not found")
+    try:
+        workflow_id = await signal_project_agent_workflow(
+            project_agent_id=agent.id,
+            trigger=request.trigger,
+            temporal_client=temporal_client,
+        )
+    except ProjectAgentStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return SignalProjectAgentResponse(
+        project_agent_id=agent.id,
+        workflow_id=workflow_id,
+        status="SIGNALED",
+    )
+
+
+@router.get("/projects/{project_id}/agent/runs", response_model=list[ProjectAgentRunResponse])
+def list_project_agent_runs(
+    project_id: str,
+    repository: RepositoryDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[ProjectAgentRunResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_project_agent_run_response(run)
+        for run in repository.list_project_agent_runs(project_id=project_id, limit=limit)
+    ]
+
+
+@router.get("/projects/{project_id}/agent/state", response_model=list[ProjectStateResponse])
+def list_project_agent_state(
+    project_id: str,
+    repository: RepositoryDep,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> list[ProjectStateResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_project_state_response(state_record)
+        for state_record in repository.list_project_state(project_id=project_id, limit=limit)
+    ]
 
 
 @router.post(

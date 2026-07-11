@@ -253,6 +253,86 @@ class SchedulerFiringResponse(BaseModel):
     backlog_item: BacklogItemResponse | None = None
 
 
+class CreateProjectAgentRequest(BaseModel):
+    mode: str = Field(default="ASSISTED", min_length=1, max_length=50)
+    enabled: bool = True
+    max_concurrent_tasks: int = Field(default=1, ge=1, le=20)
+    daily_budget: float | None = Field(default=None, ge=0)
+    next_wakeup_at: str | None = Field(default=None, min_length=1, max_length=100)
+    settings: dict[str, Any] = Field(default_factory=dict)
+
+
+class UpdateProjectAgentRequest(BaseModel):
+    mode: str | None = Field(default=None, min_length=1, max_length=50)
+    enabled: bool | None = None
+    max_concurrent_tasks: int | None = Field(default=None, ge=1, le=20)
+    daily_budget: float | None = Field(default=None, ge=0)
+    next_wakeup_at: str | None = Field(default=None, min_length=1, max_length=100)
+    state: str | None = Field(default=None, min_length=1, max_length=100)
+    settings: dict[str, Any] | None = None
+
+
+class ProjectAgentResponse(BaseModel):
+    id: str
+    project_id: str
+    mode: str
+    enabled: bool
+    max_concurrent_tasks: int
+    daily_budget: float | None
+    next_wakeup_at: str | None
+    last_observed_at: str | None
+    state: str
+    settings: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class ProjectAgentRunResponse(BaseModel):
+    id: str
+    project_agent_id: str
+    project_id: str
+    trigger_type: str
+    trigger_payload: dict[str, Any] | None
+    idempotency_key: str
+    status: str
+    observation: dict[str, Any] | None
+    decision: dict[str, Any] | None
+    proposals_created: int
+    tasks_started: int
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
+class ProjectStateResponse(BaseModel):
+    id: str
+    project_id: str
+    key: str
+    value: dict[str, Any] | None
+    source_run_id: str | None
+    created_at: str
+    updated_at: str
+
+
+class StartProjectAgentResponse(BaseModel):
+    project_agent_id: str
+    workflow_id: str
+    workflow_run_id: str | None
+    status: str
+
+
+class SignalProjectAgentRequest(BaseModel):
+    trigger: dict[str, Any] = Field(default_factory=lambda: {"type": "manual"})
+
+
+class SignalProjectAgentResponse(BaseModel):
+    project_agent_id: str
+    workflow_id: str
+    status: str
+
+
 class WorkflowDefinitionSummary(BaseModel):
     id: str
     version: str

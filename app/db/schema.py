@@ -248,6 +248,73 @@ CREATE TABLE IF NOT EXISTS scheduler_firings (
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS project_agents (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL UNIQUE,
+  mode TEXT NOT NULL DEFAULT 'ASSISTED',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  max_concurrent_tasks INTEGER NOT NULL DEFAULT 1,
+  daily_budget REAL,
+  next_wakeup_at TEXT,
+  last_observed_at TEXT,
+  state TEXT NOT NULL DEFAULT 'IDLE',
+  settings_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_agent_runs (
+  id TEXT PRIMARY KEY,
+  project_agent_id TEXT NOT NULL,
+  project_id TEXT NOT NULL,
+  trigger_type TEXT NOT NULL,
+  trigger_payload_json TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  observation_json TEXT,
+  decision_json TEXT,
+  proposals_created INTEGER NOT NULL DEFAULT 0,
+  tasks_started INTEGER NOT NULL DEFAULT 0,
+  error_json TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE CASCADE,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS project_state (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  key TEXT NOT NULL,
+  value_json TEXT,
+  source_run_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(source_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+  UNIQUE(project_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS budget_usage (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  usage_date TEXT NOT NULL,
+  backend TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_tokens INTEGER NOT NULL DEFAULT 0,
+  output_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  cost REAL NOT NULL DEFAULT 0,
+  runtime_seconds REAL NOT NULL DEFAULT 0,
+  task_count INTEGER NOT NULL DEFAULT 0,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -289,6 +356,18 @@ CREATE INDEX IF NOT EXISTS idx_scheduler_firings_project_created
   ON scheduler_firings(project_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_scheduler_firings_rule_window
   ON scheduler_firings(rule_id, window_start);
+CREATE INDEX IF NOT EXISTS idx_project_agents_project_enabled
+  ON project_agents(project_id, enabled);
+CREATE INDEX IF NOT EXISTS idx_project_agents_next_wakeup
+  ON project_agents(enabled, next_wakeup_at);
+CREATE INDEX IF NOT EXISTS idx_project_agent_runs_agent_created
+  ON project_agent_runs(project_agent_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_project_agent_runs_project_status
+  ON project_agent_runs(project_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_project_state_project_key
+  ON project_state(project_id, key);
+CREATE INDEX IF NOT EXISTS idx_budget_usage_project_date
+  ON budget_usage(project_id, usage_date);
 """
 
 
@@ -572,6 +651,113 @@ def _migrate_side_effects_table(connection) -> None:
 
 
 
+def _migrate_project_agent_tables(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS project_agents (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL UNIQUE,
+          mode TEXT NOT NULL DEFAULT 'ASSISTED',
+          enabled INTEGER NOT NULL DEFAULT 1,
+          max_concurrent_tasks INTEGER NOT NULL DEFAULT 1,
+          daily_budget REAL,
+          next_wakeup_at TEXT,
+          last_observed_at TEXT,
+          state TEXT NOT NULL DEFAULT 'IDLE',
+          settings_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS project_agent_runs (
+          id TEXT PRIMARY KEY,
+          project_agent_id TEXT NOT NULL,
+          project_id TEXT NOT NULL,
+          trigger_type TEXT NOT NULL,
+          trigger_payload_json TEXT,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL,
+          observation_json TEXT,
+          decision_json TEXT,
+          proposals_created INTEGER NOT NULL DEFAULT 0,
+          tasks_started INTEGER NOT NULL DEFAULT 0,
+          error_json TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE CASCADE,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS project_state (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          key TEXT NOT NULL,
+          value_json TEXT,
+          source_run_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(source_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+          UNIQUE(project_id, key)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS budget_usage (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          usage_date TEXT NOT NULL,
+          backend TEXT NOT NULL,
+          model TEXT NOT NULL,
+          input_tokens INTEGER NOT NULL DEFAULT 0,
+          output_tokens INTEGER NOT NULL DEFAULT 0,
+          total_tokens INTEGER NOT NULL DEFAULT 0,
+          cost REAL NOT NULL DEFAULT 0,
+          runtime_seconds REAL NOT NULL DEFAULT 0,
+          task_count INTEGER NOT NULL DEFAULT 0,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_agents_project_enabled "
+        "ON project_agents(project_id, enabled)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_agents_next_wakeup "
+        "ON project_agents(enabled, next_wakeup_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_agent_runs_agent_created "
+        "ON project_agent_runs(project_agent_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_agent_runs_project_status "
+        "ON project_agent_runs(project_id, status, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_state_project_key "
+        "ON project_state(project_id, key)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_budget_usage_project_date "
+        "ON budget_usage(project_id, usage_date)"
+    )
+
+
+
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
     return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
@@ -684,4 +870,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_backlog_lease_columns(connection)
         _migrate_workflow_start_outbox_table(connection)
         _migrate_side_effects_table(connection)
+        _migrate_project_agent_tables(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

@@ -109,6 +109,14 @@ SCHEDULER_FIRING_SUCCEEDED = "SUCCEEDED"
 SCHEDULER_FIRING_SKIPPED = "SKIPPED"
 SCHEDULER_FIRING_FAILED = "FAILED"
 
+PROJECT_AGENT_MODE_ASSISTED = "ASSISTED"
+PROJECT_AGENT_STATE_IDLE = "IDLE"
+PROJECT_AGENT_STATE_RUNNING = "RUNNING"
+PROJECT_AGENT_STATE_DISABLED = "DISABLED"
+PROJECT_AGENT_RUN_RUNNING = "RUNNING"
+PROJECT_AGENT_RUN_SUCCEEDED = "SUCCEEDED"
+PROJECT_AGENT_RUN_FAILED = "FAILED"
+
 DEFAULT_WORKFLOW_DEFINITION_ID = "default_builtin"
 
 RUNTIME_COMPONENT_OK = "ok"
@@ -127,6 +135,22 @@ class ProjectRecord:
     repo_path: str
     description: str | None
     default_branch: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ProjectAgentRecord:
+    id: str
+    project_id: str
+    mode: str
+    enabled: bool
+    max_concurrent_tasks: int
+    daily_budget: float | None
+    next_wakeup_at: str | None
+    last_observed_at: str | None
+    state: str
+    settings: dict[str, Any] | None
     created_at: str
     updated_at: str
 
@@ -381,6 +405,54 @@ class SideEffectRecord:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class ProjectAgentRunRecord:
+    id: str
+    project_agent_id: str
+    project_id: str
+    trigger_type: str
+    trigger_payload: dict[str, Any] | None
+    idempotency_key: str
+    status: str
+    observation: dict[str, Any] | None
+    decision: dict[str, Any] | None
+    proposals_created: int
+    tasks_started: int
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ProjectStateRecord:
+    id: str
+    project_id: str
+    key: str
+    value: dict[str, Any] | None
+    source_run_id: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class BudgetUsageRecord:
+    id: str
+    project_id: str
+    usage_date: str
+    backend: str
+    model: str
+    input_tokens: int
+    output_tokens: int
+    total_tokens: int
+    cost: float
+    runtime_seconds: float
+    task_count: int
+    metadata: dict[str, Any] | None
+    created_at: str
+
+
 class WorkflowDefinitionConflictError(ValueError):
     pass
 
@@ -545,6 +617,15 @@ def _default_scheduler_firing_idempotency_key(
     )
 
 
+def _default_project_agent_run_idempotency_key(
+    *,
+    project_agent_id: str,
+    trigger_type: str,
+    trigger_id: str,
+) -> str:
+    return ":".join(("project-agent-run", project_agent_id, trigger_type, trigger_id))
+
+
 def _normalize_workflow_category(value: object) -> str:
     if value is None:
         return "default"
@@ -563,6 +644,23 @@ def _project_from_row(row: Any) -> ProjectRecord:
         repo_path=row["repo_path"],
         description=row["description"],
         default_branch=row["default_branch"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _project_agent_from_row(row: Any) -> ProjectAgentRecord:
+    return ProjectAgentRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        mode=row["mode"],
+        enabled=bool(row["enabled"]),
+        max_concurrent_tasks=int(row["max_concurrent_tasks"]),
+        daily_budget=float(row["daily_budget"]) if row["daily_budget"] is not None else None,
+        next_wakeup_at=_format_optional_timestamp(row["next_wakeup_at"]),
+        last_observed_at=_format_optional_timestamp(row["last_observed_at"]),
+        state=row["state"],
+        settings=_decode_json(row["settings_json"]),
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -811,6 +909,57 @@ def _side_effect_from_row(row: Any) -> SideEffectRecord:
     )
 
 
+def _project_agent_run_from_row(row: Any) -> ProjectAgentRunRecord:
+    return ProjectAgentRunRecord(
+        id=row["id"],
+        project_agent_id=row["project_agent_id"],
+        project_id=row["project_id"],
+        trigger_type=row["trigger_type"],
+        trigger_payload=_decode_json(row["trigger_payload_json"]),
+        idempotency_key=row["idempotency_key"],
+        status=row["status"],
+        observation=_decode_json(row["observation_json"]),
+        decision=_decode_json(row["decision_json"]),
+        proposals_created=int(row["proposals_created"]),
+        tasks_started=int(row["tasks_started"]),
+        error=_decode_json(row["error_json"]),
+        started_at=_format_optional_timestamp(row["started_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _project_state_from_row(row: Any) -> ProjectStateRecord:
+    return ProjectStateRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        key=row["key"],
+        value=_decode_json(row["value_json"]),
+        source_run_id=row["source_run_id"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _budget_usage_from_row(row: Any) -> BudgetUsageRecord:
+    return BudgetUsageRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        usage_date=row["usage_date"],
+        backend=row["backend"],
+        model=row["model"],
+        input_tokens=int(row["input_tokens"]),
+        output_tokens=int(row["output_tokens"]),
+        total_tokens=int(row["total_tokens"]),
+        cost=float(row["cost"]),
+        runtime_seconds=float(row["runtime_seconds"]),
+        task_count=int(row["task_count"]),
+        metadata=_decode_json(row["metadata_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
 class TaskRepository:
     def __init__(self, sqlite_path: str | None = None) -> None:
         self.sqlite_path = sqlite_path
@@ -899,6 +1048,500 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
         return [_project_from_row(row) for row in rows]
+
+    def create_project_agent(
+        self,
+        *,
+        project_id: str,
+        mode: str = PROJECT_AGENT_MODE_ASSISTED,
+        enabled: bool = True,
+        max_concurrent_tasks: int = 1,
+        daily_budget: float | None = None,
+        next_wakeup_at: str | None = None,
+        state: str = PROJECT_AGENT_STATE_IDLE,
+        settings: dict[str, Any] | None = None,
+    ) -> ProjectAgentRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        agent_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO project_agents (
+                  id,
+                  project_id,
+                  mode,
+                  enabled,
+                  max_concurrent_tasks,
+                  daily_budget,
+                  next_wakeup_at,
+                  state,
+                  settings_json,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id) DO UPDATE SET
+                  updated_at = project_agents.updated_at
+                """,
+                (
+                    agent_id,
+                    project_id,
+                    mode,
+                    1 if enabled else 0,
+                    max(1, max_concurrent_tasks),
+                    daily_budget,
+                    next_wakeup_at,
+                    state,
+                    _json_dumps(settings),
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_agents WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        return _project_agent_from_row(row)
+
+    def get_project_agent(self, project_agent_id: str) -> ProjectAgentRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_agents WHERE id = ?",
+                (project_agent_id,),
+            ).fetchone()
+        return _project_agent_from_row(row) if row else None
+
+    def get_project_agent_for_project(self, project_id: str) -> ProjectAgentRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_agents WHERE project_id = ?",
+                (project_id,),
+            ).fetchone()
+        return _project_agent_from_row(row) if row else None
+
+    def list_project_agents(
+        self,
+        *,
+        project_id: str | None = None,
+        enabled: bool | None = None,
+        limit: int = 100,
+    ) -> list[ProjectAgentRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if enabled is not None:
+            clauses.append("enabled = ?")
+            parameters.append(1 if enabled else 0)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM project_agents
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_project_agent_from_row(row) for row in rows]
+
+    def update_project_agent(
+        self,
+        project_agent_id: str,
+        *,
+        mode: str | None = None,
+        enabled: bool | None = None,
+        max_concurrent_tasks: int | None = None,
+        daily_budget: float | None = None,
+        next_wakeup_at: str | None = None,
+        last_observed_at: str | None = None,
+        state: str | None = None,
+        settings: dict[str, Any] | None = None,
+    ) -> ProjectAgentRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE project_agents
+                SET mode = COALESCE(?, mode),
+                    enabled = COALESCE(?, enabled),
+                    max_concurrent_tasks = COALESCE(?, max_concurrent_tasks),
+                    daily_budget = COALESCE(?, daily_budget),
+                    next_wakeup_at = COALESCE(?, next_wakeup_at),
+                    last_observed_at = COALESCE(?, last_observed_at),
+                    state = COALESCE(?, state),
+                    settings_json = COALESCE(?, settings_json),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    mode,
+                    1 if enabled is True else 0 if enabled is False else None,
+                    max(1, max_concurrent_tasks) if max_concurrent_tasks is not None else None,
+                    daily_budget,
+                    next_wakeup_at,
+                    last_observed_at,
+                    state,
+                    _json_dumps(settings) if settings is not None else None,
+                    now,
+                    project_agent_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_agents WHERE id = ?",
+                (project_agent_id,),
+            ).fetchone()
+        return _project_agent_from_row(row) if row else None
+
+    def set_project_agent_state(
+        self,
+        project_agent_id: str,
+        state: str,
+        *,
+        next_wakeup_at: str | None = None,
+        last_observed_at: str | None = None,
+    ) -> ProjectAgentRecord | None:
+        return self.update_project_agent(
+            project_agent_id,
+            state=state,
+            next_wakeup_at=next_wakeup_at,
+            last_observed_at=last_observed_at,
+        )
+
+    def create_project_agent_run(
+        self,
+        *,
+        project_agent_id: str,
+        trigger_type: str,
+        trigger_payload: dict[str, Any] | None = None,
+        trigger_id: str | None = None,
+        idempotency_key: str | None = None,
+        status: str = PROJECT_AGENT_RUN_RUNNING,
+    ) -> ProjectAgentRunRecord:
+        agent = self.get_project_agent(project_agent_id)
+        if agent is None:
+            raise ValueError(f"Project agent not found: {project_agent_id}")
+        key = idempotency_key or _default_project_agent_run_idempotency_key(
+            project_agent_id=project_agent_id,
+            trigger_type=trigger_type,
+            trigger_id=trigger_id or _stable_json_sha256(trigger_payload) or "default",
+        )
+        run_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO project_agent_runs (
+                  id,
+                  project_agent_id,
+                  project_id,
+                  trigger_type,
+                  trigger_payload_json,
+                  idempotency_key,
+                  status,
+                  started_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                  updated_at = project_agent_runs.updated_at
+                """,
+                (
+                    run_id,
+                    project_agent_id,
+                    agent.project_id,
+                    trigger_type,
+                    _json_dumps(trigger_payload),
+                    key,
+                    status,
+                    now if status == PROJECT_AGENT_RUN_RUNNING else None,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_agent_runs WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+        return _project_agent_run_from_row(row)
+
+    def get_project_agent_run(self, run_id: str) -> ProjectAgentRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return _project_agent_run_from_row(row) if row else None
+
+    def complete_project_agent_run(
+        self,
+        run_id: str,
+        *,
+        observation: dict[str, Any] | None = None,
+        decision: dict[str, Any] | None = None,
+        proposals_created: int = 0,
+        tasks_started: int = 0,
+    ) -> ProjectAgentRunRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE project_agent_runs
+                SET status = ?,
+                    observation_json = COALESCE(?, observation_json),
+                    decision_json = COALESCE(?, decision_json),
+                    proposals_created = ?,
+                    tasks_started = ?,
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND status != ?
+                """,
+                (
+                    PROJECT_AGENT_RUN_SUCCEEDED,
+                    _bounded_json_dumps(observation),
+                    _bounded_json_dumps(decision),
+                    proposals_created,
+                    tasks_started,
+                    now,
+                    now,
+                    run_id,
+                    PROJECT_AGENT_RUN_SUCCEEDED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return _project_agent_run_from_row(row) if row else None
+
+    def fail_project_agent_run(
+        self,
+        run_id: str,
+        *,
+        reason: str,
+        error: dict[str, Any] | None = None,
+    ) -> ProjectAgentRunRecord | None:
+        now = current_timestamp()
+        error_payload = error or {"reason": reason}
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE project_agent_runs
+                SET status = ?,
+                    error_json = ?,
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE id = ? AND status != ?
+                """,
+                (
+                    PROJECT_AGENT_RUN_FAILED,
+                    _bounded_json_dumps(error_payload),
+                    now,
+                    now,
+                    run_id,
+                    PROJECT_AGENT_RUN_SUCCEEDED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_agent_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+        return _project_agent_run_from_row(row) if row else None
+
+    def list_project_agent_runs(
+        self,
+        *,
+        project_agent_id: str | None = None,
+        project_id: str | None = None,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[ProjectAgentRunRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_agent_id is not None:
+            clauses.append("project_agent_id = ?")
+            parameters.append(project_agent_id)
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM project_agent_runs
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_project_agent_run_from_row(row) for row in rows]
+
+    def upsert_project_state(
+        self,
+        *,
+        project_id: str,
+        key: str,
+        value: dict[str, Any] | None,
+        source_run_id: str | None = None,
+    ) -> ProjectStateRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        state_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO project_state (
+                  id,
+                  project_id,
+                  key,
+                  value_json,
+                  source_run_id,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, key) DO UPDATE SET
+                  value_json = excluded.value_json,
+                  source_run_id = excluded.source_run_id,
+                  updated_at = excluded.updated_at
+                """,
+                (state_id, project_id, key, _bounded_json_dumps(value), source_run_id, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_state WHERE project_id = ? AND key = ?",
+                (project_id, key),
+            ).fetchone()
+        return _project_state_from_row(row)
+
+    def get_project_state(self, project_id: str, key: str) -> ProjectStateRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_state WHERE project_id = ? AND key = ?",
+                (project_id, key),
+            ).fetchone()
+        return _project_state_from_row(row) if row else None
+
+    def list_project_state(self, *, project_id: str, limit: int = 100) -> list[ProjectStateRecord]:
+        limit = max(1, min(limit, 200))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM project_state
+                WHERE project_id = ?
+                ORDER BY key ASC
+                LIMIT ?
+                """,
+                (project_id, limit),
+            ).fetchall()
+        return [_project_state_from_row(row) for row in rows]
+
+    def record_budget_usage(
+        self,
+        *,
+        project_id: str,
+        usage_date: str,
+        backend: str,
+        model: str,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cost: float = 0,
+        runtime_seconds: float = 0,
+        task_count: int = 0,
+        metadata: dict[str, Any] | None = None,
+    ) -> BudgetUsageRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        usage_id = str(uuid4())
+        now = current_timestamp()
+        total_tokens = max(0, input_tokens) + max(0, output_tokens)
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO budget_usage (
+                  id,
+                  project_id,
+                  usage_date,
+                  backend,
+                  model,
+                  input_tokens,
+                  output_tokens,
+                  total_tokens,
+                  cost,
+                  runtime_seconds,
+                  task_count,
+                  metadata_json,
+                  created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    usage_id,
+                    project_id,
+                    usage_date,
+                    backend,
+                    model,
+                    max(0, input_tokens),
+                    max(0, output_tokens),
+                    total_tokens,
+                    max(0, cost),
+                    max(0, runtime_seconds),
+                    max(0, task_count),
+                    _bounded_json_dumps(metadata),
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM budget_usage WHERE id = ?",
+                (usage_id,),
+            ).fetchone()
+        return _budget_usage_from_row(row)
+
+    def get_project_budget_usage(
+        self,
+        *,
+        project_id: str,
+        usage_date: str | None = None,
+    ) -> dict[str, float | int]:
+        clauses = ["project_id = ?"]
+        parameters: list[Any] = [project_id]
+        if usage_date is not None:
+            clauses.append("usage_date = ?")
+            parameters.append(usage_date)
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                f"""
+                SELECT
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(cost), 0) AS cost,
+                  COALESCE(SUM(runtime_seconds), 0) AS runtime_seconds,
+                  COALESCE(SUM(task_count), 0) AS task_count
+                FROM budget_usage
+                WHERE {' AND '.join(clauses)}
+                """,
+                tuple(parameters),
+            ).fetchone()
+        return {
+            "input_tokens": int(row["input_tokens"]),
+            "output_tokens": int(row["output_tokens"]),
+            "total_tokens": int(row["total_tokens"]),
+            "cost": float(row["cost"]),
+            "runtime_seconds": float(row["runtime_seconds"]),
+            "task_count": int(row["task_count"]),
+        }
 
     def create_workflow_definition(
         self,

@@ -20,7 +20,7 @@ from app.db.schema import init_db
 from app.main import create_app
 from app.services import task_starter
 from app.temporal_app import client as temporal_client_module
-from app.temporal_app.workflows import TaskWorkflow
+from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
 
@@ -34,16 +34,31 @@ class FakeTemporalClient:
         return FakeWorkflowHandle()
 
 
+class RecordingWorkflowHandle:
+    def __init__(self, workflow_id: str) -> None:
+        self.workflow_id = workflow_id
+        self.signals = []
+
+    async def signal(self, *args):
+        self.signals.append(args)
+
+
 class RecordingTemporalClient:
     def __init__(self, exc: Exception | None = None) -> None:
         self.calls = []
+        self.handles = {}
         self.exc = exc
 
     async def start_workflow(self, *args, **kwargs):
         self.calls.append((args, kwargs))
+        workflow_id = kwargs.get("id", "workflow")
+        self.handles.setdefault(workflow_id, RecordingWorkflowHandle(workflow_id))
         if self.exc is not None:
             raise self.exc
         return FakeWorkflowHandle()
+
+    def get_workflow_handle(self, workflow_id: str):
+        return self.handles.setdefault(workflow_id, RecordingWorkflowHandle(workflow_id))
 
 
 def build_client(
@@ -292,6 +307,62 @@ def test_project_backlog_api_create_list_and_get(sqlite_path):
     get_response = client.get(f"/backlog-items/{item['id']}")
     assert get_response.status_code == 200
     assert get_response.json()["title"] == "Fix lint"
+
+
+def test_project_agent_api_create_update_start_wake_list(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post("/projects", json={"name": "Agent", "repo_path": "/repo/agent"}).json()
+
+    create_response = client.post(f"/projects/{project['id']}/agent", json={})
+    duplicate_response = client.post(
+        f"/projects/{project['id']}/agent",
+        json={"mode": "AUTONOMOUS", "enabled": False, "max_concurrent_tasks": 5},
+    )
+    get_response = client.get(f"/projects/{project['id']}/agent")
+    patch_response = client.patch(
+        f"/projects/{project['id']}/agent",
+        json={"enabled": False, "max_concurrent_tasks": 2, "settings": {"scan_todos": False}},
+    )
+    start_response = client.post(f"/projects/{project['id']}/agent/start")
+    wake_response = client.post(
+        f"/projects/{project['id']}/agent/wake",
+        json={"trigger": {"type": "manual", "source": "test"}},
+    )
+    runs_response = client.get(f"/projects/{project['id']}/agent/runs")
+    state_response = client.get(f"/projects/{project['id']}/agent/state")
+
+    assert create_response.status_code == 201
+    agent = create_response.json()
+    assert agent["mode"] == "ASSISTED"
+    assert duplicate_response.status_code == 201
+    assert duplicate_response.json()["id"] == agent["id"]
+    assert duplicate_response.json()["mode"] == "ASSISTED"
+    assert get_response.status_code == 200
+    assert patch_response.status_code == 200
+    assert patch_response.json()["enabled"] is False
+    assert patch_response.json()["max_concurrent_tasks"] == 2
+    assert patch_response.json()["settings"] == {"scan_todos": False}
+    assert start_response.status_code == 200
+    assert start_response.json()["workflow_id"] == f"project-agent-{agent['id']}"
+    assert temporal.calls[0][0][0] == ProjectAgentWorkflow.run
+    assert wake_response.status_code == 200
+    workflow_id = f"project-agent-{agent['id']}"
+    assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[0][1] == {"type": "manual", "source": "test"}
+    assert runs_response.status_code == 200
+    assert state_response.status_code == 200
+
+
+def test_project_agent_api_missing_agent_returns_404(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post("/projects", json={"name": "Agent", "repo_path": "/repo/agent"}).json()
+
+    get_response = client.get(f"/projects/{project['id']}/agent")
+    wake_response = client.post(f"/projects/{project['id']}/agent/wake", json={})
+
+    assert get_response.status_code == 404
+    assert wake_response.status_code == 404
 
 
 def test_backlog_scheduler_creates_task_starts_workflow_and_does_not_repeat(sqlite_path):
@@ -637,6 +708,12 @@ def test_ui_prototype_renders(sqlite_path):
     assert "main-content" in response.text
     assert "page-overview" in response.text
     assert "page-projects" in response.text
+    assert "page-project-agent" in response.text
+    assert "ProjectAgentWorkflow" in response.text
+    assert "project-agent-create-button" in response.text
+    assert "loadProjectAgent" in response.text
+    assert "/projects/${state.selectedProjectId}/agent/start" in response.text
+    assert "assisted mode proposals" in response.text
     assert "page-workflows" in response.text
     assert "page-builtins" in response.text
     assert "builtins-list" in response.text

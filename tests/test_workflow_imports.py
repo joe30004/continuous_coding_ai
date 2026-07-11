@@ -21,3 +21,4 @@ def test_workflow_module_imports():
     import app.temporal_app.workflows as workflows
 
     assert workflows.TaskWorkflow is not None
+    assert workflows.ProjectAgentWorkflow is not None

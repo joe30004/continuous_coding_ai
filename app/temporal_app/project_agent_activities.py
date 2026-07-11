@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import hashlib
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from temporalio import activity
+
+from app.db.repository import (
+    BACKLOG_STATUS_CLAIMED,
+    BACKLOG_STATUS_PENDING,
+    BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+    PROJECT_AGENT_MODE_ASSISTED,
+    PROJECT_AGENT_RUN_FAILED,
+    PROJECT_AGENT_RUN_RUNNING,
+    PROJECT_AGENT_STATE_DISABLED,
+    PROJECT_AGENT_STATE_IDLE,
+    PROJECT_AGENT_STATE_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TaskRepository,
+    current_timestamp,
+)
+
+DEFAULT_WAKEUP_SECONDS = 15 * 60
+MAX_TODO_CANDIDATES = 20
+MAX_TODO_FILES = 100
+TEXT_SUFFIXES = {".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".yml", ".yaml", ".txt"}
+SKIPPED_DIRS = {".git", ".claude", ".venv", "venv", "node_modules", "__pycache__"}
+
+
+def _next_wakeup_timestamp(seconds: int = DEFAULT_WAKEUP_SECONDS) -> str:
+    return (datetime.fromisoformat(current_timestamp()) + timedelta(seconds=max(60, seconds))).isoformat(
+        timespec="seconds"
+    )
+
+
+def _trigger_type(trigger: dict[str, Any] | None) -> str:
+    if not trigger:
+        return "timer"
+    return str(trigger.get("type") or trigger.get("trigger_type") or "signal")
+
+
+def _trigger_id(trigger: dict[str, Any] | None) -> str | None:
+    if not trigger:
+        return None
+    value = trigger.get("id") or trigger.get("source_id") or trigger.get("event_id")
+    return str(value) if value else None
+
+
+def _backlog_counts(repository: TaskRepository, project_id: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for status in (BACKLOG_STATUS_PENDING, BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_WAITING_FOR_APPROVAL):
+        counts[status] = len(repository.list_backlog_items(project_id=project_id, status=status, limit=200))
+    return counts
+
+
+def _safe_todo_candidates(project_id: str, repo_path: str) -> list[dict[str, Any]]:
+    root = Path(repo_path)
+    if not root.exists() or not root.is_dir():
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    scanned_files = 0
+    for path in root.rglob("*"):
+        if len(candidates) >= MAX_TODO_CANDIDATES or scanned_files >= MAX_TODO_FILES:
+            break
+        if not path.is_file() or path.suffix.lower() not in TEXT_SUFFIXES:
+            continue
+        if any(part in SKIPPED_DIRS for part in path.parts):
+            continue
+        scanned_files += 1
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+        for line_number, line in enumerate(lines, start=1):
+            marker = "TODO" if "TODO" in line else "FIXME" if "FIXME" in line else None
+            if marker is None:
+                continue
+            relative_path = str(path.relative_to(root)).replace("\\", "/")
+            digest = hashlib.sha256(f"{relative_path}:{line_number}:{line.strip()}".encode("utf-8")).hexdigest()[:16]
+            title = f"Review {marker} in {relative_path}:{line_number}"
+            candidates.append(
+                {
+                    "source_type": "todo-scan",
+                    "source_id": f"{relative_path}:{line_number}:{digest}",
+                    "title": title[:200],
+                    "description": f"Project agent found {marker} in `{relative_path}:{line_number}`: {line.strip()}",
+                    "priority": 0,
+                    "risk_level": "LOW",
+                    "idempotency_key": f"project-agent:{project_id}:todo:{digest}",
+                    "proposal_reason": "TODO/FIXME scan candidate; assisted mode creates a backlog proposal first.",
+                }
+            )
+            if len(candidates) >= MAX_TODO_CANDIDATES:
+                break
+    return candidates
+
+
+@activity.defn
+async def apply_project_agent_enabled(project_agent_id: str, enabled: bool) -> dict[str, Any]:
+    repository = TaskRepository()
+    state = PROJECT_AGENT_STATE_IDLE if enabled else PROJECT_AGENT_STATE_DISABLED
+    agent = repository.update_project_agent(project_agent_id, enabled=enabled, state=state)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    return {"project_agent_id": agent.id, "enabled": agent.enabled, "state": agent.state}
+
+
+@activity.defn
+async def load_project_agent_context(project_agent_id: str, trigger: dict[str, Any] | None = None) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    project = repository.get_project(agent.project_id)
+    if project is None:
+        raise ValueError(f"Project not found: {agent.project_id}")
+
+    run = repository.create_project_agent_run(
+        project_agent_id=project_agent_id,
+        trigger_type=_trigger_type(trigger),
+        trigger_payload=trigger or {},
+        trigger_id=_trigger_id(trigger),
+    )
+    state = PROJECT_AGENT_STATE_RUNNING if agent.enabled else PROJECT_AGENT_STATE_DISABLED
+    repository.update_project_agent(project_agent_id, state=state)
+    return {
+        "project_agent_id": agent.id,
+        "project_id": project.id,
+        "run_id": run.id,
+        "mode": agent.mode,
+        "enabled": agent.enabled,
+        "max_concurrent_tasks": agent.max_concurrent_tasks,
+        "daily_budget": agent.daily_budget,
+        "settings": agent.settings or {},
+        "project": {
+            "id": project.id,
+            "name": project.name,
+            "repo_path": project.repo_path,
+            "default_branch": project.default_branch,
+        },
+        "trigger": trigger or {"type": "timer"},
+        "run_status": run.status,
+    }
+
+
+@activity.defn
+async def observe_project(project_agent_id: str, run_id: str) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    project = repository.get_project(agent.project_id)
+    if project is None:
+        raise ValueError(f"Project not found: {agent.project_id}")
+
+    settings = agent.settings or {}
+    scan_todos = bool(settings.get("scan_todos", True))
+    candidates = _safe_todo_candidates(project.id, project.repo_path) if scan_todos else []
+    observation = {
+        "project": {
+            "id": project.id,
+            "name": project.name,
+            "repo_path": project.repo_path,
+            "default_branch": project.default_branch,
+        },
+        "backlog_counts": _backlog_counts(repository, project.id),
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+    repository.upsert_project_state(
+        project_id=project.id,
+        key="last_observation_summary",
+        value={
+            "run_id": run_id,
+            "candidate_count": len(candidates),
+            "backlog_counts": observation["backlog_counts"],
+        },
+        source_run_id=run_id,
+    )
+    return observation
+
+
+@activity.defn
+async def create_project_agent_backlog_proposals(
+    project_agent_id: str,
+    run_id: str,
+    observation: dict[str, Any],
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+
+    proposal_ids: list[str] = []
+    candidates = observation.get("candidates") or []
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        item = repository.create_backlog_item(
+            project_id=agent.project_id,
+            title=str(candidate.get("title") or "Project agent proposal")[:200],
+            description=str(candidate.get("description") or candidate.get("proposal_reason") or "Project agent proposal"),
+            source_type=str(candidate.get("source_type") or "project-agent"),
+            source_id=str(candidate.get("source_id") or candidate.get("idempotency_key") or "proposal"),
+            priority=int(candidate.get("priority") or 0),
+            risk_level=str(candidate.get("risk_level") or "LOW"),
+            idempotency_key=str(candidate.get("idempotency_key") or "" ) or None,
+        )
+        proposal_ids.append(item.id)
+
+    decision = {
+        "mode": agent.mode,
+        "proposal_first": True,
+        "candidate_count": len(candidates),
+        "proposals_created": len(set(proposal_ids)),
+        "proposal_ids": sorted(set(proposal_ids)),
+    }
+    repository.upsert_project_state(
+        project_id=agent.project_id,
+        key="last_agent_decision",
+        value=decision,
+        source_run_id=run_id,
+    )
+    return decision
+
+
+@activity.defn
+async def select_runnable_project_backlog(
+    project_agent_id: str,
+    run_id: str,
+    limit: int = 1,
+) -> list[dict[str, Any]]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    settings = agent.settings or {}
+    auto_run_low_risk = bool(settings.get("auto_run_low_risk", False))
+    if not agent.enabled or agent.mode != PROJECT_AGENT_MODE_ASSISTED or not auto_run_low_risk:
+        return []
+
+    active_count = len(repository.list_backlog_items(project_id=agent.project_id, status="RUNNING", limit=200))
+    capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count))
+    runnable: list[dict[str, Any]] = []
+    allowed_sources = set(settings.get("auto_run_source_types") or ["manual-approved", "low-risk-approved"])
+    while len(runnable) < capacity:
+        item = repository.claim_next_backlog_item(
+            project_id=agent.project_id,
+            claimed_by=f"project-agent:{project_agent_id}:{run_id}",
+        )
+        if item is None:
+            break
+        if item.risk_level == "LOW" and item.source_type in allowed_sources:
+            runnable.append({"backlog_item_id": item.id, "title": item.title})
+            continue
+        repository.mark_backlog_item_status(
+            item.id,
+            status=BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+            reason="Assisted project agent requires approval before running this backlog item.",
+            error={"risk_level": item.risk_level, "source_type": item.source_type},
+        )
+    return runnable
+
+
+@activity.defn
+async def create_task_for_backlog_item(
+    project_agent_id: str,
+    run_id: str,
+    backlog_item_id: str,
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    item = repository.get_backlog_item(backlog_item_id)
+    if item is None:
+        raise ValueError(f"Backlog item not found: {backlog_item_id}")
+    if item.task_id:
+        return {
+            "backlog_item_id": item.id,
+            "task_id": item.task_id,
+            "workflow_id": item.workflow_id or f"task-{item.task_id}",
+            "already_created": True,
+        }
+
+    task = repository.create_task(item.title, item.description, project_id=item.project_id)
+    workflow_id = f"task-{task.id}"
+    updated = repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=workflow_id)
+    repository.upsert_project_state(
+        project_id=agent.project_id,
+        key="last_child_workflow_started",
+        value={
+            "run_id": run_id,
+            "backlog_item_id": item.id,
+            "task_id": task.id,
+            "workflow_id": workflow_id,
+        },
+        source_run_id=run_id,
+    )
+    return {
+        "backlog_item_id": item.id,
+        "task_id": task.id,
+        "workflow_id": workflow_id,
+        "backlog_status": updated.status if updated else None,
+        "already_created": False,
+    }
+
+
+@activity.defn
+async def record_project_child_completed(
+    project_agent_id: str,
+    run_id: str,
+    child: dict[str, Any],
+    result: dict[str, Any] | None = None,
+    error: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    summary = {
+        "run_id": run_id,
+        "backlog_item_id": child.get("backlog_item_id"),
+        "task_id": child.get("task_id"),
+        "workflow_id": child.get("workflow_id"),
+        "status": (result or {}).get("status") if result else "FAILED",
+        "error": error,
+    }
+    repository.upsert_project_state(
+        project_id=agent.project_id,
+        key="last_child_workflow_completed",
+        value=summary,
+        source_run_id=run_id,
+    )
+    return summary
+
+
+@activity.defn
+async def complete_project_agent_cycle(
+    project_agent_id: str,
+    run_id: str,
+    observation: dict[str, Any] | None = None,
+    decision: dict[str, Any] | None = None,
+    child_results: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    tasks_started = len(child_results or [])
+    proposals_created = int((decision or {}).get("proposals_created") or 0)
+    run = repository.complete_project_agent_run(
+        run_id,
+        observation=observation,
+        decision={**(decision or {}), "child_results": child_results or []},
+        proposals_created=proposals_created,
+        tasks_started=tasks_started,
+    )
+    next_wakeup_at = _next_wakeup_timestamp(int((agent.settings or {}).get("wakeup_seconds") or DEFAULT_WAKEUP_SECONDS))
+    repository.update_project_agent(
+        project_agent_id,
+        state=PROJECT_AGENT_STATE_IDLE if agent.enabled else PROJECT_AGENT_STATE_DISABLED,
+        next_wakeup_at=next_wakeup_at,
+        last_observed_at=current_timestamp(),
+    )
+    return {
+        "run_id": run.id if run else run_id,
+        "status": run.status if run else PROJECT_AGENT_RUN_RUNNING,
+        "next_wakeup_at": next_wakeup_at,
+        "tasks_started": tasks_started,
+        "proposals_created": proposals_created,
+    }
+
+
+@activity.defn
+async def fail_project_agent_cycle(
+    project_agent_id: str,
+    run_id: str | None,
+    reason: str,
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    if run_id:
+        repository.fail_project_agent_run(run_id, reason=reason)
+    next_wakeup_at = _next_wakeup_timestamp(DEFAULT_WAKEUP_SECONDS)
+    repository.update_project_agent(
+        project_agent_id,
+        state=PROJECT_AGENT_STATE_IDLE if agent.enabled else PROJECT_AGENT_STATE_DISABLED,
+        next_wakeup_at=next_wakeup_at,
+    )
+    return {"run_id": run_id, "status": PROJECT_AGENT_RUN_FAILED, "next_wakeup_at": next_wakeup_at}

@@ -9,6 +9,11 @@ from app.db.repository import (
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_SUCCEEDED,
     NODE_RUN_SUCCEEDED,
+    PROJECT_AGENT_MODE_ASSISTED,
+    PROJECT_AGENT_RUN_FAILED,
+    PROJECT_AGENT_RUN_RUNNING,
+    PROJECT_AGENT_RUN_SUCCEEDED,
+    PROJECT_AGENT_STATE_IDLE,
     SIDE_EFFECT_COMPLETED,
     SIDE_EFFECT_RUNNING,
     RUNTIME_COMPONENT_FAILED,
@@ -67,6 +72,139 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     second_project_tasks = repository.list_tasks(project_id=second_project.id)
     assert [task.id for task in first_project_tasks] == [first_task.id]
     assert [task.id for task in second_project_tasks] == [second_task.id]
+
+
+def test_repository_creates_and_updates_project_agent_idempotently(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+
+    first = repository.create_project_agent(project_id=project.id, settings={"scan": "todos"})
+    second = repository.create_project_agent(
+        project_id=project.id,
+        mode="AUTONOMOUS",
+        enabled=False,
+        max_concurrent_tasks=5,
+        settings={"changed": True},
+    )
+
+    assert second.id == first.id
+    assert second.mode == PROJECT_AGENT_MODE_ASSISTED
+    assert second.enabled is True
+    assert second.max_concurrent_tasks == 1
+    assert second.state == PROJECT_AGENT_STATE_IDLE
+    assert second.settings == {"scan": "todos"}
+    assert repository.get_project_agent(first.id) == first
+    assert repository.get_project_agent_for_project(project.id) == first
+
+    updated = repository.update_project_agent(
+        first.id,
+        enabled=False,
+        max_concurrent_tasks=3,
+        daily_budget=12.5,
+        next_wakeup_at="2026-07-12T09:30:00+08:00",
+        state="SLEEPING",
+        settings={"scan": "fixmes"},
+    )
+
+    assert updated is not None
+    assert updated.enabled is False
+    assert updated.max_concurrent_tasks == 3
+    assert updated.daily_budget == 12.5
+    assert updated.next_wakeup_at == "2026/7/12 09:30:00"
+    assert updated.state == "SLEEPING"
+    assert updated.settings == {"scan": "fixmes"}
+    assert repository.list_project_agents(project_id=project.id, enabled=False) == [updated]
+
+
+def test_repository_records_project_agent_runs_state_and_budget(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+
+    first = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="signal",
+        trigger_payload={"source": "manual"},
+        trigger_id="wake-1",
+    )
+    second = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="signal",
+        trigger_payload={"source": "manual", "changed": True},
+        trigger_id="wake-1",
+    )
+
+    assert second.id == first.id
+    assert first.status == PROJECT_AGENT_RUN_RUNNING
+    completed = repository.complete_project_agent_run(
+        first.id,
+        observation={"candidate_count": 1},
+        decision={"proposal_count": 1},
+        proposals_created=1,
+        tasks_started=0,
+    )
+    failed_after_complete = repository.fail_project_agent_run(first.id, reason="late")
+
+    assert completed is not None
+    assert completed.status == PROJECT_AGENT_RUN_SUCCEEDED
+    assert completed.observation == {"candidate_count": 1}
+    assert completed.decision == {"proposal_count": 1}
+    assert completed.proposals_created == 1
+    assert failed_after_complete is not None
+    assert failed_after_complete.status == PROJECT_AGENT_RUN_SUCCEEDED
+    assert repository.list_project_agent_runs(project_agent_id=agent.id) == [completed]
+
+    failed = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="timer",
+        trigger_id="timer-1",
+    )
+    failed = repository.fail_project_agent_run(failed.id, reason="boom")
+    assert failed is not None
+    assert failed.status == PROJECT_AGENT_RUN_FAILED
+    assert failed.error == {"reason": "boom"}
+
+    state = repository.upsert_project_state(
+        project_id=project.id,
+        key="last_agent_decision",
+        value={"summary": "created proposal"},
+        source_run_id=completed.id,
+    )
+    updated_state = repository.upsert_project_state(
+        project_id=project.id,
+        key="last_agent_decision",
+        value={"summary": "updated"},
+        source_run_id=completed.id,
+    )
+    assert updated_state.id == state.id
+    assert updated_state.value == {"summary": "updated"}
+    assert repository.get_project_state(project.id, "last_agent_decision") == updated_state
+    assert repository.list_project_state(project_id=project.id) == [updated_state]
+
+    usage = repository.record_budget_usage(
+        project_id=project.id,
+        usage_date="2026-07-12",
+        backend="anthropic",
+        model="claude-opus-4-8",
+        input_tokens=100,
+        output_tokens=25,
+        cost=0.01,
+        runtime_seconds=2.5,
+        task_count=1,
+        metadata={"request_id": "req-1"},
+    )
+    totals = repository.get_project_budget_usage(project_id=project.id, usage_date="2026-07-12")
+
+    assert usage.total_tokens == 125
+    assert usage.metadata == {"request_id": "req-1"}
+    assert totals == {
+        "input_tokens": 100,
+        "output_tokens": 25,
+        "total_tokens": 125,
+        "cost": 0.01,
+        "runtime_seconds": 2.5,
+        "task_count": 1,
+    }
 
 
 def test_repository_legacy_task_creation_uses_default_project(sqlite_path):
