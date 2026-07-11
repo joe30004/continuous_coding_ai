@@ -44,6 +44,19 @@ NODE_RUN_SUCCEEDED = "SUCCEEDED"
 NODE_RUN_FAILED = "FAILED"
 NODE_RUN_SKIPPED = "SKIPPED"
 
+BACKLOG_STATUS_PENDING = "PENDING"
+BACKLOG_STATUS_CLAIMED = "CLAIMED"
+BACKLOG_STATUS_QUEUED = "QUEUED"
+BACKLOG_STATUS_RUNNING = "RUNNING"
+BACKLOG_STATUS_SUCCEEDED = "SUCCEEDED"
+BACKLOG_STATUS_FAILED = "FAILED"
+BACKLOG_TERMINAL_STATUSES = {BACKLOG_STATUS_SUCCEEDED, BACKLOG_STATUS_FAILED}
+
+SCHEDULER_FIRING_RUNNING = "RUNNING"
+SCHEDULER_FIRING_SUCCEEDED = "SUCCEEDED"
+SCHEDULER_FIRING_SKIPPED = "SKIPPED"
+SCHEDULER_FIRING_FAILED = "FAILED"
+
 DEFAULT_WORKFLOW_DEFINITION_ID = "default_builtin"
 
 RUNTIME_COMPONENT_OK = "ok"
@@ -219,6 +232,64 @@ class RuntimeComponentHealth:
     metadata: dict[str, Any] | None = None
 
 
+@dataclass(frozen=True)
+class BacklogItemRecord:
+    id: str
+    project_id: str
+    title: str
+    description: str
+    source_type: str
+    source_id: str
+    rule_id: str | None
+    window_start: str | None
+    idempotency_key: str
+    status: str
+    priority: int
+    risk_level: str
+    claimed_at: str | None
+    claimed_by: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    result_summary: str | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ProjectAutomationRuleRecord:
+    id: str
+    project_id: str
+    name: str
+    source_type: str
+    enabled: bool
+    default_priority: int
+    default_risk_level: str
+    payload: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class SchedulerFiringRecord:
+    id: str
+    project_id: str
+    rule_id: str | None
+    trigger_type: str
+    window_start: str
+    idempotency_key: str
+    status: str
+    backlog_item_id: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+    completed_at: str | None
+
+
 class WorkflowDefinitionConflictError(ValueError):
     pass
 
@@ -283,6 +354,44 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
 
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(value, ensure_ascii=False) if value is not None else None
+
+
+def _default_backlog_idempotency_key(
+    *,
+    project_id: str,
+    source_type: str,
+    source_id: str,
+    rule_id: str | None = None,
+    window_start: str | None = None,
+) -> str:
+    return ":".join(
+        (
+            "backlog",
+            project_id,
+            source_type,
+            source_id,
+            rule_id or "-",
+            window_start or "-",
+        )
+    )
+
+
+def _default_scheduler_firing_idempotency_key(
+    *,
+    project_id: str,
+    rule_id: str | None,
+    trigger_type: str,
+    window_start: str,
+) -> str:
+    return ":".join(
+        (
+            "scheduler",
+            project_id,
+            rule_id or "-",
+            trigger_type,
+            window_start,
+        )
+    )
 
 
 def _normalize_workflow_category(value: object) -> str:
@@ -444,6 +553,67 @@ def _runtime_component_from_row(row: Any) -> RuntimeComponentRecord:
         last_seen_at=_format_timestamp(row["last_seen_at"]),
         detail=_decode_json(row["detail_json"]),
         updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _backlog_item_from_row(row: Any) -> BacklogItemRecord:
+    return BacklogItemRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        title=row["title"],
+        description=row["description"],
+        source_type=row["source_type"],
+        source_id=row["source_id"],
+        rule_id=row["rule_id"],
+        window_start=row["window_start"],
+        idempotency_key=row["idempotency_key"],
+        status=row["status"],
+        priority=int(row["priority"]),
+        risk_level=row["risk_level"],
+        claimed_at=_format_optional_timestamp(row["claimed_at"]),
+        claimed_by=row["claimed_by"],
+        task_id=row["task_id"],
+        workflow_id=row["workflow_id"],
+        workflow_run_id=row["workflow_run_id"],
+        result_summary=row["result_summary"],
+        error=_decode_json(row["error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _automation_rule_from_row(row: Any) -> ProjectAutomationRuleRecord:
+    return ProjectAutomationRuleRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        name=row["name"],
+        source_type=row["source_type"],
+        enabled=bool(row["enabled"]),
+        default_priority=int(row["default_priority"]),
+        default_risk_level=row["default_risk_level"],
+        payload=_decode_json(row["payload_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _scheduler_firing_from_row(row: Any) -> SchedulerFiringRecord:
+    return SchedulerFiringRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        rule_id=row["rule_id"],
+        trigger_type=row["trigger_type"],
+        window_start=row["window_start"],
+        idempotency_key=row["idempotency_key"],
+        status=row["status"],
+        backlog_item_id=row["backlog_item_id"],
+        task_id=row["task_id"],
+        workflow_id=row["workflow_id"],
+        workflow_run_id=row["workflow_run_id"],
+        error=_decode_json(row["error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
     )
 
 
@@ -1113,6 +1283,472 @@ class TaskRepository:
             ).fetchall()
         return [_task_from_row(row) for row in rows]
 
+    def create_backlog_item(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        description: str,
+        source_type: str,
+        source_id: str | None = None,
+        rule_id: str | None = None,
+        window_start: str | None = None,
+        priority: int = 0,
+        risk_level: str = "LOW",
+        idempotency_key: str | None = None,
+    ) -> BacklogItemRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        backlog_id = str(uuid4())
+        normalized_source_id = source_id or backlog_id
+        key = idempotency_key or _default_backlog_idempotency_key(
+            project_id=project_id,
+            source_type=source_type,
+            source_id=normalized_source_id,
+            rule_id=rule_id,
+            window_start=window_start,
+        )
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO backlog_items (
+                  id,
+                  project_id,
+                  title,
+                  description,
+                  source_type,
+                  source_id,
+                  rule_id,
+                  window_start,
+                  idempotency_key,
+                  status,
+                  priority,
+                  risk_level,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                  updated_at = backlog_items.updated_at
+                """,
+                (
+                    backlog_id,
+                    project_id,
+                    title,
+                    description,
+                    source_type,
+                    normalized_source_id,
+                    rule_id,
+                    window_start,
+                    key,
+                    BACKLOG_STATUS_PENDING,
+                    priority,
+                    risk_level,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+        return _backlog_item_from_row(row)
+
+    def get_backlog_item(self, backlog_item_id: str) -> BacklogItemRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE id = ?",
+                (backlog_item_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def list_backlog_items(
+        self,
+        *,
+        project_id: str,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[BacklogItemRecord]:
+        limit = max(1, min(limit, 200))
+        clauses = ["project_id = ?"]
+        parameters: list[Any] = [project_id]
+        if status:
+            clauses.append("status = ?")
+            parameters.append(status)
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM backlog_items
+                WHERE {' AND '.join(clauses)}
+                ORDER BY priority DESC, created_at ASC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_backlog_item_from_row(row) for row in rows]
+
+    def claim_next_backlog_item(
+        self,
+        *,
+        project_id: str,
+        claimed_by: str,
+    ) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT * FROM backlog_items
+                WHERE project_id = ? AND status = ?
+                ORDER BY priority DESC, created_at ASC
+                LIMIT 1
+                """,
+                (project_id, BACKLOG_STATUS_PENDING),
+            ).fetchone()
+            if row is None:
+                return None
+            cursor = connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?, claimed_at = ?, claimed_by = ?, updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    BACKLOG_STATUS_CLAIMED,
+                    now,
+                    claimed_by,
+                    now,
+                    row["id"],
+                    BACKLOG_STATUS_PENDING,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
+            updated = connection.execute(
+                "SELECT * FROM backlog_items WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        return _backlog_item_from_row(updated) if updated else None
+
+    def mark_backlog_item_queued(
+        self,
+        backlog_item_id: str,
+        *,
+        task_id: str,
+        workflow_id: str | None,
+        workflow_run_id: str | None = None,
+    ) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?, task_id = ?, workflow_id = ?, workflow_run_id = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN (?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_QUEUED,
+                    task_id,
+                    workflow_id,
+                    workflow_run_id,
+                    now,
+                    backlog_item_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE id = ?",
+                (backlog_item_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def mark_backlog_item_running_for_task(self, task_id: str) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?, updated_at = ?
+                WHERE task_id = ? AND status NOT IN (?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_RUNNING,
+                    now,
+                    task_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def complete_backlog_item_for_task(
+        self,
+        task_id: str,
+        *,
+        result_summary: str | None = None,
+        workflow_run_id: str | None = None,
+    ) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?,
+                    result_summary = COALESCE(?, result_summary),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    updated_at = ?
+                WHERE task_id = ? AND status NOT IN (?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_SUCCEEDED,
+                    result_summary,
+                    workflow_run_id,
+                    now,
+                    task_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def fail_backlog_item_for_task(
+        self,
+        task_id: str,
+        *,
+        reason: str,
+        error: dict[str, Any] | None = None,
+        workflow_run_id: str | None = None,
+    ) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        error_payload = error or {"reason": reason}
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?,
+                    result_summary = COALESCE(result_summary, ?),
+                    error_json = COALESCE(?, error_json),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    updated_at = ?
+                WHERE task_id = ? AND status NOT IN (?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_FAILED,
+                    reason,
+                    _json_dumps(error_payload),
+                    workflow_run_id,
+                    now,
+                    task_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def fail_backlog_item(
+        self,
+        backlog_item_id: str,
+        *,
+        reason: str,
+        error: dict[str, Any] | None = None,
+    ) -> BacklogItemRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?, result_summary = ?, error_json = ?, updated_at = ?
+                WHERE id = ? AND status NOT IN (?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_FAILED,
+                    reason,
+                    _json_dumps(error or {"reason": reason}),
+                    now,
+                    backlog_item_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM backlog_items WHERE id = ?",
+                (backlog_item_id,),
+            ).fetchone()
+        return _backlog_item_from_row(row) if row else None
+
+    def create_automation_rule(
+        self,
+        *,
+        project_id: str,
+        name: str,
+        source_type: str,
+        enabled: bool = True,
+        default_priority: int = 0,
+        default_risk_level: str = "LOW",
+        payload: dict[str, Any] | None = None,
+    ) -> ProjectAutomationRuleRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        rule_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO project_automation_rules (
+                  id,
+                  project_id,
+                  name,
+                  source_type,
+                  enabled,
+                  default_priority,
+                  default_risk_level,
+                  payload_json,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rule_id,
+                    project_id,
+                    name,
+                    source_type,
+                    1 if enabled else 0,
+                    default_priority,
+                    default_risk_level,
+                    _json_dumps(payload),
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_automation_rules WHERE id = ?",
+                (rule_id,),
+            ).fetchone()
+        return _automation_rule_from_row(row)
+
+    def get_automation_rule(self, rule_id: str) -> ProjectAutomationRuleRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_automation_rules WHERE id = ?",
+                (rule_id,),
+            ).fetchone()
+        return _automation_rule_from_row(row) if row else None
+
+    def create_scheduler_firing(
+        self,
+        *,
+        project_id: str,
+        rule_id: str | None,
+        trigger_type: str,
+        window_start: str,
+        idempotency_key: str | None = None,
+    ) -> SchedulerFiringRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        key = idempotency_key or _default_scheduler_firing_idempotency_key(
+            project_id=project_id,
+            rule_id=rule_id,
+            trigger_type=trigger_type,
+            window_start=window_start,
+        )
+        firing_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO scheduler_firings (
+                  id,
+                  project_id,
+                  rule_id,
+                  trigger_type,
+                  window_start,
+                  idempotency_key,
+                  status,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO UPDATE SET
+                  updated_at = scheduler_firings.updated_at
+                """,
+                (
+                    firing_id,
+                    project_id,
+                    rule_id,
+                    trigger_type,
+                    window_start,
+                    key,
+                    SCHEDULER_FIRING_RUNNING,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM scheduler_firings WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+        return _scheduler_firing_from_row(row)
+
+    def update_scheduler_firing(
+        self,
+        firing_id: str,
+        *,
+        status: str,
+        backlog_item_id: str | None = None,
+        task_id: str | None = None,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        error: dict[str, Any] | None = None,
+        completed: bool = False,
+    ) -> SchedulerFiringRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE scheduler_firings
+                SET status = ?,
+                    backlog_item_id = COALESCE(?, backlog_item_id),
+                    task_id = COALESCE(?, task_id),
+                    workflow_id = COALESCE(?, workflow_id),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    error_json = COALESCE(?, error_json),
+                    completed_at = COALESCE(?, completed_at),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    backlog_item_id,
+                    task_id,
+                    workflow_id,
+                    workflow_run_id,
+                    _json_dumps(error),
+                    now if completed else None,
+                    now,
+                    firing_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM scheduler_firings WHERE id = ?",
+                (firing_id,),
+            ).fetchone()
+        return _scheduler_firing_from_row(row) if row else None
+
     def update_task_status(self, task_id: str, status: str) -> TaskRecord | None:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
@@ -1140,6 +1776,145 @@ class TaskRepository:
                 WHERE id = ?
                 """,
                 (workflow_id, workflow_run_id, status, now, task_id),
+            )
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row) if row else None
+
+    def prepare_task_start(self, task_id: str, *, workflow_id: str) -> TaskRecord | None:
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        if not self.is_pipeline_task(task_id):
+            task = self.ensure_task_workflow_definition(task_id)
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            current = _task_from_row(row)
+            if current.status not in STARTABLE_STATUSES:
+                return None
+            if current.workflow_id is not None and current.workflow_id != workflow_id:
+                return None
+            connection.execute(
+                """
+                UPDATE tasks
+                SET workflow_id = ?, workflow_run_id = NULL, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (workflow_id, TASK_STATUS_QUEUED, now, task_id),
+            )
+            pipeline_step = connection.execute(
+                "SELECT id FROM task_pipeline_steps WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if pipeline_step is None:
+                latest_run = connection.execute(
+                    """
+                    SELECT * FROM workflow_runs
+                    WHERE task_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (task_id,),
+                ).fetchone()
+                if latest_run and latest_run["status"] not in {WORKFLOW_RUN_SUCCEEDED, WORKFLOW_RUN_FAILED}:
+                    connection.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET temporal_workflow_id = ?, status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (workflow_id, WORKFLOW_RUN_QUEUED, now, latest_run["id"]),
+                    )
+                else:
+                    prepared_task = connection.execute(
+                        "SELECT * FROM tasks WHERE id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    connection.execute(
+                        """
+                        INSERT INTO workflow_runs (
+                          id,
+                          task_id,
+                          workflow_id,
+                          workflow_version,
+                          workflow_sha256,
+                          temporal_workflow_id,
+                          status,
+                          input_json,
+                          created_at,
+                          updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            task_id,
+                            prepared_task["workflow_definition_id"],
+                            prepared_task["workflow_definition_version"],
+                            prepared_task["workflow_definition_sha256"],
+                            workflow_id,
+                            WORKFLOW_RUN_QUEUED,
+                            _json_dumps(
+                                {
+                                    "title": prepared_task["title"],
+                                    "description": prepared_task["description"],
+                                    "project_id": prepared_task["project_id"],
+                                }
+                            ),
+                            now,
+                            now,
+                        ),
+                    )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "WORKFLOW_START_REQUESTED",
+                "Temporal workflow start requested",
+                {"workflow_id": workflow_id},
+            )
+            updated = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(updated) if updated else None
+
+    def mark_task_start_failed(self, task_id: str, *, reason: str) -> TaskRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                (TASK_STATUS_FAILED, now, task_id),
+            )
+            workflow_run = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            if workflow_run and workflow_run["status"] != WORKFLOW_RUN_FAILED:
+                connection.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET status = ?, error_json = ?, completed_at = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        WORKFLOW_RUN_FAILED,
+                        _json_dumps({"reason": reason}),
+                        now,
+                        now,
+                        workflow_run["id"],
+                    ),
+                )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "WORKFLOW_START_FAILED",
+                "Temporal workflow start failed",
+                {"reason": reason},
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None

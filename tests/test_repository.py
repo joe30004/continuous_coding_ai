@@ -4,11 +4,16 @@ import pytest
 
 from app.db.connection import open_connection
 from app.db.repository import (
+    BACKLOG_STATUS_CLAIMED,
+    BACKLOG_STATUS_FAILED,
+    BACKLOG_STATUS_PENDING,
+    BACKLOG_STATUS_SUCCEEDED,
     NODE_RUN_SUCCEEDED,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
     RUNTIME_COMPONENT_UNAVAILABLE,
+    SCHEDULER_FIRING_RUNNING,
     TASK_STATUS_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
@@ -577,6 +582,142 @@ def test_repository_sets_workflow_metadata(sqlite_path):
     assert updated.workflow_id == f"task-{task.id}"
     assert updated.workflow_run_id == "run-id"
     assert updated.status == "QUEUED"
+
+
+def test_repository_creates_and_claims_backlog_items_idempotently(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+
+    first = repository.create_backlog_item(
+        project_id=project.id,
+        title="Fix lint",
+        description="Run lint and fix issues",
+        source_type="manual",
+        source_id="lint",
+        idempotency_key="manual:lint",
+        priority=1,
+    )
+    second = repository.create_backlog_item(
+        project_id=project.id,
+        title="Fix lint again",
+        description="Duplicate",
+        source_type="manual",
+        source_id="lint",
+        idempotency_key="manual:lint",
+        priority=5,
+    )
+
+    assert second.id == first.id
+    assert second.title == "Fix lint"
+    listed = repository.list_backlog_items(project_id=project.id)
+    assert [item.id for item in listed] == [first.id]
+
+    claimed = repository.claim_next_backlog_item(project_id=project.id, claimed_by="test")
+    assert claimed is not None
+    assert claimed.id == first.id
+    assert claimed.status == BACKLOG_STATUS_CLAIMED
+    assert claimed.claimed_by == "test"
+    assert repository.claim_next_backlog_item(project_id=project.id, claimed_by="test") is None
+
+
+def test_repository_claims_highest_priority_backlog_item_first(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+    low = repository.create_backlog_item(
+        project_id=project.id,
+        title="Low",
+        description="Low priority",
+        source_type="manual",
+        source_id="low",
+        priority=1,
+    )
+    high = repository.create_backlog_item(
+        project_id=project.id,
+        title="High",
+        description="High priority",
+        source_type="manual",
+        source_id="high",
+        priority=10,
+    )
+
+    claimed = repository.claim_next_backlog_item(project_id=project.id, claimed_by="test")
+
+    assert claimed is not None
+    assert claimed.id == high.id
+    pending = repository.list_backlog_items(project_id=project.id, status=BACKLOG_STATUS_PENDING)
+    assert [item.id for item in pending] == [low.id]
+
+
+def test_repository_records_scheduler_firing_once_per_window(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Health scan",
+        source_type="code-health",
+        payload={"title": "Scan", "description": "Run scan"},
+    )
+
+    first = repository.create_scheduler_firing(
+        project_id=project.id,
+        rule_id=rule.id,
+        trigger_type="manual",
+        window_start="2026-07-11T10:00:00+08:00",
+    )
+    second = repository.create_scheduler_firing(
+        project_id=project.id,
+        rule_id=rule.id,
+        trigger_type="manual",
+        window_start="2026-07-11T10:00:00+08:00",
+    )
+
+    assert second.id == first.id
+    assert second.status == SCHEDULER_FIRING_RUNNING
+
+
+def test_repository_marks_backlog_terminal_states_for_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+    task = repository.create_task("Demo", "Run", project_id=project.id)
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Demo",
+        description="Run",
+        source_type="manual",
+        source_id="demo",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+
+    running = repository.mark_backlog_item_running_for_task(task.id)
+    completed = repository.complete_backlog_item_for_task(task.id, result_summary="done")
+    failed_after_terminal = repository.fail_backlog_item_for_task(task.id, reason="late failure")
+
+    assert running is not None
+    assert running.status == "RUNNING"
+    assert completed is not None
+    assert completed.status == BACKLOG_STATUS_SUCCEEDED
+    assert completed.result_summary == "done"
+    assert failed_after_terminal is not None
+    assert failed_after_terminal.status == BACKLOG_STATUS_SUCCEEDED
+    assert repository.fail_backlog_item_for_task("missing", reason="no-op") is None
+
+
+def test_repository_can_fail_claimed_backlog_item(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Demo",
+        description="Run",
+        source_type="manual",
+        source_id="demo",
+    )
+
+    failed = repository.fail_backlog_item(item.id, reason="boom")
+
+    assert failed is not None
+    assert failed.status == BACKLOG_STATUS_FAILED
+    assert failed.error == {"reason": "boom"}
 
 
 def test_repository_records_runtime_component_heartbeat(sqlite_path):

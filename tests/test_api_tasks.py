@@ -16,6 +16,7 @@ from app.db.repository import (
 )
 from app.db.schema import init_db
 from app.main import create_app
+from app.services import task_starter
 from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import TaskWorkflow
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
@@ -251,6 +252,132 @@ def test_project_task_api_rejects_workflow_and_pipeline_selection(sqlite_path):
     )
 
     assert response.status_code == 422
+
+
+def test_project_backlog_api_create_list_and_get(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+
+    create_response = client.post(
+        f"/projects/{project['id']}/backlog-items",
+        json={
+            "title": "Fix lint",
+            "description": "Run lint and fix issues",
+            "source_type": "manual",
+            "source_id": "lint",
+            "idempotency_key": "manual:lint",
+            "priority": 5,
+        },
+    )
+    duplicate_response = client.post(
+        f"/projects/{project['id']}/backlog-items",
+        json={
+            "title": "Fix lint duplicate",
+            "description": "Duplicate",
+            "source_type": "manual",
+            "source_id": "lint",
+            "idempotency_key": "manual:lint",
+        },
+    )
+
+    assert create_response.status_code == 201
+    item = create_response.json()
+    assert duplicate_response.status_code == 201
+    assert duplicate_response.json()["id"] == item["id"]
+    list_response = client.get(f"/projects/{project['id']}/backlog-items")
+    assert list_response.status_code == 200
+    assert [listed["id"] for listed in list_response.json()] == [item["id"]]
+    get_response = client.get(f"/backlog-items/{item['id']}")
+    assert get_response.status_code == 200
+    assert get_response.json()["title"] == "Fix lint"
+
+
+def test_backlog_scheduler_creates_task_starts_workflow_and_does_not_repeat(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+    item = client.post(
+        f"/projects/{project['id']}/backlog-items",
+        json={"title": "Run task", "description": "Execute finite workflow"},
+    ).json()
+
+    first_response = client.post(f"/projects/{project['id']}/scheduler/run", json={"limit": 1})
+    second_response = client.post(f"/projects/{project['id']}/scheduler/run", json={"limit": 1})
+
+    assert first_response.status_code == 200
+    first = first_response.json()
+    assert first["claimed"] == 1
+    assert first["started"] == 1
+    assert first["items"][0]["id"] == item["id"]
+    assert first["items"][0]["task_id"]
+    assert first["items"][0]["workflow_id"] == f"task-{first['items'][0]['task_id']}"
+    assert len(temporal.calls) == 1
+    assert temporal.calls[0][0][0] == TaskWorkflow.run
+
+    assert second_response.status_code == 200
+    assert second_response.json()["claimed"] == 0
+    assert second_response.json()["started"] == 0
+    assert len(temporal.calls) == 1
+
+
+def test_backlog_scheduler_no_backlog_does_not_call_temporal(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+
+    response = client.post(f"/projects/{project['id']}/scheduler/run", json={"limit": 1})
+
+    assert response.status_code == 200
+    assert response.json()["claimed"] == 0
+    assert response.json()["started"] == 0
+    assert temporal.calls == []
+
+
+def test_automation_rule_fire_is_idempotent_per_window(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+    rule = client.post(
+        f"/projects/{project['id']}/automation-rules",
+        json={
+            "name": "Health scan",
+            "source_type": "code-health",
+            "payload": {"title": "Scan", "description": "Run scan", "source_id": "health"},
+            "default_priority": 3,
+        },
+    ).json()
+
+    first = client.post(
+        f"/projects/{project['id']}/automation-rules/{rule['id']}/fire",
+        json={"window_start": "2026-07-11T10:00:00+08:00"},
+    )
+    second = client.post(
+        f"/projects/{project['id']}/automation-rules/{rule['id']}/fire",
+        json={"window_start": "2026-07-11T10:00:00+08:00"},
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert second.json()["id"] == first.json()["id"]
+    assert second.json()["backlog_item"]["id"] == first.json()["backlog_item"]["id"]
+    list_response = client.get(f"/projects/{project['id']}/backlog-items")
+    assert len(list_response.json()) == 1
+
+
+def test_task_start_temporal_failure_records_local_failed_intent(sqlite_path):
+    temporal = RecordingTemporalClient(exc=RuntimeError("Temporal down"))
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    _project, task = create_project_task(client)
+
+    response = client.post(f"/tasks/{task['id']}/start")
+
+    assert response.status_code == 503
+    detail = client.get(f"/tasks/{task['id']}").json()
+    assert detail["task"]["status"] == TASK_STATUS_FAILED
+    assert detail["task"]["workflow_id"] == f"task-{task['id']}"
+    assert [event["type"] for event in detail["events"]][-2:] == [
+        "WORKFLOW_START_REQUESTED",
+        "WORKFLOW_START_FAILED",
+    ]
 
 
 def test_health_remains_ok(sqlite_path):
@@ -1252,7 +1379,7 @@ def test_task_api_failed_task_with_workflow_metadata_rejects_restart(sqlite_path
     assert detail.task.workflow_run_id == "old-run-id"
 
 
-def test_task_api_workflow_already_started_returns_409_without_persisting_metadata(
+def test_task_api_workflow_already_started_keeps_prepared_start_intent(
     sqlite_path,
     monkeypatch,
 ):
@@ -1260,7 +1387,7 @@ def test_task_api_workflow_already_started_returns_409_without_persisting_metada
         pass
 
     monkeypatch.setattr(
-        api_routes,
+        task_starter,
         "WorkflowAlreadyStartedError",
         FakeWorkflowAlreadyStartedError,
     )
@@ -1270,18 +1397,25 @@ def test_task_api_workflow_already_started_returns_409_without_persisting_metada
 
     response = client.post(f"/tasks/{task['id']}/start")
 
-    assert response.status_code == 409
-    assert response.json() == {"detail": "Workflow is already started"}
+    assert response.status_code == 200
+    assert response.json() == {
+        "task_id": task["id"],
+        "workflow_id": f"task-{task['id']}",
+        "status": TASK_STATUS_QUEUED,
+    }
     assert len(temporal_client.calls) == 1
     detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
     assert detail is not None
-    assert detail.task.status == "CREATED"
-    assert detail.task.workflow_id is None
+    assert detail.task.status == TASK_STATUS_QUEUED
+    assert detail.task.workflow_id == f"task-{task['id']}"
     assert detail.task.workflow_run_id is None
-    assert [event.type for event in detail.events] == ["TASK_CREATED"]
+    assert [event.type for event in detail.events][-2:] == [
+        "WORKFLOW_START_REQUESTED",
+        "WORKFLOW_ALREADY_STARTED",
+    ]
 
 
-def test_task_api_start_workflow_failure_returns_503_without_persisting_metadata(
+def test_task_api_start_workflow_failure_records_failed_start_intent(
     sqlite_path,
 ):
     temporal_client = RecordingTemporalClient(exc=RuntimeError("Temporal unavailable"))
@@ -1295,10 +1429,13 @@ def test_task_api_start_workflow_failure_returns_503_without_persisting_metadata
     assert len(temporal_client.calls) == 1
     detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
     assert detail is not None
-    assert detail.task.status == "CREATED"
-    assert detail.task.workflow_id is None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.task.workflow_id == f"task-{task['id']}"
     assert detail.task.workflow_run_id is None
-    assert [event.type for event in detail.events] == ["TASK_CREATED"]
+    assert [event.type for event in detail.events][-2:] == [
+        "WORKFLOW_START_REQUESTED",
+        "WORKFLOW_START_FAILED",
+    ]
 
 
 def test_task_api_detail_returns_persisted_artifacts(sqlite_path):

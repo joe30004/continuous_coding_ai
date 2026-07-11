@@ -144,6 +144,69 @@ CREATE TABLE IF NOT EXISTS runtime_components (
   updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS backlog_items (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  source_type TEXT NOT NULL,
+  source_id TEXT NOT NULL,
+  rule_id TEXT,
+  window_start TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  priority INTEGER NOT NULL DEFAULT 0,
+  risk_level TEXT NOT NULL DEFAULT 'LOW',
+  claimed_at TEXT,
+  claimed_by TEXT,
+  task_id TEXT,
+  workflow_id TEXT,
+  workflow_run_id TEXT,
+  result_summary TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(rule_id) REFERENCES project_automation_rules(id) ON DELETE SET NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS project_automation_rules (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  source_type TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  default_priority INTEGER NOT NULL DEFAULT 0,
+  default_risk_level TEXT NOT NULL DEFAULT 'LOW',
+  payload_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS scheduler_firings (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  rule_id TEXT,
+  trigger_type TEXT NOT NULL,
+  window_start TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  backlog_item_id TEXT,
+  task_id TEXT,
+  workflow_id TEXT,
+  workflow_run_id TEXT,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(rule_id) REFERENCES project_automation_rules(id) ON DELETE SET NULL,
+  FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -166,6 +229,17 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_node_runs_unique_attempt
 CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
   ON runtime_components(last_seen_at);
+CREATE INDEX IF NOT EXISTS idx_backlog_items_project_status_priority
+  ON backlog_items(project_id, status, priority, created_at);
+CREATE INDEX IF NOT EXISTS idx_backlog_items_task_id ON backlog_items(task_id);
+CREATE INDEX IF NOT EXISTS idx_backlog_items_rule_window
+  ON backlog_items(rule_id, window_start);
+CREATE INDEX IF NOT EXISTS idx_project_automation_rules_project
+  ON project_automation_rules(project_id, enabled);
+CREATE INDEX IF NOT EXISTS idx_scheduler_firings_project_created
+  ON scheduler_firings(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_scheduler_firings_rule_window
+  ON scheduler_firings(rule_id, window_start);
 """
 
 

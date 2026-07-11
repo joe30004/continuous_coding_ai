@@ -157,6 +157,99 @@ class StartTaskResponse(BaseModel):
     status: str
 
 
+class CreateBacklogItemRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str = Field(min_length=1)
+    source_type: str = Field(default="manual", min_length=1, max_length=100)
+    source_id: str | None = Field(default=None, min_length=1, max_length=200)
+    priority: int = 0
+    risk_level: str = Field(default="LOW", min_length=1, max_length=50)
+    idempotency_key: str | None = Field(default=None, min_length=1, max_length=500)
+
+
+class BacklogItemResponse(BaseModel):
+    id: str
+    project_id: str
+    title: str
+    description: str
+    source_type: str
+    source_id: str
+    rule_id: str | None
+    window_start: str | None
+    idempotency_key: str
+    status: str
+    priority: int
+    risk_level: str
+    claimed_at: str | None
+    claimed_by: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    result_summary: str | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class RunSchedulerRequest(BaseModel):
+    limit: int = Field(default=1, ge=1, le=20)
+
+
+class RunSchedulerResponse(BaseModel):
+    project_id: str
+    claimed: int
+    started: int
+    skipped: int
+    failed: int
+    items: list[BacklogItemResponse]
+
+
+class CreateAutomationRuleRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    source_type: str = Field(min_length=1, max_length=100)
+    payload: dict[str, Any] = Field(default_factory=dict)
+    default_priority: int = 0
+    default_risk_level: str = Field(default="LOW", min_length=1, max_length=50)
+    enabled: bool = True
+
+
+class AutomationRuleResponse(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    source_type: str
+    enabled: bool
+    default_priority: int
+    default_risk_level: str
+    payload: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class FireAutomationRuleRequest(BaseModel):
+    window_start: str = Field(min_length=1, max_length=100)
+    trigger_type: str = Field(default="manual", min_length=1, max_length=50)
+
+
+class SchedulerFiringResponse(BaseModel):
+    id: str
+    project_id: str
+    rule_id: str | None
+    trigger_type: str
+    window_start: str
+    idempotency_key: str
+    status: str
+    backlog_item_id: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+    completed_at: str | None
+    backlog_item: BacklogItemResponse | None = None
+
+
 class WorkflowDefinitionSummary(BaseModel):
     id: str
     version: str

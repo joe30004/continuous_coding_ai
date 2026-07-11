@@ -2,6 +2,8 @@ import pytest
 
 from app.db.connection import open_connection
 from app.db.repository import (
+    BACKLOG_STATUS_FAILED,
+    BACKLOG_STATUS_SUCCEEDED,
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
@@ -72,6 +74,26 @@ async def test_mark_task_running_updates_status_and_appends_event(sqlite_path, m
     assert detail.events[-1].message == "Task workflow is running"
 
 
+async def test_mark_task_running_updates_linked_backlog_item(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Demo",
+        description="Run workflow",
+        source_type="manual",
+        source_id="demo",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_running(task.id)
+
+    updated = repository.get_backlog_item(item.id)
+    assert updated is not None
+    assert updated.status == TASK_STATUS_RUNNING
+
+
 async def test_finalize_task_marks_succeeded_and_records_artifact_count(
     sqlite_path,
     monkeypatch,
@@ -89,6 +111,29 @@ async def test_finalize_task_marks_succeeded_and_records_artifact_count(
     assert detail.task.status == TASK_STATUS_SUCCEEDED
     assert detail.events[-1].type == "TASK_SUCCEEDED"
     assert detail.events[-1].payload == {"artifact_count": 3}
+
+
+async def test_finalize_task_marks_linked_backlog_item_succeeded(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Finish workflow")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Demo",
+        description="Finish workflow",
+        source_type="manual",
+        source_id="finish",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.finalize_task(
+        {"task_id": task.id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 3}
+    )
+
+    updated = repository.get_backlog_item(item.id)
+    assert updated is not None
+    assert updated.status == TASK_STATUS_SUCCEEDED
+    assert updated.result_summary == "Task completed successfully with 3 artifact(s)."
 
 
 async def test_finalize_task_marks_failed_when_graph_result_failed(sqlite_path, monkeypatch):
@@ -110,6 +155,28 @@ async def test_finalize_task_marks_failed_when_graph_result_failed(sqlite_path, 
     assert detail.events[-1].type == "TASK_FAILED"
     assert detail.events[-1].message == "Task graph returned a failed status"
     assert detail.events[-1].payload == result
+
+
+async def test_finalize_task_marks_linked_backlog_item_failed(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Demo",
+        description="Fail workflow",
+        source_type="manual",
+        source_id="fail",
+    )
+    repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    result = {"task_id": task.id, "status": TASK_STATUS_FAILED, "error": "verify failed"}
+
+    await activities.finalize_task(result)
+
+    updated = repository.get_backlog_item(item.id)
+    assert updated is not None
+    assert updated.status == TASK_STATUS_FAILED
+    assert updated.error == result
 
 
 async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypatch):

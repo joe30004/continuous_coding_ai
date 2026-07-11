@@ -232,6 +232,7 @@ async def mark_task_running(task_id: str) -> None:
     workflow_run = repository.get_latest_workflow_run_for_task(task_id)
     if workflow_run:
         repository.mark_workflow_run_running(workflow_run.id)
+    repository.mark_backlog_item_running_for_task(task_id)
     repository.append_event(task_id, "TASK_RUNNING", "Task workflow is running")
 
 
@@ -448,6 +449,10 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
     artifact_count = sum(int(result.get("artifact_count", 0)) for result in results)
     workflow_run_ids = [result.get("workflow_run_id") for result in results if result.get("workflow_run_id")]
     repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
+    repository.complete_backlog_item_for_task(
+        task_id,
+        result_summary=f"Pipeline task completed successfully with {artifact_count} artifact(s).",
+    )
     repository.append_event(
         task_id,
         "TASK_SUCCEEDED",
@@ -480,6 +485,11 @@ async def finalize_task(result: dict) -> None:
                 workflow_run.id,
                 {"artifact_count": result.get("artifact_count", 0)},
             )
+        repository.complete_backlog_item_for_task(
+            task_id,
+            result_summary=f"Task completed successfully with {result.get('artifact_count', 0)} artifact(s).",
+            workflow_run_id=workflow_run.id if workflow_run else None,
+        )
         repository.append_event(
             task_id,
             "TASK_SUCCEEDED",
@@ -490,6 +500,12 @@ async def finalize_task(result: dict) -> None:
         repository.update_task_status(task_id, TASK_STATUS_FAILED)
         if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
             repository.fail_workflow_run(workflow_run.id, result)
+        repository.fail_backlog_item_for_task(
+            task_id,
+            reason="Task graph returned a failed status",
+            error=result,
+            workflow_run_id=workflow_run.id if workflow_run else None,
+        )
         repository.append_event(
             task_id,
             "TASK_FAILED",
@@ -505,4 +521,10 @@ async def mark_task_failed(task_id: str, reason: str) -> None:
     workflow_run = repository.get_latest_workflow_run_for_task(task_id)
     if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
         repository.fail_workflow_run(workflow_run.id, {"reason": reason})
+    repository.fail_backlog_item_for_task(
+        task_id,
+        reason=reason,
+        error={"reason": reason},
+        workflow_run_id=workflow_run.id if workflow_run else None,
+    )
     repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": reason})

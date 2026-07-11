@@ -3,17 +3,23 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
-from temporalio.exceptions import WorkflowAlreadyStartedError
-
 from app.api.schemas import (
     AgentBackendResponse,
     ArtifactResponse,
+    AutomationRuleResponse,
     BackendProfilesResponse,
+    BacklogItemResponse,
     BuiltinNodeResponse,
+    CreateAutomationRuleRequest,
+    CreateBacklogItemRequest,
     CreateProjectRequest,
     CreateTaskRequest,
     CreateWorkflowRequest,
+    FireAutomationRuleRequest,
     ProjectResponse,
+    RunSchedulerRequest,
+    RunSchedulerResponse,
+    SchedulerFiringResponse,
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
@@ -36,8 +42,7 @@ from app.api.schemas import (
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
 from app.db.repository import (
-    STARTABLE_STATUSES,
-    TASK_STATUS_QUEUED,
+    SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
     WorkflowDefinitionConflictError,
@@ -58,8 +63,14 @@ from app.platform_nodes.agent_backends.registry import (
 from app.platform_nodes.builtins import agent
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.registry import NodeRegistration
+from app.services.backlog_scheduler import run_backlog_scheduler_once
+from app.services.task_starter import (
+    TaskStartConflictError,
+    TaskStartNotFoundError,
+    TaskStartTemporalError,
+    start_existing_task_workflow,
+)
 from app.temporal_app.client import get_temporal_client
-from app.temporal_app.workflows import TaskWorkflow
 from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
@@ -108,6 +119,21 @@ def to_workflow_run_response(workflow_run) -> WorkflowRunResponse:
 
 def to_workflow_node_run_response(workflow_node_run) -> WorkflowNodeRunResponse:
     return WorkflowNodeRunResponse(**workflow_node_run.__dict__)
+
+
+def to_backlog_item_response(item) -> BacklogItemResponse:
+    return BacklogItemResponse(**item.__dict__)
+
+
+def to_automation_rule_response(rule) -> AutomationRuleResponse:
+    return AutomationRuleResponse(**rule.__dict__)
+
+
+def to_scheduler_firing_response(firing, backlog_item=None) -> SchedulerFiringResponse:
+    return SchedulerFiringResponse(
+        **firing.__dict__,
+        backlog_item=to_backlog_item_response(backlog_item) if backlog_item else None,
+    )
 
 
 def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
@@ -5962,6 +5988,160 @@ def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
 
 
 @router.post(
+    "/projects/{project_id}/backlog-items",
+    response_model=BacklogItemResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_backlog_item(
+    project_id: str,
+    request: CreateBacklogItemRequest,
+    repository: RepositoryDep,
+) -> BacklogItemResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    try:
+        item = repository.create_backlog_item(
+            project_id=project_id,
+            title=request.title,
+            description=request.description,
+            source_type=request.source_type,
+            source_id=request.source_id,
+            priority=request.priority,
+            risk_level=request.risk_level,
+            idempotency_key=request.idempotency_key,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_backlog_item_response(item)
+
+
+@router.get("/projects/{project_id}/backlog-items", response_model=list[BacklogItemResponse])
+def list_project_backlog_items(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[BacklogItemResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_backlog_item_response(item)
+        for item in repository.list_backlog_items(
+            project_id=project_id,
+            status=status_filter,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/backlog-items/{backlog_item_id}", response_model=BacklogItemResponse)
+def get_backlog_item(backlog_item_id: str, repository: RepositoryDep) -> BacklogItemResponse:
+    item = repository.get_backlog_item(backlog_item_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Backlog item not found")
+    return to_backlog_item_response(item)
+
+
+@router.post("/projects/{project_id}/scheduler/run", response_model=RunSchedulerResponse)
+async def run_project_scheduler_once(
+    project_id: str,
+    request: RunSchedulerRequest,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+) -> RunSchedulerResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    result = await run_backlog_scheduler_once(
+        project_id=project_id,
+        repository=repository,
+        settings=settings,
+        temporal_client=temporal_client,
+        limit=request.limit,
+    )
+    return RunSchedulerResponse(
+        project_id=result.project_id,
+        claimed=result.claimed,
+        started=result.started,
+        skipped=result.skipped,
+        failed=result.failed,
+        items=[to_backlog_item_response(item.backlog_item) for item in result.items],
+    )
+
+
+@router.post(
+    "/projects/{project_id}/automation-rules",
+    response_model=AutomationRuleResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_automation_rule(
+    project_id: str,
+    request: CreateAutomationRuleRequest,
+    repository: RepositoryDep,
+) -> AutomationRuleResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    try:
+        rule = repository.create_automation_rule(
+            project_id=project_id,
+            name=request.name,
+            source_type=request.source_type,
+            enabled=request.enabled,
+            default_priority=request.default_priority,
+            default_risk_level=request.default_risk_level,
+            payload=request.payload,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_automation_rule_response(rule)
+
+
+@router.post(
+    "/projects/{project_id}/automation-rules/{rule_id}/fire",
+    response_model=SchedulerFiringResponse,
+)
+def fire_project_automation_rule(
+    project_id: str,
+    rule_id: str,
+    request: FireAutomationRuleRequest,
+    repository: RepositoryDep,
+) -> SchedulerFiringResponse:
+    rule = repository.get_automation_rule(rule_id)
+    if rule is None or rule.project_id != project_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Automation rule not found")
+    if not rule.enabled:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Automation rule is disabled")
+    firing = repository.create_scheduler_firing(
+        project_id=project_id,
+        rule_id=rule_id,
+        trigger_type=request.trigger_type,
+        window_start=request.window_start,
+    )
+    payload = rule.payload or {}
+    title = str(payload.get("title") or rule.name)
+    description = str(payload.get("description") or f"Backlog item from automation rule: {rule.name}")
+    source_id = str(payload.get("source_id") or rule.id)
+    item = repository.create_backlog_item(
+        project_id=project_id,
+        title=title,
+        description=description,
+        source_type=rule.source_type,
+        source_id=source_id,
+        rule_id=rule.id,
+        window_start=request.window_start,
+        priority=rule.default_priority,
+        risk_level=rule.default_risk_level,
+    )
+    firing = repository.update_scheduler_firing(
+        firing.id,
+        status=SCHEDULER_FIRING_SUCCEEDED,
+        backlog_item_id=item.id,
+        completed=True,
+    ) or firing
+    return to_scheduler_firing_response(firing, item)
+
+
+@router.post(
     "/projects/{project_id}/tasks",
     response_model=TaskResponse,
     status_code=status.HTTP_201_CREATED,
@@ -6061,58 +6241,21 @@ async def start_task(
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
 ) -> StartTaskResponse:
-    task = repository.get_task(task_id)
-    if task is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
-    if task.status not in STARTABLE_STATUSES or task.workflow_id:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task is already started")
-
-    workflow_id = f"task-{task_id}"
     try:
-        handle = await temporal_client.start_workflow(
-            TaskWorkflow.run,
-            task_id,
-            id=workflow_id,
-            task_queue=settings.temporal_task_queue,
-        )
-    except WorkflowAlreadyStartedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Workflow is already started",
-        ) from exc
-    except Exception as exc:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Failed to start Temporal workflow: {exc}",
-        ) from exc
-
-    run_id = getattr(handle, "result_run_id", None) or getattr(handle, "run_id", None)
-    updated = repository.set_workflow_metadata(
-        task_id,
-        workflow_id=workflow_id,
-        workflow_run_id=run_id,
-        status=TASK_STATUS_QUEUED,
-    )
-    if not repository.is_pipeline_task(task_id):
-        repository.get_or_create_workflow_run_for_task(
+        result = await start_existing_task_workflow(
             task_id=task_id,
-            temporal_workflow_id=workflow_id,
-            temporal_run_id=run_id,
-            input={
-                "title": task.title,
-                "description": task.description,
-                "project_id": task.project_id,
-            },
-            status=TASK_STATUS_QUEUED,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
         )
-    repository.append_event(
-        task_id,
-        "WORKFLOW_STARTED",
-        "Temporal workflow started",
-        {"workflow_id": workflow_id, "workflow_run_id": run_id},
-    )
+    except TaskStartNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskStartConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     return StartTaskResponse(
-        task_id=task_id,
-        workflow_id=workflow_id,
-        status=updated.status if updated else TASK_STATUS_QUEUED,
+        task_id=result.task_id,
+        workflow_id=result.workflow_id,
+        status=result.status,
     )
