@@ -325,6 +325,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-draft-form" in response.text
     assert "workflow-draft-text" in response.text
     assert "workflow-draft-result" in response.text
+    assert "workflow-title-input" in response.text
+    assert "updateDraftWorkflowTitle" in response.text
     assert "workflow-node-select" in response.text
     assert "workflow-node-builtin-select" in response.text
     assert "workflow-node-config-form" in response.text
@@ -349,6 +351,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "createWorkflowNodeFromBuiltin" in response.text
     assert "addGraphEdge" in response.text
     assert "removeGraphEdge" in response.text
+    assert "deleteWorkflowNode" in response.text
+    assert "data-delete-dag-node" in response.text
+    assert "background-color: #f8fbff" in response.text
     assert "node.needs" in response.text
     assert "renderWorkflowNodeConfigEditor" in response.text
     assert "syncWorkflowNodeConfigFromForm" in response.text

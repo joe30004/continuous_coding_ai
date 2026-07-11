@@ -741,6 +741,15 @@ def ui() -> str:
       font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
       min-height: 28rem;
     }
+    .workflow-title-editor {
+      display: grid;
+      gap: 0.35rem;
+      min-width: min(28rem, 100%);
+    }
+    .workflow-title-editor input {
+      font-size: 1.08rem;
+      font-weight: 700;
+    }
     .node-config-editor {
       border-top: 1px solid var(--border);
       padding-top: 1rem;
@@ -806,12 +815,16 @@ def ui() -> str:
     }
     .workflow-library-card:active { cursor: grabbing; }
     .workflow-dag-canvas {
-      background:
-        linear-gradient(#eef2f7 1px, transparent 1px),
-        linear-gradient(90deg, #eef2f7 1px, transparent 1px);
-      background-size: 22px 22px;
+      background-color: #f8fbff;
+      background-image:
+        radial-gradient(circle at 1px 1px, rgb(148 163 184 / 0.28) 1px, transparent 0),
+        linear-gradient(rgb(203 213 225 / 0.28) 1px, transparent 1px),
+        linear-gradient(90deg, rgb(203 213 225 / 0.28) 1px, transparent 1px),
+        radial-gradient(circle at top left, rgb(219 234 254 / 0.55), transparent 28rem);
+      background-size: 22px 22px, 110px 110px, 110px 110px, 100% 100%;
       border: 1px solid var(--border);
       border-radius: 0.78rem;
+      box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.78), inset 0 0 30px rgb(15 23 42 / 0.04);
       min-height: 34rem;
       overflow: auto;
       position: relative;
@@ -1458,6 +1471,7 @@ def ui() -> str:
       sidebarCollapsed: localStorage.getItem('sidebarCollapsed') === 'true',
       loadedEditableWorkflowId: null,
       workflowEditFocus: null,
+      workflowEditDefinition: null,
     };
     const messageArea = document.querySelector('#message-area');
 
@@ -1883,6 +1897,50 @@ def ui() -> str:
       document.querySelector('#workflow-draft-text').value = JSON.stringify(documentValue, null, 2);
     }
 
+    function draftWorkflowTitle(fallbackDefinition = null) {
+      const documentValue = parseDraftDocument();
+      return documentValue?.metadata?.name || fallbackDefinition?.name || 'Workflow Draft';
+    }
+
+    function updateDraftWorkflowTitle(nextName) {
+      const documentValue = parseDraftDocument();
+      const title = String(nextName || '').trim();
+      if (!documentValue || !title) return false;
+      if (!isObject(documentValue.metadata)) documentValue.metadata = {};
+      documentValue.metadata.name = title;
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      return true;
+    }
+
+    function renderWorkflowTitleEditor(fallbackDefinition = null) {
+      const target = document.querySelector('#workflow-edit-summary');
+      if (!target) return;
+      const selected = selectedWorkflowSummary();
+      const title = draftWorkflowTitle(fallbackDefinition);
+      const id = fallbackDefinition?.id || selected?.id || '-';
+      const version = fallbackDefinition?.version || selected?.version || '-';
+      target.innerHTML = `
+        <label class="workflow-title-editor" for="workflow-title-input">
+          <span>Workflow 标题</span>
+          <input id="workflow-title-input" value="${escapeHtml(title)}"
+            placeholder="Workflow title">
+          <small class="muted">
+            正在编辑 ${escapeHtml(id)}@${escapeHtml(version)}；标题会写入 draft metadata.name。
+          </small>
+        </label>
+      `;
+      const input = target.querySelector('#workflow-title-input');
+      input.addEventListener('change', () => {
+        if (!updateDraftWorkflowTitle(input.value)) {
+          input.value = draftWorkflowTitle(fallbackDefinition);
+          showMessage('当前草稿不是 JSON，无法通过标题输入更新 metadata.name。', 'warn');
+          return;
+        }
+        renderWorkflowTitleEditor(fallbackDefinition);
+      });
+    }
+
     function workflowPhases(documentValue) {
       return Array.isArray(documentValue?.spec?.phases) ? documentValue.spec.phases : [];
     }
@@ -2233,6 +2291,47 @@ def ui() -> str:
       const target = nodes.find((node) => node.id === toId);
       if (!target) return;
       setNodeNeeds(documentValue, toId, (target.needs || []).filter((need) => need !== fromId));
+      writeDraftDocument(documentValue);
+      renderDraftValidation('#workflow-draft-result', null);
+      renderWorkflowDagEditor();
+      renderWorkflowNodeConfigEditor();
+      renderWorkflowPhasesEditor();
+      renderWorkflowPermissionsEditor();
+    }
+
+    function deleteWorkflowNode(nodeId) {
+      const documentValue = parseDraftDocument();
+      if (!documentValue?.spec || !nodeId) return;
+      const nodes = Array.isArray(documentValue.spec.nodes) ? documentValue.spec.nodes : [];
+      const removedIndex = nodes.findIndex((node) => node.id === nodeId);
+      if (removedIndex === -1) return;
+      const dependents = dependentsByNode(nodes)[nodeId] || [];
+      const message = dependents.length
+        ? `删除节点 ${nodeId}？这也会移除 ${dependents.length} 条依赖引用。`
+        : `删除节点 ${nodeId}？`;
+      if (!window.confirm(message)) return;
+      const remainingNodes = nodes.filter((node) => node.id !== nodeId);
+      documentValue.spec.nodes = remainingNodes;
+      remainingNodes.forEach((node) => {
+        setNodeNeeds(documentValue, node.id, (node.needs || []).filter((need) => need !== nodeId));
+      });
+      if (documentValue.spec.entrypoint === nodeId) {
+        if (remainingNodes.length) {
+          documentValue.spec.entrypoint = remainingNodes[0].id;
+        } else {
+          delete documentValue.spec.entrypoint;
+        }
+      }
+      delete currentDagPositions()[nodeId];
+      if (state.dagConnectionSourceId === nodeId) state.dagConnectionSourceId = null;
+      if (state.dagDraggingNodeId === nodeId) {
+        state.dagDraggingNodeId = null;
+        state.dagDragOffset = null;
+      }
+      if (state.selectedWorkflowNodeId === nodeId) {
+        const nextNode = remainingNodes[Math.min(removedIndex, remainingNodes.length - 1)];
+        state.selectedWorkflowNodeId = nextNode?.id || null;
+      }
       writeDraftDocument(documentValue);
       renderDraftValidation('#workflow-draft-result', null);
       renderWorkflowDagEditor();
@@ -2787,6 +2886,7 @@ def ui() -> str:
         : '';
       textarea.value = draft?.yaml_text || fallbackJson || fallbackDefinition?.yaml_text || '';
       state.loadedEditableWorkflowId = editable?.id || fallbackDefinition?.id || null;
+      state.workflowEditDefinition = fallbackDefinition || null;
       setWorkflowEditorLoading(false);
       const statusText = draft
         ? `Draft updated: ${draft.updated_at}`
@@ -2797,6 +2897,7 @@ def ui() -> str:
           <p>${escapeHtml(statusText)}</p>
         </div>
       `;
+      renderWorkflowTitleEditor(fallbackDefinition);
       renderWorkflowNodeConfigEditor();
       renderWorkflowPhasesEditor();
       renderWorkflowPermissionsEditor();
@@ -3170,6 +3271,11 @@ def ui() -> str:
           <small class="muted">Permissions</small>
           <div>${renderPermissionHints(selectedNode, builtin)}</div>
         </div>
+        <div class="detail-item">
+          <small class="muted">Danger zone</small>
+          <button type="button" class="secondary danger workflow-dependency-button"
+            data-delete-dag-node="${escapeHtml(selectedNode.id)}">Delete node</button>
+        </div>
       `;
       target.querySelectorAll('[data-node-phase-select]').forEach((select) => {
         select.addEventListener('change', () => {
@@ -3184,6 +3290,11 @@ def ui() -> str:
       target.querySelectorAll('[data-remove-need-from]').forEach((button) => {
         button.addEventListener('click', () => {
           removeGraphEdge(button.dataset.removeNeedFrom, button.dataset.removeNeedTo);
+        });
+      });
+      target.querySelectorAll('[data-delete-dag-node]').forEach((button) => {
+        button.addEventListener('click', () => {
+          deleteWorkflowNode(button.dataset.deleteDagNode);
         });
       });
     }
@@ -3283,6 +3394,8 @@ def ui() -> str:
             <div class="workflow-dag-node-actions">
               <button type="button" class="secondary"
                 data-connect-from="${escapeHtml(node.id)}">Connect</button>
+              <button type="button" class="secondary danger"
+                data-delete-dag-node="${escapeHtml(node.id)}">Delete</button>
             </div>
           </article>
         `;
@@ -3306,6 +3419,12 @@ def ui() -> str:
           event.stopPropagation();
           state.dagConnectionSourceId = button.dataset.connectFrom;
           renderWorkflowDagEditor();
+        });
+      });
+      nodesTarget.querySelectorAll('[data-delete-dag-node]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          deleteWorkflowNode(button.dataset.deleteDagNode);
         });
       });
       nodesTarget.querySelectorAll('[data-remove-edge-from]').forEach((button) => {
@@ -3848,11 +3967,6 @@ def ui() -> str:
         getEditableWorkflow(selected.id),
         ensureBuiltinsLoaded(),
       ]);
-      const summary = document.querySelector('#workflow-edit-summary');
-      summary.innerHTML = `
-        <h3>${escapeHtml(definition.name)}</h3>
-        <p class="muted">正在编辑 ${escapeHtml(definition.id)}@${escapeHtml(definition.version)}</p>
-      `;
       renderWorkflowDraftEditor(editable, definition);
       if (state.workflowEditFocus === 'phases') {
         const panel = document.querySelector('#workflow-phases-panel');
@@ -5205,6 +5319,7 @@ def ui() -> str:
       bindRequired('#workflow-edit-view-button', 'click', () => navigateWorkflowView());
       bindRequired('#workflow-draft-form', 'submit', saveWorkflowDraft);
       bindRequired('#workflow-draft-text', 'change', () => {
+        renderWorkflowTitleEditor(state.workflowEditDefinition);
         renderWorkflowNodeConfigEditor();
         renderWorkflowPhasesEditor();
         renderWorkflowPermissionsEditor();
