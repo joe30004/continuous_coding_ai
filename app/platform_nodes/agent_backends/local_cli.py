@@ -1,4 +1,5 @@
 import subprocess
+import time
 from pathlib import Path
 
 from app.platform_nodes.agent_backends.base import (
@@ -7,6 +8,7 @@ from app.platform_nodes.agent_backends.base import (
     AgentBackendTimeoutError,
     AgentPatchResponse,
     AgentTextResponse,
+    AgentUsage,
 )
 
 _MAX_ERROR_CHARS = 4000
@@ -70,9 +72,11 @@ class LocalCliBackend:
         repo_root: Path,
     ) -> AgentTextResponse:
         full_prompt = _combine_system_and_user_prompt(self.system_prompt, prompt)
+        command = [*self.command, full_prompt]
+        started_at = time.monotonic()
         try:
             completed = _run_with_executable_fallback(
-                [*self.command, full_prompt],
+                command,
                 cwd=str(repo_root),
                 text=True,
                 capture_output=True,
@@ -87,6 +91,16 @@ class LocalCliBackend:
         except OSError as exc:
             message = _limit_message(str(exc))
             raise AgentBackendError(f"Agent CLI failed to start: {message}") from exc
+        latency_seconds = time.monotonic() - started_at
+        usage = AgentUsage(
+            backend="local_cli",
+            command=self.command,
+            timeout_seconds=self.timeout_seconds,
+            exit_code=completed.returncode,
+            stdout_bytes=len(completed.stdout.encode("utf-8")),
+            stderr_bytes=len(completed.stderr.encode("utf-8")),
+            latency_seconds=latency_seconds,
+        )
 
         if completed.returncode != 0:
             error_text = completed.stderr.strip() or completed.stdout.strip()
@@ -97,7 +111,7 @@ class LocalCliBackend:
         if not text:
             raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
 
-        return AgentTextResponse(text=text)
+        return AgentTextResponse(text=text, usage=usage)
 
     def generate_patch(
         self,

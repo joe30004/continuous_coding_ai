@@ -10,6 +10,8 @@ from temporalio import activity
 from app.db.repository import (
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_PENDING,
+    BACKLOG_STATUS_QUEUED,
+    BACKLOG_STATUS_RUNNING,
     BACKLOG_STATUS_WAITING_FOR_APPROVAL,
     PROJECT_AGENT_MODE_ASSISTED,
     PROJECT_AGENT_RUN_FAILED,
@@ -50,9 +52,32 @@ def _trigger_id(trigger: dict[str, Any] | None) -> str | None:
 
 def _backlog_counts(repository: TaskRepository, project_id: str) -> dict[str, int]:
     counts: dict[str, int] = {}
-    for status in (BACKLOG_STATUS_PENDING, BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_WAITING_FOR_APPROVAL):
+    for status in (
+        BACKLOG_STATUS_PENDING,
+        BACKLOG_STATUS_CLAIMED,
+        BACKLOG_STATUS_QUEUED,
+        BACKLOG_STATUS_RUNNING,
+        BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+    ):
         counts[status] = len(repository.list_backlog_items(project_id=project_id, status=status, limit=200))
     return counts
+
+
+def _active_backlog_count(repository: TaskRepository, project_id: str) -> int:
+    return sum(
+        len(repository.list_backlog_items(project_id=project_id, status=status, limit=200))
+        for status in (BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_QUEUED, BACKLOG_STATUS_RUNNING)
+    )
+
+
+def _budget_exhausted(repository: TaskRepository, project_id: str, daily_budget: float | None) -> bool:
+    if daily_budget is None:
+        return False
+    usage = repository.get_project_budget_usage(
+        project_id=project_id,
+        usage_date=current_timestamp()[:10],
+    )
+    return float(usage["cost"]) >= daily_budget
 
 
 def _safe_todo_candidates(project_id: str, repo_path: str) -> list[dict[str, Any]]:
@@ -228,6 +253,23 @@ async def create_project_agent_backlog_proposals(
 
 
 @activity.defn
+async def expire_due_project_agent_approvals(project_agent_id: str, run_id: str) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    expired_count = repository.expire_due_approval_requests(now=current_timestamp())
+    if expired_count:
+        repository.upsert_project_state(
+            project_id=agent.project_id,
+            key="last_approval_expiration",
+            value={"run_id": run_id, "expired_count": expired_count},
+            source_run_id=run_id,
+        )
+    return {"expired_count": expired_count}
+
+
+@activity.defn
 async def select_runnable_project_backlog(
     project_agent_id: str,
     run_id: str,
@@ -242,7 +284,21 @@ async def select_runnable_project_backlog(
     if not agent.enabled or agent.mode != PROJECT_AGENT_MODE_ASSISTED or not auto_run_low_risk:
         return []
 
-    active_count = len(repository.list_backlog_items(project_id=agent.project_id, status="RUNNING", limit=200))
+    if _budget_exhausted(repository, agent.project_id, agent.daily_budget):
+        repository.upsert_project_state(
+            project_id=agent.project_id,
+            key="last_budget_block",
+            value={
+                "run_id": run_id,
+                "reason": "daily_budget_exhausted",
+                "daily_budget": agent.daily_budget,
+                "usage_date": current_timestamp()[:10],
+            },
+            source_run_id=run_id,
+        )
+        return []
+
+    active_count = _active_backlog_count(repository, agent.project_id)
     capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count))
     runnable: list[dict[str, Any]] = []
     allowed_sources = set(settings.get("auto_run_source_types") or ["manual-approved", "low-risk-approved"])
@@ -253,14 +309,32 @@ async def select_runnable_project_backlog(
         )
         if item is None:
             break
-        if item.risk_level == "LOW" and item.source_type in allowed_sources:
+        approved = repository.get_approved_approval_for_backlog_item(item.id)
+        if (item.risk_level == "LOW" and item.source_type in allowed_sources) or approved is not None:
             runnable.append({"backlog_item_id": item.id, "title": item.title})
             continue
-        repository.mark_backlog_item_status(
-            item.id,
-            status=BACKLOG_STATUS_WAITING_FOR_APPROVAL,
-            reason="Assisted project agent requires approval before running this backlog item.",
-            error={"risk_level": item.risk_level, "source_type": item.source_type},
+        risk_reason = "Assisted project agent requires approval before running this backlog item."
+        approval = repository.create_approval_request(
+            project_id=agent.project_id,
+            project_agent_id=project_agent_id,
+            project_agent_run_id=run_id,
+            backlog_item_id=item.id,
+            risk_level=item.risk_level,
+            risk_reason=risk_reason,
+            requested_by=f"project-agent:{project_agent_id}",
+            metadata={"source_type": item.source_type, "title": item.title},
+        )
+        repository.upsert_project_state(
+            project_id=agent.project_id,
+            key="last_approval_request",
+            value={
+                "run_id": run_id,
+                "approval_request_id": approval.id,
+                "backlog_item_id": item.id,
+                "risk_level": item.risk_level,
+                "risk_reason": risk_reason,
+            },
+            source_run_id=run_id,
         )
     return runnable
 

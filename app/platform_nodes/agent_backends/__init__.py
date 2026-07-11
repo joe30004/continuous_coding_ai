@@ -6,6 +6,7 @@ from app.platform_nodes.agent_backends.base import (
     AgentPatchResponse,
     AgentTextBackend,
     AgentTextResponse,
+    AgentUsage,
 )
 from app.platform_nodes.agent_backends.config import (
     AgentBackendConfig,
@@ -23,6 +24,7 @@ __all__ = [
     "AgentPatchResponse",
     "AgentTextBackend",
     "AgentTextResponse",
+    "AgentUsage",
     "AnthropicSdkBackendConfig",
     "LocalCliBackendConfig",
     "build_agent_patch_backend",

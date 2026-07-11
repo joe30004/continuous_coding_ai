@@ -1,3 +1,4 @@
+import asyncio
 from datetime import timedelta
 
 from temporalio import workflow
@@ -148,6 +149,13 @@ class ProjectAgentWorkflow:
                     cycles += 1
                     continue
 
+                await workflow.execute_activity(
+                    "expire_due_project_agent_approvals",
+                    args=[project_agent_id, run_id],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
                 observation = await workflow.execute_activity(
                     "observe_project",
                     args=[project_agent_id, run_id],
@@ -167,8 +175,7 @@ class ProjectAgentWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
 
-                child_results = []
-                for item in runnable:
+                async def run_child(item: dict) -> dict:
                     child = await workflow.execute_activity(
                         "create_task_for_backlog_item",
                         args=[project_agent_id, run_id, item["backlog_item_id"]],
@@ -176,25 +183,27 @@ class ProjectAgentWorkflow:
                         retry_policy=SHORT_RETRY,
                     )
                     try:
-                        result = await workflow.execute_child_workflow(
+                        handle = await workflow.start_child_workflow(
                             TaskWorkflow.run,
                             child["task_id"],
                             id=child["workflow_id"],
                         )
-                        child_summary = await workflow.execute_activity(
+                        result = await handle
+                        return await workflow.execute_activity(
                             "record_project_child_completed",
                             args=[project_agent_id, run_id, child, result, None],
                             start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
                             retry_policy=SHORT_RETRY,
                         )
                     except Exception as child_exc:
-                        child_summary = await workflow.execute_activity(
+                        return await workflow.execute_activity(
                             "record_project_child_completed",
                             args=[project_agent_id, run_id, child, None, {"reason": str(child_exc)}],
                             start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
                             retry_policy=SHORT_RETRY,
                         )
-                    child_results.append(child_summary)
+
+                child_results = await asyncio.gather(*(run_child(item) for item in runnable))
 
                 last_result = await workflow.execute_activity(
                     "complete_project_agent_cycle",

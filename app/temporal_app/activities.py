@@ -12,6 +12,7 @@ from app.db.repository import (
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
+    current_timestamp,
 )
 from app.graph.schemas import (
     ARTIFACT_STAGE_BY_TYPE,
@@ -76,6 +77,63 @@ def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -
         _artifact_record_to_graph_artifact(record, sequence=index)
         for index, record in enumerate(records, start=1)
     ]
+
+
+def _usage_int(metadata: dict, key: str) -> int:
+    try:
+        return max(0, int(metadata.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _usage_float(metadata: dict, key: str) -> float:
+    try:
+        return max(0.0, float(metadata.get(key) or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _record_artifact_budget_usage(
+    repository: TaskRepository,
+    *,
+    task_id: str,
+    workflow_run_id: str | None,
+    artifact_type: str,
+    artifact_sequence: int,
+    payload: dict,
+) -> None:
+    if workflow_run_id is None:
+        return
+    usage = payload.get("usage")
+    if not isinstance(usage, dict):
+        return
+    task = repository.get_task(task_id)
+    if task is None or task.project_id is None:
+        return
+    backend = usage.get("backend") or payload.get("backend_type") or "unknown"
+    model = usage.get("model") or payload.get("model") or "unknown"
+    usage_date = current_timestamp()[:10]
+    metadata = {
+        "artifact_type": artifact_type,
+        "artifact_sequence": artifact_sequence,
+        "workflow_run_id": workflow_run_id,
+        "node_id": payload.get("node_id"),
+        "node_type": payload.get("node_type"),
+        "usage": usage,
+    }
+    repository.record_budget_usage(
+        project_id=task.project_id,
+        usage_date=usage_date,
+        backend=str(backend),
+        model=str(model),
+        input_tokens=_usage_int(usage, "input_tokens"),
+        output_tokens=_usage_int(usage, "output_tokens"),
+        cache_creation_tokens=_usage_int(usage, "cache_creation_tokens"),
+        cache_read_tokens=_usage_int(usage, "cache_read_tokens"),
+        runtime_seconds=_usage_float(usage, "latency_seconds"),
+        metadata=metadata,
+        idempotency_key=f"budget:{workflow_run_id}:{artifact_sequence}:{artifact_type}",
+    )
 
 
 class GraphProgressRecorder:
@@ -144,6 +202,14 @@ class GraphProgressRecorder:
             workflow_run_id=self.workflow_run_id,
             node_run_id=node_run_id,
             idempotency_key=artifact_key,
+        )
+        _record_artifact_budget_usage(
+            self.repository,
+            task_id=self.task_id,
+            workflow_run_id=self.workflow_run_id,
+            artifact_type=artifact.type,
+            artifact_sequence=artifact.sequence,
+            payload=artifact.payload,
         )
         completed_payload = {
             "schema_version": GRAPH_SCHEMA_VERSION,

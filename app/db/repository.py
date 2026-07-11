@@ -117,6 +117,16 @@ PROJECT_AGENT_RUN_RUNNING = "RUNNING"
 PROJECT_AGENT_RUN_SUCCEEDED = "SUCCEEDED"
 PROJECT_AGENT_RUN_FAILED = "FAILED"
 
+APPROVAL_STATUS_PENDING = "PENDING"
+APPROVAL_STATUS_APPROVED = "APPROVED"
+APPROVAL_STATUS_REJECTED = "REJECTED"
+APPROVAL_STATUS_EXPIRED = "EXPIRED"
+APPROVAL_TERMINAL_STATUSES = {
+    APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_REJECTED,
+    APPROVAL_STATUS_EXPIRED,
+}
+
 DEFAULT_WORKFLOW_DEFINITION_ID = "default_builtin"
 
 RUNTIME_COMPONENT_OK = "ok"
@@ -445,12 +455,43 @@ class BudgetUsageRecord:
     model: str
     input_tokens: int
     output_tokens: int
+    cache_creation_tokens: int
+    cache_read_tokens: int
     total_tokens: int
     cost: float
     runtime_seconds: float
     task_count: int
     metadata: dict[str, Any] | None
+    idempotency_key: str | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class ApprovalRequestRecord:
+    id: str
+    project_id: str
+    project_agent_id: str | None
+    project_agent_run_id: str | None
+    backlog_item_id: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    status: str
+    risk_level: str
+    risk_reason: str
+    diff_summary: dict[str, Any] | None
+    commands_to_run: dict[str, Any] | None
+    files_to_modify: dict[str, Any] | None
+    requested_by: str | None
+    approved_by: str | None
+    decision: str | None
+    decision_reason: str | None
+    requested_at: str
+    decided_at: str | None
+    expires_at: str | None
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
 
 
 class WorkflowDefinitionConflictError(ValueError):
@@ -951,12 +992,44 @@ def _budget_usage_from_row(row: Any) -> BudgetUsageRecord:
         model=row["model"],
         input_tokens=int(row["input_tokens"]),
         output_tokens=int(row["output_tokens"]),
+        cache_creation_tokens=int(row["cache_creation_tokens"]),
+        cache_read_tokens=int(row["cache_read_tokens"]),
         total_tokens=int(row["total_tokens"]),
         cost=float(row["cost"]),
         runtime_seconds=float(row["runtime_seconds"]),
         task_count=int(row["task_count"]),
         metadata=_decode_json(row["metadata_json"]),
+        idempotency_key=row["idempotency_key"],
         created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _approval_request_from_row(row: Any) -> ApprovalRequestRecord:
+    return ApprovalRequestRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        project_agent_id=row["project_agent_id"],
+        project_agent_run_id=row["project_agent_run_id"],
+        backlog_item_id=row["backlog_item_id"],
+        task_id=row["task_id"],
+        workflow_id=row["workflow_id"],
+        workflow_run_id=row["workflow_run_id"],
+        status=row["status"],
+        risk_level=row["risk_level"],
+        risk_reason=row["risk_reason"],
+        diff_summary=_decode_json(row["diff_summary_json"]),
+        commands_to_run=_decode_json(row["commands_to_run_json"]),
+        files_to_modify=_decode_json(row["files_to_modify_json"]),
+        requested_by=row["requested_by"],
+        approved_by=row["approved_by"],
+        decision=row["decision"],
+        decision_reason=row["decision_reason"],
+        requested_at=_format_timestamp(row["requested_at"]),
+        decided_at=_format_optional_timestamp(row["decided_at"]),
+        expires_at=_format_optional_timestamp(row["expires_at"]),
+        metadata=_decode_json(row["metadata_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -1456,16 +1529,21 @@ class TaskRepository:
         model: str,
         input_tokens: int = 0,
         output_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        cache_read_tokens: int = 0,
         cost: float = 0,
         runtime_seconds: float = 0,
         task_count: int = 0,
         metadata: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> BudgetUsageRecord:
         if self.get_project(project_id) is None:
             raise ValueError(f"Project not found: {project_id}")
         usage_id = str(uuid4())
         now = current_timestamp()
-        total_tokens = max(0, input_tokens) + max(0, output_tokens)
+        normalized_input_tokens = max(0, input_tokens)
+        normalized_output_tokens = max(0, output_tokens)
+        total_tokens = normalized_input_tokens + normalized_output_tokens
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -1477,14 +1555,18 @@ class TaskRepository:
                   model,
                   input_tokens,
                   output_tokens,
+                  cache_creation_tokens,
+                  cache_read_tokens,
                   total_tokens,
                   cost,
                   runtime_seconds,
                   task_count,
                   metadata_json,
+                  idempotency_key,
                   created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING
                 """,
                 (
                     usage_id,
@@ -1492,20 +1574,29 @@ class TaskRepository:
                     usage_date,
                     backend,
                     model,
-                    max(0, input_tokens),
-                    max(0, output_tokens),
+                    normalized_input_tokens,
+                    normalized_output_tokens,
+                    max(0, cache_creation_tokens),
+                    max(0, cache_read_tokens),
                     total_tokens,
                     max(0, cost),
                     max(0, runtime_seconds),
                     max(0, task_count),
                     _bounded_json_dumps(metadata),
+                    idempotency_key,
                     now,
                 ),
             )
-            row = connection.execute(
-                "SELECT * FROM budget_usage WHERE id = ?",
-                (usage_id,),
-            ).fetchone()
+            if idempotency_key is not None:
+                row = connection.execute(
+                    "SELECT * FROM budget_usage WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    "SELECT * FROM budget_usage WHERE id = ?",
+                    (usage_id,),
+                ).fetchone()
         return _budget_usage_from_row(row)
 
     def get_project_budget_usage(
@@ -1525,6 +1616,8 @@ class TaskRepository:
                 SELECT
                   COALESCE(SUM(input_tokens), 0) AS input_tokens,
                   COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
                   COALESCE(SUM(total_tokens), 0) AS total_tokens,
                   COALESCE(SUM(cost), 0) AS cost,
                   COALESCE(SUM(runtime_seconds), 0) AS runtime_seconds,
@@ -1537,11 +1630,588 @@ class TaskRepository:
         return {
             "input_tokens": int(row["input_tokens"]),
             "output_tokens": int(row["output_tokens"]),
+            "cache_creation_tokens": int(row["cache_creation_tokens"]),
+            "cache_read_tokens": int(row["cache_read_tokens"]),
             "total_tokens": int(row["total_tokens"]),
             "cost": float(row["cost"]),
             "runtime_seconds": float(row["runtime_seconds"]),
             "task_count": int(row["task_count"]),
         }
+
+    def get_project_agent_observability(
+        self,
+        *,
+        project_id: str | None = None,
+        usage_date: str | None = None,
+        now: str | None = None,
+    ) -> dict[str, Any]:
+        timestamp = now or current_timestamp()
+        current_time = _parse_timestamp(timestamp)
+
+        def age_seconds(value: str | None) -> float | None:
+            if value is None:
+                return None
+            return max(0.0, (current_time - _parse_timestamp(value)).total_seconds())
+
+        project_clause = "WHERE project_id = ?" if project_id is not None else ""
+        project_parameters: tuple[Any, ...] = (project_id,) if project_id is not None else ()
+        budget_usage = (
+            self.get_project_budget_usage(project_id=project_id, usage_date=usage_date)
+            if project_id is not None
+            else self._get_budget_usage(usage_date=usage_date)
+        )
+        with open_connection(self.sqlite_path) as connection:
+            active_agents_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM project_agents
+                {project_clause + (' AND' if project_clause else 'WHERE')} enabled = 1 AND state = ?
+                """,
+                (*project_parameters, PROJECT_AGENT_STATE_RUNNING),
+            ).fetchone()
+            next_wakeup_row = connection.execute(
+                f"""
+                SELECT MIN(next_wakeup_at) AS next_wakeup_at
+                FROM project_agents
+                {project_clause + (' AND' if project_clause else 'WHERE')} enabled = 1 AND next_wakeup_at IS NOT NULL
+                """,
+                project_parameters,
+            ).fetchone()
+            backlog_rows = connection.execute(
+                f"""
+                SELECT status, COUNT(*) AS count
+                FROM backlog_items
+                {project_clause}
+                GROUP BY status
+                """,
+                project_parameters,
+            ).fetchall()
+            active_children_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM backlog_items
+                {project_clause + (' AND' if project_clause else 'WHERE')} status IN (?, ?, ?)
+                """,
+                (*project_parameters, BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_QUEUED, BACKLOG_STATUS_RUNNING),
+            ).fetchone()
+            oldest_backlog_row = connection.execute(
+                f"""
+                SELECT MIN(created_at) AS created_at
+                FROM backlog_items
+                {project_clause + (' AND' if project_clause else 'WHERE')} status NOT IN (?, ?, ?, ?)
+                """,
+                (
+                    *project_parameters,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
+                ),
+            ).fetchone()
+            oldest_firing_row = connection.execute(
+                f"""
+                SELECT MIN(created_at) AS created_at
+                FROM scheduler_firings
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                """,
+                (*project_parameters, SCHEDULER_FIRING_RUNNING),
+            ).fetchone()
+            approval_rows = connection.execute(
+                f"""
+                SELECT requested_at, expires_at
+                FROM approval_requests
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                """,
+                (*project_parameters, APPROVAL_STATUS_PENDING),
+            ).fetchall()
+            expired_approval_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM approval_requests
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                """,
+                (*project_parameters, APPROVAL_STATUS_EXPIRED),
+            ).fetchone()
+            next_approval_expiration_row = connection.execute(
+                f"""
+                SELECT MIN(expires_at) AS expires_at
+                FROM approval_requests
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ? AND expires_at IS NOT NULL
+                """,
+                (*project_parameters, APPROVAL_STATUS_PENDING),
+            ).fetchone()
+            concurrency_capacity_row = connection.execute(
+                f"""
+                SELECT COALESCE(SUM(max_concurrent_tasks), 0) AS max_concurrent_tasks
+                FROM project_agents
+                {project_clause + (' AND' if project_clause else 'WHERE')} enabled = 1
+                """,
+                project_parameters,
+            ).fetchone()
+            policy_rows = connection.execute(
+                f"""
+                SELECT key, value_json
+                FROM project_state
+                {project_clause + (' AND' if project_clause else 'WHERE')} key IN (?, ?, ?, ?, ?)
+                ORDER BY updated_at DESC
+                """,
+                (
+                    *project_parameters,
+                    "last_agent_decision",
+                    "last_approval_request",
+                    "last_approval_expiration",
+                    "last_budget_block",
+                    "last_child_workflow_started",
+                ),
+            ).fetchall()
+            backlog_dead_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM backlog_items
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                """,
+                (*project_parameters, BACKLOG_STATUS_DEAD_LETTER),
+            ).fetchone()
+            task_dead_row = connection.execute(
+                f"""
+                SELECT COUNT(*) AS count
+                FROM tasks
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                """,
+                (*project_parameters, TASK_STATUS_DEAD_LETTER),
+            ).fetchone()
+            failure_rows = connection.execute(
+                f"""
+                SELECT 'backlog' AS source, result_summary, error_json
+                FROM backlog_items
+                {project_clause + (' AND' if project_clause else 'WHERE')} status IN (?, ?, ?)
+                ORDER BY updated_at DESC
+                LIMIT 100
+                """,
+                (
+                    *project_parameters,
+                    BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_DEAD_LETTER,
+                    BACKLOG_STATUS_NEEDS_HUMAN,
+                ),
+            ).fetchall()
+            run_failure_rows = connection.execute(
+                f"""
+                SELECT 'project_agent_run' AS source, NULL AS result_summary, error_json
+                FROM project_agent_runs
+                {project_clause + (' AND' if project_clause else 'WHERE')} status = ?
+                ORDER BY updated_at DESC
+                LIMIT 100
+                """,
+                (*project_parameters, PROJECT_AGENT_RUN_FAILED),
+            ).fetchall()
+
+        approval_ages = [age_seconds(row["requested_at"]) or 0.0 for row in approval_rows]
+        active_child_workflows = int(active_children_row["count"])
+        max_concurrent_tasks = int(concurrency_capacity_row["max_concurrent_tasks"])
+        policy_decisions = {
+            row["key"]: _decode_json(row["value_json"])
+            for row in policy_rows
+            if row["value_json"] is not None
+        }
+        failure_counts: dict[tuple[str, str], int] = {}
+        for row in [*failure_rows, *run_failure_rows]:
+            error_payload = _decode_json(row["error_json"])
+            reason = None
+            if error_payload is not None:
+                reason = error_payload.get("reason") or error_payload.get("error") or error_payload.get("message")
+            reason = str(reason or row["result_summary"] or "Unknown failure")[:200]
+            key = (row["source"], reason)
+            failure_counts[key] = failure_counts.get(key, 0) + 1
+        top_failure_reasons = [
+            {"source": source, "reason": reason, "count": count}
+            for (source, reason), count in sorted(
+                failure_counts.items(),
+                key=lambda item: (-item[1], item[0][0], item[0][1]),
+            )[:10]
+        ]
+        return {
+            "project_id": project_id,
+            "generated_at": _format_timestamp(timestamp),
+            "active_project_agents": int(active_agents_row["count"]),
+            "next_wakeup_at": _format_optional_timestamp(next_wakeup_row["next_wakeup_at"]),
+            "active_child_workflows": active_child_workflows,
+            "backlog_counts": {row["status"]: int(row["count"]) for row in backlog_rows},
+            "active_backlog_breakdown": {
+                status: int(row["count"])
+                for row in backlog_rows
+                if (status := row["status"]) in {BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_QUEUED, BACKLOG_STATUS_RUNNING}
+            },
+            "concurrency": {
+                "max_concurrent_tasks": max_concurrent_tasks,
+                "active_child_workflows": active_child_workflows,
+                "available_capacity": max(0, max_concurrent_tasks - active_child_workflows),
+            },
+            "schedule_lag_seconds": age_seconds(oldest_firing_row["created_at"]),
+            "oldest_backlog_age_seconds": age_seconds(oldest_backlog_row["created_at"]),
+            "approval_wait": {
+                "pending_count": len(approval_ages),
+                "expired_count": int(expired_approval_row["count"]),
+                "max_wait_seconds": max(approval_ages) if approval_ages else None,
+                "average_wait_seconds": (sum(approval_ages) / len(approval_ages)) if approval_ages else None,
+                "next_expires_at": _format_optional_timestamp(next_approval_expiration_row["expires_at"]),
+            },
+            "budget_usage": budget_usage,
+            "policy_decisions": policy_decisions,
+            "dead_letter_count": int(backlog_dead_row["count"]) + int(task_dead_row["count"]),
+            "top_failure_reasons": top_failure_reasons,
+        }
+
+    def _get_budget_usage(self, *, usage_date: str | None = None) -> dict[str, float | int]:
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if usage_date is not None:
+            clauses.append("usage_date = ?")
+            parameters.append(usage_date)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                f"""
+                SELECT
+                  COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                  COALESCE(SUM(output_tokens), 0) AS output_tokens,
+                  COALESCE(SUM(cache_creation_tokens), 0) AS cache_creation_tokens,
+                  COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
+                  COALESCE(SUM(total_tokens), 0) AS total_tokens,
+                  COALESCE(SUM(cost), 0) AS cost,
+                  COALESCE(SUM(runtime_seconds), 0) AS runtime_seconds,
+                  COALESCE(SUM(task_count), 0) AS task_count
+                FROM budget_usage
+                {where_clause}
+                """,
+                tuple(parameters),
+            ).fetchone()
+        return {
+            "input_tokens": int(row["input_tokens"]),
+            "output_tokens": int(row["output_tokens"]),
+            "cache_creation_tokens": int(row["cache_creation_tokens"]),
+            "cache_read_tokens": int(row["cache_read_tokens"]),
+            "total_tokens": int(row["total_tokens"]),
+            "cost": float(row["cost"]),
+            "runtime_seconds": float(row["runtime_seconds"]),
+            "task_count": int(row["task_count"]),
+        }
+
+    def create_approval_request(
+        self,
+        *,
+        project_id: str,
+        risk_level: str,
+        risk_reason: str,
+        project_agent_id: str | None = None,
+        project_agent_run_id: str | None = None,
+        backlog_item_id: str | None = None,
+        task_id: str | None = None,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        diff_summary: dict[str, Any] | None = None,
+        commands_to_run: dict[str, Any] | None = None,
+        files_to_modify: dict[str, Any] | None = None,
+        requested_by: str | None = None,
+        expires_at: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> ApprovalRequestRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        if backlog_item_id is not None:
+            item = self.get_backlog_item(backlog_item_id)
+            if item is None:
+                raise ValueError(f"Backlog item not found: {backlog_item_id}")
+            if item.project_id != project_id:
+                raise ValueError(f"Backlog item does not belong to project: {backlog_item_id}")
+        approval_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if backlog_item_id is not None:
+                existing = connection.execute(
+                    """
+                    SELECT * FROM approval_requests
+                    WHERE backlog_item_id = ? AND status = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (backlog_item_id, APPROVAL_STATUS_PENDING),
+                ).fetchone()
+                if existing is not None:
+                    return _approval_request_from_row(existing)
+            connection.execute(
+                """
+                INSERT INTO approval_requests (
+                  id,
+                  project_id,
+                  project_agent_id,
+                  project_agent_run_id,
+                  backlog_item_id,
+                  task_id,
+                  workflow_id,
+                  workflow_run_id,
+                  status,
+                  risk_level,
+                  risk_reason,
+                  diff_summary_json,
+                  commands_to_run_json,
+                  files_to_modify_json,
+                  requested_by,
+                  requested_at,
+                  expires_at,
+                  metadata_json,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    project_id,
+                    project_agent_id,
+                    project_agent_run_id,
+                    backlog_item_id,
+                    task_id,
+                    workflow_id,
+                    workflow_run_id,
+                    APPROVAL_STATUS_PENDING,
+                    risk_level,
+                    risk_reason,
+                    _bounded_json_dumps(diff_summary),
+                    _bounded_json_dumps(commands_to_run),
+                    _bounded_json_dumps(files_to_modify),
+                    requested_by,
+                    now,
+                    expires_at,
+                    _bounded_json_dumps(metadata),
+                    now,
+                    now,
+                ),
+            )
+            if backlog_item_id is not None:
+                connection.execute(
+                    """
+                    UPDATE backlog_items
+                    SET status = ?,
+                        result_summary = COALESCE(?, result_summary),
+                        error_json = COALESCE(?, error_json),
+                        claim_expires_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status NOT IN (?, ?)
+                    """,
+                    (
+                        BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+                        risk_reason,
+                        _json_dumps({"approval_request_id": approval_id, "reason": risk_reason}),
+                        now,
+                        backlog_item_id,
+                        BACKLOG_STATUS_SUCCEEDED,
+                        BACKLOG_STATUS_DEAD_LETTER,
+                    ),
+                )
+            row = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_id,),
+            ).fetchone()
+        return _approval_request_from_row(row)
+
+    def get_approval_request(self, approval_request_id: str) -> ApprovalRequestRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_request_id,),
+            ).fetchone()
+        return _approval_request_from_row(row) if row else None
+
+    def get_approved_approval_for_backlog_item(self, backlog_item_id: str) -> ApprovalRequestRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM approval_requests
+                WHERE backlog_item_id = ? AND status = ?
+                ORDER BY decided_at DESC, created_at DESC
+                LIMIT 1
+                """,
+                (backlog_item_id, APPROVAL_STATUS_APPROVED),
+            ).fetchone()
+        return _approval_request_from_row(row) if row else None
+
+    def list_approval_requests(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        backlog_item_id: str | None = None,
+        limit: int = 50,
+    ) -> list[ApprovalRequestRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        if backlog_item_id is not None:
+            clauses.append("backlog_item_id = ?")
+            parameters.append(backlog_item_id)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM approval_requests
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_approval_request_from_row(row) for row in rows]
+
+    def approve_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        approved_by: str,
+        reason: str | None = None,
+    ) -> ApprovalRequestRecord | None:
+        return self._decide_approval_request(
+            approval_request_id,
+            status=APPROVAL_STATUS_APPROVED,
+            decided_by=approved_by,
+            reason=reason,
+        )
+
+    def reject_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        rejected_by: str,
+        reason: str | None = None,
+    ) -> ApprovalRequestRecord | None:
+        return self._decide_approval_request(
+            approval_request_id,
+            status=APPROVAL_STATUS_REJECTED,
+            decided_by=rejected_by,
+            reason=reason,
+        )
+
+    def expire_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        reason: str | None = None,
+    ) -> ApprovalRequestRecord | None:
+        return self._decide_approval_request(
+            approval_request_id,
+            status=APPROVAL_STATUS_EXPIRED,
+            decided_by=None,
+            reason=reason or "Approval request expired.",
+        )
+
+    def expire_due_approval_requests(self, *, now: str | None = None, limit: int = 100) -> int:
+        timestamp = now or current_timestamp()
+        limit = max(1, min(limit, 500))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT id FROM approval_requests
+                WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?
+                ORDER BY expires_at ASC
+                LIMIT ?
+                """,
+                (APPROVAL_STATUS_PENDING, timestamp, limit),
+            ).fetchall()
+        count = 0
+        for row in rows:
+            if self.expire_approval_request(row["id"]) is not None:
+                count += 1
+        return count
+
+    def _decide_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        status: str,
+        decided_by: str | None,
+        reason: str | None,
+    ) -> ApprovalRequestRecord | None:
+        if status not in APPROVAL_TERMINAL_STATUSES:
+            raise ValueError(f"Unsupported approval decision status: {status}")
+        now = current_timestamp()
+        backlog_status = None
+        backlog_reason = reason
+        if status == APPROVAL_STATUS_APPROVED:
+            backlog_status = BACKLOG_STATUS_PENDING
+            backlog_reason = reason or "Approval granted."
+        elif status == APPROVAL_STATUS_REJECTED:
+            backlog_status = BACKLOG_STATUS_CANCELLED
+            backlog_reason = reason or "Approval rejected."
+        elif status == APPROVAL_STATUS_EXPIRED:
+            backlog_status = BACKLOG_STATUS_NEEDS_HUMAN
+            backlog_reason = reason or "Approval request expired."
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_request_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            if existing["status"] != APPROVAL_STATUS_PENDING:
+                return _approval_request_from_row(existing)
+            connection.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?,
+                    approved_by = COALESCE(?, approved_by),
+                    decision = ?,
+                    decision_reason = COALESCE(?, decision_reason),
+                    decided_at = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    status,
+                    decided_by,
+                    status,
+                    reason,
+                    now,
+                    now,
+                    approval_request_id,
+                    APPROVAL_STATUS_PENDING,
+                ),
+            )
+            backlog_item_id = existing["backlog_item_id"]
+            if backlog_item_id is not None and backlog_status is not None:
+                connection.execute(
+                    """
+                    UPDATE backlog_items
+                    SET status = ?,
+                        result_summary = COALESCE(?, result_summary),
+                        error_json = COALESCE(?, error_json),
+                        claimed_at = NULL,
+                        claimed_by = NULL,
+                        claim_expires_at = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        backlog_status,
+                        backlog_reason,
+                        _json_dumps({"approval_request_id": approval_request_id, "decision": status, "reason": backlog_reason}),
+                        now,
+                        backlog_item_id,
+                        BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+                    ),
+                )
+            row = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_request_id,),
+            ).fetchone()
+        return _approval_request_from_row(row) if row else None
 
     def create_workflow_definition(
         self,

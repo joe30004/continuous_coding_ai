@@ -5,6 +5,9 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response,
 from fastapi.responses import HTMLResponse
 from app.api.schemas import (
     AgentBackendResponse,
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    ApprovalRequestResponse,
     ArtifactResponse,
     AutomationRuleResponse,
     BackendProfilesResponse,
@@ -17,6 +20,7 @@ from app.api.schemas import (
     CreateTaskRequest,
     CreateWorkflowRequest,
     FireAutomationRuleRequest,
+    ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
     ProjectResponse,
@@ -50,6 +54,7 @@ from app.api.schemas import (
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
 from app.db.repository import (
+    APPROVAL_STATUS_PENDING,
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
@@ -162,6 +167,10 @@ def to_project_state_response(state_record) -> ProjectStateResponse:
     return ProjectStateResponse(**state_record.__dict__)
 
 
+def to_approval_request_response(approval_request) -> ApprovalRequestResponse:
+    return ApprovalRequestResponse(**approval_request.__dict__)
+
+
 def to_workflow_definition_summary(definition) -> WorkflowDefinitionSummary:
     return WorkflowDefinitionSummary(
         id=definition.id,
@@ -259,6 +268,21 @@ def runtime_health_to_check(health: RuntimeComponentHealth) -> dict[str, Any]:
     if health.metadata is not None:
         check["metadata"] = health.metadata
     return check
+
+
+def project_agent_observability_response(
+    *,
+    repository: TaskRepository,
+    settings: Settings,
+    project_id: str | None = None,
+) -> ProjectAgentObservabilityResponse:
+    summary = repository.get_project_agent_observability(project_id=project_id)
+    worker_health = repository.get_runtime_component_health(
+        settings.worker_runtime_component_name,
+        stale_after_seconds=settings.worker_heartbeat_stale_after_seconds,
+    )
+    summary["worker"] = runtime_health_to_check(worker_health)
+    return ProjectAgentObservabilityResponse(**summary)
 
 
 @router.get("/health")
@@ -6234,6 +6258,29 @@ def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
     return to_project_response(project)
 
 
+@router.get("/project-agents/observability", response_model=ProjectAgentObservabilityResponse)
+def get_project_agents_observability(
+    repository: RepositoryDep,
+    settings: SettingsDep,
+) -> ProjectAgentObservabilityResponse:
+    return project_agent_observability_response(repository=repository, settings=settings)
+
+
+@router.get("/projects/{project_id}/project-agent-observability", response_model=ProjectAgentObservabilityResponse)
+def get_project_agent_observability(
+    project_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+) -> ProjectAgentObservabilityResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return project_agent_observability_response(
+        repository=repository,
+        settings=settings,
+        project_id=project_id,
+    )
+
+
 @router.post(
     "/projects/{project_id}/agent",
     response_model=ProjectAgentResponse,
@@ -6372,6 +6419,123 @@ def list_project_agent_state(
         to_project_state_response(state_record)
         for state_record in repository.list_project_state(project_id=project_id, limit=limit)
     ]
+
+
+@router.get("/projects/{project_id}/approval-requests", response_model=list[ApprovalRequestResponse])
+def list_project_approval_requests(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[ApprovalRequestResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_approval_request_response(approval_request)
+        for approval_request in repository.list_approval_requests(
+            project_id=project_id,
+            status=status_filter,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/approval-requests/{approval_request_id}", response_model=ApprovalRequestResponse)
+def get_approval_request(approval_request_id: str, repository: RepositoryDep) -> ApprovalRequestResponse:
+    approval_request = repository.get_approval_request(approval_request_id)
+    if approval_request is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    return to_approval_request_response(approval_request)
+
+
+async def _wake_project_agent_after_approval(
+    approval_request,
+    repository: TaskRepository,
+    temporal_client: object,
+) -> tuple[str | None, str]:
+    project_agent_id = approval_request.project_agent_id
+    if project_agent_id is None:
+        agent = repository.get_project_agent_for_project(approval_request.project_id)
+        project_agent_id = agent.id if agent else None
+    if project_agent_id is None:
+        return None, "SKIPPED"
+    try:
+        workflow_id = await signal_project_agent_workflow(
+            project_agent_id=project_agent_id,
+            trigger={
+                "type": "approval_decision",
+                "approval_request_id": approval_request.id,
+                "decision": approval_request.status,
+            },
+            temporal_client=temporal_client,
+        )
+    except ProjectAgentStartTemporalError:
+        return None, "FAILED"
+    return workflow_id, "SIGNALED"
+
+
+@router.post("/approval-requests/{approval_request_id}/approve", response_model=ApprovalDecisionResponse)
+async def approve_approval_request(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    existing = repository.get_approval_request(approval_request_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    if existing.status != APPROVAL_STATUS_PENDING:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
+    approval_request = repository.approve_approval_request(
+        approval_request_id,
+        approved_by=request.decided_by,
+        reason=request.reason,
+    )
+    if approval_request is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    workflow_id, wake_status = await _wake_project_agent_after_approval(
+        approval_request,
+        repository,
+        temporal_client,
+    )
+    return ApprovalDecisionResponse(
+        approval_request=to_approval_request_response(approval_request),
+        project_agent_id=approval_request.project_agent_id,
+        workflow_id=workflow_id,
+        wake_status=wake_status,
+    )
+
+
+@router.post("/approval-requests/{approval_request_id}/reject", response_model=ApprovalDecisionResponse)
+async def reject_approval_request(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    existing = repository.get_approval_request(approval_request_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    if existing.status != APPROVAL_STATUS_PENDING:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
+    approval_request = repository.reject_approval_request(
+        approval_request_id,
+        rejected_by=request.decided_by,
+        reason=request.reason,
+    )
+    if approval_request is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    workflow_id, wake_status = await _wake_project_agent_after_approval(
+        approval_request,
+        repository,
+        temporal_client,
+    )
+    return ApprovalDecisionResponse(
+        approval_request=to_approval_request_response(approval_request),
+        project_agent_id=approval_request.project_agent_id,
+        workflow_id=workflow_id,
+        wake_status=wake_status,
+    )
 
 
 @router.post(

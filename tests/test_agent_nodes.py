@@ -100,6 +100,36 @@ def test_agent_review_emits_review_artifact_without_writing(tmp_path, monkeypatc
     assert payload["request_id"] == "req_review"
 
 
+def test_agent_usage_metadata_includes_token_and_cli_fields():
+    usage = base.AgentUsage(
+        backend="anthropic_sdk",
+        model="claude-opus-4-8",
+        effort="high",
+        max_tokens=1000,
+        input_tokens=10,
+        output_tokens=5,
+        cache_creation_tokens=2,
+        cache_read_tokens=3,
+        request_id="req-usage",
+        latency_seconds=1.25,
+    )
+
+    assert usage.total_tokens == 15
+    assert usage.to_metadata() == {
+        "backend": "anthropic_sdk",
+        "model": "claude-opus-4-8",
+        "effort": "high",
+        "max_tokens": 1000,
+        "input_tokens": 10,
+        "output_tokens": 5,
+        "cache_creation_tokens": 2,
+        "cache_read_tokens": 3,
+        "total_tokens": 15,
+        "request_id": "req-usage",
+        "latency_seconds": 1.25,
+    }
+
+
 def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
@@ -332,6 +362,12 @@ def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path,
     result_payload = result["artifacts"][1]["payload"]
     assert result_payload["status"] == "patch_generated"
     assert result_payload["files_touched"] == ["src/hello.py"]
+    assert result_payload["usage"]["backend"] == "local_cli"
+    assert result_payload["usage"]["command"] == ["claude", "-p"]
+    assert result_payload["usage"]["timeout_seconds"] == 123
+    assert result_payload["usage"]["exit_code"] == 0
+    assert result_payload["usage"]["stdout_bytes"] == len(diff.encode("utf-8"))
+    assert result_payload["usage"]["stderr_bytes"] == 0
 
 
 def test_agent_implement_cli_rejects_unallowlisted_command(tmp_path):

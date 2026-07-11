@@ -188,23 +188,146 @@ def test_repository_records_project_agent_runs_state_and_budget(sqlite_path):
         model="claude-opus-4-8",
         input_tokens=100,
         output_tokens=25,
+        cache_creation_tokens=10,
+        cache_read_tokens=5,
         cost=0.01,
         runtime_seconds=2.5,
         task_count=1,
         metadata={"request_id": "req-1"},
+        idempotency_key="budget:req-1",
+    )
+    duplicate_usage = repository.record_budget_usage(
+        project_id=project.id,
+        usage_date="2026-07-12",
+        backend="anthropic",
+        model="claude-opus-4-8",
+        input_tokens=999,
+        output_tokens=999,
+        idempotency_key="budget:req-1",
     )
     totals = repository.get_project_budget_usage(project_id=project.id, usage_date="2026-07-12")
 
+    assert duplicate_usage.id == usage.id
     assert usage.total_tokens == 125
+    assert usage.cache_creation_tokens == 10
+    assert usage.cache_read_tokens == 5
+    assert usage.idempotency_key == "budget:req-1"
     assert usage.metadata == {"request_id": "req-1"}
     assert totals == {
         "input_tokens": 100,
         "output_tokens": 25,
+        "cache_creation_tokens": 10,
+        "cache_read_tokens": 5,
         "total_tokens": 125,
         "cost": 0.01,
         "runtime_seconds": 2.5,
         "task_count": 1,
     }
+
+
+def test_repository_approval_lifecycle_updates_backlog_status(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+    run = repository.create_project_agent_run(
+        project_agent_id=agent.id,
+        trigger_type="signal",
+        trigger_id="approval-wake-1",
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="High risk",
+        description="Needs approval",
+        source_type="manual",
+        source_id="high-1",
+        risk_level="HIGH",
+    )
+
+    approval = repository.create_approval_request(
+        project_id=project.id,
+        project_agent_id=agent.id,
+        project_agent_run_id=run.id,
+        backlog_item_id=item.id,
+        risk_level=item.risk_level,
+        risk_reason="Needs human review",
+        requested_by="project-agent",
+        metadata={"source_type": item.source_type},
+    )
+    duplicate = repository.create_approval_request(
+        project_id=project.id,
+        backlog_item_id=item.id,
+        risk_level=item.risk_level,
+        risk_reason="Duplicate",
+    )
+
+    assert duplicate.id == approval.id
+    assert approval.status == "PENDING"
+    assert approval.project_agent_id == agent.id
+    assert approval.project_agent_run_id == run.id
+    assert approval.metadata == {"source_type": "manual"}
+    assert repository.get_backlog_item(item.id).status == "WAITING_FOR_APPROVAL"
+    assert repository.list_approval_requests(project_id=project.id) == [approval]
+
+    approved = repository.approve_approval_request(
+        approval.id,
+        approved_by="operator@example.com",
+        reason="Looks safe",
+    )
+
+    assert approved is not None
+    assert approved.status == "APPROVED"
+    assert approved.approved_by == "operator@example.com"
+    assert approved.decision == "APPROVED"
+    assert approved.decision_reason == "Looks safe"
+    assert repository.get_approved_approval_for_backlog_item(item.id) == approved
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
+def test_repository_rejects_and_expires_approval_requests(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    rejected_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Reject",
+        description="Reject this",
+        source_type="manual",
+        source_id="reject-1",
+        risk_level="HIGH",
+    )
+    expired_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Expire",
+        description="Expire this",
+        source_type="manual",
+        source_id="expire-1",
+        risk_level="HIGH",
+    )
+    rejected = repository.create_approval_request(
+        project_id=project.id,
+        backlog_item_id=rejected_item.id,
+        risk_level="HIGH",
+        risk_reason="Reject risk",
+    )
+    expired = repository.create_approval_request(
+        project_id=project.id,
+        backlog_item_id=expired_item.id,
+        risk_level="HIGH",
+        risk_reason="Expire risk",
+    )
+
+    rejected = repository.reject_approval_request(
+        rejected.id,
+        rejected_by="operator@example.com",
+        reason="Too risky",
+    )
+    expired = repository.expire_approval_request(expired.id)
+
+    assert rejected is not None
+    assert rejected.status == "REJECTED"
+    assert repository.get_backlog_item(rejected_item.id).status == "CANCELLED"
+    assert expired is not None
+    assert expired.status == "EXPIRED"
+    assert repository.get_backlog_item(expired_item.id).status == "NEEDS_HUMAN"
 
 
 def test_repository_legacy_task_creation_uses_default_project(sqlite_path):

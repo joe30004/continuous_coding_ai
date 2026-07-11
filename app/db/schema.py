@@ -315,6 +315,38 @@ CREATE TABLE IF NOT EXISTS budget_usage (
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS approval_requests (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  project_agent_id TEXT,
+  project_agent_run_id TEXT,
+  backlog_item_id TEXT,
+  task_id TEXT,
+  workflow_id TEXT,
+  workflow_run_id TEXT,
+  status TEXT NOT NULL,
+  risk_level TEXT NOT NULL,
+  risk_reason TEXT NOT NULL,
+  diff_summary_json TEXT,
+  commands_to_run_json TEXT,
+  files_to_modify_json TEXT,
+  requested_by TEXT,
+  approved_by TEXT,
+  decision TEXT,
+  decision_reason TEXT,
+  requested_at TEXT NOT NULL,
+  decided_at TEXT,
+  expires_at TEXT,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE SET NULL,
+  FOREIGN KEY(project_agent_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+  FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -368,6 +400,15 @@ CREATE INDEX IF NOT EXISTS idx_project_state_project_key
   ON project_state(project_id, key);
 CREATE INDEX IF NOT EXISTS idx_budget_usage_project_date
   ON budget_usage(project_id, usage_date);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_project_status
+  ON approval_requests(project_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_backlog_status
+  ON approval_requests(backlog_item_id, status);
+CREATE INDEX IF NOT EXISTS idx_approval_requests_status_expires
+  ON approval_requests(status, expires_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_requests_pending_backlog
+  ON approval_requests(backlog_item_id)
+  WHERE backlog_item_id IS NOT NULL AND status = 'PENDING';
 """
 
 
@@ -721,11 +762,14 @@ def _migrate_project_agent_tables(connection) -> None:
           model TEXT NOT NULL,
           input_tokens INTEGER NOT NULL DEFAULT 0,
           output_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+          cache_read_tokens INTEGER NOT NULL DEFAULT 0,
           total_tokens INTEGER NOT NULL DEFAULT 0,
           cost REAL NOT NULL DEFAULT 0,
           runtime_seconds REAL NOT NULL DEFAULT 0,
           task_count INTEGER NOT NULL DEFAULT 0,
           metadata_json TEXT,
+          idempotency_key TEXT,
           created_at TEXT NOT NULL,
           FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
         )
@@ -751,9 +795,75 @@ def _migrate_project_agent_tables(connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_project_state_project_key "
         "ON project_state(project_id, key)"
     )
+    for column_name, column_type in (
+        ("cache_creation_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("cache_read_tokens", "INTEGER NOT NULL DEFAULT 0"),
+        ("idempotency_key", "TEXT"),
+    ):
+        if not _table_has_column(connection, "budget_usage", column_name):
+            connection.execute(f"ALTER TABLE budget_usage ADD COLUMN {column_name} {column_type}")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_budget_usage_project_date "
         "ON budget_usage(project_id, usage_date)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_budget_usage_idempotency_key "
+        "ON budget_usage(idempotency_key) WHERE idempotency_key IS NOT NULL"
+    )
+
+
+def _migrate_approval_requests_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS approval_requests (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          project_agent_id TEXT,
+          project_agent_run_id TEXT,
+          backlog_item_id TEXT,
+          task_id TEXT,
+          workflow_id TEXT,
+          workflow_run_id TEXT,
+          status TEXT NOT NULL,
+          risk_level TEXT NOT NULL,
+          risk_reason TEXT NOT NULL,
+          diff_summary_json TEXT,
+          commands_to_run_json TEXT,
+          files_to_modify_json TEXT,
+          requested_by TEXT,
+          approved_by TEXT,
+          decision TEXT,
+          decision_reason TEXT,
+          requested_at TEXT NOT NULL,
+          decided_at TEXT,
+          expires_at TEXT,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE SET NULL,
+          FOREIGN KEY(project_agent_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+          FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_approval_requests_project_status "
+        "ON approval_requests(project_id, status, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_approval_requests_backlog_status "
+        "ON approval_requests(backlog_item_id, status)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_approval_requests_status_expires "
+        "ON approval_requests(status, expires_at)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_requests_pending_backlog "
+        "ON approval_requests(backlog_item_id) "
+        "WHERE backlog_item_id IS NOT NULL AND status = 'PENDING'"
     )
 
 
@@ -871,4 +981,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_workflow_start_outbox_table(connection)
         _migrate_side_effects_table(connection)
         _migrate_project_agent_tables(connection)
+        _migrate_approval_requests_table(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

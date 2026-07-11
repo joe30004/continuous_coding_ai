@@ -333,6 +333,78 @@ class SignalProjectAgentResponse(BaseModel):
     status: str
 
 
+class ApprovalRequestResponse(BaseModel):
+    id: str
+    project_id: str
+    project_agent_id: str | None
+    project_agent_run_id: str | None
+    backlog_item_id: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    status: str
+    risk_level: str
+    risk_reason: str
+    diff_summary: dict[str, Any] | None
+    commands_to_run: dict[str, Any] | None
+    files_to_modify: dict[str, Any] | None
+    requested_by: str | None
+    approved_by: str | None
+    decision: str | None
+    decision_reason: str | None
+    requested_at: str
+    decided_at: str | None
+    expires_at: str | None
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class ApprovalDecisionRequest(BaseModel):
+    decided_by: str = Field(min_length=1, max_length=200)
+    reason: str | None = Field(default=None, min_length=1, max_length=1000)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    approval_request: ApprovalRequestResponse
+    project_agent_id: str | None = None
+    workflow_id: str | None = None
+    wake_status: str = "SKIPPED"
+
+
+class FailureReasonSummary(BaseModel):
+    reason: str
+    count: int
+    source: str
+
+
+class ApprovalWaitSummary(BaseModel):
+    pending_count: int
+    expired_count: int = 0
+    max_wait_seconds: float | None = None
+    average_wait_seconds: float | None = None
+    next_expires_at: str | None = None
+
+
+class ProjectAgentObservabilityResponse(BaseModel):
+    project_id: str | None = None
+    generated_at: str
+    active_project_agents: int
+    next_wakeup_at: str | None = None
+    active_child_workflows: int
+    backlog_counts: dict[str, int]
+    active_backlog_breakdown: dict[str, int] = Field(default_factory=dict)
+    concurrency: dict[str, int] = Field(default_factory=dict)
+    schedule_lag_seconds: float | None = None
+    oldest_backlog_age_seconds: float | None = None
+    approval_wait: ApprovalWaitSummary
+    worker: dict[str, Any]
+    budget_usage: dict[str, float | int]
+    policy_decisions: dict[str, Any] = Field(default_factory=dict)
+    dead_letter_count: int
+    top_failure_reasons: list[FailureReasonSummary]
+
+
 class WorkflowDefinitionSummary(BaseModel):
     id: str
     version: str

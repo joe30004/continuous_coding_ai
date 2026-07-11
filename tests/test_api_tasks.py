@@ -365,6 +365,179 @@ def test_project_agent_api_missing_agent_returns_404(sqlite_path):
     assert wake_response.status_code == 404
 
 
+def test_approval_request_api_lists_gets_approves_and_wakes_agent(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Approval", "repo_path": "/repo/approval"}).json()
+    agent = repository.create_project_agent(project_id=project["id"])
+    item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="High risk",
+        description="Needs approval",
+        source_type="manual",
+        source_id="approval-1",
+        risk_level="HIGH",
+    )
+    approval = repository.create_approval_request(
+        project_id=project["id"],
+        project_agent_id=agent.id,
+        backlog_item_id=item.id,
+        risk_level="HIGH",
+        risk_reason="Needs review",
+    )
+
+    list_response = client.get(f"/projects/{project['id']}/approval-requests")
+    get_response = client.get(f"/approval-requests/{approval.id}")
+    approve_response = client.post(
+        f"/approval-requests/{approval.id}/approve",
+        json={"decided_by": "operator@example.com", "reason": "Safe enough"},
+    )
+
+    assert list_response.status_code == 200
+    assert [request["id"] for request in list_response.json()] == [approval.id]
+    assert get_response.status_code == 200
+    assert get_response.json()["risk_reason"] == "Needs review"
+    assert approve_response.status_code == 200
+    body = approve_response.json()
+    assert body["approval_request"]["status"] == "APPROVED"
+    assert body["approval_request"]["approved_by"] == "operator@example.com"
+    assert body["wake_status"] == "SIGNALED"
+    workflow_id = f"project-agent-{agent.id}"
+    assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[0][1] == {
+        "type": "approval_decision",
+        "approval_request_id": approval.id,
+        "decision": "APPROVED",
+    }
+    assert repository.get_backlog_item(item.id).status == "PENDING"
+    conflict_response = client.post(
+        f"/approval-requests/{approval.id}/approve",
+        json={"decided_by": "operator@example.com", "reason": "Already approved"},
+    )
+    assert conflict_response.status_code == 409
+    assert len(temporal.handles[workflow_id].signals) == 1
+
+
+def test_approval_request_api_rejects_and_wakes_agent(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Approval", "repo_path": "/repo/approval"}).json()
+    agent = repository.create_project_agent(project_id=project["id"])
+    item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="High risk",
+        description="Needs approval",
+        source_type="manual",
+        source_id="approval-reject-1",
+        risk_level="HIGH",
+    )
+    approval = repository.create_approval_request(
+        project_id=project["id"],
+        project_agent_id=agent.id,
+        backlog_item_id=item.id,
+        risk_level="HIGH",
+        risk_reason="Needs review",
+    )
+
+    response = client.post(
+        f"/approval-requests/{approval.id}/reject",
+        json={"decided_by": "operator@example.com", "reason": "Too risky"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["approval_request"]["status"] == "REJECTED"
+    assert body["wake_status"] == "SIGNALED"
+    assert repository.get_backlog_item(item.id).status == "CANCELLED"
+
+
+def test_project_agent_observability_api_reports_seeded_metrics(sqlite_path):
+    settings = Settings(sqlite_path=sqlite_path)
+    client = build_client(sqlite_path, settings_override=lambda: settings)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Observe", "repo_path": "/repo/observe"}).json()
+    agent = repository.create_project_agent(
+        project_id=project["id"],
+        next_wakeup_at="2026-07-13T09:00:00+08:00",
+    )
+    repository.update_project_agent(agent.id, state="RUNNING")
+    active_item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="Active",
+        description="Active child",
+        source_type="manual",
+        source_id="active-1",
+    )
+    task = repository.create_task("Active", "Active child", project_id=project["id"])
+    repository.mark_backlog_item_queued(active_item.id, task_id=task.id, workflow_id=f"task-{task.id}")
+    pending_item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="Pending approval",
+        description="Needs approval",
+        source_type="manual",
+        source_id="approval-observe-1",
+        risk_level="HIGH",
+    )
+    repository.create_approval_request(
+        project_id=project["id"],
+        project_agent_id=agent.id,
+        backlog_item_id=pending_item.id,
+        risk_level="HIGH",
+        risk_reason="Needs review",
+    )
+    failed_item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="Failed",
+        description="Failed work",
+        source_type="manual",
+        source_id="failed-1",
+    )
+    repository.mark_backlog_item_status(failed_item.id, status="DEAD_LETTER", reason="Repeated failure")
+    repository.record_budget_usage(
+        project_id=project["id"],
+        usage_date="2026-07-12",
+        backend="anthropic",
+        model="claude-opus-4-8",
+        input_tokens=10,
+        output_tokens=5,
+        cache_creation_tokens=2,
+        cache_read_tokens=3,
+        cost=0.001,
+        runtime_seconds=1.5,
+        task_count=1,
+    )
+    repository.record_runtime_component_heartbeat(
+        settings.worker_runtime_component_name,
+        detail={"task_queue": settings.temporal_task_queue},
+    )
+
+    project_response = client.get(f"/projects/{project['id']}/project-agent-observability")
+    global_response = client.get("/project-agents/observability")
+
+    assert project_response.status_code == 200
+    body = project_response.json()
+    assert body["project_id"] == project["id"]
+    assert body["active_project_agents"] == 1
+    assert body["active_child_workflows"] == 1
+    assert body["backlog_counts"]["QUEUED"] == 1
+    assert body["backlog_counts"]["WAITING_FOR_APPROVAL"] == 1
+    assert body["active_backlog_breakdown"] == {"QUEUED": 1}
+    assert body["concurrency"]["active_child_workflows"] == 1
+    assert body["concurrency"]["available_capacity"] == 0
+    assert body["approval_wait"]["pending_count"] == 1
+    assert body["approval_wait"]["expired_count"] == 0
+    assert body["budget_usage"]["total_tokens"] == 15
+    assert body["budget_usage"]["cache_creation_tokens"] == 2
+    assert body["budget_usage"]["cache_read_tokens"] == 3
+    assert body["dead_letter_count"] == 1
+    assert body["top_failure_reasons"][0]["reason"] == "Repeated failure"
+    assert body["worker"]["status"] == "ok"
+    assert global_response.status_code == 200
+    assert global_response.json()["active_project_agents"] == 1
+
+
 def test_backlog_scheduler_creates_task_starts_workflow_and_does_not_repeat(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal)

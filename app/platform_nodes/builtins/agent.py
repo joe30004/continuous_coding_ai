@@ -70,6 +70,32 @@ class AgentReviewConfig(BaseModel):
 AgentReviewResponse = AgentTextResponse
 
 
+def _response_usage_metadata(response: AgentTextResponse) -> dict[str, Any] | None:
+    return response.usage.to_metadata() if response.usage else None
+
+
+def _ensure_project_budget_available(state: TaskGraphState) -> None:
+    from app.db.repository import TaskRepository, current_timestamp
+
+    project_id = state.get("project", {}).get("id")
+    if not isinstance(project_id, str) or not project_id:
+        return
+    repository = TaskRepository()
+    agent = repository.get_project_agent_for_project(project_id)
+    if agent is None or agent.daily_budget is None:
+        return
+    usage = repository.get_project_budget_usage(
+        project_id=project_id,
+        usage_date=current_timestamp()[:10],
+    )
+    if float(usage["cost"]) < agent.daily_budget:
+        return
+    raise RuntimeError(
+        f"Project daily budget exhausted for {project_id}: "
+        f"{usage['cost']} >= {agent.daily_budget}"
+    )
+
+
 SYSTEM_PROMPT = """You are an implementation agent for a YAML-configured task workflow platform.
 Produce a unified diff patch proposal only. Do not write prose before or after the patch.
 Do not modify files directly.
@@ -100,6 +126,7 @@ def requirement_breakdown(
         else state["description"]
     )
     prompt = _build_requirement_prompt(state, config, instruction)
+    _ensure_project_budget_available(state)
     response = _generate_backend_response(
         prompt,
         config,
@@ -124,6 +151,7 @@ def requirement_breakdown(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Backend", config.backend.type),
@@ -181,6 +209,7 @@ def agent_implement_in_worktree(
         else state["description"]
     )
     prompt = _build_patch_prompt(worktree_state, config, instruction)
+    _ensure_project_budget_available(worktree_state)
     response = _generate_patch_response(prompt, config, worktree_root, permissions)
     patch_text = _extract_unified_diff(response.text)
     patched_files = generic._parse_unified_patch(patch_text, worktree_root)
@@ -218,6 +247,7 @@ def agent_implement_in_worktree(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Files", len(touched_files)),
@@ -247,6 +277,7 @@ def agent_implement_in_worktree(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Status", "patch_applied"),
@@ -275,6 +306,7 @@ def _run_agent_implement(
         else state["description"]
     )
     prompt = _build_patch_prompt(state, config, instruction)
+    _ensure_project_budget_available(state)
     response = _generate_patch_response(prompt, config, repo_root, permissions)
     patch_text = _extract_unified_diff(response.text)
     patched_files = generic._parse_unified_patch(patch_text, repo_root)
@@ -304,6 +336,7 @@ def _run_agent_implement(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Files", len(touched_files)),
@@ -332,6 +365,7 @@ def _run_agent_implement(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Status", "patch_generated"),
@@ -355,6 +389,7 @@ def agent_review(
         else state["description"]
     )
     prompt = _build_review_prompt(state, config, instruction, permissions)
+    _ensure_project_budget_available(_review_state(state, config))
     response = _generate_backend_response(
         prompt,
         config,
@@ -380,6 +415,7 @@ def agent_review(
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "include_paths": config.include_paths,
+                "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Backend", config.backend.type),
