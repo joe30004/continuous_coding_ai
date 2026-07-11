@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,14 +30,37 @@ TASK_STATUS_QUEUED = "QUEUED"
 TASK_STATUS_RUNNING = "RUNNING"
 TASK_STATUS_SUCCEEDED = "SUCCEEDED"
 TASK_STATUS_FAILED = "FAILED"
+TASK_STATUS_RETRY_LATER = "RETRY_LATER"
+TASK_STATUS_NEEDS_HUMAN = "NEEDS_HUMAN"
+TASK_STATUS_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+TASK_STATUS_DEAD_LETTER = "DEAD_LETTER"
+TASK_STATUS_CANCELLED = "CANCELLED"
 
-STARTABLE_STATUSES = {TASK_STATUS_CREATED, TASK_STATUS_FAILED}
+STARTABLE_STATUSES = {TASK_STATUS_CREATED, TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER}
+TASK_TERMINAL_STATUSES = {
+    TASK_STATUS_SUCCEEDED,
+    TASK_STATUS_FAILED,
+    TASK_STATUS_CANCELLED,
+    TASK_STATUS_DEAD_LETTER,
+}
+TASK_BLOCKED_STATUSES = {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL}
 
 WORKFLOW_RUN_CREATED = "CREATED"
 WORKFLOW_RUN_QUEUED = "QUEUED"
 WORKFLOW_RUN_RUNNING = "RUNNING"
 WORKFLOW_RUN_SUCCEEDED = "SUCCEEDED"
 WORKFLOW_RUN_FAILED = "FAILED"
+WORKFLOW_RUN_RETRY_LATER = "RETRY_LATER"
+WORKFLOW_RUN_NEEDS_HUMAN = "NEEDS_HUMAN"
+WORKFLOW_RUN_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+WORKFLOW_RUN_DEAD_LETTER = "DEAD_LETTER"
+WORKFLOW_RUN_CANCELLED = "CANCELLED"
+WORKFLOW_RUN_TERMINAL_STATUSES = {
+    WORKFLOW_RUN_SUCCEEDED,
+    WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_CANCELLED,
+    WORKFLOW_RUN_DEAD_LETTER,
+}
 
 NODE_RUN_PENDING = "PENDING"
 NODE_RUN_RUNNING = "RUNNING"
@@ -50,7 +74,29 @@ BACKLOG_STATUS_QUEUED = "QUEUED"
 BACKLOG_STATUS_RUNNING = "RUNNING"
 BACKLOG_STATUS_SUCCEEDED = "SUCCEEDED"
 BACKLOG_STATUS_FAILED = "FAILED"
-BACKLOG_TERMINAL_STATUSES = {BACKLOG_STATUS_SUCCEEDED, BACKLOG_STATUS_FAILED}
+BACKLOG_STATUS_RETRY_LATER = "RETRY_LATER"
+BACKLOG_STATUS_NEEDS_HUMAN = "NEEDS_HUMAN"
+BACKLOG_STATUS_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+BACKLOG_STATUS_DEAD_LETTER = "DEAD_LETTER"
+BACKLOG_STATUS_CANCELLED = "CANCELLED"
+BACKLOG_TERMINAL_STATUSES = {
+    BACKLOG_STATUS_SUCCEEDED,
+    BACKLOG_STATUS_FAILED,
+    BACKLOG_STATUS_CANCELLED,
+    BACKLOG_STATUS_DEAD_LETTER,
+}
+BACKLOG_BLOCKED_STATUSES = {BACKLOG_STATUS_NEEDS_HUMAN, BACKLOG_STATUS_WAITING_FOR_APPROVAL}
+
+WORKFLOW_START_OUTBOX_PENDING = "PENDING"
+WORKFLOW_START_OUTBOX_STARTING = "STARTING"
+WORKFLOW_START_OUTBOX_ACKED = "ACKED"
+WORKFLOW_START_OUTBOX_FAILED = "FAILED"
+
+SIDE_EFFECT_RUNNING = "RUNNING"
+SIDE_EFFECT_COMPLETED = "COMPLETED"
+SIDE_EFFECT_FAILED = "FAILED"
+
+DEFAULT_BACKLOG_CLAIM_LEASE_SECONDS = 300
 
 SCHEDULER_FIRING_RUNNING = "RUNNING"
 SCHEDULER_FIRING_SUCCEEDED = "SUCCEEDED"
@@ -114,6 +160,7 @@ class ArtifactRecord:
     payload: dict[str, Any]
     workflow_run_id: str | None
     node_run_id: str | None
+    idempotency_key: str | None
     created_at: str
 
 
@@ -248,6 +295,8 @@ class BacklogItemRecord:
     risk_level: str
     claimed_at: str | None
     claimed_by: str | None
+    claim_expires_at: str | None
+    claim_attempts: int
     task_id: str | None
     workflow_id: str | None
     workflow_run_id: str | None
@@ -288,6 +337,42 @@ class SchedulerFiringRecord:
     created_at: str
     updated_at: str
     completed_at: str | None
+
+
+@dataclass(frozen=True)
+class WorkflowStartOutboxRecord:
+    id: str
+    task_id: str
+    workflow_id: str
+    task_queue: str
+    status: str
+    temporal_run_id: str | None
+    attempt_count: int
+    locked_at: str | None
+    locked_by: str | None
+    last_error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class SideEffectRecord:
+    id: str
+    workflow_run_id: str
+    node_id: str
+    node_run_id: str | None
+    attempt: int
+    side_effect_type: str
+    idempotency_key: str
+    status: str
+    input_sha256: str | None
+    result: dict[str, Any] | None
+    error: dict[str, Any] | None
+    external_ref: str | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
 
 
 class WorkflowDefinitionConflictError(ValueError):
@@ -354,6 +439,17 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
 
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(value, ensure_ascii=False) if value is not None else None
+
+
+def _stable_json_sha256(value: dict[str, Any] | None) -> str | None:
+    if value is None:
+        return None
+    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _add_seconds(timestamp: str, seconds: int) -> str:
+    return (_parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
 
 
 def _default_backlog_idempotency_key(
@@ -455,6 +551,7 @@ def _artifact_from_row(row: Any) -> ArtifactRecord:
         payload=payload or {},
         workflow_run_id=row["workflow_run_id"],
         node_run_id=row["node_run_id"],
+        idempotency_key=row["idempotency_key"] if _row_has_column(row, "idempotency_key") else None,
         created_at=_format_timestamp(row["created_at"]),
     )
 
@@ -572,6 +669,10 @@ def _backlog_item_from_row(row: Any) -> BacklogItemRecord:
         risk_level=row["risk_level"],
         claimed_at=_format_optional_timestamp(row["claimed_at"]),
         claimed_by=row["claimed_by"],
+        claim_expires_at=_format_optional_timestamp(
+            row["claim_expires_at"] if _row_has_column(row, "claim_expires_at") else None
+        ),
+        claim_attempts=int(row["claim_attempts"]) if _row_has_column(row, "claim_attempts") else 0,
         task_id=row["task_id"],
         workflow_id=row["workflow_id"],
         workflow_run_id=row["workflow_run_id"],
@@ -614,6 +715,44 @@ def _scheduler_firing_from_row(row: Any) -> SchedulerFiringRecord:
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
         completed_at=_format_optional_timestamp(row["completed_at"]),
+    )
+
+
+def _workflow_start_outbox_from_row(row: Any) -> WorkflowStartOutboxRecord:
+    return WorkflowStartOutboxRecord(
+        id=row["id"],
+        task_id=row["task_id"],
+        workflow_id=row["workflow_id"],
+        task_queue=row["task_queue"],
+        status=row["status"],
+        temporal_run_id=row["temporal_run_id"],
+        attempt_count=int(row["attempt_count"]),
+        locked_at=_format_optional_timestamp(row["locked_at"]),
+        locked_by=row["locked_by"],
+        last_error=_decode_json(row["last_error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _side_effect_from_row(row: Any) -> SideEffectRecord:
+    return SideEffectRecord(
+        id=row["id"],
+        workflow_run_id=row["workflow_run_id"],
+        node_id=row["node_id"],
+        node_run_id=row["node_run_id"],
+        attempt=int(row["attempt"]),
+        side_effect_type=row["side_effect_type"],
+        idempotency_key=row["idempotency_key"],
+        status=row["status"],
+        input_sha256=row["input_sha256"],
+        result=_decode_json(row["result_json"]),
+        error=_decode_json(row["error_json"]),
+        external_ref=row["external_ref"],
+        started_at=_format_optional_timestamp(row["started_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -1393,34 +1532,52 @@ class TaskRepository:
         *,
         project_id: str,
         claimed_by: str,
+        lease_seconds: int = DEFAULT_BACKLOG_CLAIM_LEASE_SECONDS,
     ) -> BacklogItemRecord | None:
         now = current_timestamp()
+        claim_expires_at = _add_seconds(now, max(1, lease_seconds))
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
                 """
                 SELECT * FROM backlog_items
-                WHERE project_id = ? AND status = ?
+                WHERE project_id = ?
+                  AND (
+                    status = ?
+                    OR (status = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ?))
+                  )
                 ORDER BY priority DESC, created_at ASC
                 LIMIT 1
                 """,
-                (project_id, BACKLOG_STATUS_PENDING),
+                (project_id, BACKLOG_STATUS_PENDING, BACKLOG_STATUS_CLAIMED, now),
             ).fetchone()
             if row is None:
                 return None
             cursor = connection.execute(
                 """
                 UPDATE backlog_items
-                SET status = ?, claimed_at = ?, claimed_by = ?, updated_at = ?
-                WHERE id = ? AND status = ?
+                SET status = ?,
+                    claimed_at = ?,
+                    claimed_by = ?,
+                    claim_expires_at = ?,
+                    claim_attempts = claim_attempts + 1,
+                    updated_at = ?
+                WHERE id = ?
+                  AND (
+                    status = ?
+                    OR (status = ? AND (claim_expires_at IS NULL OR claim_expires_at <= ?))
+                  )
                 """,
                 (
                     BACKLOG_STATUS_CLAIMED,
                     now,
                     claimed_by,
+                    claim_expires_at,
                     now,
                     row["id"],
                     BACKLOG_STATUS_PENDING,
+                    BACKLOG_STATUS_CLAIMED,
+                    now,
                 ),
             )
             if cursor.rowcount != 1:
@@ -1430,6 +1587,54 @@ class TaskRepository:
                 (row["id"],),
             ).fetchone()
         return _backlog_item_from_row(updated) if updated else None
+
+    def reclaim_stale_backlog_claims(
+        self,
+        *,
+        project_id: str | None = None,
+        now: str | None = None,
+        limit: int = 100,
+    ) -> int:
+        timestamp = now or current_timestamp()
+        limit = max(1, min(limit, 500))
+        clauses = [
+            "status = ?",
+            "task_id IS NULL",
+            "claim_expires_at IS NOT NULL",
+            "claim_expires_at <= ?",
+        ]
+        parameters: list[Any] = [BACKLOG_STATUS_CLAIMED, timestamp]
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                f"""
+                SELECT id FROM backlog_items
+                WHERE {' AND '.join(clauses)}
+                ORDER BY claim_expires_at ASC, created_at ASC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+            if not rows:
+                return 0
+            ids = [row["id"] for row in rows]
+            placeholders = ", ".join("?" for _ in ids)
+            cursor = connection.execute(
+                f"""
+                UPDATE backlog_items
+                SET status = ?,
+                    claimed_at = NULL,
+                    claimed_by = NULL,
+                    claim_expires_at = NULL,
+                    updated_at = ?
+                WHERE id IN ({placeholders})
+                """,
+                (BACKLOG_STATUS_PENDING, timestamp, *ids),
+            )
+        return int(cursor.rowcount)
 
     def mark_backlog_item_queued(
         self,
@@ -1444,8 +1649,13 @@ class TaskRepository:
             connection.execute(
                 """
                 UPDATE backlog_items
-                SET status = ?, task_id = ?, workflow_id = ?, workflow_run_id = ?, updated_at = ?
-                WHERE id = ? AND status NOT IN (?, ?)
+                SET status = ?,
+                    task_id = ?,
+                    workflow_id = ?,
+                    workflow_run_id = ?,
+                    claim_expires_at = NULL,
+                    updated_at = ?
+                WHERE id = ? AND status NOT IN (?, ?, ?, ?, ?)
                 """,
                 (
                     BACKLOG_STATUS_QUEUED,
@@ -1456,6 +1666,9 @@ class TaskRepository:
                     backlog_item_id,
                     BACKLOG_STATUS_SUCCEEDED,
                     BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
+                    BACKLOG_STATUS_WAITING_FOR_APPROVAL,
                 ),
             )
             row = connection.execute(
@@ -1566,22 +1779,43 @@ class TaskRepository:
         reason: str,
         error: dict[str, Any] | None = None,
     ) -> BacklogItemRecord | None:
+        return self.mark_backlog_item_status(
+            backlog_item_id,
+            status=BACKLOG_STATUS_FAILED,
+            reason=reason,
+            error=error,
+        )
+
+    def mark_backlog_item_status(
+        self,
+        backlog_item_id: str,
+        *,
+        status: str,
+        reason: str | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> BacklogItemRecord | None:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
                 UPDATE backlog_items
-                SET status = ?, result_summary = ?, error_json = ?, updated_at = ?
+                SET status = ?,
+                    result_summary = COALESCE(?, result_summary),
+                    error_json = COALESCE(?, error_json),
+                    claim_expires_at = CASE WHEN ? != ? THEN NULL ELSE claim_expires_at END,
+                    updated_at = ?
                 WHERE id = ? AND status NOT IN (?, ?)
                 """,
                 (
-                    BACKLOG_STATUS_FAILED,
+                    status,
                     reason,
-                    _json_dumps(error or {"reason": reason}),
+                    _json_dumps(error or ({"reason": reason} if reason else None)),
+                    status,
+                    BACKLOG_STATUS_CLAIMED,
                     now,
                     backlog_item_id,
                     BACKLOG_STATUS_SUCCEEDED,
-                    BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_DEAD_LETTER,
                 ),
             )
             row = connection.execute(
@@ -1780,7 +2014,219 @@ class TaskRepository:
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
 
-    def prepare_task_start(self, task_id: str, *, workflow_id: str) -> TaskRecord | None:
+    def get_workflow_start_outbox(self, task_id: str) -> WorkflowStartOutboxRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM workflow_start_outbox WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        return _workflow_start_outbox_from_row(row) if row else None
+
+    def claim_workflow_start_outbox(
+        self,
+        *,
+        claimed_by: str,
+        stale_before: str | None = None,
+    ) -> WorkflowStartOutboxRecord | None:
+        now = current_timestamp()
+        stale_cutoff = stale_before or now
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_start_outbox
+                WHERE status = ?
+                  OR (status = ? AND (locked_at IS NULL OR locked_at <= ?))
+                ORDER BY updated_at ASC
+                LIMIT 1
+                """,
+                (WORKFLOW_START_OUTBOX_PENDING, WORKFLOW_START_OUTBOX_STARTING, stale_cutoff),
+            ).fetchone()
+            if row is None:
+                return None
+            cursor = connection.execute(
+                """
+                UPDATE workflow_start_outbox
+                SET status = ?,
+                    locked_at = ?,
+                    locked_by = ?,
+                    attempt_count = attempt_count + 1,
+                    updated_at = ?
+                WHERE id = ?
+                  AND (
+                    status = ?
+                    OR (status = ? AND (locked_at IS NULL OR locked_at <= ?))
+                  )
+                """,
+                (
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    now,
+                    claimed_by,
+                    now,
+                    row["id"],
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    stale_cutoff,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return None
+            updated = connection.execute(
+                "SELECT * FROM workflow_start_outbox WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        return _workflow_start_outbox_from_row(updated) if updated else None
+
+    def list_reconcilable_workflow_starts(self, *, limit: int = 100) -> list[WorkflowStartOutboxRecord]:
+        limit = max(1, min(limit, 500))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM workflow_start_outbox
+                WHERE status IN (?, ?, ?)
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    WORKFLOW_START_OUTBOX_FAILED,
+                    limit,
+                ),
+            ).fetchall()
+        return [_workflow_start_outbox_from_row(row) for row in rows]
+
+    def ack_workflow_start_outbox(
+        self,
+        *,
+        task_id: str,
+        workflow_id: str,
+        workflow_run_id: str | None,
+    ) -> TaskRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """
+                UPDATE tasks
+                SET workflow_id = ?, workflow_run_id = COALESCE(?, workflow_run_id), status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (workflow_id, workflow_run_id, TASK_STATUS_QUEUED, now, task_id),
+            )
+            connection.execute(
+                """
+                UPDATE workflow_runs
+                SET temporal_workflow_id = ?,
+                    temporal_run_id = COALESCE(?, temporal_run_id),
+                    status = CASE WHEN status IN (?, ?) THEN status ELSE ? END,
+                    updated_at = ?
+                WHERE task_id = ?
+                  AND status NOT IN (?, ?, ?, ?)
+                """,
+                (
+                    workflow_id,
+                    workflow_run_id,
+                    WORKFLOW_RUN_SUCCEEDED,
+                    WORKFLOW_RUN_FAILED,
+                    WORKFLOW_RUN_QUEUED,
+                    now,
+                    task_id,
+                    WORKFLOW_RUN_SUCCEEDED,
+                    WORKFLOW_RUN_FAILED,
+                    WORKFLOW_RUN_CANCELLED,
+                    WORKFLOW_RUN_DEAD_LETTER,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE workflow_start_outbox
+                SET status = ?,
+                    temporal_run_id = COALESCE(?, temporal_run_id),
+                    locked_at = NULL,
+                    locked_by = NULL,
+                    last_error_json = NULL,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (WORKFLOW_START_OUTBOX_ACKED, workflow_run_id, now, task_id),
+            )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "WORKFLOW_STARTED",
+                "Temporal workflow started",
+                {"workflow_id": workflow_id, "workflow_run_id": workflow_run_id},
+                idempotency_key=f"workflow-started:{task_id}:{workflow_id}",
+            )
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row) if row else None
+
+    def fail_workflow_start_outbox(
+        self,
+        *,
+        task_id: str,
+        reason: str,
+        error: dict[str, Any] | None = None,
+        retry_later: bool = True,
+    ) -> TaskRecord | None:
+        now = current_timestamp()
+        task_status = TASK_STATUS_RETRY_LATER if retry_later else TASK_STATUS_FAILED
+        workflow_status = WORKFLOW_RUN_RETRY_LATER if retry_later else WORKFLOW_RUN_FAILED
+        error_payload = error or {"reason": reason}
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                (task_status, now, task_id),
+            )
+            connection.execute(
+                """
+                UPDATE workflow_runs
+                SET status = ?, error_json = ?, updated_at = ?
+                WHERE task_id = ? AND status NOT IN (?, ?, ?, ?)
+                """,
+                (
+                    workflow_status,
+                    _json_dumps(error_payload),
+                    now,
+                    task_id,
+                    WORKFLOW_RUN_SUCCEEDED,
+                    WORKFLOW_RUN_FAILED,
+                    WORKFLOW_RUN_CANCELLED,
+                    WORKFLOW_RUN_DEAD_LETTER,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE workflow_start_outbox
+                SET status = ?,
+                    locked_at = NULL,
+                    locked_by = NULL,
+                    last_error_json = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                """,
+                (WORKFLOW_START_OUTBOX_FAILED, _json_dumps(error_payload), now, task_id),
+            )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "WORKFLOW_START_FAILED",
+                "Temporal workflow start failed",
+                {"reason": reason, "retry_later": retry_later},
+                idempotency_key=f"workflow-start-failed:{task_id}:{now}",
+            )
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row) if row else None
+
+    def prepare_task_start(
+        self,
+        task_id: str,
+        *,
+        workflow_id: str,
+        task_queue: str = "default",
+    ) -> TaskRecord | None:
         task = self.get_task(task_id)
         if task is None:
             return None
@@ -1868,22 +2314,62 @@ class TaskRepository:
                             now,
                         ),
                     )
+            connection.execute(
+                """
+                INSERT INTO workflow_start_outbox (
+                  id,
+                  task_id,
+                  workflow_id,
+                  task_queue,
+                  status,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(task_id) DO UPDATE SET
+                  workflow_id = excluded.workflow_id,
+                  task_queue = excluded.task_queue,
+                  status = CASE
+                    WHEN workflow_start_outbox.status = ? THEN workflow_start_outbox.status
+                    ELSE excluded.status
+                  END,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    str(uuid4()),
+                    task_id,
+                    workflow_id,
+                    task_queue,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    now,
+                    now,
+                    WORKFLOW_START_OUTBOX_ACKED,
+                ),
+            )
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "WORKFLOW_START_REQUESTED",
                 "Temporal workflow start requested",
                 {"workflow_id": workflow_id},
+                idempotency_key=f"workflow-start-requested:{task_id}:{workflow_id}",
             )
             updated = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(updated) if updated else None
 
-    def mark_task_start_failed(self, task_id: str, *, reason: str) -> TaskRecord | None:
+    def mark_task_start_failed(
+        self,
+        task_id: str,
+        *,
+        reason: str,
+        status: str = TASK_STATUS_FAILED,
+    ) -> TaskRecord | None:
         now = current_timestamp()
+        workflow_status = WORKFLOW_RUN_RETRY_LATER if status == TASK_STATUS_RETRY_LATER else WORKFLOW_RUN_FAILED
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
-                (TASK_STATUS_FAILED, now, task_id),
+                (status, now, task_id),
             )
             workflow_run = connection.execute(
                 """
@@ -1902,19 +2388,33 @@ class TaskRepository:
                     WHERE id = ?
                     """,
                     (
-                        WORKFLOW_RUN_FAILED,
+                        workflow_status,
                         _json_dumps({"reason": reason}),
                         now,
                         now,
                         workflow_run["id"],
                     ),
                 )
+            connection.execute(
+                """
+                UPDATE workflow_start_outbox
+                SET status = ?, last_error_json = ?, locked_at = NULL, locked_by = NULL, updated_at = ?
+                WHERE task_id = ?
+                """,
+                (
+                    WORKFLOW_START_OUTBOX_FAILED,
+                    _json_dumps({"reason": reason}),
+                    now,
+                    task_id,
+                ),
+            )
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "WORKFLOW_START_FAILED",
                 "Temporal workflow start failed",
                 {"reason": reason},
+                idempotency_key=f"workflow-start-failed:{task_id}:{now}",
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
@@ -2237,12 +2737,22 @@ class TaskRepository:
                 connection.execute(
                     """
                     UPDATE workflow_node_runs
-                    SET status = CASE WHEN status = ? THEN status ELSE ? END,
+                    SET status = CASE
+                          WHEN status IN (?, ?) THEN status
+                          ELSE ?
+                        END,
                         started_at = COALESCE(started_at, ?),
                         updated_at = ?
                     WHERE id = ?
                     """,
-                    (NODE_RUN_SUCCEEDED, NODE_RUN_RUNNING, now, now, existing["id"]),
+                    (
+                        NODE_RUN_SUCCEEDED,
+                        NODE_RUN_FAILED,
+                        NODE_RUN_RUNNING,
+                        now,
+                        now,
+                        existing["id"],
+                    ),
                 )
                 row = connection.execute(
                     "SELECT * FROM workflow_node_runs WHERE id = ?",
@@ -2323,6 +2833,8 @@ class TaskRepository:
         event_type: str,
         message: str,
         payload: dict[str, Any] | None = None,
+        *,
+        idempotency_key: str | None = None,
     ) -> EventRecord:
         with open_connection(self.sqlite_path) as connection:
             event_id = self._append_event_in_connection(
@@ -2331,6 +2843,7 @@ class TaskRepository:
                 event_type,
                 message,
                 payload,
+                idempotency_key=idempotency_key,
             )
             row = connection.execute(
                 "SELECT * FROM task_events WHERE id = ?",
@@ -2365,9 +2878,17 @@ class TaskRepository:
         *,
         workflow_run_id: str | None = None,
         node_run_id: str | None = None,
+        idempotency_key: str | None = None,
     ) -> ArtifactRecord:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
+            if idempotency_key:
+                existing = connection.execute(
+                    "SELECT * FROM artifacts WHERE idempotency_key = ?",
+                    (idempotency_key,),
+                ).fetchone()
+                if existing:
+                    return _artifact_from_row(existing)
             cursor = connection.execute(
                 """
                 INSERT INTO artifacts (
@@ -2377,9 +2898,10 @@ class TaskRepository:
                   payload_json,
                   workflow_run_id,
                   node_run_id,
+                  idempotency_key,
                   created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     task_id,
@@ -2388,6 +2910,7 @@ class TaskRepository:
                     json.dumps(payload, ensure_ascii=False),
                     workflow_run_id,
                     node_run_id,
+                    idempotency_key,
                     now,
                 ),
             )
@@ -2410,6 +2933,7 @@ class TaskRepository:
                 "ARTIFACT_CREATED",
                 f"Artifact created: {artifact_type}",
                 event_payload,
+                idempotency_key=f"artifact-created:{idempotency_key}" if idempotency_key else None,
             )
             row = connection.execute(
                 "SELECT * FROM artifacts WHERE id = ?",
@@ -2626,6 +3150,150 @@ class TaskRepository:
             (now, workflow_id, version),
         )
 
+    def start_side_effect(
+        self,
+        *,
+        workflow_run_id: str,
+        node_id: str,
+        side_effect_type: str,
+        node_run_id: str | None = None,
+        attempt: int = 1,
+        input: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> SideEffectRecord:
+        key = idempotency_key or ":".join(
+            (workflow_run_id, node_id, str(attempt), side_effect_type)
+        )
+        input_sha256 = _stable_json_sha256(input)
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            existing = connection.execute(
+                "SELECT * FROM side_effects WHERE idempotency_key = ?",
+                (key,),
+            ).fetchone()
+            if existing:
+                if existing["status"] != SIDE_EFFECT_COMPLETED:
+                    connection.execute(
+                        """
+                        UPDATE side_effects
+                        SET status = ?,
+                            node_run_id = COALESCE(?, node_run_id),
+                            input_sha256 = COALESCE(?, input_sha256),
+                            started_at = COALESCE(started_at, ?),
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (
+                            SIDE_EFFECT_RUNNING,
+                            node_run_id,
+                            input_sha256,
+                            now,
+                            now,
+                            existing["id"],
+                        ),
+                    )
+                    existing = connection.execute(
+                        "SELECT * FROM side_effects WHERE id = ?",
+                        (existing["id"],),
+                    ).fetchone()
+                return _side_effect_from_row(existing)
+            side_effect_id = str(uuid4())
+            connection.execute(
+                """
+                INSERT INTO side_effects (
+                  id,
+                  workflow_run_id,
+                  node_id,
+                  node_run_id,
+                  attempt,
+                  side_effect_type,
+                  idempotency_key,
+                  status,
+                  input_sha256,
+                  started_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    side_effect_id,
+                    workflow_run_id,
+                    node_id,
+                    node_run_id,
+                    attempt,
+                    side_effect_type,
+                    key,
+                    SIDE_EFFECT_RUNNING,
+                    input_sha256,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM side_effects WHERE id = ?",
+                (side_effect_id,),
+            ).fetchone()
+        return _side_effect_from_row(row)
+
+    def complete_side_effect(
+        self,
+        idempotency_key: str,
+        *,
+        result: dict[str, Any] | None = None,
+        external_ref: str | None = None,
+    ) -> SideEffectRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE side_effects
+                SET status = ?,
+                    result_json = COALESCE(?, result_json),
+                    external_ref = COALESCE(?, external_ref),
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE idempotency_key = ?
+                """,
+                (SIDE_EFFECT_COMPLETED, _json_dumps(result), external_ref, now, now, idempotency_key),
+            )
+            row = connection.execute(
+                "SELECT * FROM side_effects WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return _side_effect_from_row(row) if row else None
+
+    def fail_side_effect(
+        self,
+        idempotency_key: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> SideEffectRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE side_effects
+                SET status = ?, error_json = ?, updated_at = ?
+                WHERE idempotency_key = ? AND status != ?
+                """,
+                (SIDE_EFFECT_FAILED, _json_dumps(error), now, idempotency_key, SIDE_EFFECT_COMPLETED),
+            )
+            row = connection.execute(
+                "SELECT * FROM side_effects WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return _side_effect_from_row(row) if row else None
+
+    def get_completed_side_effect(self, idempotency_key: str) -> SideEffectRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM side_effects WHERE idempotency_key = ? AND status = ?",
+                (idempotency_key, SIDE_EFFECT_COMPLETED),
+            ).fetchone()
+        return _side_effect_from_row(row) if row else None
+
     def _update_workflow_run(
         self,
         workflow_run_id: str,
@@ -2686,6 +3354,8 @@ class TaskRepository:
             ).fetchone()
             if not row:
                 return None
+            if row["status"] in {NODE_RUN_SUCCEEDED, NODE_RUN_FAILED}:
+                return _workflow_node_run_from_row(row)
             connection.execute(
                 """
                 UPDATE workflow_node_runs
@@ -2718,12 +3388,28 @@ class TaskRepository:
         event_type: str,
         message: str,
         payload: dict[str, Any] | None,
+        *,
+        idempotency_key: str | None = None,
     ) -> int:
+        if idempotency_key:
+            existing = connection.execute(
+                "SELECT id FROM task_events WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            if existing:
+                return int(existing["id"])
         now = current_timestamp()
         cursor = connection.execute(
             """
-            INSERT INTO task_events (task_id, type, message, payload_json, created_at)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO task_events (
+              task_id,
+              type,
+              message,
+              payload_json,
+              created_at,
+              idempotency_key
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
             (
                 task_id,
@@ -2731,6 +3417,7 @@ class TaskRepository:
                 message,
                 json.dumps(payload, ensure_ascii=False) if payload is not None else None,
                 now,
+                idempotency_key,
             ),
         )
         return int(cursor.lastrowid)

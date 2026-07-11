@@ -88,6 +88,7 @@ class ArtifactResponse(BaseModel):
     payload: dict[str, Any]
     workflow_run_id: str | None = None
     node_run_id: str | None = None
+    idempotency_key: str | None = None
     created_at: str
 
 
@@ -182,6 +183,8 @@ class BacklogItemResponse(BaseModel):
     risk_level: str
     claimed_at: str | None
     claimed_by: str | None
+    claim_expires_at: str | None = None
+    claim_attempts: int = 0
     task_id: str | None
     workflow_id: str | None
     workflow_run_id: str | None

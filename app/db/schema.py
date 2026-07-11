@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS task_events (
   message TEXT NOT NULL,
   payload_json TEXT,
   created_at TEXT NOT NULL,
+  idempotency_key TEXT,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
 
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS artifacts (
   payload_json TEXT NOT NULL,
   workflow_run_id TEXT,
   node_run_id TEXT,
+  idempotency_key TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
 );
@@ -136,6 +138,43 @@ CREATE TABLE IF NOT EXISTS workflow_node_runs (
   FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS workflow_start_outbox (
+  id TEXT PRIMARY KEY,
+  task_id TEXT NOT NULL UNIQUE,
+  workflow_id TEXT NOT NULL UNIQUE,
+  task_queue TEXT NOT NULL,
+  status TEXT NOT NULL,
+  temporal_run_id TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  locked_at TEXT,
+  locked_by TEXT,
+  last_error_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS side_effects (
+  id TEXT PRIMARY KEY,
+  workflow_run_id TEXT NOT NULL,
+  node_id TEXT NOT NULL,
+  node_run_id TEXT,
+  attempt INTEGER NOT NULL DEFAULT 1,
+  side_effect_type TEXT NOT NULL,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  status TEXT NOT NULL,
+  input_sha256 TEXT,
+  result_json TEXT,
+  error_json TEXT,
+  external_ref TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
+  FOREIGN KEY(node_run_id) REFERENCES workflow_node_runs(id) ON DELETE SET NULL
+);
+
 CREATE TABLE IF NOT EXISTS runtime_components (
   name TEXT PRIMARY KEY,
   status TEXT NOT NULL,
@@ -159,6 +198,8 @@ CREATE TABLE IF NOT EXISTS backlog_items (
   risk_level TEXT NOT NULL DEFAULT 'LOW',
   claimed_at TEXT,
   claimed_by TEXT,
+  claim_expires_at TEXT,
+  claim_attempts INTEGER NOT NULL DEFAULT 0,
   task_id TEXT,
   workflow_id TEXT,
   workflow_run_id TEXT,
@@ -210,7 +251,13 @@ CREATE TABLE IF NOT EXISTS scheduler_firings (
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_idempotency_key
+  ON task_events(idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_idempotency_key
+  ON artifacts(idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_active
   ON workflow_definitions(id, is_active);
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_sha256
@@ -226,12 +273,22 @@ CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_workflow_run_id
 CREATE INDEX IF NOT EXISTS idx_workflow_node_runs_status ON workflow_node_runs(status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_node_runs_unique_attempt
   ON workflow_node_runs(workflow_run_id, node_id, attempt);
+CREATE INDEX IF NOT EXISTS idx_workflow_start_outbox_status_updated
+  ON workflow_start_outbox(status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_workflow_start_outbox_workflow_id
+  ON workflow_start_outbox(workflow_id);
+CREATE INDEX IF NOT EXISTS idx_side_effects_workflow_node
+  ON side_effects(workflow_run_id, node_id, attempt, side_effect_type);
+CREATE INDEX IF NOT EXISTS idx_side_effects_status_updated
+  ON side_effects(status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
   ON runtime_components(last_seen_at);
 CREATE INDEX IF NOT EXISTS idx_backlog_items_project_status_priority
   ON backlog_items(project_id, status, priority, created_at);
 CREATE INDEX IF NOT EXISTS idx_backlog_items_task_id ON backlog_items(task_id);
+CREATE INDEX IF NOT EXISTS idx_backlog_items_lease
+  ON backlog_items(project_id, status, claim_expires_at);
 CREATE INDEX IF NOT EXISTS idx_backlog_items_rule_window
   ON backlog_items(rule_id, window_start);
 CREATE INDEX IF NOT EXISTS idx_project_automation_rules_project
@@ -319,7 +376,7 @@ def _migrate_tasks_workflow_definition_columns(connection) -> None:
 
 
 def _migrate_artifact_workflow_columns(connection) -> None:
-    for column_name in ("workflow_run_id", "node_run_id"):
+    for column_name in ("workflow_run_id", "node_run_id", "idempotency_key"):
         if not _table_has_column(connection, "artifacts", column_name):
             connection.execute(f"ALTER TABLE artifacts ADD COLUMN {column_name} TEXT")
     connection.execute(
@@ -327,6 +384,19 @@ def _migrate_artifact_workflow_columns(connection) -> None:
     )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_artifacts_node_run_id ON artifacts(node_run_id)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_idempotency_key "
+        "ON artifacts(idempotency_key) WHERE idempotency_key IS NOT NULL"
+    )
+
+
+def _migrate_task_event_idempotency_column(connection) -> None:
+    if not _table_has_column(connection, "task_events", "idempotency_key"):
+        connection.execute("ALTER TABLE task_events ADD COLUMN idempotency_key TEXT")
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_idempotency_key "
+        "ON task_events(idempotency_key) WHERE idempotency_key IS NOT NULL"
     )
 
 
@@ -399,6 +469,113 @@ def _migrate_task_pipeline_steps_table(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_task_order "
         "ON task_pipeline_steps(task_id, step_order)"
+    )
+
+
+def _migrate_backlog_lease_columns(connection) -> None:
+    if not _table_has_column(connection, "backlog_items", "claim_expires_at"):
+        connection.execute("ALTER TABLE backlog_items ADD COLUMN claim_expires_at TEXT")
+    if not _table_has_column(connection, "backlog_items", "claim_attempts"):
+        connection.execute(
+            "ALTER TABLE backlog_items ADD COLUMN claim_attempts INTEGER NOT NULL DEFAULT 0"
+        )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_backlog_items_lease "
+        "ON backlog_items(project_id, status, claim_expires_at)"
+    )
+
+
+def _migrate_workflow_start_outbox_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workflow_start_outbox (
+          id TEXT PRIMARY KEY,
+          task_id TEXT NOT NULL UNIQUE,
+          workflow_id TEXT NOT NULL UNIQUE,
+          task_queue TEXT NOT NULL,
+          status TEXT NOT NULL,
+          temporal_run_id TEXT,
+          attempt_count INTEGER NOT NULL DEFAULT 0,
+          locked_at TEXT,
+          locked_by TEXT,
+          last_error_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_start_outbox_status_updated "
+        "ON workflow_start_outbox(status, updated_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_start_outbox_workflow_id "
+        "ON workflow_start_outbox(workflow_id)"
+    )
+    now = _current_timestamp()
+    connection.execute(
+        """
+        INSERT INTO workflow_start_outbox (
+          id,
+          task_id,
+          workflow_id,
+          task_queue,
+          status,
+          temporal_run_id,
+          created_at,
+          updated_at
+        )
+        SELECT
+          'start-' || tasks.id,
+          tasks.id,
+          tasks.workflow_id,
+          'default',
+          CASE WHEN tasks.workflow_run_id IS NULL THEN 'PENDING' ELSE 'ACKED' END,
+          tasks.workflow_run_id,
+          ?,
+          ?
+        FROM tasks
+        WHERE tasks.status IN ('QUEUED', 'RUNNING')
+          AND tasks.workflow_id IS NOT NULL
+        ON CONFLICT(task_id) DO NOTHING
+        """,
+        (now, now),
+    )
+
+
+def _migrate_side_effects_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS side_effects (
+          id TEXT PRIMARY KEY,
+          workflow_run_id TEXT NOT NULL,
+          node_id TEXT NOT NULL,
+          node_run_id TEXT,
+          attempt INTEGER NOT NULL DEFAULT 1,
+          side_effect_type TEXT NOT NULL,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          status TEXT NOT NULL,
+          input_sha256 TEXT,
+          result_json TEXT,
+          error_json TEXT,
+          external_ref TEXT,
+          started_at TEXT,
+          completed_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE,
+          FOREIGN KEY(node_run_id) REFERENCES workflow_node_runs(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_side_effects_workflow_node "
+        "ON side_effects(workflow_run_id, node_id, attempt, side_effect_type)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_side_effects_status_updated "
+        "ON side_effects(status, updated_at)"
     )
 
 
@@ -507,8 +684,12 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_tasks_project_id(connection)
         _migrate_tasks_workflow_definition_columns(connection)
         _migrate_artifact_workflow_columns(connection)
+        _migrate_task_event_idempotency_column(connection)
         _migrate_workflow_definition_builtin_column(connection)
         _migrate_workflow_definition_display_columns(connection)
         _migrate_workflow_runs_pipeline_columns(connection)
         _migrate_task_pipeline_steps_table(connection)
+        _migrate_backlog_lease_columns(connection)
+        _migrate_workflow_start_outbox_table(connection)
+        _migrate_side_effects_table(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)
