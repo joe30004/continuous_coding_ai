@@ -3,8 +3,17 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from app.config import Settings
-from app.db.repository import BacklogItemRecord, TaskRepository
-from app.services.task_starter import StartExistingTaskResult, start_existing_task_workflow
+from app.db.repository import (
+    BACKLOG_STATUS_FAILED,
+    BACKLOG_STATUS_RETRY_LATER,
+    BacklogItemRecord,
+    TaskRepository,
+)
+from app.services.task_starter import (
+    StartExistingTaskResult,
+    TaskStartTemporalError,
+    start_existing_task_workflow,
+)
 
 
 @dataclass(frozen=True)
@@ -46,6 +55,7 @@ async def run_backlog_scheduler_once(
         if item is None:
             break
         claimed += 1
+        task = None
         try:
             task = repository.create_task(
                 item.title,
@@ -64,6 +74,19 @@ async def run_backlog_scheduler_once(
                 workflow_id=start_result.workflow_id,
                 workflow_run_id=start_result.workflow_run_id,
             ) or item
+            if start_result.workflow_run_id is None:
+                updated_item = repository.mark_backlog_item_status(
+                    item.id,
+                    status=BACKLOG_STATUS_RETRY_LATER,
+                    reason="Workflow start is queued for reconciliation",
+                    error={"workflow_id": start_result.workflow_id},
+                ) or updated_item
+            repository.update_scheduler_firing_for_backlog_item(
+                item.id,
+                task_id=task.id,
+                workflow_id=start_result.workflow_id,
+                workflow_run_id=start_result.workflow_run_id,
+            )
             started += 1
             results.append(
                 BacklogSchedulerItemResult(
@@ -76,12 +99,27 @@ async def run_backlog_scheduler_once(
         except Exception as exc:
             failed += 1
             reason = str(exc)
-            failed_item = repository.fail_backlog_item(
+            status = BACKLOG_STATUS_RETRY_LATER if isinstance(exc, TaskStartTemporalError) else BACKLOG_STATUS_FAILED
+            failed_item = repository.mark_backlog_item_status(
                 item.id,
+                status=status,
                 reason=reason,
                 error={"reason": reason},
             ) or item
-            results.append(BacklogSchedulerItemResult(backlog_item=failed_item, error=reason))
+            repository.update_scheduler_firing_for_backlog_item(
+                item.id,
+                task_id=task.id if task else None,
+                workflow_id=f"task-{task.id}" if task else None,
+                error={"reason": reason},
+            )
+            results.append(
+                BacklogSchedulerItemResult(
+                    backlog_item=failed_item,
+                    task_id=task.id if task else None,
+                    workflow_id=f"task-{task.id}" if task else None,
+                    error=reason,
+                )
+            )
             break
 
     return BacklogSchedulerRunResult(

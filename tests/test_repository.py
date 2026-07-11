@@ -675,6 +675,52 @@ def test_repository_records_scheduler_firing_once_per_window(sqlite_path):
     assert second.status == SCHEDULER_FIRING_RUNNING
 
 
+def test_repository_links_scheduler_firing_to_started_backlog_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Backlog", "/repo/backlog")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Health scan",
+        source_type="code-health",
+    )
+    firing = repository.create_scheduler_firing(
+        project_id=project.id,
+        rule_id=rule.id,
+        trigger_type="manual",
+        window_start="2026-07-11T10:00:00+08:00",
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Scan",
+        description="Run scan",
+        source_type="code-health",
+        source_id="health",
+        rule_id=rule.id,
+        window_start="2026-07-11T10:00:00+08:00",
+    )
+    task = repository.create_task("Scan", "Run scan", project_id=project.id)
+    repository.update_scheduler_firing(
+        firing.id,
+        status=SCHEDULER_FIRING_RUNNING,
+        backlog_item_id=item.id,
+    )
+
+    linked = repository.update_scheduler_firing_for_backlog_item(
+        item.id,
+        task_id=task.id,
+        workflow_id=f"task-{task.id}",
+        workflow_run_id="run-id",
+    )
+    fetched = repository.get_scheduler_firing(firing.id)
+
+    assert linked is not None
+    assert fetched is not None
+    assert fetched.backlog_item_id == item.id
+    assert fetched.task_id == task.id
+    assert fetched.workflow_id == f"task-{task.id}"
+    assert fetched.workflow_run_id == "run-id"
+
+
 def test_repository_marks_backlog_terminal_states_for_task(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Backlog", "/repo/backlog")

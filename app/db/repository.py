@@ -1741,6 +1741,7 @@ class TaskRepository:
         reason: str,
         error: dict[str, Any] | None = None,
         workflow_run_id: str | None = None,
+        status: str = BACKLOG_STATUS_FAILED,
     ) -> BacklogItemRecord | None:
         now = current_timestamp()
         error_payload = error or {"reason": reason}
@@ -1752,18 +1753,19 @@ class TaskRepository:
                     result_summary = COALESCE(result_summary, ?),
                     error_json = COALESCE(?, error_json),
                     workflow_run_id = COALESCE(?, workflow_run_id),
+                    claim_expires_at = NULL,
                     updated_at = ?
                 WHERE task_id = ? AND status NOT IN (?, ?)
                 """,
                 (
-                    BACKLOG_STATUS_FAILED,
+                    status,
                     reason,
                     _json_dumps(error_payload),
                     workflow_run_id,
                     now,
                     task_id,
                     BACKLOG_STATUS_SUCCEEDED,
-                    BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_DEAD_LETTER,
                 ),
             )
             row = connection.execute(
@@ -1938,6 +1940,14 @@ class TaskRepository:
             ).fetchone()
         return _scheduler_firing_from_row(row)
 
+    def get_scheduler_firing(self, firing_id: str) -> SchedulerFiringRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM scheduler_firings WHERE id = ?",
+                (firing_id,),
+            ).fetchone()
+        return _scheduler_firing_from_row(row) if row else None
+
     def update_scheduler_firing(
         self,
         firing_id: str,
@@ -1980,6 +1990,42 @@ class TaskRepository:
             row = connection.execute(
                 "SELECT * FROM scheduler_firings WHERE id = ?",
                 (firing_id,),
+            ).fetchone()
+        return _scheduler_firing_from_row(row) if row else None
+
+    def update_scheduler_firing_for_backlog_item(
+        self,
+        backlog_item_id: str,
+        *,
+        task_id: str | None = None,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        error: dict[str, Any] | None = None,
+    ) -> SchedulerFiringRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE scheduler_firings
+                SET task_id = COALESCE(?, task_id),
+                    workflow_id = COALESCE(?, workflow_id),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    error_json = COALESCE(?, error_json),
+                    updated_at = ?
+                WHERE backlog_item_id = ?
+                """,
+                (
+                    task_id,
+                    workflow_id,
+                    workflow_run_id,
+                    _json_dumps(error),
+                    now,
+                    backlog_item_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM scheduler_firings WHERE backlog_item_id = ? ORDER BY created_at DESC LIMIT 1",
+                (backlog_item_id,),
             ).fetchone()
         return _scheduler_firing_from_row(row) if row else None
 

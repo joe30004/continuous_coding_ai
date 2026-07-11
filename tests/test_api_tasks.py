@@ -10,8 +10,10 @@ from app.config import Settings, get_settings
 from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
+    TASK_STATUS_RETRY_LATER,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    WORKFLOW_RUN_RETRY_LATER,
     TaskRepository,
 )
 from app.db.schema import init_db
@@ -363,6 +365,52 @@ def test_automation_rule_fire_is_idempotent_per_window(sqlite_path):
     assert len(list_response.json()) == 1
 
 
+def test_automation_rule_fire_scheduler_run_links_firing_and_does_not_duplicate(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+    rule = client.post(
+        f"/projects/{project['id']}/automation-rules",
+        json={
+            "name": "Health scan",
+            "source_type": "code-health",
+            "payload": {"title": "Scan", "description": "Run scan", "source_id": "health"},
+            "default_priority": 3,
+        },
+    ).json()
+
+    first_fire = client.post(
+        f"/projects/{project['id']}/automation-rules/{rule['id']}/fire",
+        json={"window_start": "2026-07-11T10:00:00+08:00"},
+    )
+    second_fire = client.post(
+        f"/projects/{project['id']}/automation-rules/{rule['id']}/fire",
+        json={"window_start": "2026-07-11T10:00:00+08:00"},
+    )
+    first_scheduler = client.post(f"/projects/{project['id']}/scheduler/run", json={"limit": 1})
+    second_scheduler = client.post(f"/projects/{project['id']}/scheduler/run", json={"limit": 1})
+
+    assert first_fire.status_code == 200
+    assert second_fire.status_code == 200
+    assert second_fire.json()["id"] == first_fire.json()["id"]
+    assert second_fire.json()["backlog_item"]["id"] == first_fire.json()["backlog_item"]["id"]
+    assert first_scheduler.status_code == 200
+    assert first_scheduler.json()["claimed"] == 1
+    assert first_scheduler.json()["started"] == 1
+    assert second_scheduler.status_code == 200
+    assert second_scheduler.json()["claimed"] == 0
+    assert second_scheduler.json()["started"] == 0
+    assert len(temporal.calls) == 1
+
+    scheduled_item = first_scheduler.json()["items"][0]
+    firing = TaskRepository(sqlite_path).get_scheduler_firing(first_fire.json()["id"])
+    assert firing is not None
+    assert firing.backlog_item_id == scheduled_item["id"]
+    assert firing.task_id == scheduled_item["task_id"]
+    assert firing.workflow_id == scheduled_item["workflow_id"]
+    assert firing.workflow_run_id == scheduled_item["workflow_run_id"]
+
+
 def test_task_start_temporal_failure_records_local_failed_intent(sqlite_path):
     temporal = RecordingTemporalClient(exc=RuntimeError("Temporal down"))
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
@@ -372,8 +420,9 @@ def test_task_start_temporal_failure_records_local_failed_intent(sqlite_path):
 
     assert response.status_code == 503
     detail = client.get(f"/tasks/{task['id']}").json()
-    assert detail["task"]["status"] == TASK_STATUS_FAILED
+    assert detail["task"]["status"] == TASK_STATUS_RETRY_LATER
     assert detail["task"]["workflow_id"] == f"task-{task['id']}"
+    assert detail["workflow_runs"][0]["status"] == WORKFLOW_RUN_RETRY_LATER
     assert [event["type"] for event in detail["events"]][-2:] == [
         "WORKFLOW_START_REQUESTED",
         "WORKFLOW_START_FAILED",
@@ -1409,9 +1458,10 @@ def test_task_api_workflow_already_started_keeps_prepared_start_intent(
     assert detail.task.status == TASK_STATUS_QUEUED
     assert detail.task.workflow_id == f"task-{task['id']}"
     assert detail.task.workflow_run_id is None
-    assert [event.type for event in detail.events][-2:] == [
+    assert [event.type for event in detail.events][-3:] == [
         "WORKFLOW_START_REQUESTED",
         "WORKFLOW_ALREADY_STARTED",
+        "WORKFLOW_STARTED",
     ]
 
 
@@ -1429,9 +1479,10 @@ def test_task_api_start_workflow_failure_records_failed_start_intent(
     assert len(temporal_client.calls) == 1
     detail = TaskRepository(sqlite_path).get_task_detail(task["id"])
     assert detail is not None
-    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.task.status == TASK_STATUS_RETRY_LATER
     assert detail.task.workflow_id == f"task-{task['id']}"
     assert detail.task.workflow_run_id is None
+    assert detail.workflow_runs[0].status == WORKFLOW_RUN_RETRY_LATER
     assert [event.type for event in detail.events][-2:] == [
         "WORKFLOW_START_REQUESTED",
         "WORKFLOW_START_FAILED",
@@ -1452,6 +1503,7 @@ def test_task_api_detail_returns_persisted_artifacts(sqlite_path):
             "stage_status": "COMPLETED",
             "summary": "Explored the task",
         },
+        idempotency_key="artifact:demo:explore",
     )
 
     response = client.get(f"/tasks/{task.id}")
@@ -1471,6 +1523,7 @@ def test_task_api_detail_returns_persisted_artifacts(sqlite_path):
             },
             "workflow_run_id": None,
             "node_run_id": None,
+            "idempotency_key": "artifact:demo:explore",
             "created_at": artifact.created_at,
         }
     ]

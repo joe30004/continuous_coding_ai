@@ -22,6 +22,7 @@ from app.temporal_app.activities import (
     run_task_graph_for_workflow_run,
     start_pipeline_step,
 )
+from app.services.reconciler import reconcile_once
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import TaskWorkflow
 
@@ -46,6 +47,31 @@ async def main() -> None:
     repository = TaskRepository(settings.sqlite_path)
     repository.ensure_builtin_workflow_definitions()
     client = await get_temporal_client()
+    try:
+        reconcile_result = await reconcile_once(
+            repository=repository,
+            temporal_client=client,
+            settings=settings,
+            claimed_by=settings.worker_runtime_component_name,
+        )
+        if reconcile_result.errors:
+            repository.record_runtime_component_heartbeat(
+                settings.worker_runtime_component_name,
+                status=RUNTIME_COMPONENT_OK,
+                detail={
+                    "task_queue": settings.temporal_task_queue,
+                    "reconciler_errors": reconcile_result.errors,
+                },
+            )
+    except Exception as exc:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=RUNTIME_COMPONENT_OK,
+            detail={
+                "task_queue": settings.temporal_task_queue,
+                "reconciler_error": str(exc),
+            },
+        )
     worker = Worker(
         client,
         task_queue=settings.temporal_task_queue,

@@ -1,0 +1,17 @@
+version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    description: Claude Code CLI in print mode
+    command:
+      - claude
+      - -p
+    timeout_seconds: 600
+
+  codex:
+    type: local_cli
+    description: Codex CLI profile
+    command:
+      - codex
+      - exec
+    timeout_seconds: 600

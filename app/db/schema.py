@@ -251,13 +251,7 @@ CREATE TABLE IF NOT EXISTS scheduler_firings (
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_task_events_idempotency_key
-  ON task_events(idempotency_key)
-  WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_artifacts_task_id ON artifacts(task_id);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_idempotency_key
-  ON artifacts(idempotency_key)
-  WHERE idempotency_key IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_active
   ON workflow_definitions(id, is_active);
 CREATE INDEX IF NOT EXISTS idx_workflow_definitions_sha256
@@ -287,8 +281,6 @@ CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
 CREATE INDEX IF NOT EXISTS idx_backlog_items_project_status_priority
   ON backlog_items(project_id, status, priority, created_at);
 CREATE INDEX IF NOT EXISTS idx_backlog_items_task_id ON backlog_items(task_id);
-CREATE INDEX IF NOT EXISTS idx_backlog_items_lease
-  ON backlog_items(project_id, status, claim_expires_at);
 CREATE INDEX IF NOT EXISTS idx_backlog_items_rule_window
   ON backlog_items(rule_id, window_start);
 CREATE INDEX IF NOT EXISTS idx_project_automation_rules_project
