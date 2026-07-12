@@ -11,7 +11,7 @@ from app.workflows.loader import (
     workflow_normalized_json,
     workflow_sha256,
 )
-from app.workflows.validator import WorkflowValidationError, validate_workflow
+from app.workflows.validator import WorkflowValidationError, resolve_node_config, validate_workflow
 
 
 def test_load_workflow_yaml_text_and_hash_helpers_match_file_loader():
@@ -672,6 +672,80 @@ spec:
 
     validate_workflow(workflow, build_default_registry())
     assert workflow.spec.defaults.agent_backend.profile == "claude_code"
+
+
+def test_workflow_default_agent_backend_merges_into_agent_review_config():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: review-default
+  version: 1
+  name: Review Default
+spec:
+  entrypoint: review
+  defaults:
+    agent_backend:
+      type: local_cli
+      profile: claude_patch
+      timeout_seconds: 321
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - profile: claude_patch
+    filesystem:
+      read:
+        - "**/*"
+  nodes:
+    - id: review
+      uses: builtin:agent_review
+      with: {}
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+    resolved = resolve_node_config(workflow, workflow.spec.nodes[0])
+    assert resolved["backend"] == {
+        "type": "local_cli",
+        "profile": "claude_patch",
+        "command": None,
+        "timeout_seconds": 321,
+    }
+
+
+
+def test_workflow_validation_accepts_agent_review_with_profile_permission():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: review-profile
+  version: 1
+  name: Review Profile
+spec:
+  entrypoint: review
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - profile: claude_patch
+    filesystem:
+      read:
+        - "**/*"
+  nodes:
+    - id: review
+      uses: builtin:agent_review
+      with: {}
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+
 
 
 def test_workflow_node_backend_profile_can_override_default_profile():

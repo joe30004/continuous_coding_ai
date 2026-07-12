@@ -247,7 +247,7 @@ class GraphProgressRecorder:
                 else None
             ),
         )
-        if artifact.type == "VERIFY_RESULT":
+        if artifact.type in {"VERIFY_RESULT", "TEST_RESULT", "LINT_RESULT", "TYPECHECK_RESULT"}:
             passed = bool(artifact.payload.get("passed"))
             stage_status = artifact.stage_status if passed else STAGE_STATUS_FAILED
             verify_payload = {
@@ -255,6 +255,7 @@ class GraphProgressRecorder:
                 "stage": artifact.stage,
                 "stage_status": stage_status,
                 "artifact_id": persisted_artifact.id,
+                "artifact_type": artifact.type,
                 "passed": passed,
                 "exit_code": artifact.payload.get("exit_code"),
                 "command": artifact.payload.get("command"),
@@ -263,13 +264,14 @@ class GraphProgressRecorder:
                 verify_payload.update(
                     {"workflow_run_id": self.workflow_run_id, "node_run_id": node_run_id}
                 )
+            status_label = "completed" if passed else "failed"
             self.repository.append_event(
                 self.task_id,
                 "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
-                "Verification command completed" if passed else "Verification command failed",
+                f"Verification command {status_label}: {artifact.type}",
                 verify_payload,
                 idempotency_key=(
-                    f"verify-completed:{self.workflow_run_id}:{node_id}:{artifact.sequence}"
+                    f"verify-completed:{self.workflow_run_id}:{node_id}:{artifact.sequence}:{artifact.type}"
                     if self.workflow_run_id and isinstance(node_id, str)
                     else None
                 ),

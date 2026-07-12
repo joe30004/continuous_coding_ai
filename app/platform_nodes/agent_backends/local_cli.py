@@ -1,6 +1,7 @@
 import json
 import subprocess
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from app.platform_nodes.agent_backends.base import (
@@ -25,18 +26,64 @@ def _limit_message(text: str) -> str:
 def _combine_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
     return "\n\n".join(
         [
-            "System instructions:",
+            "Role and output contract:",
             system_prompt,
-            "User prompt:",
+            "Task request:",
             prompt,
         ]
     )
 
 
-def _build_command(command: list[str], prompt: str) -> list[str]:
-    if "{prompt}" in command:
-        return [part if part != "{prompt}" else prompt for part in command]
-    return [*command, prompt]
+def _is_claude_command(command: list[str]) -> bool:
+    return bool(command) and Path(command[0]).name in {"claude", "claude.cmd"}
+
+
+def _has_system_prompt_flag(command: list[str]) -> bool:
+    return "--system-prompt" in command or "--append-system-prompt" in command
+
+
+def _has_prompt_placeholder(command: list[str]) -> bool:
+    return "{prompt}" in command or "{system_prompt}" in command
+
+
+def _replace_prompt_placeholders(
+    command: list[str],
+    *,
+    prompt: str,
+    system_prompt: str,
+) -> list[str]:
+    return [
+        part.replace("{prompt}", prompt).replace("{system_prompt}", system_prompt)
+        for part in command
+    ]
+
+
+@dataclass(frozen=True)
+class CliInvocation:
+    command: list[str]
+    stdin: str | None = None
+
+
+def _build_invocation(
+    command: list[str], *, prompt: str, system_prompt: str
+) -> CliInvocation:
+    if _has_prompt_placeholder(command):
+        return CliInvocation(
+            _replace_prompt_placeholders(
+                command,
+                prompt=prompt,
+                system_prompt=system_prompt,
+            )
+        )
+    if _is_claude_command(command):
+        if _has_system_prompt_flag(command):
+            return CliInvocation(command=[*command], stdin=prompt)
+        return CliInvocation(
+            command=[*command, "--append-system-prompt", system_prompt],
+            stdin=prompt,
+        )
+    full_prompt = _combine_system_and_user_prompt(system_prompt, prompt)
+    return CliInvocation([*command, full_prompt])
 
 
 def _output_text(stdout: str) -> str:
@@ -91,12 +138,16 @@ class LocalCliBackend:
         prompt: str,
         repo_root: Path,
     ) -> AgentTextResponse:
-        full_prompt = _combine_system_and_user_prompt(self.system_prompt, prompt)
-        command = _build_command(self.command, full_prompt)
+        invocation = _build_invocation(
+            self.command,
+            prompt=prompt,
+            system_prompt=self.system_prompt,
+        )
         started_at = time.monotonic()
         try:
             completed = _run_with_executable_fallback(
-                command,
+                invocation.command,
+                input=invocation.stdin,
                 cwd=str(repo_root),
                 text=True,
                 encoding="utf-8",

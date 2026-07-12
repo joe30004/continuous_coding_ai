@@ -1,16 +1,19 @@
+import subprocess
+
 import pytest
 
 from app.db.connection import open_connection
 from app.db.repository import (
-    BACKLOG_STATUS_FAILED,
-    BACKLOG_STATUS_SUCCEEDED,
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_RUNNING,
     TaskRepository,
 )
 from app.graph.schemas import GraphArtifact, GraphResult
 from app.graph.task_graph import GraphStepEvent
+from app.platform_nodes.builtins import platform
 from app.temporal_app import activities
 
 
@@ -327,6 +330,91 @@ async def test_run_task_graph_missing_project_raises_value_error(sqlite_path, mo
         await activities.run_task_graph(task.id)
 
 
+async def test_run_task_graph_stops_before_review_when_tests_fail(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: failing-tests
+  version: 1
+  name: Failing Tests
+spec:
+  entrypoint: verify
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - argv: ["python"]
+        - profile: claude_patch
+  nodes:
+    - id: verify
+      uses: builtin:run_tests
+      with:
+        argv: ["python", "-m", "pytest"]
+    - id: review
+      uses: builtin:agent_review
+      needs: ["verify"]
+      with: {}
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Demo",
+        "Run tests then review",
+        workflow_id="failing-tests",
+        workflow_version=1,
+    )
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        status=WORKFLOW_RUN_RUNNING,
+    )
+
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            5,
+            stdout="collected 0 items\n",
+            stderr="no tests ran\n",
+        ),
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.run_task_graph_for_workflow_run(task.id, workflow_run.id)
+    await activities.finalize_task(result)
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert result["status"] == TASK_STATUS_FAILED
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.workflow_runs[0].status == WORKFLOW_RUN_FAILED
+    assert [artifact.type for artifact in detail.artifacts] == ["TEST_RESULT"]
+    assert detail.artifacts[0].payload["passed"] is False
+    assert detail.artifacts[0].payload["exit_code"] == 5
+    assert detail.artifacts[0].payload["node_id"] == "verify"
+
+    with open_connection(sqlite_path) as connection:
+        rows = connection.execute(
+            """
+            SELECT node_id, status
+            FROM workflow_node_runs
+            WHERE workflow_run_id = ?
+            ORDER BY created_at ASC
+            """,
+            (workflow_run.id,),
+        ).fetchall()
+    assert [(row["node_id"], row["status"]) for row in rows] == [("verify", "FAILED")]
+    assert any(event.type == "VERIFY_FAILED" for event in detail.events)
+    verify_event = next(event for event in detail.events if event.type == "VERIFY_FAILED")
+    assert verify_event.payload["artifact_type"] == "TEST_RESULT"
+    assert verify_event.payload["passed"] is False
+
+
 async def test_run_task_graph_records_node_runs_for_yaml_node_identity(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run real graph")
@@ -346,9 +434,9 @@ async def test_run_task_graph_records_node_runs_for_yaml_node_identity(sqlite_pa
             """,
             (workflow_run.id,),
         ).fetchall()
-    assert [row["node_id"] for row in rows] == ["intake", "explore", "plan", "verify", "deliver"]
+    assert [row["node_id"] for row in rows] == ["intake", "explore", "plan", "verify"]
     assert rows[0]["node_type"] == "builtin:intake"
-    assert {row["status"] for row in rows} == {"SUCCEEDED"}
+    assert [row["status"] for row in rows] == ["SUCCEEDED", "SUCCEEDED", "SUCCEEDED", "FAILED"]
 
 
 async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monkeypatch):
@@ -414,6 +502,7 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "stage": "VERIFY",
         "stage_status": "COMPLETED",
         "artifact_id": detail.artifacts[0].id,
+        "artifact_type": "VERIFY_RESULT",
         "passed": True,
         "exit_code": 0,
         "command": "python -m pytest",
@@ -476,6 +565,7 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
         "stage": "VERIFY",
         "stage_status": "FAILED",
         "artifact_id": detail.artifacts[0].id,
+        "artifact_type": "VERIFY_RESULT",
         "passed": False,
         "exit_code": 1,
         "command": "python -m pytest",
@@ -648,7 +738,10 @@ async def test_pipeline_activities_run_distinct_steps_in_order(sqlite_path, monk
     results = []
     for step in plan["steps"]:
         started = await activities.start_pipeline_step(task.id, step["step_order"], results)
-        result = await activities.run_task_graph_for_workflow_run(task.id, started["workflow_run_id"])
+        result = await activities.run_task_graph_for_workflow_run(
+            task.id,
+            started["workflow_run_id"],
+        )
         results.append(await activities.complete_pipeline_step(result))
     final = await activities.finalize_pipeline_task(task.id, results)
 
@@ -713,10 +806,16 @@ async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     first = await activities.start_pipeline_step(task.id, 1, [])
-    first_result = await activities.run_task_graph_for_workflow_run(task.id, first["workflow_run_id"])
+    first_result = await activities.run_task_graph_for_workflow_run(
+        task.id,
+        first["workflow_run_id"],
+    )
     await activities.complete_pipeline_step(first_result)
     second = await activities.start_pipeline_step(task.id, 2, [first_result])
-    second_result = await activities.run_task_graph_for_workflow_run(task.id, second["workflow_run_id"])
+    second_result = await activities.run_task_graph_for_workflow_run(
+        task.id,
+        second["workflow_run_id"],
+    )
 
     assert first_result["artifact_count"] == 1
     assert second_result["artifact_count"] == 1
@@ -750,17 +849,27 @@ async def test_pipeline_step_failure_stops_before_downstream_step(sqlite_path, m
         workflow=None,
     ):
         calls.append(project.get("pipeline_step_order"))
-        status = TASK_STATUS_FAILED if project.get("pipeline_step_order") == 2 else TASK_STATUS_SUCCEEDED
+        status = (
+            TASK_STATUS_FAILED
+            if project.get("pipeline_step_order") == 2
+            else TASK_STATUS_SUCCEEDED
+        )
         return GraphResult(task_id=task_id, status=status, artifacts=[])
 
     patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
 
     first = await activities.start_pipeline_step(task.id, 1, [])
-    first_result = await activities.run_task_graph_for_workflow_run(task.id, first["workflow_run_id"])
+    first_result = await activities.run_task_graph_for_workflow_run(
+        task.id,
+        first["workflow_run_id"],
+    )
     await activities.complete_pipeline_step(first_result)
     second = await activities.start_pipeline_step(task.id, 2, [first_result])
-    second_result = await activities.run_task_graph_for_workflow_run(task.id, second["workflow_run_id"])
+    second_result = await activities.run_task_graph_for_workflow_run(
+        task.id,
+        second["workflow_run_id"],
+    )
     with pytest.raises(RuntimeError, match="Pipeline step failed"):
         await activities.complete_pipeline_step(second_result)
 

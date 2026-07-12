@@ -71,7 +71,7 @@ class AgentReviewConfig(BaseModel):
     context_artifact_limit: int = Field(default=10, ge=0, le=20)
     include_paths: list[str] = Field(default_factory=list)
     max_file_bytes: int = Field(default=65536, gt=0, le=262144)
-    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
+    backend: AgentBackendConfig = Field(default_factory=_default_patch_local_cli_backend)
 
     model_config = ConfigDict(extra="forbid")
 

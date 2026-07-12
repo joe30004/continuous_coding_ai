@@ -878,6 +878,31 @@ def test_repository_formats_stored_timestamps_for_display(sqlite_path):
     assert normalized.updated_at == "2026/7/9 23:20:09"
 
 
+def test_repository_formats_sqlite_timestamps_for_display(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Legacy", "Normalize SQLite timestamps")
+
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE tasks
+            SET created_at = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (
+                "2026-07-09 15:20:08",
+                "2026-07-09 15:20:09",
+                task.id,
+            ),
+        )
+
+    normalized = repository.get_task(task.id)
+
+    assert normalized is not None
+    assert normalized.created_at == "2026/7/9 15:20:08"
+    assert normalized.updated_at == "2026/7/9 15:20:09"
+
+
 def test_repository_creates_and_reads_task_detail(sqlite_path):
     repository = TaskRepository(sqlite_path)
 

@@ -9,6 +9,7 @@ from app.platform_nodes.agent_backends import profiles as backend_profiles
 from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
+from app.platform_nodes.registry import EmptyNodeConfig, NodeRegistry
 from app.workflows.compiler import compile_workflow
 from app.workflows.models import WorkflowDefinition
 
@@ -430,11 +431,11 @@ def test_agent_configs_default_to_local_cli_backend():
     assert resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
     assert resolved.timeout_seconds == 600
     assert review.backend.type == "local_cli"
-    assert review.backend.profile is None
+    assert review.backend.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
     assert requirement.backend.type == "local_cli"
     assert requirement.backend.profile is None
     review_resolved = resolve_local_cli_backend_config(review.backend)
-    assert review_resolved.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
+    assert review_resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
 
 
 def test_builtin_backend_profiles_include_general_and_patch_profiles():
@@ -564,8 +565,9 @@ def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path,
         },
     )
 
-    assert captured["argv"][0:2] == ["claude", "-p"]
-    assert "Return raw unified diff only" in captured["argv"][-1]
+    assert captured["argv"] == ["claude", "-p", "--append-system-prompt", agent.SYSTEM_PROMPT]
+    assert "Return raw unified diff only" in captured["input"]
+    assert "System instructions:" not in captured["input"]
     assert captured["cwd"] == str(tmp_path)
     assert captured["shell"] is False
     assert captured["timeout"] == 123
@@ -954,7 +956,12 @@ def test_agent_implement_cli_default_patch_profile_can_use_profile_permission(
     )
 
     assert result["status"] == "SUCCEEDED"
-    assert captured["argv"][:-1] == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+    assert captured["argv"] == [
+        *backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND,
+        "--append-system-prompt",
+        agent.SYSTEM_PROMPT,
+    ]
+    assert "Return raw unified diff only" in captured["input"]
 
 
 def test_agent_implement_cli_default_patch_profile_rejects_other_profile_permission(tmp_path):
@@ -969,6 +976,37 @@ def test_agent_implement_cli_default_patch_profile_rejects_other_profile_permiss
                 }
             },
         )
+
+
+def test_agent_review_default_patch_profile_can_use_profile_permission(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="Looks safe.\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+
+    result = agent.agent_review(
+        make_state(tmp_path),
+        agent.AgentReviewConfig(),
+        {
+            "permissions": {
+                "commands": {"allow": [{"profile": "claude_patch"}]},
+                "filesystem": {"read": ["**/*"]},
+            }
+        },
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert captured["argv"] == [
+        *backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND,
+        "--append-system-prompt",
+        agent.REVIEW_SYSTEM_PROMPT,
+    ]
+    assert result["artifacts"][0]["type"] == "AGENT_REVIEW_RESULT"
+    assert result["artifacts"][0]["payload"]["review"] == "Looks safe."
 
 
 def test_local_cli_backend_extracts_json_result(tmp_path, monkeypatch):
@@ -1008,16 +1046,77 @@ def test_local_cli_backend_handles_missing_output_streams(tmp_path, monkeypatch)
         backend.generate(prompt="prompt", repo_root=tmp_path)
 
 
-def test_local_cli_backend_replaces_prompt_placeholder(tmp_path, monkeypatch):
+def test_local_cli_backend_adds_claude_system_prompt_flag(tmp_path, monkeypatch):
     captured = {}
 
     def fake_run(argv, **kwargs):
         captured["argv"] = argv
+        captured.update(kwargs)
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
     backend = local_cli.LocalCliBackend(
-        command=["agent", "--prompt", "{prompt}", "--json"],
+        command=["claude", "-p", "--input-format", "text", "--output-format", "text"],
+        timeout_seconds=123,
+        system_prompt="PATCH CONTRACT",
+    )
+
+    backend.generate(prompt="Build snake game", repo_root=tmp_path)
+
+    assert captured["argv"] == [
+        "claude",
+        "-p",
+        "--input-format",
+        "text",
+        "--output-format",
+        "text",
+        "--append-system-prompt",
+        "PATCH CONTRACT",
+    ]
+    assert captured["input"] == "Build snake game"
+    assert "System instructions:" not in captured["input"]
+
+
+def test_local_cli_backend_does_not_duplicate_claude_system_prompt_flag(
+    tmp_path, monkeypatch
+):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["claude", "-p", "--append-system-prompt", "existing"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    backend.generate(prompt="prompt", repo_root=tmp_path)
+
+    assert captured["argv"] == [
+        "claude",
+        "-p",
+        "--append-system-prompt",
+        "existing",
+    ]
+    assert captured["input"] == "prompt"
+    assert captured["argv"].count("--append-system-prompt") == 1
+
+
+def test_local_cli_backend_replaces_prompt_placeholders(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["agent", "--system", "{system_prompt}", "--prompt", "{prompt}", "--json"],
         timeout_seconds=123,
         system_prompt="system",
     )
@@ -1026,10 +1125,40 @@ def test_local_cli_backend_replaces_prompt_placeholder(tmp_path, monkeypatch):
 
     assert captured["argv"] == [
         "agent",
+        "--system",
+        "system",
         "--prompt",
-        "System instructions:\n\nsystem\n\nUser prompt:\n\nprompt",
+        "prompt",
         "--json",
     ]
+
+
+def test_local_cli_backend_uses_neutral_labels_for_non_claude_fallback(
+    tmp_path, monkeypatch
+):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["agent", "exec"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    backend.generate(prompt="prompt", repo_root=tmp_path)
+
+    assert captured["argv"] == [
+        "agent",
+        "exec",
+        "Role and output contract:\n\nsystem\n\nTask request:\n\nprompt",
+    ]
+    assert "System instructions:" not in captured["argv"][-1]
+    assert "User prompt:" not in captured["argv"][-1]
 
 
 def test_local_cli_backend_tries_claude_cmd_when_claude_is_missing(tmp_path, monkeypatch):
@@ -1169,6 +1298,73 @@ def test_local_cli_backend_raises_on_failures(tmp_path, monkeypatch):
     monkeypatch.setattr(local_cli.subprocess, "run", raise_timeout)
     with pytest.raises(base.AgentBackendTimeoutError, match="timed out"):
         backend.generate_patch(prompt="prompt", repo_root=tmp_path)
+
+
+def test_compiled_workflow_stops_after_failed_return_state(tmp_path):
+    calls = []
+    failures = []
+    completions = []
+    registry = NodeRegistry()
+
+    def first_node(state, _config, _runtime):
+        calls.append("first")
+        return {**state, "status": "SUCCEEDED"}
+
+    def failed_node(state, _config, _runtime):
+        calls.append("failed")
+        return {**state, "status": "FAILED"}
+
+    def final_node(state, _config, _runtime):
+        calls.append("final")
+        return {**state, "status": "SUCCEEDED"}
+
+    registry.register(
+        key="test:first",
+        stage="INTAKE",
+        artifact_type="INTAKE_SUMMARY",
+        node_fn=first_node,
+        config_schema=EmptyNodeConfig,
+    )
+    registry.register(
+        key="test:failed",
+        stage="VERIFY",
+        artifact_type="VERIFY_RESULT",
+        node_fn=failed_node,
+        config_schema=EmptyNodeConfig,
+    )
+    registry.register(
+        key="test:final",
+        stage="DELIVER",
+        artifact_type="DELIVERY_REPORT",
+        node_fn=final_node,
+        config_schema=EmptyNodeConfig,
+    )
+    workflow = make_workflow(
+        [
+            {"id": "first", "uses": "test:first"},
+            {"id": "failed", "uses": "test:failed", "needs": ["first"]},
+            {"id": "final", "uses": "test:final", "needs": ["failed"]},
+        ],
+        {},
+    )
+
+    result = compile_workflow(
+        workflow,
+        registry,
+        callbacks=GraphCallbacks(
+            on_step_failed=lambda event, exc: failures.append((event, exc)),
+            on_step_completed=completions.append,
+        ),
+    ).invoke(make_state(tmp_path))
+
+    assert result["status"] == "FAILED"
+    assert calls == ["first", "failed"]
+    assert [event.node_id for event in completions] == ["first"]
+    assert len(failures) == 1
+    assert failures[0][0].node_id == "failed"
+    assert failures[0][0].stage_status == "FAILED"
+    assert str(failures[0][1]) == "Workflow node returned FAILED status"
+
 
 
 def test_agent_node_runs_from_compiled_workflow(tmp_path, monkeypatch):

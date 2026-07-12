@@ -52,12 +52,21 @@ def compile_workflow(
     graph.set_entry_point(workflow.spec.entrypoint)
     dependents = _dependents(workflow.spec.nodes)
     for node in workflow.spec.nodes:
-        for dependent in dependents[node.id]:
-            graph.add_edge(node.id, dependent)
-        if not dependents[node.id]:
-            graph.add_edge(node.id, END)
+        graph.add_conditional_edges(
+            node.id,
+            _next_node_or_end(dependents[node.id]),
+        )
 
     return graph.compile()
+
+
+def _next_node_or_end(dependents: list[str]):
+    def route(state: TaskGraphState) -> str:
+        if state.get("status") == "FAILED" or not dependents:
+            return END
+        return dependents[0]
+
+    return route
 
 
 def _dependents(nodes: list[WorkflowNodeSpec]) -> dict[str, list[str]]:
@@ -236,7 +245,20 @@ def _wrap_registered_node(
         if callbacks and callbacks.on_artifact_completed:
             for artifact in next_state["artifacts"][artifact_count:]:
                 callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
-        if callbacks and callbacks.on_step_completed:
+        if next_state.get("status") == "FAILED":
+            failed_exc = RuntimeError("Workflow node returned FAILED status")
+            failed_event = GraphStepEvent(
+                task_id=started_event.task_id,
+                stage=started_event.stage,
+                stage_status="FAILED",
+                sequence=started_event.sequence,
+                artifact_type=started_event.artifact_type,
+                node_id=started_event.node_id,
+                node_type=started_event.node_type,
+            )
+            if callbacks and callbacks.on_step_failed:
+                callbacks.on_step_failed(failed_event, failed_exc)
+        elif callbacks and callbacks.on_step_completed:
             callbacks.on_step_completed(
                 GraphStepEvent(
                     task_id=started_event.task_id,

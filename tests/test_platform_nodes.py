@@ -221,6 +221,34 @@ def test_run_tests_uses_shell_false_and_command_permissions(tmp_path, monkeypatc
     assert calls[0][1]["shell"] is False
 
 
+
+def test_run_tests_returns_failed_state_for_nonzero_exit(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            5,
+            stdout="collected 0 items\n",
+            stderr="no tests ran\n",
+        ),
+    )
+
+    result = platform.run_tests(
+        make_state(tmp_path),
+        platform.RunTestsConfig(argv=["python", "-m", "pytest"]),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "FAILED"
+    artifact = result["artifacts"][0]
+    assert artifact["type"] == "TEST_RESULT"
+    assert artifact["stage_status"] == "FAILED"
+    assert artifact["payload"]["passed"] is False
+    assert artifact["payload"]["exit_code"] == 5
+    assert artifact["payload"]["stage_status"] == "FAILED"
+
+
 def test_git_checkout_rejects_unsafe_ref(tmp_path):
     with pytest.raises(generic.PermissionError, match="ref cannot start"):
         platform.git_checkout(

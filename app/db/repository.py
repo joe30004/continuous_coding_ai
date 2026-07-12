@@ -583,7 +583,12 @@ def current_timestamp() -> str:
 def _parse_timestamp(value: str) -> datetime:
     if "T" in value:
         return datetime.fromisoformat(value)
-    return datetime.strptime(value, "%Y/%m/%d %H:%M:%S").replace(tzinfo=SHANGHAI_TZ)
+    for timestamp_format in ("%Y/%m/%d %H:%M:%S", "%Y-%m-%d %H:%M:%S"):
+        try:
+            return datetime.strptime(value, timestamp_format).replace(tzinfo=SHANGHAI_TZ)
+        except ValueError:
+            continue
+    return datetime.fromisoformat(value)
 
 
 def _format_timestamp(value: str) -> str:

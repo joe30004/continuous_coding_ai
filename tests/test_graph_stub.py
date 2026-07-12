@@ -125,9 +125,12 @@ def test_graph_returns_failed_when_verify_fails(monkeypatch):
     assert result.artifacts[3].payload["exit_code"] == 1
     assert result.artifacts[3].payload["passed"] is False
     assert result.artifacts[3].payload["stage_status"] == "FAILED"
-    assert result.artifacts[-1].stage == "DELIVER"
-    assert result.artifacts[-1].payload["status"] == "FAILED"
-    assert result.artifacts[-1].payload["task_status"] == "FAILED"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "INTAKE_SUMMARY",
+        "EXPLORE_REPORT",
+        "IMPLEMENT_PLAN",
+        "VERIFY_RESULT",
+    ]
 
 
 def test_graph_invokes_callbacks_for_each_node_in_order(monkeypatch):
