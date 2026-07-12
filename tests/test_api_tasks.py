@@ -1,3 +1,6 @@
+import re
+import shutil
+import subprocess
 from dataclasses import dataclass
 
 import pytest
@@ -1008,15 +1011,46 @@ def test_ui_prototype_renders(sqlite_path):
     assert ".join('\n')" not in response.text
 
 
+def test_ui_embedded_script_is_valid_javascript(sqlite_path, tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to syntax-check the embedded UI script")
+    client = build_client(sqlite_path)
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    script_match = re.search(r"<script>(?P<script>.*?)</script>", response.text, flags=re.S)
+    assert script_match is not None
+    script_path = tmp_path / "ui.js"
+    script_path.write_text(script_match.group("script"), encoding="utf-8")
+    result = subprocess.run(
+        [node, "--check", str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/ui")
 
     assert response.status_code == 200
+    allowed_routes_match = re.search(
+        r"const allowedRoutes = \[(?P<routes>.*?)\];",
+        response.text,
+        flags=re.S,
+    )
+    assert allowed_routes_match is not None
+    allowed_routes = set(re.findall(r"'([^']+)'", allowed_routes_match.group("routes")))
+
     sidebar_routes = [
         "overview",
         "projects",
+        "project-agent",
         "workflows",
         "builtins",
         "backends",
@@ -1027,19 +1061,19 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         assert f'data-route="{route}"' in response.text
         assert f'href="#/{route}"' in response.text
         assert f'data-page="{route}"' in response.text
-        assert f"'{route}'" in response.text
+        assert route in allowed_routes
 
     internal_routes = ["task-detail", "builtin-detail"]
     for route in internal_routes:
         assert f'data-page="{route}"' in response.text
-        assert f"'{route}'" in response.text
+        assert route in allowed_routes
         assert f'data-route="{route}"' not in response.text
         assert f'href="#/{route}"' not in response.text
 
     workflow_subroutes = ["workflow-view", "workflow-edit"]
     for route in workflow_subroutes:
         assert f'data-page="{route}"' in response.text
-        assert f"'{route}'" in response.text
+        assert route in allowed_routes
 
 
 def test_ready_reports_temporal_failure_with_sqlite_ok(sqlite_path):

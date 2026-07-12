@@ -1723,7 +1723,7 @@ def ui() -> str:
     function getRouteFromHash() {
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
-        'overview', 'projects', 'workflows', 'workflow-view', 'workflow-edit',
+        'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
         'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
@@ -2144,7 +2144,7 @@ def ui() -> str:
 
     function writeDraftYamlMetadataName(yamlText, nextName) {
       const source = String(yamlText || '');
-      const newline = source.includes('\r\n') ? '\r\n' : '\n';
+      const newline = source.includes('\\r\\n') ? '\\r\\n' : '\\n';
       const lines = source.split(/\\r?\\n/);
       let metadataLineIndex = -1;
       let metadataIndent = 0;
