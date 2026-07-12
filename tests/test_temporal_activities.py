@@ -378,9 +378,9 @@ spec:
         "run",
         lambda argv, **kwargs: subprocess.CompletedProcess(
             argv,
-            5,
-            stdout="collected 0 items\n",
-            stderr="no tests ran\n",
+            1,
+            stdout="1 failed\n",
+            stderr="failed\n",
         ),
     )
     patch_activity_repository(monkeypatch, sqlite_path)
@@ -395,7 +395,7 @@ spec:
     assert detail.workflow_runs[0].status == WORKFLOW_RUN_FAILED
     assert [artifact.type for artifact in detail.artifacts] == ["TEST_RESULT"]
     assert detail.artifacts[0].payload["passed"] is False
-    assert detail.artifacts[0].payload["exit_code"] == 5
+    assert detail.artifacts[0].payload["exit_code"] == 1
     assert detail.artifacts[0].payload["node_id"] == "verify"
 
     with open_connection(sqlite_path) as connection:

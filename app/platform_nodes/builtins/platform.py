@@ -13,7 +13,11 @@ from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.graph.schemas import STAGE_STATUS_COMPLETED, STAGE_STATUS_FAILED
+from app.graph.schemas import (
+    STAGE_STATUS_COMPLETED,
+    STAGE_STATUS_FAILED,
+    STAGE_STATUS_SKIPPED,
+)
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
 from app.graph.verify_command import VERIFY_ACTIVE_ENV
 from app.platform_nodes.builtins import generic
@@ -170,7 +174,7 @@ class RunVerifyConfig(CommandWrapperConfig):
 
 
 class RunTestsConfig(CommandWrapperConfig):
-    pass
+    allow_no_tests: bool = True
 
 
 class RunLintConfig(CommandWrapperConfig):
@@ -837,6 +841,9 @@ def run_tests(
         artifact_type="TEST_RESULT",
         name="Test result",
         ui_title="Test result",
+        allow_exit_codes=(5,) if config.allow_no_tests else (),
+        allowed_exit_markers=("collected 0 items", "no tests ran") if config.allow_no_tests else (),
+        allowed_exit_summary="Test command collected no tests.",
     )
 
 
@@ -902,6 +909,9 @@ def _run_quality_command(
     artifact_type: str,
     name: str,
     ui_title: str,
+    allow_exit_codes: tuple[int, ...] = (),
+    allowed_exit_markers: tuple[str, ...] = (),
+    allowed_exit_summary: str | None = None,
 ) -> TaskGraphState:
     return _run_command_artifact(
         state,
@@ -915,6 +925,9 @@ def _run_quality_command(
         success_summary=f"{ui_title} completed successfully.",
         failure_summary=f"{ui_title} failed.",
         stage="VERIFY",
+        allow_exit_codes=allow_exit_codes,
+        allowed_exit_markers=allowed_exit_markers,
+        allowed_exit_summary=allowed_exit_summary,
     )
 
 
@@ -1021,6 +1034,9 @@ def _run_command_artifact(
     success_summary: str,
     failure_summary: str,
     stage: Literal["IMPLEMENT", "VERIFY"],
+    allow_exit_codes: tuple[int, ...] = (),
+    allowed_exit_markers: tuple[str, ...] = (),
+    allowed_exit_summary: str | None = None,
 ) -> TaskGraphState:
     repo_root = generic._project_root(state)
     permissions = runtime.get("permissions", {})
@@ -1053,11 +1069,29 @@ def _run_command_artifact(
         exit_code = None
     duration_ms = round((perf_counter() - started) * 1000, 3)
     passed = exit_code == 0 and not timed_out
-    stage_status = STAGE_STATUS_COMPLETED if passed else STAGE_STATUS_FAILED
+    output_text = f"{stdout}\n{stderr}"
+    has_allowed_marker = not allowed_exit_markers or any(
+        marker in output_text for marker in allowed_exit_markers
+    )
+    allowed_exit = exit_code in allow_exit_codes and has_allowed_marker and not timed_out
+    accepted = passed or allowed_exit
+    stage_status = (
+        STAGE_STATUS_COMPLETED
+        if passed
+        else STAGE_STATUS_SKIPPED
+        if allowed_exit
+        else STAGE_STATUS_FAILED
+    )
+    if passed:
+        summary = success_summary
+    elif allowed_exit:
+        summary = allowed_exit_summary or success_summary
+    else:
+        summary = failure_summary
     payload = _artifact_payload(
         stage=stage,
         stage_status=stage_status,
-        summary=success_summary if passed else failure_summary,
+        summary=summary,
         ui_title=ui_title,
         values={
             "command": " ".join(rendered_argv),
@@ -1067,11 +1101,14 @@ def _run_command_artifact(
             "stderr": stderr,
             "exit_code": exit_code,
             "passed": passed,
+            "accepted": accepted,
+            "allowed_exit_code": allowed_exit,
             "duration_ms": duration_ms,
             "timed_out": timed_out,
         },
         preview_fields=[
             preview_field("Passed", passed),
+            preview_field("Accepted", accepted),
             preview_field("Exit code", exit_code),
             preview_field("Command", " ".join(rendered_argv)),
         ],
@@ -1084,7 +1121,7 @@ def _run_command_artifact(
         name=name,
         payload=payload,
     )
-    return {**next_state, "status": "SUCCEEDED" if passed else "FAILED"}
+    return {**next_state, "status": "SUCCEEDED" if accepted else "FAILED"}
 
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
