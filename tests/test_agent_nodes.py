@@ -3,6 +3,7 @@ import subprocess
 import pytest
 
 from app.config import Settings
+from app.graph.task_graph import GraphCallbacks
 from app.platform_nodes.agent_backends import base, local_cli
 from app.platform_nodes.agent_backends import profiles as backend_profiles
 from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
@@ -60,6 +61,26 @@ def stub_patch(monkeypatch, text: str) -> None:
         "build_agent_patch_backend",
         lambda _config, **_kwargs: StubBackend(),
     )
+
+
+def stub_patch_sequence(monkeypatch, texts: list[str]) -> list[str]:
+    prompts = []
+    responses = list(texts)
+
+    class StubBackend:
+        def generate_patch(self, *, prompt, repo_root):
+            prompts.append(prompt)
+            return agent.AgentPatchResponse(
+                text=responses.pop(0),
+                request_id=f"req_{len(prompts)}",
+            )
+
+    monkeypatch.setattr(
+        agent,
+        "build_agent_patch_backend",
+        lambda _config, **_kwargs: StubBackend(),
+    )
+    return prompts
 
 
 def review_response(text: str) -> agent.AgentReviewResponse:
@@ -194,9 +215,9 @@ def test_agent_implement_accepts_fenced_diff(tmp_path, monkeypatch):
 
 
 def test_agent_implement_rejects_response_without_diff(tmp_path, monkeypatch):
-    stub_patch(monkeypatch, "No patch here")
+    prompts = stub_patch_sequence(monkeypatch, ["No patch here", "Still no patch"])
 
-    with pytest.raises(ValueError, match="unified diff"):
+    with pytest.raises(agent.NodeFailedWithState) as exc_info:
         agent.agent_implement(
             make_state(tmp_path),
             agent.AgentImplementConfig(
@@ -205,6 +226,103 @@ def test_agent_implement_rejects_response_without_diff(tmp_path, monkeypatch):
             ),
             {"permissions": {"filesystem": {"write": ["src/**"]}}},
         )
+
+    assert len(prompts) == 2
+    failed_state = exc_info.value.state
+    assert failed_state["status"] == "RUNNING"
+    assert [artifact["type"] for artifact in failed_state["artifacts"]] == ["IMPLEMENT_RESULT"]
+    artifact = failed_state["artifacts"][0]
+    assert artifact["stage_status"] == "FAILED"
+    payload = artifact["payload"]
+    assert payload["status"] == "diff_extraction_failed"
+    assert payload["initial_raw_response"] == {
+        "text": "No patch here",
+        "char_count": 13,
+        "truncated": False,
+    }
+    assert payload["retry_raw_response"] == {
+        "text": "Still no patch",
+        "char_count": 14,
+        "truncated": False,
+    }
+    assert payload["initial_extraction_error"] == "Agent response did not contain a unified diff"
+    assert payload["retry_extraction_error"] == "Agent response did not contain a unified diff"
+    assert payload["retry_attempted"] is True
+    assert payload["retry_succeeded"] is False
+
+
+def test_agent_implement_retries_non_diff_response_once(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    prompts = stub_patch_sequence(monkeypatch, ["I can do that.", diff])
+
+    result = agent.agent_implement(
+        make_state(tmp_path),
+        agent.AgentImplementConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    assert len(prompts) == 2
+    assert "Rejected response:" in prompts[1]
+    assert "I can do that." in prompts[1]
+    assert "raw unified diff only" in prompts[1]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["payload"]["diff"] == diff
+    result_payload = result["artifacts"][1]["payload"]
+    assert result_payload["diff_extraction_retry_attempted"] is True
+    assert result_payload["diff_extraction_retry_succeeded"] is True
+    assert result_payload["initial_request_id"] == "req_1"
+    assert result_payload["retry_request_id"] == "req_2"
+
+
+def test_compiled_workflow_persists_failed_artifact_before_failing(tmp_path, monkeypatch):
+    prompts = stub_patch_sequence(monkeypatch, ["No patch here", "Still no patch"])
+    artifacts = []
+    failures = []
+    workflow = make_workflow(
+        [
+            {
+                "id": "implement",
+                "uses": "builtin:agent_implement",
+                "with": {
+                    "allowed_paths": ["src/**"],
+                    "backend": {"type": "anthropic_sdk"},
+                },
+            }
+        ],
+        {
+            "llm": {"allow": True},
+            "filesystem": {"write": ["src/**"]},
+        },
+    )
+
+    from app.platform_nodes.builtins.current_graph import build_default_registry
+
+    graph = compile_workflow(
+        workflow,
+        build_default_registry(),
+        callbacks=GraphCallbacks(
+            on_artifact_completed=artifacts.append,
+            on_step_failed=lambda event, exc: failures.append((event, exc)),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="unified diff"):
+        graph.invoke(make_state(tmp_path))
+
+    assert len(prompts) == 2
+    assert len(artifacts) == 1
+    assert artifacts[0].type == "IMPLEMENT_RESULT"
+    assert artifacts[0].stage_status == "FAILED"
+    assert artifacts[0].payload["status"] == "diff_extraction_failed"
+    assert len(failures) == 1
+    assert failures[0][0].stage_status == "FAILED"
+    assert isinstance(failures[0][1], ValueError)
 
 
 def test_agent_implement_rejects_path_outside_allowed_paths(tmp_path, monkeypatch):
@@ -447,7 +565,7 @@ def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path,
     )
 
     assert captured["argv"][0:2] == ["claude", "-p"]
-    assert "Return only a unified diff" in captured["argv"][-1]
+    assert "Return raw unified diff only" in captured["argv"][-1]
     assert captured["cwd"] == str(tmp_path)
     assert captured["shell"] is False
     assert captured["timeout"] == 123

@@ -1,9 +1,10 @@
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.graph.schemas import STAGE_STATUS_COMPLETED
+from app.graph.schemas import STAGE_STATUS_COMPLETED, STAGE_STATUS_FAILED
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
 from app.platform_nodes.agent_backends import (
     AgentBackendConfig,
@@ -18,6 +19,7 @@ from app.platform_nodes.agent_backends.profiles import (
     resolve_local_cli_backend_config,
 )
 from app.platform_nodes.builtins import generic
+from app.workflows.compiler import NodeFailedWithState
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
 
@@ -77,6 +79,39 @@ class AgentReviewConfig(BaseModel):
 AgentReviewResponse = AgentTextResponse
 
 
+_RAW_RESPONSE_TEXT_LIMIT = 20000
+
+
+@dataclass(frozen=True)
+class PatchExtractionResult:
+    patch_text: str
+    response: AgentPatchResponse
+    initial_response: AgentPatchResponse
+    retry_response: AgentPatchResponse | None
+    initial_error: str | None
+    retry_error: str | None
+
+    @property
+    def retry_attempted(self) -> bool:
+        return self.retry_response is not None
+
+    @property
+    def retry_succeeded(self) -> bool:
+        return self.retry_response is not None and self.retry_error is None
+
+
+@dataclass(frozen=True)
+class PatchExtractionFailure(Exception):
+    initial_response: AgentPatchResponse
+    retry_response: AgentPatchResponse | None
+    initial_error: str
+    retry_error: str | None
+
+    def __str__(self) -> str:
+        return self.retry_error or self.initial_error
+
+
+
 def _response_usage_metadata(response: AgentTextResponse) -> dict[str, Any] | None:
     return response.usage.to_metadata() if response.usage else None
 
@@ -103,10 +138,16 @@ def _ensure_project_budget_available(state: TaskGraphState) -> None:
     )
 
 
-SYSTEM_PROMPT = """You are an implementation agent for a YAML-configured task workflow platform.
-Produce a unified diff patch proposal only. Do not write prose before or after the patch.
-Do not modify files directly.
-The patch will be validated and reviewed by a human before it can be applied."""
+SYSTEM_PROMPT = (
+    "You are an implementation agent for a YAML-configured task workflow platform.\n"
+    "Output raw unified diff only. Do not output prose, summaries, explanations, "
+    "Markdown fences, bullets, or JSON.\n"
+    "The first non-whitespace line must start with '--- '. Include '--- a/path', "
+    "'+++ b/path', and at least one '@@' hunk.\n"
+    "Use paths relative to the project root and only paths allowed by the task. "
+    "Do not modify files directly.\n"
+    "The patch will be validated and reviewed by a human before it can be applied."
+)
 
 REVIEW_SYSTEM_PROMPT = (
     "You are a read-only review agent for a YAML-configured task workflow platform.\n"
@@ -217,8 +258,20 @@ def agent_implement_in_worktree(
     )
     prompt = _build_patch_prompt(worktree_state, config, instruction)
     _ensure_project_budget_available(worktree_state)
-    response = _generate_patch_response(prompt, config, worktree_root, permissions)
-    patch_text = _extract_unified_diff(response.text)
+    try:
+        patch_result = _generate_extractable_patch(prompt, config, worktree_root, permissions)
+    except PatchExtractionFailure as exc:
+        failed_state = _append_patch_extraction_failed_artifact(
+            state,
+            config,
+            exc,
+            source="agent_implement_in_worktree",
+            applied=False,
+            worktree_path=str(worktree_root),
+        )
+        raise NodeFailedWithState(failed_state, ValueError(str(exc))) from exc
+    response = patch_result.response
+    patch_text = patch_result.patch_text
     patched_files = generic._parse_unified_patch(patch_text, worktree_root)
     touched_files = sorted(patched_files)
 
@@ -258,6 +311,12 @@ def agent_implement_in_worktree(
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "usage": _response_usage_metadata(response),
+                "diff_extraction_retry_attempted": patch_result.retry_attempted,
+                "diff_extraction_retry_succeeded": patch_result.retry_succeeded,
+                "initial_request_id": patch_result.initial_response.request_id,
+                "retry_request_id": patch_result.retry_response.request_id
+                if patch_result.retry_response
+                else None,
             },
             preview_fields=[
                 preview_field("Files", len(touched_files)),
@@ -288,6 +347,12 @@ def agent_implement_in_worktree(
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "usage": _response_usage_metadata(response),
+                "diff_extraction_retry_attempted": patch_result.retry_attempted,
+                "diff_extraction_retry_succeeded": patch_result.retry_succeeded,
+                "initial_request_id": patch_result.initial_response.request_id,
+                "retry_request_id": patch_result.retry_response.request_id
+                if patch_result.retry_response
+                else None,
             },
             preview_fields=[
                 preview_field("Status", "patch_applied"),
@@ -317,8 +382,19 @@ def _run_agent_implement(
     )
     prompt = _build_patch_prompt(state, config, instruction)
     _ensure_project_budget_available(state)
-    response = _generate_patch_response(prompt, config, repo_root, permissions)
-    patch_text = _extract_unified_diff(response.text)
+    try:
+        patch_result = _generate_extractable_patch(prompt, config, repo_root, permissions)
+    except PatchExtractionFailure as exc:
+        failed_state = _append_patch_extraction_failed_artifact(
+            state,
+            config,
+            exc,
+            source=source,
+            applied=False,
+        )
+        raise NodeFailedWithState(failed_state, ValueError(str(exc))) from exc
+    response = patch_result.response
+    patch_text = patch_result.patch_text
     patched_files = generic._parse_unified_patch(patch_text, repo_root)
     touched_files = sorted(patched_files)
 
@@ -347,6 +423,12 @@ def _run_agent_implement(
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "usage": _response_usage_metadata(response),
+                "diff_extraction_retry_attempted": patch_result.retry_attempted,
+                "diff_extraction_retry_succeeded": patch_result.retry_succeeded,
+                "initial_request_id": patch_result.initial_response.request_id,
+                "retry_request_id": patch_result.retry_response.request_id
+                if patch_result.retry_response
+                else None,
             },
             preview_fields=[
                 preview_field("Files", len(touched_files)),
@@ -376,6 +458,12 @@ def _run_agent_implement(
                 "effort": config.effort,
                 "request_id": response.request_id,
                 "usage": _response_usage_metadata(response),
+                "diff_extraction_retry_attempted": patch_result.retry_attempted,
+                "diff_extraction_retry_succeeded": patch_result.retry_succeeded,
+                "initial_request_id": patch_result.initial_response.request_id,
+                "retry_request_id": patch_result.retry_response.request_id
+                if patch_result.retry_response
+                else None,
             },
             preview_fields=[
                 preview_field("Status", "patch_generated"),
@@ -524,9 +612,14 @@ def _build_patch_prompt(
             "Recent workflow artifacts:",
             repr(artifact_summaries),
             "",
-            "Return only a unified diff. Use paths relative to the project root.",
-            "Do not modify files directly.",
-            "Do not include Markdown fences unless they contain only the diff.",
+            "Output contract:",
+            "- Return raw unified diff only.",
+            "- Do not include prose, summaries, explanations, Markdown fences, bullets, or JSON.",
+            "- The first non-whitespace line must start with '--- ' followed by a "
+            "project-relative file path.",
+            "- Include matching '+++ ' file headers and at least one '@@' hunk.",
+            "- Use only paths relative to the project root and within the allowed patch paths.",
+            "- Do not modify files directly.",
         ]
     )
 
@@ -643,6 +736,142 @@ def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> Non
         raise generic.PermissionError(
             f"Path is not allowed by workflow filesystem.read permissions: {relative_path}"
         )
+
+
+def _truncate_raw_response(text: str) -> dict[str, Any]:
+    truncated = text[:_RAW_RESPONSE_TEXT_LIMIT]
+    return {
+        "text": truncated,
+        "char_count": len(text),
+        "truncated": len(text) > len(truncated),
+    }
+
+
+def _retry_request_id(response: AgentPatchResponse | None) -> str | None:
+    return response.request_id if response is not None else None
+
+
+def _build_patch_retry_prompt(
+    original_prompt: str,
+    raw_response: str,
+    extraction_error: str,
+) -> str:
+    return "\n".join(
+        [
+            "The previous response was rejected because it was not a valid unified diff.",
+            f"Extraction error: {extraction_error}",
+            "",
+            "Original task context:",
+            original_prompt,
+            "",
+            "Rejected response:",
+            raw_response,
+            "",
+            "Convert the intended change into raw unified diff only.",
+            "Do not include prose, summaries, explanations, Markdown fences, bullets, or JSON.",
+            "The first non-whitespace line must start with '--- '. Include '+++ ' "
+            "and at least one '@@' hunk.",
+        ]
+    )
+
+
+def _generate_extractable_patch(
+    prompt: str,
+    config: AgentImplementConfig | AgentImplementCliConfig,
+    repo_root: Path,
+    permissions: dict[str, Any],
+) -> PatchExtractionResult:
+    initial_response = _generate_patch_response(prompt, config, repo_root, permissions)
+    try:
+        patch_text = _extract_unified_diff(initial_response.text)
+    except ValueError as initial_exc:
+        initial_error = str(initial_exc)
+    else:
+        return PatchExtractionResult(
+            patch_text=patch_text,
+            response=initial_response,
+            initial_response=initial_response,
+            retry_response=None,
+            initial_error=None,
+            retry_error=None,
+        )
+
+    retry_prompt = _build_patch_retry_prompt(prompt, initial_response.text, initial_error)
+    retry_response = _generate_patch_response(retry_prompt, config, repo_root, permissions)
+    try:
+        patch_text = _extract_unified_diff(retry_response.text)
+    except ValueError as retry_exc:
+        raise PatchExtractionFailure(
+            initial_response=initial_response,
+            retry_response=retry_response,
+            initial_error=initial_error,
+            retry_error=str(retry_exc),
+        ) from retry_exc
+
+    return PatchExtractionResult(
+        patch_text=patch_text,
+        response=retry_response,
+        initial_response=initial_response,
+        retry_response=retry_response,
+        initial_error=initial_error,
+        retry_error=None,
+    )
+
+
+def _append_patch_extraction_failed_artifact(
+    state: TaskGraphState,
+    config: AgentImplementConfig | AgentImplementCliConfig,
+    failure: PatchExtractionFailure,
+    *,
+    source: str,
+    applied: bool,
+    worktree_path: str | None = None,
+) -> TaskGraphState:
+    values: dict[str, Any] = {
+        "status": "diff_extraction_failed",
+        "applied": applied,
+        "files_touched": [],
+        "allowed_paths": config.allowed_paths,
+        "source": source,
+        "backend_type": config.backend.type,
+        "model": config.model,
+        "effort": config.effort,
+        "initial_request_id": failure.initial_response.request_id,
+        "initial_usage": _response_usage_metadata(failure.initial_response),
+        "initial_raw_response": _truncate_raw_response(failure.initial_response.text),
+        "initial_extraction_error": failure.initial_error,
+        "retry_attempted": failure.retry_response is not None,
+        "retry_succeeded": False,
+        "retry_request_id": _retry_request_id(failure.retry_response),
+        "retry_usage": _response_usage_metadata(failure.retry_response)
+        if failure.retry_response
+        else None,
+        "retry_raw_response": _truncate_raw_response(failure.retry_response.text)
+        if failure.retry_response
+        else None,
+        "retry_extraction_error": failure.retry_error,
+    }
+    if worktree_path is not None:
+        values["worktree_path"] = worktree_path
+    return _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="IMPLEMENT_RESULT",
+        name="Agent implementation failed",
+        stage_status=STAGE_STATUS_FAILED,
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_FAILED,
+            summary="Agent response did not contain a unified diff.",
+            ui_title="Agent implementation failed",
+            values=values,
+            preview_fields=[
+                preview_field("Status", "diff_extraction_failed"),
+                preview_field("Retry attempted", failure.retry_response is not None),
+                preview_field("Initial chars", len(failure.initial_response.text)),
+            ],
+        ),
+    )
 
 
 def _generate_patch_response(

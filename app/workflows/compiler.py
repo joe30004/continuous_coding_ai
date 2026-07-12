@@ -4,10 +4,22 @@ from typing import Any
 from langgraph.graph import END, StateGraph
 
 from app.graph.schemas import GraphArtifact
-from app.graph.task_graph import GraphCallbacks, GraphSideEffectEvent, GraphStepEvent, TaskGraphState
+from app.graph.task_graph import (
+    GraphCallbacks,
+    GraphSideEffectEvent,
+    GraphStepEvent,
+    TaskGraphState,
+)
 from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 from app.workflows.validator import resolve_node_config, validate_workflow
+
+
+class NodeFailedWithState(Exception):
+    def __init__(self, state: TaskGraphState, cause: BaseException) -> None:
+        super().__init__(str(cause))
+        self.state = state
+        self.cause = cause
 
 
 def compile_workflow(
@@ -186,8 +198,20 @@ def _wrap_registered_node(
                 if side_effect_event and callbacks and callbacks.on_side_effect_completed:
                     callbacks.on_side_effect_completed(side_effect_event, {"state": next_state})
         except BaseException as exc:
+            reported_exc = exc
+            if isinstance(exc, NodeFailedWithState):
+                reported_exc = exc.cause
+                next_state = _annotate_new_artifacts(
+                    exc.state,
+                    artifact_count=artifact_count,
+                    node_id=node_id,
+                    node_type=node_type,
+                )
+                if callbacks and callbacks.on_artifact_completed:
+                    for artifact in next_state["artifacts"][artifact_count:]:
+                        callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
             if side_effect_event and callbacks and callbacks.on_side_effect_failed:
-                callbacks.on_side_effect_failed(side_effect_event, exc)
+                callbacks.on_side_effect_failed(side_effect_event, reported_exc)
             failed_event = GraphStepEvent(
                 task_id=started_event.task_id,
                 stage=started_event.stage,
@@ -198,7 +222,9 @@ def _wrap_registered_node(
                 node_type=started_event.node_type,
             )
             if callbacks and callbacks.on_step_failed:
-                callbacks.on_step_failed(failed_event, exc)
+                callbacks.on_step_failed(failed_event, reported_exc)
+            if isinstance(exc, NodeFailedWithState):
+                raise reported_exc from exc
             raise
 
         next_state = _annotate_new_artifacts(
