@@ -99,6 +99,8 @@ class LocalCliBackend:
                 command,
                 cwd=str(repo_root),
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=self.timeout_seconds,
                 shell=False,
@@ -112,22 +114,24 @@ class LocalCliBackend:
             message = _limit_message(str(exc))
             raise AgentBackendError(f"Agent CLI failed to start: {message}") from exc
         latency_seconds = time.monotonic() - started_at
+        stdout = completed.stdout or ""
+        stderr = completed.stderr or ""
         usage = AgentUsage(
             backend="local_cli",
             command=self.command,
             timeout_seconds=self.timeout_seconds,
             exit_code=completed.returncode,
-            stdout_bytes=len(completed.stdout.encode("utf-8")),
-            stderr_bytes=len(completed.stderr.encode("utf-8")),
+            stdout_bytes=len(stdout.encode("utf-8")),
+            stderr_bytes=len(stderr.encode("utf-8")),
             latency_seconds=latency_seconds,
         )
 
         if completed.returncode != 0:
-            error_text = completed.stderr.strip() or completed.stdout.strip()
+            error_text = stderr.strip() or stdout.strip()
             message = _limit_message(error_text) or f"exit {completed.returncode}"
             raise AgentBackendError("Agent CLI failed: " + message)
 
-        text = _output_text(completed.stdout)
+        text = _output_text(stdout)
         if not text:
             raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
 

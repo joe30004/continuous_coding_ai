@@ -3,7 +3,8 @@ import subprocess
 import pytest
 
 from app.config import Settings
-from app.platform_nodes.agent_backends import base, local_cli, profiles as backend_profiles
+from app.platform_nodes.agent_backends import base, local_cli
+from app.platform_nodes.agent_backends import profiles as backend_profiles
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
 from app.workflows.compiler import compile_workflow
@@ -714,11 +715,13 @@ profiles:
 def test_local_cli_backend_extracts_json_result(tmp_path, monkeypatch):
     diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
     payload = '{"type":"result","result":"' + diff.replace("\n", "\\n") + '"}'
-    monkeypatch.setattr(
-        local_cli.subprocess,
-        "run",
-        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=payload, stderr=""),
-    )
+
+    def fake_run(argv, **kwargs):
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        return subprocess.CompletedProcess(argv, 0, stdout=payload, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
     backend = local_cli.LocalCliBackend(
         command=["claude", "-p", "--output-format", "json"],
         timeout_seconds=123,
@@ -728,6 +731,22 @@ def test_local_cli_backend_extracts_json_result(tmp_path, monkeypatch):
     result = backend.generate_patch(prompt="prompt", repo_root=tmp_path)
 
     assert result.text == diff.rstrip()
+
+
+def test_local_cli_backend_handles_missing_output_streams(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        local_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, stdout=None, stderr=None),
+    )
+    backend = local_cli.LocalCliBackend(
+        command=["agent"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    with pytest.raises(base.AgentBackendError, match="Agent CLI failed: exit 1"):
+        backend.generate(prompt="prompt", repo_root=tmp_path)
 
 
 def test_local_cli_backend_replaces_prompt_placeholder(tmp_path, monkeypatch):
@@ -821,7 +840,9 @@ def test_agent_implement_cli_profile_rejects_unknown_profile(tmp_path, monkeypat
         )
 
 
-def test_agent_implement_cli_profile_override_command_requires_argv_permission(tmp_path, monkeypatch):
+def test_agent_implement_cli_profile_override_command_requires_argv_permission(
+    tmp_path, monkeypatch
+):
     profiles_path = tmp_path / "profiles.yaml"
     profiles_path.write_text(
         """version: 1
