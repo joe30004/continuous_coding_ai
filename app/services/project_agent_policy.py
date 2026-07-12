@@ -13,6 +13,7 @@ from app.db.repository import (
     AUTOMATION_DECISION_PROPOSAL_ONLY,
     AUTOMATION_DECISION_WOULD_RUN,
     AUTOMATION_MODE_APPROVAL_REQUIRED,
+    AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_DISABLED,
     AUTOMATION_MODE_PROPOSE_ONLY,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
@@ -179,7 +180,7 @@ def evaluate_shadow_policy(
         return PolicyDecision(mode, AUTOMATION_DECISION_PROPOSAL_ONLY, False, item.risk_level, ["rule_propose_only"], [], [], trace)
     if mode == AUTOMATION_MODE_APPROVAL_REQUIRED:
         return PolicyDecision(mode, AUTOMATION_DECISION_APPROVAL_REQUIRED, False, item.risk_level, ["rule_requires_approval"], [], [], trace)
-    if mode != AUTOMATION_MODE_SHADOW_AUTO_RUN:
+    if mode not in {AUTOMATION_MODE_SHADOW_AUTO_RUN, AUTOMATION_MODE_AUTO_RUN_TO_PR}:
         return PolicyDecision(mode, AUTOMATION_DECISION_BLOCKED, False, item.risk_level, ["unsupported_rule_mode"], [], [], trace)
 
     if budget_snapshot.get("exhausted"):
@@ -199,6 +200,9 @@ def evaluate_shadow_policy(
     for file_path in files:
         matched_denylist.extend(_matches_any(file_path, sensitive_patterns))
         matched_allowlist.extend(_matches_any(file_path, low_risk_patterns))
+    max_changed_files = int(_policy_value(rule, agent, "max_changed_files", 5) or 5)
+    if len(files) > max_changed_files:
+        risk_reasons.append("changed_files_too_many")
     if matched_denylist:
         risk_reasons.append("sensitive_path_matched")
 
@@ -235,7 +239,7 @@ def evaluate_shadow_policy(
         {"name": "concurrency", "snapshot": concurrency_snapshot},
         {"name": "storm", "snapshot": storm_snapshot},
         {"name": "cooldown", "snapshot": cooldown_snapshot},
-        {"name": "files", "files": files, "matched_allowlist": matched_allowlist, "matched_denylist": matched_denylist},
+        {"name": "files", "files": files, "max_changed_files": max_changed_files, "matched_allowlist": matched_allowlist, "matched_denylist": matched_denylist},
         {"name": "commands", "commands": commands, "allowlist": command_allowlist},
         {"name": "risk", "risk_level": item.risk_level, "reasons": risk_reasons},
     ]

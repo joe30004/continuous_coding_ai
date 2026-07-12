@@ -620,9 +620,9 @@ def test_automation_rule_create_exposes_mode_and_decisions_endpoint(sqlite_path)
     )
 
     decisions = client.get(f"/projects/{project['id']}/automation-decisions?would_run=true")
-    invalid = client.post(
+    auto_pr = client.post(
         f"/projects/{project['id']}/automation-rules",
-        json={"name": "Bad", "source_type": "todo-scan", "mode": "auto-run-to-pr"},
+        json={"name": "Autonomous PR", "source_type": "todo-scan", "mode": "auto-run-to-pr"},
     )
 
     assert response.status_code == 201
@@ -631,7 +631,9 @@ def test_automation_rule_create_exposes_mode_and_decisions_endpoint(sqlite_path)
     assert decisions.status_code == 200
     assert decisions.json()[0]["decision"] == "would_run"
     assert decisions.json()[0]["rule_id"] == rule["id"]
-    assert invalid.status_code == 422
+    assert decisions.json()[0]["execution_status"] is None
+    assert auto_pr.status_code == 201
+    assert auto_pr.json()["mode"] == "auto-run-to-pr"
 
 
 def test_automation_rule_fire_is_idempotent_per_window(sqlite_path):

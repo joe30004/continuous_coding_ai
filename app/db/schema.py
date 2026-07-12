@@ -373,6 +373,18 @@ CREATE TABLE IF NOT EXISTS automation_decisions (
   storm_snapshot_json TEXT,
   cooldown_snapshot_json TEXT,
   trace_json TEXT,
+  execution_status TEXT,
+  task_id TEXT,
+  workflow_id TEXT,
+  workflow_run_id TEXT,
+  branch_name TEXT,
+  pull_request_url TEXT,
+  pull_request_number TEXT,
+  verification_summary_json TEXT,
+  artifacts_summary_json TEXT,
+  usage_snapshot_json TEXT,
+  execution_error_json TEXT,
+  completed_at TEXT,
   idempotency_key TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
@@ -985,6 +997,33 @@ def _migrate_automation_decisions_table(connection) -> None:
     )
 
 
+def _migrate_automation_decision_execution_columns(connection) -> None:
+    for column_name, column_type in (
+        ("execution_status", "TEXT"),
+        ("task_id", "TEXT"),
+        ("workflow_id", "TEXT"),
+        ("workflow_run_id", "TEXT"),
+        ("branch_name", "TEXT"),
+        ("pull_request_url", "TEXT"),
+        ("pull_request_number", "TEXT"),
+        ("verification_summary_json", "TEXT"),
+        ("artifacts_summary_json", "TEXT"),
+        ("usage_snapshot_json", "TEXT"),
+        ("execution_error_json", "TEXT"),
+        ("completed_at", "TEXT"),
+    ):
+        if not _table_has_column(connection, "automation_decisions", column_name):
+            connection.execute(f"ALTER TABLE automation_decisions ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_execution_status "
+        "ON automation_decisions(project_id, mode, execution_status, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_pull_request_url "
+        "ON automation_decisions(pull_request_url)"
+    )
+
+
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
     return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
@@ -1101,4 +1140,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_automation_rule_policy_columns(connection)
         _migrate_approval_requests_table(connection)
         _migrate_automation_decisions_table(connection)
+        _migrate_automation_decision_execution_columns(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

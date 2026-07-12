@@ -5,6 +5,9 @@ import pytest
 from app.db.connection import open_connection
 from app.db.repository import (
     AUTOMATION_DECISION_WOULD_RUN,
+    AUTOMATION_EXECUTION_STARTED,
+    AUTOMATION_EXECUTION_SUCCEEDED,
+    AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_FAILED,
@@ -287,6 +290,74 @@ def test_repository_records_shadow_automation_decisions(sqlite_path):
     assert repository.list_automation_decisions(project_id=project.id, would_run=True) == [first]
     assert repository.list_backlog_items_for_policy(project_id=project.id, backlog_item_ids=[item.id]) == [item]
     assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
+def test_repository_tracks_auto_run_to_pr_execution_metadata(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Docs TODO",
+        description="Fix docs TODO",
+        source_type="todo-scan",
+        source_id="docs/readme.md:1:abc",
+    )
+    decision = repository.record_automation_decision(
+        project_id=project.id,
+        project_agent_id=agent.id,
+        project_agent_run_id=run.id,
+        backlog_item_id=item.id,
+        candidate_id=item.source_id,
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        decision=AUTOMATION_DECISION_WOULD_RUN,
+        would_run=True,
+        risk_level="LOW",
+        idempotency_key="decision:auto-pr",
+    )
+
+    started = repository.mark_automation_decision_execution_started(
+        decision.id,
+        task_id="task-1",
+        workflow_id="auto-pr-task-1",
+        branch_name="auto/docs-todo",
+        artifacts_summary={"auto_merge": False},
+    )
+    completed = repository.complete_automation_decision_execution(
+        decision.id,
+        execution_status=AUTOMATION_EXECUTION_SUCCEEDED,
+        workflow_run_id="run-1",
+        pull_request_url="https://example.test/pull/1",
+        pull_request_number="1",
+        verification_summary={"tests": "passed"},
+    )
+
+    assert started.execution_status == AUTOMATION_EXECUTION_STARTED
+    assert started.branch_name == "auto/docs-todo"
+    assert completed.execution_status == AUTOMATION_EXECUTION_SUCCEEDED
+    assert completed.task_id == "task-1"
+    assert completed.workflow_id == "auto-pr-task-1"
+    assert completed.workflow_run_id == "run-1"
+    assert completed.pull_request_url == "https://example.test/pull/1"
+    assert completed.pull_request_number == "1"
+    assert completed.verification_summary == {"tests": "passed"}
+    assert completed.artifacts_summary == {"auto_merge": False}
+    assert repository.count_automation_decisions(
+        project_id=project.id,
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        execution_status=AUTOMATION_EXECUTION_STARTED,
+    ) == 0
+    assert repository.count_automation_decisions(
+        project_id=project.id,
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        would_run=True,
+    ) == 1
+    assert repository.count_automation_decisions(
+        project_id=project.id,
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        execution_status=AUTOMATION_EXECUTION_SUCCEEDED,
+    ) == 1
 
 
 def test_repository_approval_lifecycle_updates_backlog_status(sqlite_path):

@@ -25,6 +25,7 @@ from app.temporal_app.activities import (
 from app.temporal_app.project_agent_activities import (
     apply_project_agent_enabled,
     complete_project_agent_cycle,
+    create_auto_run_to_pr_task,
     create_project_agent_backlog_proposals,
     create_task_for_backlog_item,
     evaluate_project_agent_shadow_autonomy,
@@ -115,6 +116,7 @@ async def main() -> None:
             evaluate_project_agent_shadow_autonomy,
             expire_due_project_agent_approvals,
             select_runnable_project_backlog,
+            create_auto_run_to_pr_task,
             create_task_for_backlog_item,
             record_project_child_completed,
             complete_project_agent_cycle,

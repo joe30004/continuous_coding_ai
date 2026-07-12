@@ -207,7 +207,7 @@ class RunSchedulerResponse(BaseModel):
     items: list[BacklogItemResponse]
 
 
-AutomationRuleMode = Literal["propose-only", "approval-required", "shadow-auto-run", "disabled"]
+AutomationRuleMode = Literal["propose-only", "approval-required", "shadow-auto-run", "auto-run-to-pr", "disabled"]
 
 
 class CreateAutomationRuleRequest(BaseModel):
@@ -263,6 +263,18 @@ class AutomationDecisionResponse(BaseModel):
     storm_snapshot: dict[str, Any] | None
     cooldown_snapshot: dict[str, Any] | None
     trace: dict[str, Any] | None
+    execution_status: str | None = None
+    task_id: str | None = None
+    workflow_id: str | None = None
+    workflow_run_id: str | None = None
+    branch_name: str | None = None
+    pull_request_url: str | None = None
+    pull_request_number: str | None = None
+    verification_summary: dict[str, Any] | None = None
+    artifacts_summary: dict[str, Any] | None = None
+    usage_snapshot: dict[str, Any] | None = None
+    execution_error: dict[str, Any] | None = None
+    completed_at: str | None = None
     idempotency_key: str
     created_at: str
 
@@ -439,6 +451,7 @@ class ProjectAgentObservabilityResponse(BaseModel):
     worker: dict[str, Any]
     budget_usage: dict[str, float | int]
     policy_decisions: dict[str, Any] = Field(default_factory=dict)
+    autonomous_prs: dict[str, Any] = Field(default_factory=dict)
     dead_letter_count: int
     top_failure_reasons: list[FailureReasonSummary]
 

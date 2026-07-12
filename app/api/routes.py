@@ -6667,6 +6667,7 @@ def list_project_automation_decisions(
     mode: Annotated[str | None, Query()] = None,
     decision: Annotated[str | None, Query()] = None,
     would_run: Annotated[bool | None, Query()] = None,
+    execution_status: Annotated[str | None, Query()] = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[AutomationDecisionResponse]:
     if repository.get_project(project_id) is None:
@@ -6681,6 +6682,7 @@ def list_project_automation_decisions(
             mode=mode,
             decision=decision,
             would_run=would_run,
+            execution_status=execution_status,
             limit=limit,
         )
     ]

@@ -113,11 +113,13 @@ PROJECT_AGENT_MODE_ASSISTED = "ASSISTED"
 AUTOMATION_MODE_PROPOSE_ONLY = "propose-only"
 AUTOMATION_MODE_APPROVAL_REQUIRED = "approval-required"
 AUTOMATION_MODE_SHADOW_AUTO_RUN = "shadow-auto-run"
+AUTOMATION_MODE_AUTO_RUN_TO_PR = "auto-run-to-pr"
 AUTOMATION_MODE_DISABLED = "disabled"
 AUTOMATION_RULE_MODES = {
     AUTOMATION_MODE_PROPOSE_ONLY,
     AUTOMATION_MODE_APPROVAL_REQUIRED,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
+    AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_DISABLED,
 }
 AUTOMATION_DECISION_WOULD_RUN = "would_run"
@@ -126,6 +128,14 @@ AUTOMATION_DECISION_APPROVAL_REQUIRED = "approval_required"
 AUTOMATION_DECISION_BLOCKED = "blocked"
 AUTOMATION_DECISION_DELAYED = "delayed"
 AUTOMATION_DECISION_DISABLED = "disabled"
+AUTOMATION_EXECUTION_STARTED = "STARTED"
+AUTOMATION_EXECUTION_SUCCEEDED = "SUCCEEDED"
+AUTOMATION_EXECUTION_FAILED = "FAILED"
+AUTOMATION_EXECUTION_STATUSES = {
+    AUTOMATION_EXECUTION_STARTED,
+    AUTOMATION_EXECUTION_SUCCEEDED,
+    AUTOMATION_EXECUTION_FAILED,
+}
 PROJECT_AGENT_STATE_IDLE = "IDLE"
 PROJECT_AGENT_STATE_RUNNING = "RUNNING"
 PROJECT_AGENT_STATE_DISABLED = "DISABLED"
@@ -403,6 +413,18 @@ class AutomationDecisionRecord:
     storm_snapshot: dict[str, Any] | None
     cooldown_snapshot: dict[str, Any] | None
     trace: dict[str, Any] | None
+    execution_status: str | None
+    task_id: str | None
+    workflow_id: str | None
+    workflow_run_id: str | None
+    branch_name: str | None
+    pull_request_url: str | None
+    pull_request_number: str | None
+    verification_summary: dict[str, Any] | None
+    artifacts_summary: dict[str, Any] | None
+    usage_snapshot: dict[str, Any] | None
+    execution_error: dict[str, Any] | None
+    completed_at: str | None
     idempotency_key: str
     created_at: str
 
@@ -970,6 +992,18 @@ def _automation_decision_from_row(row: Any) -> AutomationDecisionRecord:
         storm_snapshot=_decode_json(row["storm_snapshot_json"]),
         cooldown_snapshot=_decode_json(row["cooldown_snapshot_json"]),
         trace=_decode_json(row["trace_json"]),
+        execution_status=row["execution_status"] if _row_has_column(row, "execution_status") else None,
+        task_id=row["task_id"] if _row_has_column(row, "task_id") else None,
+        workflow_id=row["workflow_id"] if _row_has_column(row, "workflow_id") else None,
+        workflow_run_id=row["workflow_run_id"] if _row_has_column(row, "workflow_run_id") else None,
+        branch_name=row["branch_name"] if _row_has_column(row, "branch_name") else None,
+        pull_request_url=row["pull_request_url"] if _row_has_column(row, "pull_request_url") else None,
+        pull_request_number=row["pull_request_number"] if _row_has_column(row, "pull_request_number") else None,
+        verification_summary=_decode_json(row["verification_summary_json"] if _row_has_column(row, "verification_summary_json") else None),
+        artifacts_summary=_decode_json(row["artifacts_summary_json"] if _row_has_column(row, "artifacts_summary_json") else None),
+        usage_snapshot=_decode_json(row["usage_snapshot_json"] if _row_has_column(row, "usage_snapshot_json") else None),
+        execution_error=_decode_json(row["execution_error_json"] if _row_has_column(row, "execution_error_json") else None),
+        completed_at=_format_optional_timestamp(row["completed_at"] if _row_has_column(row, "completed_at") else None),
         idempotency_key=row["idempotency_key"],
         created_at=_format_timestamp(row["created_at"]),
     )
@@ -1835,7 +1869,7 @@ class TaskRepository:
                 f"""
                 SELECT key, value_json
                 FROM project_state
-                {project_clause + (' AND' if project_clause else 'WHERE')} key IN (?, ?, ?, ?, ?, ?)
+                {project_clause + (' AND' if project_clause else 'WHERE')} key IN (?, ?, ?, ?, ?, ?, ?)
                 ORDER BY updated_at DESC
                 """,
                 (
@@ -1846,6 +1880,7 @@ class TaskRepository:
                     "last_approval_expiration",
                     "last_budget_block",
                     "last_child_workflow_started",
+                    "last_auto_run_to_pr_started",
                 ),
             ).fetchall()
             backlog_dead_row = connection.execute(
@@ -1888,6 +1923,15 @@ class TaskRepository:
                 LIMIT 100
                 """,
                 (*project_parameters, PROJECT_AGENT_RUN_FAILED),
+            ).fetchall()
+            auto_pr_rows = connection.execute(
+                f"""
+                SELECT execution_status, COUNT(*) AS count
+                FROM automation_decisions
+                {project_clause + (' AND' if project_clause else 'WHERE')} mode = ?
+                GROUP BY execution_status
+                """,
+                (*project_parameters, AUTOMATION_MODE_AUTO_RUN_TO_PR),
             ).fetchall()
 
         approval_ages = [age_seconds(row["requested_at"]) or 0.0 for row in approval_rows]
@@ -1942,6 +1986,10 @@ class TaskRepository:
             },
             "budget_usage": budget_usage,
             "policy_decisions": policy_decisions,
+            "autonomous_prs": {
+                str(row["execution_status"] or "NONE"): int(row["count"])
+                for row in auto_pr_rows
+            },
             "dead_letter_count": int(backlog_dead_row["count"]) + int(task_dead_row["count"]),
             "top_failure_reasons": top_failure_reasons,
         }
@@ -3526,6 +3574,95 @@ class TaskRepository:
             ).fetchone()
         return _automation_decision_from_row(row)
 
+    def mark_automation_decision_execution_started(
+        self,
+        automation_decision_id: str,
+        *,
+        task_id: str,
+        workflow_id: str,
+        branch_name: str | None = None,
+        artifacts_summary: dict[str, Any] | None = None,
+        usage_snapshot: dict[str, Any] | None = None,
+    ) -> AutomationDecisionRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE automation_decisions
+                SET execution_status = COALESCE(execution_status, ?),
+                    task_id = COALESCE(task_id, ?),
+                    workflow_id = COALESCE(workflow_id, ?),
+                    branch_name = COALESCE(branch_name, ?),
+                    artifacts_summary_json = COALESCE(?, artifacts_summary_json),
+                    usage_snapshot_json = COALESCE(?, usage_snapshot_json)
+                WHERE id = ?
+                """,
+                (
+                    AUTOMATION_EXECUTION_STARTED,
+                    task_id,
+                    workflow_id,
+                    branch_name,
+                    _bounded_json_dumps(artifacts_summary),
+                    _bounded_json_dumps(usage_snapshot),
+                    automation_decision_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM automation_decisions WHERE id = ?",
+                (automation_decision_id,),
+            ).fetchone()
+        return _automation_decision_from_row(row) if row else None
+
+    def complete_automation_decision_execution(
+        self,
+        automation_decision_id: str,
+        *,
+        execution_status: str,
+        workflow_run_id: str | None = None,
+        pull_request_url: str | None = None,
+        pull_request_number: str | None = None,
+        verification_summary: dict[str, Any] | None = None,
+        artifacts_summary: dict[str, Any] | None = None,
+        usage_snapshot: dict[str, Any] | None = None,
+        execution_error: dict[str, Any] | None = None,
+    ) -> AutomationDecisionRecord | None:
+        if execution_status not in AUTOMATION_EXECUTION_STATUSES:
+            raise ValueError(f"Unsupported automation execution status: {execution_status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE automation_decisions
+                SET execution_status = ?,
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    pull_request_url = COALESCE(?, pull_request_url),
+                    pull_request_number = COALESCE(?, pull_request_number),
+                    verification_summary_json = COALESCE(?, verification_summary_json),
+                    artifacts_summary_json = COALESCE(?, artifacts_summary_json),
+                    usage_snapshot_json = COALESCE(?, usage_snapshot_json),
+                    execution_error_json = COALESCE(?, execution_error_json),
+                    completed_at = COALESCE(completed_at, ?)
+                WHERE id = ?
+                """,
+                (
+                    execution_status,
+                    workflow_run_id,
+                    pull_request_url,
+                    pull_request_number,
+                    _bounded_json_dumps(verification_summary),
+                    _bounded_json_dumps(artifacts_summary),
+                    _bounded_json_dumps(usage_snapshot),
+                    _bounded_json_dumps(execution_error),
+                    now,
+                    automation_decision_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM automation_decisions WHERE id = ?",
+                (automation_decision_id,),
+            ).fetchone()
+        return _automation_decision_from_row(row) if row else None
+
     def list_automation_decisions(
         self,
         *,
@@ -3536,6 +3673,7 @@ class TaskRepository:
         mode: str | None = None,
         decision: str | None = None,
         would_run: bool | None = None,
+        execution_status: str | None = None,
         limit: int = 50,
     ) -> list[AutomationDecisionRecord]:
         limit = max(1, min(limit, 200))
@@ -3548,6 +3686,7 @@ class TaskRepository:
             ("rule_id", rule_id),
             ("mode", mode),
             ("decision", decision),
+            ("execution_status", execution_status),
         ):
             if value is not None:
                 clauses.append(f"{column} = ?")
@@ -3577,10 +3716,11 @@ class TaskRepository:
         would_run: bool | None = None,
         since: str | None = None,
         rule_id: str | None = None,
+        execution_status: str | None = None,
     ) -> int:
         clauses = ["project_id = ?"]
         parameters: list[Any] = [project_id]
-        for column, value in (("mode", mode), ("decision", decision), ("rule_id", rule_id)):
+        for column, value in (("mode", mode), ("decision", decision), ("rule_id", rule_id), ("execution_status", execution_status)):
             if value is not None:
                 clauses.append(f"{column} = ?")
                 parameters.append(value)

@@ -183,12 +183,20 @@ class ProjectAgentWorkflow:
                 )
 
                 async def run_child(item: dict) -> dict:
-                    child = await workflow.execute_activity(
-                        "create_task_for_backlog_item",
-                        args=[project_agent_id, run_id, item["backlog_item_id"]],
-                        start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
-                        retry_policy=SHORT_RETRY,
-                    )
+                    if item.get("execution_mode") == "auto-run-to-pr":
+                        child = await workflow.execute_activity(
+                            "create_auto_run_to_pr_task",
+                            args=[project_agent_id, run_id, item["backlog_item_id"], item["automation_decision_id"]],
+                            start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
+                    else:
+                        child = await workflow.execute_activity(
+                            "create_task_for_backlog_item",
+                            args=[project_agent_id, run_id, item["backlog_item_id"]],
+                            start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
                     try:
                         handle = await workflow.start_child_workflow(
                             TaskWorkflow.run,

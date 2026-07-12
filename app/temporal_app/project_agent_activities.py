@@ -9,6 +9,10 @@ from temporalio import activity
 
 from app.db.repository import (
     AUTOMATION_DECISION_WOULD_RUN,
+    AUTOMATION_EXECUTION_FAILED,
+    AUTOMATION_EXECUTION_STARTED,
+    AUTOMATION_EXECUTION_SUCCEEDED,
+    AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_PENDING,
@@ -32,6 +36,11 @@ MAX_TODO_CANDIDATES = 20
 MAX_TODO_FILES = 100
 TEXT_SUFFIXES = {".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".yml", ".yaml", ".txt"}
 SKIPPED_DIRS = {".git", ".claude", ".venv", "venv", "node_modules", "__pycache__"}
+AUTO_RUN_TO_PR_PIPELINE = [
+    {"step_key": "requirements", "step_name": "需求理解与安全边界", "workflow_id": "requirement_breakdown"},
+    {"step_key": "development", "step_name": "隔离分支实现与验证", "workflow_id": "development_implementation"},
+    {"step_key": "pr_review", "step_name": "PR 生成前审查", "workflow_id": "pr_review"},
+]
 
 
 def _next_wakeup_timestamp(seconds: int = DEFAULT_WAKEUP_SECONDS) -> str:
@@ -81,6 +90,18 @@ def _budget_exhausted(repository: TaskRepository, project_id: str, daily_budget:
         usage_date=current_timestamp()[:10],
     )
     return float(usage["cost"]) >= daily_budget
+
+
+def _safe_branch_segment(value: str) -> str:
+    chars = [character.lower() if character.isalnum() else "-" for character in value]
+    segment = "".join(chars).strip("-")
+    while "--" in segment:
+        segment = segment.replace("--", "-")
+    return segment[:48] or "task"
+
+
+def _auto_run_branch_name(backlog_item_id: str, title: str) -> str:
+    return f"auto/{backlog_item_id[:8]}-{_safe_branch_segment(title)}"[:100].rstrip("-/")
 
 
 def _safe_todo_candidates(project_id: str, repo_path: str) -> list[dict[str, Any]]:
@@ -306,6 +327,12 @@ async def evaluate_project_agent_shadow_autonomy(
         would_run=True,
         since=f"{today}T00:00:00",
     )
+    daily_auto_pr_count = repository.count_automation_decisions(
+        project_id=agent.project_id,
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        would_run=True,
+        since=f"{today}T00:00:00",
+    )
 
     proposal_ids = [str(item_id) for item_id in proposal_decision.get("proposal_ids") or []]
     items = repository.list_backlog_items_for_policy(
@@ -322,11 +349,20 @@ async def evaluate_project_agent_shadow_autonomy(
         pending_count = len(repository.list_backlog_items(project_id=agent.project_id, status=BACKLOG_STATUS_PENDING, limit=200))
         rule_policy = (rule.policy or {}) if rule else {}
         max_pending = int(rule_policy.get("max_pending_backlog") or autonomy_settings.get("max_pending_backlog_per_source") or 20)
+        mode = rule.mode if rule else None
+        if mode == AUTOMATION_MODE_AUTO_RUN_TO_PR:
+            max_auto_pr_per_day = int(rule_policy.get("max_auto_pr_per_day") or autonomy_settings.get("max_auto_pr_per_day") or 1)
+            daily_count = daily_auto_pr_count
+            cap = max_auto_pr_per_day
+        else:
+            daily_count = daily_would_run_count
+            cap = int(rule_policy.get("daily_auto_candidate_cap") or daily_cap)
         storm_snapshot = {
             "pending_count": pending_count,
             "max_pending": max_pending,
-            "daily_would_run_count": daily_would_run_count,
-            "daily_cap": int(rule_policy.get("daily_auto_candidate_cap") or daily_cap),
+            "daily_would_run_count": daily_count,
+            "daily_auto_pr_count": daily_auto_pr_count,
+            "daily_cap": cap,
         }
         cooldown_until = rule.cooldown_until if rule else None
         cooldown_snapshot = {
@@ -373,7 +409,10 @@ async def evaluate_project_agent_shadow_autonomy(
             idempotency_key=idempotency_key,
         )
         if policy_decision.would_run:
-            daily_would_run_count += 1
+            if policy_decision.mode == AUTOMATION_MODE_AUTO_RUN_TO_PR:
+                daily_auto_pr_count += 1
+            else:
+                daily_would_run_count += 1
         counts[record.decision] = counts.get(record.decision, 0) + 1
         for reason in policy_decision.risk_reasons:
             top_reasons[reason] = top_reasons.get(reason, 0) + 1
@@ -394,6 +433,7 @@ async def evaluate_project_agent_shadow_autonomy(
         "run_id": run_id,
         "evaluated_count": len(decisions),
         "would_run_count": counts.get(AUTOMATION_DECISION_WOULD_RUN, 0),
+        "auto_run_to_pr_count": daily_auto_pr_count,
         "decision_counts": counts,
         "decision_ids": [decision["automation_decision_id"] for decision in decisions],
         "top_risk_reasons": [
@@ -452,7 +492,28 @@ async def select_runnable_project_backlog(
         if item is None:
             break
         approved = repository.get_approved_approval_for_backlog_item(item.id)
-        if (item.risk_level == "LOW" and item.source_type in allowed_sources) or approved is not None:
+        if item.risk_level == "LOW" and item.source_type in allowed_sources:
+            decision = repository.list_automation_decisions(
+                project_id=agent.project_id,
+                backlog_item_id=item.id,
+                mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+                decision=AUTOMATION_DECISION_WOULD_RUN,
+                would_run=True,
+                limit=1,
+            )
+            if decision:
+                runnable.append(
+                    {
+                        "backlog_item_id": item.id,
+                        "title": item.title,
+                        "automation_decision_id": decision[0].id,
+                        "execution_mode": AUTOMATION_MODE_AUTO_RUN_TO_PR,
+                    }
+                )
+                continue
+            runnable.append({"backlog_item_id": item.id, "title": item.title})
+            continue
+        if approved is not None:
             runnable.append({"backlog_item_id": item.id, "title": item.title})
             continue
         risk_reason = "Assisted project agent requires approval before running this backlog item."
@@ -479,6 +540,86 @@ async def select_runnable_project_backlog(
             source_run_id=run_id,
         )
     return runnable
+
+
+@activity.defn
+async def create_auto_run_to_pr_task(
+    project_agent_id: str,
+    run_id: str,
+    backlog_item_id: str,
+    automation_decision_id: str,
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+    item = repository.get_backlog_item(backlog_item_id)
+    if item is None:
+        raise ValueError(f"Backlog item not found: {backlog_item_id}")
+    if item.task_id:
+        return {
+            "backlog_item_id": item.id,
+            "task_id": item.task_id,
+            "workflow_id": item.workflow_id or f"task-{item.task_id}",
+            "automation_decision_id": automation_decision_id,
+            "already_created": True,
+        }
+
+    branch_name = _auto_run_branch_name(item.id, item.title)
+    task_description = "\n\n".join(
+        [
+            item.description,
+            "Phase 6 constrained auto-run-to-PR guardrails:",
+            f"- Autonomous source decision: {automation_decision_id}",
+            f"- Required isolated branch: {branch_name}",
+            "- Open a PR for human review only; do not merge automatically.",
+            "- Respect policy allowlists, changed-file and diff limits, and configured validation commands.",
+        ]
+    )
+    task = repository.create_task(
+        item.title,
+        task_description,
+        project_id=item.project_id,
+        pipeline_steps=AUTO_RUN_TO_PR_PIPELINE,
+    )
+    workflow_id = f"auto-pr-{task.id}"
+    updated = repository.mark_backlog_item_queued(item.id, task_id=task.id, workflow_id=workflow_id)
+    repository.mark_automation_decision_execution_started(
+        automation_decision_id,
+        task_id=task.id,
+        workflow_id=workflow_id,
+        branch_name=branch_name,
+        artifacts_summary={
+            "mode": AUTOMATION_MODE_AUTO_RUN_TO_PR,
+            "branch_name": branch_name,
+            "pipeline": AUTO_RUN_TO_PR_PIPELINE,
+            "human_reviewer_required": True,
+            "auto_merge": False,
+        },
+    )
+    repository.upsert_project_state(
+        project_id=agent.project_id,
+        key="last_auto_run_to_pr_started",
+        value={
+            "run_id": run_id,
+            "automation_decision_id": automation_decision_id,
+            "backlog_item_id": item.id,
+            "task_id": task.id,
+            "workflow_id": workflow_id,
+            "branch_name": branch_name,
+            "auto_merge": False,
+        },
+        source_run_id=run_id,
+    )
+    return {
+        "backlog_item_id": item.id,
+        "task_id": task.id,
+        "workflow_id": workflow_id,
+        "automation_decision_id": automation_decision_id,
+        "branch_name": branch_name,
+        "backlog_status": updated.status if updated else None,
+        "already_created": False,
+    }
 
 
 @activity.defn
@@ -537,14 +678,33 @@ async def record_project_child_completed(
     agent = repository.get_project_agent(project_agent_id)
     if agent is None:
         raise ValueError(f"Project agent not found: {project_agent_id}")
+    status_value = (result or {}).get("status") if result else "FAILED"
     summary = {
         "run_id": run_id,
         "backlog_item_id": child.get("backlog_item_id"),
         "task_id": child.get("task_id"),
         "workflow_id": child.get("workflow_id"),
-        "status": (result or {}).get("status") if result else "FAILED",
+        "status": status_value,
         "error": error,
     }
+    automation_decision_id = child.get("automation_decision_id")
+    if automation_decision_id:
+        succeeded = status_value == "SUCCEEDED"
+        repository.complete_automation_decision_execution(
+            automation_decision_id,
+            execution_status=AUTOMATION_EXECUTION_SUCCEEDED if succeeded else AUTOMATION_EXECUTION_FAILED,
+            verification_summary={"child_result": result} if result else None,
+            artifacts_summary={
+                "branch_name": child.get("branch_name"),
+                "workflow_id": child.get("workflow_id"),
+                "task_id": child.get("task_id"),
+                "pull_request_created": False,
+                "pull_request_required": True,
+                "human_reviewer_required": True,
+                "auto_merge": False,
+            },
+            execution_error=error,
+        )
     repository.upsert_project_state(
         project_id=agent.project_id,
         key="last_child_workflow_completed",

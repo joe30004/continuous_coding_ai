@@ -1,6 +1,8 @@
 import pytest
 
 from app.db.repository import (
+    AUTOMATION_EXECUTION_STARTED,
+    AUTOMATION_MODE_AUTO_RUN_TO_PR,
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_QUEUED,
     BACKLOG_STATUS_WAITING_FOR_APPROVAL,
@@ -135,6 +137,66 @@ async def test_shadow_auto_run_blocks_sensitive_path(sqlite_path, monkeypatch):
     decision = repository.list_automation_decisions(project_id=project.id)[0]
     assert "sensitive_path_matched" in decision.risk_reasons
     assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
+async def test_auto_run_to_pr_policy_decision_creates_autonomous_pipeline_task(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    repository.ensure_builtin_workflow_definitions()
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["todo-scan"]},
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Docs auto PR",
+        source_type="todo-scan",
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        payload={"files": ["docs/readme.md"], "diff_lines": 5},
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Docs TODO",
+        description="Fix docs TODO",
+        source_type="todo-scan",
+        source_id="docs/readme.md:1:abc",
+        rule_id=rule.id,
+        risk_level="LOW",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    summary = await activities.evaluate_project_agent_shadow_autonomy(
+        agent.id,
+        run.id,
+        {"candidate_count": 1},
+        {"proposal_ids": [item.id]},
+    )
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=1)
+    child = await activities.create_auto_run_to_pr_task(
+        agent.id,
+        run.id,
+        runnable[0]["backlog_item_id"],
+        runnable[0]["automation_decision_id"],
+    )
+    decision = repository.list_automation_decisions(project_id=project.id, mode=AUTOMATION_MODE_AUTO_RUN_TO_PR)[0]
+    pipeline_steps = repository.list_task_pipeline_steps(child["task_id"])
+
+    assert summary["would_run_count"] == 1
+    assert runnable[0]["execution_mode"] == AUTOMATION_MODE_AUTO_RUN_TO_PR
+    assert child["workflow_id"].startswith("auto-pr-")
+    assert child["branch_name"].startswith("auto/")
+    assert decision.execution_status == AUTOMATION_EXECUTION_STARTED
+    assert decision.task_id == child["task_id"]
+    assert decision.workflow_id == child["workflow_id"]
+    assert decision.branch_name == child["branch_name"]
+    assert decision.artifacts_summary["auto_merge"] is False
+    assert [step.workflow_id for step in pipeline_steps] == [
+        "requirement_breakdown",
+        "development_implementation",
+        "pr_review",
+    ]
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_QUEUED
 
 
 async def test_assisted_mode_returns_no_runnable_work_by_default(sqlite_path, monkeypatch):
