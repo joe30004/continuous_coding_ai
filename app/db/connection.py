@@ -2,12 +2,12 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 
-from app.config import get_settings
+from app.config import get_settings, resolve_app_path
 
 
 @contextmanager
 def open_connection(sqlite_path: str | None = None) -> Iterator[sqlite3.Connection]:
-    path = sqlite_path or get_settings().sqlite_path
+    path = resolve_app_path(sqlite_path or get_settings().sqlite_path)
     connection = sqlite3.connect(path)
     connection.row_factory = sqlite3.Row
     try:

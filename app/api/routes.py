@@ -97,12 +97,14 @@ from app.workflows.validator import WorkflowValidationError, validate_workflow
 router = APIRouter()
 
 
-def get_repository() -> TaskRepository:
-    return TaskRepository()
+SettingsDep = Annotated[Settings, Depends(get_settings)]
+
+
+def get_repository(settings: SettingsDep) -> TaskRepository:
+    return TaskRepository(settings.sqlite_path)
 
 
 RepositoryDep = Annotated[TaskRepository, Depends(get_repository)]
-SettingsDep = Annotated[Settings, Depends(get_settings)]
 TemporalClientDep = Annotated[object, Depends(get_temporal_client)]
 
 

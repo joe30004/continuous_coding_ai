@@ -1,7 +1,9 @@
 from datetime import datetime
+from pathlib import Path
 
 import pytest
 
+from app.config import Settings, resolve_app_path
 from app.db.connection import open_connection
 from app.db.repository import (
     AUTOMATION_DECISION_WOULD_RUN,
@@ -43,6 +45,20 @@ def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
 
     assert timestamp.endswith("+08:00")
     assert parsed.microsecond == 0
+
+
+def test_settings_normalizes_relative_sqlite_path():
+    settings = Settings(sqlite_path="relative-task-manager.db")
+
+    assert Path(settings.sqlite_path).is_absolute()
+    assert settings.sqlite_path == resolve_app_path("relative-task-manager.db")
+
+
+def test_repository_normalizes_sqlite_path():
+    repository = TaskRepository("relative-task-manager.db")
+
+    assert Path(repository.sqlite_path).is_absolute()
+    assert repository.sqlite_path == resolve_app_path("relative-task-manager.db")
 
 
 def test_repository_creates_and_reads_project(sqlite_path):

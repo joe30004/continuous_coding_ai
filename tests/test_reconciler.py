@@ -6,6 +6,12 @@ from app.db.repository import (
     BACKLOG_STATUS_DEAD_LETTER,
     BACKLOG_STATUS_QUEUED,
     TASK_STATUS_DEAD_LETTER,
+    TASK_STATUS_FAILED,
+    TASK_STATUS_QUEUED,
+    TASK_STATUS_SUCCEEDED,
+    WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_QUEUED,
+    WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_START_OUTBOX_ACKED,
     TaskRepository,
 )
@@ -13,8 +19,9 @@ from app.services.reconciler import reconcile_once
 
 
 class FakeWorkflowHandle:
-    def __init__(self, run_id: str | None = "run-id") -> None:
+    def __init__(self, run_id: str | None = "run-id", status: str | None = None) -> None:
         self.run_id = run_id
+        self.status = status
 
     async def describe(self):
         return self
@@ -27,10 +34,12 @@ class RecordingTemporalClient:
         exc: Exception | None = None,
         existing_run_id: str | None = None,
         describe_run_ids: list[str | None] | None = None,
+        describe_statuses: dict[str, str] | None = None,
     ) -> None:
         self.exc = exc
         self.existing_run_id = existing_run_id
         self.describe_run_ids = list(describe_run_ids or [])
+        self.describe_statuses = describe_statuses or {}
         self.calls = []
 
     async def start_workflow(self, *args, **kwargs):
@@ -39,10 +48,13 @@ class RecordingTemporalClient:
             raise self.exc
         return FakeWorkflowHandle("started-run-id")
 
-    def get_workflow_handle(self, workflow_id: str):
+    def get_workflow_handle(self, workflow_id: str, run_id: str | None = None):
         if self.describe_run_ids:
-            return FakeWorkflowHandle(self.describe_run_ids.pop(0))
-        return FakeWorkflowHandle(self.existing_run_id)
+            return FakeWorkflowHandle(
+                self.describe_run_ids.pop(0),
+                self.describe_statuses.get(workflow_id),
+            )
+        return FakeWorkflowHandle(run_id or self.existing_run_id, self.describe_statuses.get(workflow_id))
 
 
 @pytest.mark.asyncio
@@ -146,3 +158,120 @@ async def test_reconciler_dead_letters_after_repeated_start_failures(sqlite_path
     assert updated_task.status == TASK_STATUS_DEAD_LETTER
     assert updated_item is not None
     assert updated_item.status == BACKLOG_STATUS_DEAD_LETTER
+
+
+@pytest.mark.asyncio
+async def test_reconciler_marks_failed_when_temporal_workflow_failed(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="failed-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    temporal = RecordingTemporalClient(
+        describe_statuses={f"task-{task.id}": "FAILED"},
+    )
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.terminal_reconciled == 1
+    updated_task = repository.get_task(task.id)
+    updated_run = repository.get_workflow_run(workflow_run.id)
+    detail = repository.get_task_detail(task.id)
+    assert updated_task is not None
+    assert updated_task.status == TASK_STATUS_FAILED
+    assert updated_run is not None
+    assert updated_run.status == WORKFLOW_RUN_FAILED
+    assert detail is not None
+    assert detail.events[-1].type == "TASK_FAILED"
+    assert detail.events[-1].payload["source"] == "temporal_reconciler"
+    assert detail.events[-1].payload["temporal_status"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_terminal_event_is_idempotent(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="failed-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    temporal = RecordingTemporalClient(describe_statuses={f"task-{task.id}": "FAILED"})
+
+    await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+    await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    reconciliation_events = [
+        event
+        for event in detail.events
+        if event.payload and event.payload.get("source") == "temporal_reconciler"
+    ]
+    assert len(reconciliation_events) == 1
+
+
+@pytest.mark.asyncio
+async def test_reconciler_leaves_nonterminal_temporal_workflow_unchanged(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="running-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    temporal = RecordingTemporalClient(describe_statuses={f"task-{task.id}": "RUNNING"})
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.terminal_reconciled == 0
+    assert repository.get_task(task.id).status == TASK_STATUS_QUEUED
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_QUEUED
+
+
+@pytest.mark.asyncio
+async def test_reconciler_marks_succeeded_when_temporal_workflow_completed(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="completed-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    temporal = RecordingTemporalClient(describe_statuses={f"task-{task.id}": "COMPLETED"})
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.terminal_reconciled == 1
+    assert repository.get_task(task.id).status == TASK_STATUS_SUCCEEDED
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_SUCCEEDED

@@ -41,6 +41,13 @@ class TaskWorkflowResult:
     workflow_run_id: str | None = None
 
 
+def _require_task(repository: TaskRepository, task_id: str):
+    task = repository.get_task(task_id)
+    if task is None:
+        raise ValueError(f"Task not found: {task_id}")
+    return task
+
+
 def _previous_workflow_run_ids(workflow_run_input: dict | None) -> list[str]:
     previous_results = (workflow_run_input or {}).get("previous_results", [])
     if not isinstance(previous_results, list):
@@ -345,6 +352,7 @@ class GraphProgressRecorder:
 @activity.defn
 async def mark_task_running(task_id: str) -> None:
     repository = TaskRepository()
+    _require_task(repository, task_id)
     repository.update_task_status(task_id, TASK_STATUS_RUNNING)
     workflow_run = repository.get_latest_workflow_run_for_task(task_id)
     if workflow_run:
@@ -530,6 +538,9 @@ async def complete_pipeline_step(result: dict) -> dict:
     workflow_run = repository.get_workflow_run(workflow_run_id)
     if workflow_run is None:
         raise ValueError(f"Workflow run not found: {workflow_run_id}")
+    if workflow_run.task_id != task_id:
+        raise ValueError(f"Workflow run {workflow_run_id} does not belong to task {task_id}")
+    _require_task(repository, task_id)
     if status == TASK_STATUS_SUCCEEDED:
         repository.complete_workflow_run(
             workflow_run_id,
@@ -567,6 +578,7 @@ async def complete_pipeline_step(result: dict) -> dict:
 @activity.defn
 async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
     repository = TaskRepository()
+    _require_task(repository, task_id)
     artifact_count = sum(int(result.get("artifact_count", 0)) for result in results)
     workflow_run_ids = [result.get("workflow_run_id") for result in results if result.get("workflow_run_id")]
     repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
@@ -593,6 +605,7 @@ async def finalize_task(result: dict) -> None:
     task_id = result["task_id"]
     status = result.get("status", TASK_STATUS_SUCCEEDED)
     repository = TaskRepository()
+    _require_task(repository, task_id)
     workflow_run_id = result.get("workflow_run_id")
     workflow_run = (
         repository.get_workflow_run(workflow_run_id)
@@ -638,6 +651,7 @@ async def finalize_task(result: dict) -> None:
 @activity.defn
 async def mark_task_failed(task_id: str, reason: str) -> None:
     repository = TaskRepository()
+    _require_task(repository, task_id)
     repository.update_task_status(task_id, TASK_STATUS_FAILED)
     workflow_run = repository.get_latest_workflow_run_for_task(task_id)
     if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:

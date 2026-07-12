@@ -193,6 +193,48 @@ async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypat
     assert detail.events[-1].payload == {"reason": "boom"}
 
 
+async def test_mark_task_running_missing_task_raises_value_error(sqlite_path, monkeypatch):
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Task not found: missing"):
+        await activities.mark_task_running("missing")
+
+
+async def test_mark_task_failed_missing_task_raises_value_error(sqlite_path, monkeypatch):
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Task not found: missing"):
+        await activities.mark_task_failed("missing", "boom")
+
+
+async def test_finalize_task_missing_task_raises_value_error(sqlite_path, monkeypatch):
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Task not found: missing"):
+        await activities.finalize_task(
+            {"task_id": "missing", "status": TASK_STATUS_FAILED, "error": "boom"}
+        )
+
+
+async def test_complete_pipeline_step_rejects_mismatched_task_id(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status="RUNNING")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(
+        ValueError,
+        match=f"Workflow run {workflow_run.id} does not belong to task missing",
+    ):
+        await activities.complete_pipeline_step(
+            {
+                "task_id": "missing",
+                "workflow_run_id": workflow_run.id,
+                "status": TASK_STATUS_SUCCEEDED,
+            }
+        )
+
+
 async def test_run_task_graph_missing_task_raises_value_error(sqlite_path, monkeypatch):
     patch_activity_repository(monkeypatch, sqlite_path)
 

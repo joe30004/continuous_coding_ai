@@ -1,6 +1,19 @@
 from functools import lru_cache
+from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def resolve_app_path(value: str) -> str:
+    if value == ":memory:":
+        return value
+    path = Path(value).expanduser()
+    if not path.is_absolute():
+        path = PROJECT_ROOT / path
+    return str(path.resolve())
 
 
 class Settings(BaseSettings):
@@ -18,6 +31,11 @@ class Settings(BaseSettings):
     claude_max_tokens: int = 64000
     claude_effort: str = "high"
     agent_backend_profiles_path: str = "./agent_backend_profiles.yaml"
+
+    @field_validator("sqlite_path")
+    @classmethod
+    def normalize_sqlite_path(cls, value: str) -> str:
+        return resolve_app_path(value)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 

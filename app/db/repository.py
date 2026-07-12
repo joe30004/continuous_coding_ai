@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from app.config import get_settings, resolve_app_path
 from app.db.connection import open_connection
 from app.db.schema import (
     DEFAULT_PROJECT_BRANCH,
@@ -1152,7 +1153,7 @@ def _approval_request_from_row(row: Any) -> ApprovalRequestRecord:
 
 class TaskRepository:
     def __init__(self, sqlite_path: str | None = None) -> None:
-        self.sqlite_path = sqlite_path
+        self.sqlite_path = resolve_app_path(sqlite_path or get_settings().sqlite_path)
 
     def ensure_default_project(self) -> ProjectRecord:
         now = current_timestamp()
@@ -4508,6 +4509,21 @@ class TaskRepository:
                 (task_id,),
             ).fetchone()
         return _workflow_run_from_row(row) if row else None
+
+    def list_active_temporal_workflow_runs(self, *, limit: int = 100) -> list[WorkflowRunRecord]:
+        limit = max(1, min(limit, 200))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE temporal_workflow_id IS NOT NULL
+                  AND status IN (?, ?)
+                ORDER BY updated_at ASC
+                LIMIT ?
+                """,
+                (WORKFLOW_RUN_QUEUED, WORKFLOW_RUN_RUNNING, limit),
+            ).fetchall()
+        return [_workflow_run_from_row(row) for row in rows]
 
     def list_workflow_runs_for_task(self, task_id: str) -> list[WorkflowRunRecord]:
         with open_connection(self.sqlite_path) as connection:
