@@ -14,6 +14,18 @@ profiles:
       - plan
     timeout_seconds: 600
 
+  claude_patch:
+    type: local_cli
+    description: Claude Code CLI in print mode for unified diff patch generation
+    command:
+      - claude
+      - -p
+      - --input-format
+      - text
+      - --output-format
+      - text
+    timeout_seconds: 600
+
   codex:
     type: local_cli
     description: Codex CLI profile

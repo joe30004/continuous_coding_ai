@@ -11,6 +11,8 @@ from app.config import Settings, get_settings
 from app.platform_nodes.agent_backends.base import AgentBackendError
 from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
 
+DEFAULT_LOCAL_CLI_PROFILE = "claude_code"
+DEFAULT_PATCH_LOCAL_CLI_PROFILE = "claude_patch"
 DEFAULT_LOCAL_CLI_COMMAND = [
     "claude",
     "-p",
@@ -20,6 +22,14 @@ DEFAULT_LOCAL_CLI_COMMAND = [
     "json",
     "--permission-mode",
     "plan",
+]
+DEFAULT_PATCH_LOCAL_CLI_COMMAND = [
+    "claude",
+    "-p",
+    "--input-format",
+    "text",
+    "--output-format",
+    "text",
 ]
 DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS = 600
 _MAX_PROFILE_CONFIG_BYTES = 64 * 1024
@@ -39,6 +49,18 @@ profiles:
       - json
       - --permission-mode
       - plan
+    timeout_seconds: 600
+
+  claude_patch:
+    type: local_cli
+    description: Claude Code CLI in print mode for unified diff patch generation
+    command:
+      - claude
+      - -p
+      - --input-format
+      - text
+      - --output-format
+      - text
     timeout_seconds: 600
 
   codex:
@@ -96,6 +118,10 @@ def default_backend_profiles_yaml() -> str:
     return DEFAULT_BACKEND_PROFILES_YAML
 
 
+def builtin_backend_profiles() -> BackendProfilesConfig:
+    return parse_backend_profiles_yaml(DEFAULT_BACKEND_PROFILES_YAML)
+
+
 def load_backend_profiles(path: str | Path | None = None) -> BackendProfilesConfig:
     config_path = Path(path) if path is not None else profile_config_path()
     if not config_path.exists():
@@ -125,7 +151,9 @@ def summarize_backend_profiles(config: BackendProfilesConfig) -> dict[str, dict[
     }
 
 
-def validate_backend_profiles_yaml(yaml_text: str) -> tuple[BackendProfilesConfig | None, list[str]]:
+def validate_backend_profiles_yaml(
+    yaml_text: str,
+) -> tuple[BackendProfilesConfig | None, list[str]]:
     try:
         return parse_backend_profiles_yaml(yaml_text), []
     except Exception as exc:
@@ -139,7 +167,10 @@ def read_backend_profiles_text(settings: Settings | None = None) -> tuple[Path, 
     return config_path, True, config_path.read_text(encoding="utf-8")
 
 
-def write_backend_profiles_text(yaml_text: str, settings: Settings | None = None) -> BackendProfilesConfig:
+def write_backend_profiles_text(
+    yaml_text: str,
+    settings: Settings | None = None,
+) -> BackendProfilesConfig:
     config = parse_backend_profiles_yaml(yaml_text)
     config_path = profile_config_path(settings)
     parent = config_path.parent
@@ -149,6 +180,18 @@ def write_backend_profiles_text(yaml_text: str, settings: Settings | None = None
     temp_path.write_text(yaml_text, encoding="utf-8")
     os.replace(temp_path, config_path)
     return config
+
+
+def _merged_backend_profiles(settings: Settings | None = None) -> BackendProfilesConfig:
+    builtin_profiles = builtin_backend_profiles()
+    config_path = profile_config_path(settings)
+    try:
+        file_profiles = load_backend_profiles(config_path)
+    except FileNotFoundError:
+        return builtin_profiles
+
+    merged_profiles = {**builtin_profiles.profiles, **file_profiles.profiles}
+    return BackendProfilesConfig(version=1, profiles=merged_profiles)
 
 
 def resolve_local_cli_backend_config(
@@ -162,7 +205,7 @@ def resolve_local_cli_backend_config(
 
     if profile_name:
         try:
-            profiles = load_backend_profiles(profile_config_path(settings))
+            profiles = _merged_backend_profiles(settings)
         except Exception as exc:
             raise AgentBackendError(f"Invalid local CLI backend profiles config: {exc}") from exc
         try:

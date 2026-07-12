@@ -13,10 +13,17 @@ from app.platform_nodes.agent_backends import (
     build_agent_patch_backend,
     build_agent_text_backend,
 )
-from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
+from app.platform_nodes.agent_backends.profiles import (
+    DEFAULT_PATCH_LOCAL_CLI_PROFILE,
+    resolve_local_cli_backend_config,
+)
 from app.platform_nodes.builtins import generic
 
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
+
+
+def _default_patch_local_cli_backend() -> LocalCliBackendConfig:
+    return LocalCliBackendConfig(profile=DEFAULT_PATCH_LOCAL_CLI_PROFILE)
 
 
 class AgentImplementBaseConfig(BaseModel):
@@ -42,11 +49,11 @@ class RequirementBreakdownConfig(BaseModel):
 
 
 class AgentImplementConfig(AgentImplementBaseConfig):
-    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
+    backend: AgentBackendConfig = Field(default_factory=_default_patch_local_cli_backend)
 
 
 class AgentImplementCliConfig(AgentImplementBaseConfig):
-    backend: LocalCliBackendConfig = Field(default_factory=LocalCliBackendConfig)
+    backend: LocalCliBackendConfig = Field(default_factory=_default_patch_local_cli_backend)
 
 
 class AgentImplementInWorktreeConfig(AgentImplementConfig):
@@ -219,7 +226,10 @@ def agent_implement_in_worktree(
     for relative_path in touched_files:
         _ensure_agent_path_allowed(relative_path, config.allowed_paths)
         generic._ensure_write_allowed(relative_path, permissions)
-        _safe_relative_path, target_path = generic._resolve_project_path(worktree_root, relative_path)
+        _safe_relative_path, target_path = generic._resolve_project_path(
+            worktree_root,
+            relative_path,
+        )
         prepared_files.append((relative_path, target_path, patched_files[relative_path]))
 
     for _relative_path, target_path, patched_content in prepared_files:
@@ -673,7 +683,11 @@ def _ensure_backend_command_allowed(config: Any, permissions: dict[str, Any]) ->
     if getattr(backend, "type", None) != "local_cli":
         return
     profile = getattr(backend, "profile", None)
-    if profile and getattr(backend, "command", None) is None and _profile_command_allowed(profile, permissions):
+    if (
+        profile
+        and getattr(backend, "command", None) is None
+        and _profile_command_allowed(profile, permissions)
+    ):
         return
     resolved = resolve_local_cli_backend_config(backend)
     generic._ensure_command_allowed(resolved.command, permissions)

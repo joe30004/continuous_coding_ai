@@ -53,6 +53,7 @@ spec:
     commands:
       allow:
         - argv: ["claude"]
+        - profile: claude_patch
         - argv: ["git"]
         - argv: ["python"]
 
@@ -91,6 +92,11 @@ spec:
       phase: implement
       needs: [create_worktree]
       with:
+        backend:
+          type: local_cli
+          profile: claude_patch
+          command: null
+          timeout_seconds: 600
         worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
         instruction: |
           Implement the requirement package in the created worktree.

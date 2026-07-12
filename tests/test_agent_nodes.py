@@ -5,6 +5,7 @@ import pytest
 from app.config import Settings
 from app.platform_nodes.agent_backends import base, local_cli
 from app.platform_nodes.agent_backends import profiles as backend_profiles
+from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
 from app.workflows.compiler import compile_workflow
@@ -300,15 +301,110 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
 
 def test_agent_configs_default_to_local_cli_backend():
     implement = agent.AgentImplementConfig(allowed_paths=["src/**"])
+    implement_cli = agent.AgentImplementCliConfig(allowed_paths=["src/**"])
     review = agent.AgentReviewConfig()
     requirement = agent.RequirementBreakdownConfig()
 
     assert implement.backend.type == "local_cli"
+    assert implement.backend.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
+    assert implement_cli.backend.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
     resolved = resolve_local_cli_backend_config(implement.backend)
-    assert resolved.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
+    assert resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
     assert resolved.timeout_seconds == 600
     assert review.backend.type == "local_cli"
+    assert review.backend.profile is None
     assert requirement.backend.type == "local_cli"
+    assert requirement.backend.profile is None
+    review_resolved = resolve_local_cli_backend_config(review.backend)
+    assert review_resolved.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
+
+
+def test_builtin_backend_profiles_include_general_and_patch_profiles():
+    config = backend_profiles.builtin_backend_profiles()
+
+    claude_code = config.profiles[backend_profiles.DEFAULT_LOCAL_CLI_PROFILE]
+    claude_patch = config.profiles[backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE]
+    assert claude_code.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
+    assert claude_patch.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+    assert "--permission-mode" in claude_code.command
+    assert "--permission-mode" not in claude_patch.command
+    assert claude_patch.command[-2:] == ["--output-format", "text"]
+
+
+def test_local_cli_patch_profile_resolves_without_profile_file(tmp_path):
+    settings = Settings(agent_backend_profiles_path=str(tmp_path / "missing-profiles.yaml"))
+
+    resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+        settings=settings,
+    )
+
+    assert resolved.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
+    assert resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+    assert resolved.timeout_seconds == backend_profiles.DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS
+
+
+def test_local_cli_patch_profile_can_be_overridden_by_profile_file(tmp_path):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_patch:
+    type: local_cli
+    command:
+      - custom-agent
+      - patch
+    timeout_seconds: 222
+""",
+        encoding="utf-8",
+    )
+    settings = Settings(agent_backend_profiles_path=str(profiles_path))
+
+    resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+        settings=settings,
+    )
+
+    assert resolved.command == ["custom-agent", "patch"]
+    assert resolved.timeout_seconds == 222
+
+
+def test_local_cli_patch_profile_uses_builtin_when_existing_file_omits_it(tmp_path):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_code:
+    type: local_cli
+    command:
+      - claude
+      - -p
+""",
+        encoding="utf-8",
+    )
+    settings = Settings(agent_backend_profiles_path=str(profiles_path))
+
+    resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+        settings=settings,
+    )
+
+    assert resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+
+
+def test_local_cli_profile_resolution_rejects_malformed_profile_file(tmp_path):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        "version: 1\nprofiles:\n  claude_patch:\n    type: local_cli\n    command: []\n",
+        encoding="utf-8",
+    )
+    settings = Settings(agent_backend_profiles_path=str(profiles_path))
+
+    with pytest.raises(base.AgentBackendError, match="Invalid local CLI backend profiles config"):
+        resolve_local_cli_backend_config(
+            LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+            settings=settings,
+        )
 
 
 def test_agent_implement_config_accepts_explicit_anthropic_sdk_backend():
@@ -710,6 +806,51 @@ profiles:
     )
 
     assert result["status"] == "SUCCEEDED"
+
+
+def test_agent_implement_cli_default_patch_profile_can_use_profile_permission(
+    tmp_path, monkeypatch
+):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        captured.update(kwargs)
+        return subprocess.CompletedProcess(argv, 0, stdout=diff, stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+
+    result = agent.agent_implement_cli(
+        make_state(tmp_path),
+        agent.AgentImplementCliConfig(allowed_paths=["src/**"]),
+        {
+            "permissions": {
+                "commands": {"allow": [{"profile": "claude_patch"}]},
+                "filesystem": {"write": ["src/**"]},
+            }
+        },
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert captured["argv"][:-1] == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+
+
+def test_agent_implement_cli_default_patch_profile_rejects_other_profile_permission(tmp_path):
+    with pytest.raises(generic.PermissionError, match="Command is not allowed"):
+        agent.agent_implement_cli(
+            make_state(tmp_path),
+            agent.AgentImplementCliConfig(allowed_paths=["src/**"]),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"profile": "claude_code"}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )
 
 
 def test_local_cli_backend_extracts_json_result(tmp_path, monkeypatch):

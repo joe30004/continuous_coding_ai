@@ -36,6 +36,7 @@ spec:
     commands:
       allow:
         - argv: ["claude"]
+        - profile: claude_patch
         - argv: ["python"]
 
   nodes:
@@ -54,6 +55,11 @@ spec:
       uses: builtin:agent_implement
       needs: [plan]
       with:
+        backend:
+          type: local_cli
+          profile: claude_patch
+          command: null
+          timeout_seconds: 600
         instruction: "{{ task.description }}"
         allowed_paths:
           - "app/**"

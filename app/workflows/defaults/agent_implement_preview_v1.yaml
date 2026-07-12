@@ -13,9 +13,7 @@ spec:
   defaults:
     agent_backend:
       type: local_cli
-      command:
-        - claude
-        - -p
+      profile: claude_patch
       timeout_seconds: 600
 
   permissions:
@@ -27,7 +25,7 @@ spec:
         - "tests/**"
     commands:
       allow:
-        - argv: ["claude"]
+        - profile: claude_patch
 
   nodes:
     - id: intake

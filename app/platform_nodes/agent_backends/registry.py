@@ -2,7 +2,11 @@ from dataclasses import dataclass
 from typing import Any
 
 from app.platform_nodes.agent_backends.anthropic_sdk import AnthropicSdkBackend
-from app.platform_nodes.agent_backends.base import AgentBackendError, AgentPatchBackend, AgentTextBackend
+from app.platform_nodes.agent_backends.base import (
+    AgentBackendError,
+    AgentPatchBackend,
+    AgentTextBackend,
+)
 from app.platform_nodes.agent_backends.local_cli import LocalCliBackend
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 
@@ -54,18 +58,18 @@ def list_agent_backend_catalog(
             config_schema=config_schemas.get("local_cli", {}),
             example_config={
                 "type": "local_cli",
-                "profile": "claude_code",
+                "profile": "claude_patch",
                 "timeout_seconds": 600,
             },
             workflow_example='''spec:
   defaults:
     agent_backend:
       type: local_cli
-      profile: claude_code
+      profile: claude_patch
   permissions:
     commands:
       allow:
-        - profile: claude_code
+        - profile: claude_patch
   nodes:
     - id: implement
       uses: builtin:agent_implement

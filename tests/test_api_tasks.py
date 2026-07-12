@@ -1348,12 +1348,12 @@ profiles:
     assert local_cli["builtin_node_key"] == "builtin:agent_implement"
     assert local_cli["example_config"] == {
         "type": "local_cli",
-        "profile": "claude_code",
+        "profile": "claude_patch",
         "timeout_seconds": 600,
     }
     assert "profile" in local_cli["config_schema"]["properties"]
     assert "command" in local_cli["config_schema"]["properties"]
-    assert "profile: claude_code" in local_cli["workflow_example"]
+    assert "profile: claude_patch" in local_cli["workflow_example"]
 
 
 def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
