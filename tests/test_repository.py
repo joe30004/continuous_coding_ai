@@ -4,6 +4,8 @@ import pytest
 
 from app.db.connection import open_connection
 from app.db.repository import (
+    AUTOMATION_DECISION_WOULD_RUN,
+    AUTOMATION_MODE_SHADOW_AUTO_RUN,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_FAILED,
     BACKLOG_STATUS_PENDING,
@@ -223,6 +225,68 @@ def test_repository_records_project_agent_runs_state_and_budget(sqlite_path):
         "runtime_seconds": 2.5,
         "task_count": 1,
     }
+
+
+def test_repository_records_shadow_automation_decisions(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Shadow docs",
+        source_type="todo-scan",
+        mode=AUTOMATION_MODE_SHADOW_AUTO_RUN,
+        policy={"daily_auto_candidate_cap": 1},
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Docs TODO",
+        description="Fix docs TODO",
+        source_type="todo-scan",
+        source_id="docs/readme.md:1:abc",
+        rule_id=rule.id,
+    )
+
+    first = repository.record_automation_decision(
+        project_id=project.id,
+        project_agent_id=agent.id,
+        project_agent_run_id=run.id,
+        rule_id=rule.id,
+        backlog_item_id=item.id,
+        candidate_id=item.source_id,
+        mode=AUTOMATION_MODE_SHADOW_AUTO_RUN,
+        decision=AUTOMATION_DECISION_WOULD_RUN,
+        would_run=True,
+        risk_level="LOW",
+        risk_reasons=[],
+        matched_allowlist=["docs/**"],
+        budget_snapshot={"exhausted": False},
+        concurrency_snapshot={"available_capacity": 1},
+        trace={"checks": []},
+        idempotency_key="decision:docs",
+    )
+    duplicate = repository.record_automation_decision(
+        project_id=project.id,
+        candidate_id=item.source_id,
+        mode=AUTOMATION_MODE_SHADOW_AUTO_RUN,
+        decision="blocked",
+        would_run=False,
+        risk_level="HIGH",
+        idempotency_key="decision:docs",
+    )
+
+    assert duplicate.id == first.id
+    assert duplicate.decision == AUTOMATION_DECISION_WOULD_RUN
+    assert first.matched_allowlist == ["docs/**"]
+    assert repository.count_automation_decisions(
+        project_id=project.id,
+        mode=AUTOMATION_MODE_SHADOW_AUTO_RUN,
+        would_run=True,
+    ) == 1
+    assert repository.list_automation_decisions(project_id=project.id, would_run=True) == [first]
+    assert repository.list_backlog_items_for_policy(project_id=project.id, backlog_item_ids=[item.id]) == [item]
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
 
 
 def test_repository_approval_lifecycle_updates_backlog_status(sqlite_path):

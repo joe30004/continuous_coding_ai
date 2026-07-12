@@ -110,6 +110,22 @@ SCHEDULER_FIRING_SKIPPED = "SKIPPED"
 SCHEDULER_FIRING_FAILED = "FAILED"
 
 PROJECT_AGENT_MODE_ASSISTED = "ASSISTED"
+AUTOMATION_MODE_PROPOSE_ONLY = "propose-only"
+AUTOMATION_MODE_APPROVAL_REQUIRED = "approval-required"
+AUTOMATION_MODE_SHADOW_AUTO_RUN = "shadow-auto-run"
+AUTOMATION_MODE_DISABLED = "disabled"
+AUTOMATION_RULE_MODES = {
+    AUTOMATION_MODE_PROPOSE_ONLY,
+    AUTOMATION_MODE_APPROVAL_REQUIRED,
+    AUTOMATION_MODE_SHADOW_AUTO_RUN,
+    AUTOMATION_MODE_DISABLED,
+}
+AUTOMATION_DECISION_WOULD_RUN = "would_run"
+AUTOMATION_DECISION_PROPOSAL_ONLY = "proposal_only"
+AUTOMATION_DECISION_APPROVAL_REQUIRED = "approval_required"
+AUTOMATION_DECISION_BLOCKED = "blocked"
+AUTOMATION_DECISION_DELAYED = "delayed"
+AUTOMATION_DECISION_DISABLED = "disabled"
 PROJECT_AGENT_STATE_IDLE = "IDLE"
 PROJECT_AGENT_STATE_RUNNING = "RUNNING"
 PROJECT_AGENT_STATE_DISABLED = "DISABLED"
@@ -356,8 +372,39 @@ class ProjectAutomationRuleRecord:
     default_priority: int
     default_risk_level: str
     payload: dict[str, Any] | None
+    mode: str
+    paused_at: str | None
+    paused_until: str | None
+    pause_reason: str | None
+    cooldown_until: str | None
+    policy: dict[str, Any] | None
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class AutomationDecisionRecord:
+    id: str
+    project_id: str
+    project_agent_id: str | None
+    project_agent_run_id: str | None
+    rule_id: str | None
+    backlog_item_id: str | None
+    candidate_id: str
+    mode: str
+    decision: str
+    would_run: bool
+    risk_level: str
+    risk_reasons: list[Any] | None
+    matched_allowlist: list[Any] | dict[str, Any] | None
+    matched_denylist: list[Any] | dict[str, Any] | None
+    budget_snapshot: dict[str, Any] | None
+    concurrency_snapshot: dict[str, Any] | None
+    storm_snapshot: dict[str, Any] | None
+    cooldown_snapshot: dict[str, Any] | None
+    trace: dict[str, Any] | None
+    idempotency_key: str
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -554,6 +601,10 @@ def _decode_json(value: str | None) -> dict[str, Any] | None:
     if not isinstance(decoded, dict):
         raise ValueError("stored JSON payload must be an object")
     return decoded
+
+
+def _decode_json_any(value: str | None) -> Any:
+    return json.loads(value) if value is not None else None
 
 
 def _truncate_text(value: str, *, max_bytes: int = MAX_PERSISTED_TEXT_BYTES) -> str:
@@ -887,8 +938,40 @@ def _automation_rule_from_row(row: Any) -> ProjectAutomationRuleRecord:
         default_priority=int(row["default_priority"]),
         default_risk_level=row["default_risk_level"],
         payload=_decode_json(row["payload_json"]),
+        mode=(row["mode"] if _row_has_column(row, "mode") else AUTOMATION_MODE_PROPOSE_ONLY),
+        paused_at=_format_optional_timestamp(row["paused_at"] if _row_has_column(row, "paused_at") else None),
+        paused_until=_format_optional_timestamp(row["paused_until"] if _row_has_column(row, "paused_until") else None),
+        pause_reason=row["pause_reason"] if _row_has_column(row, "pause_reason") else None,
+        cooldown_until=_format_optional_timestamp(row["cooldown_until"] if _row_has_column(row, "cooldown_until") else None),
+        policy=_decode_json(row["policy_json"] if _row_has_column(row, "policy_json") else None),
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _automation_decision_from_row(row: Any) -> AutomationDecisionRecord:
+    return AutomationDecisionRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        project_agent_id=row["project_agent_id"],
+        project_agent_run_id=row["project_agent_run_id"],
+        rule_id=row["rule_id"],
+        backlog_item_id=row["backlog_item_id"],
+        candidate_id=row["candidate_id"],
+        mode=row["mode"],
+        decision=row["decision"],
+        would_run=bool(row["would_run"]),
+        risk_level=row["risk_level"],
+        risk_reasons=_decode_json_any(row["risk_reasons_json"]),
+        matched_allowlist=_decode_json_any(row["matched_allowlist_json"]),
+        matched_denylist=_decode_json_any(row["matched_denylist_json"]),
+        budget_snapshot=_decode_json(row["budget_snapshot_json"]),
+        concurrency_snapshot=_decode_json(row["concurrency_snapshot_json"]),
+        storm_snapshot=_decode_json(row["storm_snapshot_json"]),
+        cooldown_snapshot=_decode_json(row["cooldown_snapshot_json"]),
+        trace=_decode_json(row["trace_json"]),
+        idempotency_key=row["idempotency_key"],
+        created_at=_format_timestamp(row["created_at"]),
     )
 
 
@@ -1752,12 +1835,13 @@ class TaskRepository:
                 f"""
                 SELECT key, value_json
                 FROM project_state
-                {project_clause + (' AND' if project_clause else 'WHERE')} key IN (?, ?, ?, ?, ?)
+                {project_clause + (' AND' if project_clause else 'WHERE')} key IN (?, ?, ?, ?, ?, ?)
                 ORDER BY updated_at DESC
                 """,
                 (
                     *project_parameters,
                     "last_agent_decision",
+                    "last_shadow_autonomy_summary",
                     "last_approval_request",
                     "last_approval_expiration",
                     "last_budget_block",
@@ -3204,11 +3288,19 @@ class TaskRepository:
         default_priority: int = 0,
         default_risk_level: str = "LOW",
         payload: dict[str, Any] | None = None,
+        mode: str = AUTOMATION_MODE_PROPOSE_ONLY,
+        paused_until: str | None = None,
+        pause_reason: str | None = None,
+        cooldown_until: str | None = None,
+        policy: dict[str, Any] | None = None,
     ) -> ProjectAutomationRuleRecord:
         if self.get_project(project_id) is None:
             raise ValueError(f"Project not found: {project_id}")
+        if mode not in AUTOMATION_RULE_MODES:
+            raise ValueError(f"Unsupported automation rule mode: {mode}")
         rule_id = str(uuid4())
         now = current_timestamp()
+        paused_at = now if paused_until or pause_reason else None
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -3221,10 +3313,16 @@ class TaskRepository:
                   default_priority,
                   default_risk_level,
                   payload_json,
+                  mode,
+                  paused_at,
+                  paused_until,
+                  pause_reason,
+                  cooldown_until,
+                  policy_json,
                   created_at,
                   updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rule_id,
@@ -3235,6 +3333,12 @@ class TaskRepository:
                     default_priority,
                     default_risk_level,
                     _json_dumps(payload),
+                    mode,
+                    paused_at,
+                    paused_until,
+                    pause_reason,
+                    cooldown_until,
+                    _bounded_json_dumps(policy),
                     now,
                     now,
                 ),
@@ -3252,6 +3356,246 @@ class TaskRepository:
                 (rule_id,),
             ).fetchone()
         return _automation_rule_from_row(row) if row else None
+
+    def update_automation_rule(
+        self,
+        rule_id: str,
+        *,
+        enabled: bool | None = None,
+        mode: str | None = None,
+        paused_until: str | None = None,
+        pause_reason: str | None = None,
+        cooldown_until: str | None = None,
+        policy: dict[str, Any] | None = None,
+        clear_pause: bool = False,
+        clear_cooldown: bool = False,
+    ) -> ProjectAutomationRuleRecord | None:
+        if mode is not None and mode not in AUTOMATION_RULE_MODES:
+            raise ValueError(f"Unsupported automation rule mode: {mode}")
+        now = current_timestamp()
+        paused_at = now if (paused_until is not None or pause_reason is not None) and not clear_pause else None
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                UPDATE project_automation_rules
+                SET enabled = COALESCE(?, enabled),
+                    mode = COALESCE(?, mode),
+                    paused_at = CASE WHEN ? THEN NULL ELSE COALESCE(?, paused_at) END,
+                    paused_until = CASE WHEN ? THEN NULL ELSE COALESCE(?, paused_until) END,
+                    pause_reason = CASE WHEN ? THEN NULL ELSE COALESCE(?, pause_reason) END,
+                    cooldown_until = CASE WHEN ? THEN NULL ELSE COALESCE(?, cooldown_until) END,
+                    policy_json = COALESCE(?, policy_json),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    1 if enabled is True else 0 if enabled is False else None,
+                    mode,
+                    1 if clear_pause else 0,
+                    paused_at,
+                    1 if clear_pause else 0,
+                    paused_until,
+                    1 if clear_pause else 0,
+                    pause_reason,
+                    1 if clear_cooldown else 0,
+                    cooldown_until,
+                    _bounded_json_dumps(policy) if policy is not None else None,
+                    now,
+                    rule_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_automation_rules WHERE id = ?",
+                (rule_id,),
+            ).fetchone()
+        return _automation_rule_from_row(row) if row else None
+
+    def list_backlog_items_for_policy(
+        self,
+        *,
+        project_id: str,
+        backlog_item_ids: list[str] | None = None,
+        rule_id: str | None = None,
+        limit: int = 50,
+    ) -> list[BacklogItemRecord]:
+        limit = max(1, min(limit, 200))
+        clauses = ["project_id = ?", "status = ?"]
+        parameters: list[Any] = [project_id, BACKLOG_STATUS_PENDING]
+        if rule_id is not None:
+            clauses.append("rule_id = ?")
+            parameters.append(rule_id)
+        if backlog_item_ids:
+            placeholders = ", ".join("?" for _ in backlog_item_ids)
+            clauses.append(f"id IN ({placeholders})")
+            parameters.extend(backlog_item_ids)
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM backlog_items
+                WHERE {' AND '.join(clauses)}
+                ORDER BY priority DESC, created_at ASC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_backlog_item_from_row(row) for row in rows]
+
+    def record_automation_decision(
+        self,
+        *,
+        project_id: str,
+        candidate_id: str,
+        mode: str,
+        decision: str,
+        would_run: bool,
+        risk_level: str,
+        idempotency_key: str,
+        project_agent_id: str | None = None,
+        project_agent_run_id: str | None = None,
+        rule_id: str | None = None,
+        backlog_item_id: str | None = None,
+        risk_reasons: list[Any] | None = None,
+        matched_allowlist: list[Any] | dict[str, Any] | None = None,
+        matched_denylist: list[Any] | dict[str, Any] | None = None,
+        budget_snapshot: dict[str, Any] | None = None,
+        concurrency_snapshot: dict[str, Any] | None = None,
+        storm_snapshot: dict[str, Any] | None = None,
+        cooldown_snapshot: dict[str, Any] | None = None,
+        trace: dict[str, Any] | None = None,
+    ) -> AutomationDecisionRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        decision_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO automation_decisions (
+                  id,
+                  project_id,
+                  project_agent_id,
+                  project_agent_run_id,
+                  rule_id,
+                  backlog_item_id,
+                  candidate_id,
+                  mode,
+                  decision,
+                  would_run,
+                  risk_level,
+                  risk_reasons_json,
+                  matched_allowlist_json,
+                  matched_denylist_json,
+                  budget_snapshot_json,
+                  concurrency_snapshot_json,
+                  storm_snapshot_json,
+                  cooldown_snapshot_json,
+                  trace_json,
+                  idempotency_key,
+                  created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(idempotency_key) DO NOTHING
+                """,
+                (
+                    decision_id,
+                    project_id,
+                    project_agent_id,
+                    project_agent_run_id,
+                    rule_id,
+                    backlog_item_id,
+                    candidate_id,
+                    mode,
+                    decision,
+                    1 if would_run else 0,
+                    risk_level,
+                    _bounded_json_dumps(risk_reasons),
+                    _bounded_json_dumps(matched_allowlist),
+                    _bounded_json_dumps(matched_denylist),
+                    _bounded_json_dumps(budget_snapshot),
+                    _bounded_json_dumps(concurrency_snapshot),
+                    _bounded_json_dumps(storm_snapshot),
+                    _bounded_json_dumps(cooldown_snapshot),
+                    _bounded_json_dumps(trace),
+                    idempotency_key,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM automation_decisions WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+        return _automation_decision_from_row(row)
+
+    def list_automation_decisions(
+        self,
+        *,
+        project_id: str | None = None,
+        project_agent_run_id: str | None = None,
+        backlog_item_id: str | None = None,
+        rule_id: str | None = None,
+        mode: str | None = None,
+        decision: str | None = None,
+        would_run: bool | None = None,
+        limit: int = 50,
+    ) -> list[AutomationDecisionRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        for column, value in (
+            ("project_id", project_id),
+            ("project_agent_run_id", project_agent_run_id),
+            ("backlog_item_id", backlog_item_id),
+            ("rule_id", rule_id),
+            ("mode", mode),
+            ("decision", decision),
+        ):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                parameters.append(value)
+        if would_run is not None:
+            clauses.append("would_run = ?")
+            parameters.append(1 if would_run else 0)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM automation_decisions
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_automation_decision_from_row(row) for row in rows]
+
+    def count_automation_decisions(
+        self,
+        *,
+        project_id: str,
+        mode: str | None = None,
+        decision: str | None = None,
+        would_run: bool | None = None,
+        since: str | None = None,
+        rule_id: str | None = None,
+    ) -> int:
+        clauses = ["project_id = ?"]
+        parameters: list[Any] = [project_id]
+        for column, value in (("mode", mode), ("decision", decision), ("rule_id", rule_id)):
+            if value is not None:
+                clauses.append(f"{column} = ?")
+                parameters.append(value)
+        if would_run is not None:
+            clauses.append("would_run = ?")
+            parameters.append(1 if would_run else 0)
+        if since is not None:
+            clauses.append("created_at >= ?")
+            parameters.append(since)
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                f"SELECT COUNT(*) AS count FROM automation_decisions WHERE {' AND '.join(clauses)}",
+                tuple(parameters),
+            ).fetchone()
+        return int(row["count"])
 
     def create_scheduler_firing(
         self,

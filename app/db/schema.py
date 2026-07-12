@@ -221,6 +221,12 @@ CREATE TABLE IF NOT EXISTS project_automation_rules (
   default_priority INTEGER NOT NULL DEFAULT 0,
   default_risk_level TEXT NOT NULL DEFAULT 'LOW',
   payload_json TEXT,
+  mode TEXT NOT NULL DEFAULT 'propose-only',
+  paused_at TEXT,
+  paused_until TEXT,
+  pause_reason TEXT,
+  cooldown_until TEXT,
+  policy_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
@@ -347,6 +353,35 @@ CREATE TABLE IF NOT EXISTS approval_requests (
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS automation_decisions (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  project_agent_id TEXT,
+  project_agent_run_id TEXT,
+  rule_id TEXT,
+  backlog_item_id TEXT,
+  candidate_id TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  would_run INTEGER NOT NULL DEFAULT 0,
+  risk_level TEXT NOT NULL,
+  risk_reasons_json TEXT,
+  matched_allowlist_json TEXT,
+  matched_denylist_json TEXT,
+  budget_snapshot_json TEXT,
+  concurrency_snapshot_json TEXT,
+  storm_snapshot_json TEXT,
+  cooldown_snapshot_json TEXT,
+  trace_json TEXT,
+  idempotency_key TEXT NOT NULL UNIQUE,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE SET NULL,
+  FOREIGN KEY(project_agent_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+  FOREIGN KEY(rule_id) REFERENCES project_automation_rules(id) ON DELETE SET NULL,
+  FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -409,6 +444,16 @@ CREATE INDEX IF NOT EXISTS idx_approval_requests_status_expires
 CREATE UNIQUE INDEX IF NOT EXISTS idx_approval_requests_pending_backlog
   ON approval_requests(backlog_item_id)
   WHERE backlog_item_id IS NOT NULL AND status = 'PENDING';
+CREATE INDEX IF NOT EXISTS idx_automation_decisions_project_created
+  ON automation_decisions(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_decisions_project_mode_decision
+  ON automation_decisions(project_id, mode, decision, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_decisions_rule_created
+  ON automation_decisions(rule_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_decisions_backlog_created
+  ON automation_decisions(backlog_item_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_automation_decisions_run_created
+  ON automation_decisions(project_agent_run_id, created_at);
 """
 
 
@@ -812,6 +857,23 @@ def _migrate_project_agent_tables(connection) -> None:
     )
 
 
+def _migrate_automation_rule_policy_columns(connection) -> None:
+    for column_name, column_type in (
+        ("mode", "TEXT NOT NULL DEFAULT 'propose-only'"),
+        ("paused_at", "TEXT"),
+        ("paused_until", "TEXT"),
+        ("pause_reason", "TEXT"),
+        ("cooldown_until", "TEXT"),
+        ("policy_json", "TEXT"),
+    ):
+        if not _table_has_column(connection, "project_automation_rules", column_name):
+            connection.execute(f"ALTER TABLE project_automation_rules ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_project_automation_rules_project_mode "
+        "ON project_automation_rules(project_id, mode, enabled)"
+    )
+
+
 def _migrate_approval_requests_table(connection) -> None:
     connection.execute(
         """
@@ -866,6 +928,61 @@ def _migrate_approval_requests_table(connection) -> None:
         "WHERE backlog_item_id IS NOT NULL AND status = 'PENDING'"
     )
 
+
+
+def _migrate_automation_decisions_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS automation_decisions (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          project_agent_id TEXT,
+          project_agent_run_id TEXT,
+          rule_id TEXT,
+          backlog_item_id TEXT,
+          candidate_id TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          decision TEXT NOT NULL,
+          would_run INTEGER NOT NULL DEFAULT 0,
+          risk_level TEXT NOT NULL,
+          risk_reasons_json TEXT,
+          matched_allowlist_json TEXT,
+          matched_denylist_json TEXT,
+          budget_snapshot_json TEXT,
+          concurrency_snapshot_json TEXT,
+          storm_snapshot_json TEXT,
+          cooldown_snapshot_json TEXT,
+          trace_json TEXT,
+          idempotency_key TEXT NOT NULL UNIQUE,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(project_agent_id) REFERENCES project_agents(id) ON DELETE SET NULL,
+          FOREIGN KEY(project_agent_run_id) REFERENCES project_agent_runs(id) ON DELETE SET NULL,
+          FOREIGN KEY(rule_id) REFERENCES project_automation_rules(id) ON DELETE SET NULL,
+          FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_project_created "
+        "ON automation_decisions(project_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_project_mode_decision "
+        "ON automation_decisions(project_id, mode, decision, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_rule_created "
+        "ON automation_decisions(rule_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_backlog_created "
+        "ON automation_decisions(backlog_item_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_automation_decisions_run_created "
+        "ON automation_decisions(project_agent_run_id, created_at)"
+    )
 
 
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
@@ -981,5 +1098,7 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_workflow_start_outbox_table(connection)
         _migrate_side_effects_table(connection)
         _migrate_project_agent_tables(connection)
+        _migrate_automation_rule_policy_columns(connection)
         _migrate_approval_requests_table(connection)
+        _migrate_automation_decisions_table(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

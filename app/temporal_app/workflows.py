@@ -168,6 +168,13 @@ class ProjectAgentWorkflow:
                     start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )
+                shadow_summary = await workflow.execute_activity(
+                    "evaluate_project_agent_shadow_autonomy",
+                    args=[project_agent_id, run_id, observation, decision],
+                    start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                decision = {**decision, "shadow_autonomy": shadow_summary}
                 runnable = await workflow.execute_activity(
                     "select_runnable_project_backlog",
                     args=[project_agent_id, run_id, context.get("max_concurrent_tasks", 1)],

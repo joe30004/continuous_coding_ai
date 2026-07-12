@@ -59,6 +59,84 @@ async def test_observation_and_proposals_are_idempotent(sqlite_path, monkeypatch
     assert items[0].source_type == "todo-scan"
 
 
+async def test_shadow_auto_run_records_would_run_without_mutating_backlog(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id, max_concurrent_tasks=1)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Docs shadow",
+        source_type="todo-scan",
+        mode="shadow-auto-run",
+        payload={"files": ["docs/readme.md"], "diff_lines": 5},
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Docs TODO",
+        description="Fix docs TODO",
+        source_type="todo-scan",
+        source_id="docs/readme.md:1:abc",
+        rule_id=rule.id,
+        risk_level="LOW",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    summary = await activities.evaluate_project_agent_shadow_autonomy(
+        agent.id,
+        run.id,
+        {"candidate_count": 1},
+        {"proposal_ids": [item.id]},
+    )
+
+    assert summary["would_run_count"] == 1
+    assert summary["decision_counts"] == {"would_run": 1}
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+    assert repository.get_backlog_item(item.id).task_id is None
+    decisions = repository.list_automation_decisions(project_id=project.id, would_run=True)
+    assert len(decisions) == 1
+    assert decisions[0].backlog_item_id == item.id
+    assert repository.list_approval_requests(project_id=project.id) == []
+    assert repository.get_project_state(project.id, "last_shadow_autonomy_summary").value["would_run_count"] == 1
+
+
+async def test_shadow_auto_run_blocks_sensitive_path(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(project_id=project.id, max_concurrent_tasks=1)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    rule = repository.create_automation_rule(
+        project_id=project.id,
+        name="Auth shadow",
+        source_type="todo-scan",
+        mode="shadow-auto-run",
+        payload={"files": ["app/auth/session.py"], "diff_lines": 5},
+    )
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Auth TODO",
+        description="Fix auth TODO",
+        source_type="todo-scan",
+        source_id="app/auth/session.py:1:abc",
+        rule_id=rule.id,
+        risk_level="LOW",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    summary = await activities.evaluate_project_agent_shadow_autonomy(
+        agent.id,
+        run.id,
+        {"candidate_count": 1},
+        {"proposal_ids": [item.id]},
+    )
+
+    assert summary["would_run_count"] == 0
+    assert summary["decision_counts"] == {"blocked": 1}
+    decision = repository.list_automation_decisions(project_id=project.id)[0]
+    assert "sensitive_path_matched" in decision.risk_reasons
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
 async def test_assisted_mode_returns_no_runnable_work_by_default(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Agent", "/repo/agent")

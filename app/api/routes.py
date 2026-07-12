@@ -9,6 +9,7 @@ from app.api.schemas import (
     ApprovalDecisionResponse,
     ApprovalRequestResponse,
     ArtifactResponse,
+    AutomationDecisionResponse,
     AutomationRuleResponse,
     BackendProfilesResponse,
     BacklogItemResponse,
@@ -146,6 +147,10 @@ def to_backlog_item_response(item) -> BacklogItemResponse:
 
 def to_automation_rule_response(rule) -> AutomationRuleResponse:
     return AutomationRuleResponse(**rule.__dict__)
+
+
+def to_automation_decision_response(decision) -> AutomationDecisionResponse:
+    return AutomationDecisionResponse(**decision.__dict__)
 
 
 def to_scheduler_firing_response(firing, backlog_item=None) -> SchedulerFiringResponse:
@@ -6641,10 +6646,44 @@ def create_project_automation_rule(
             default_priority=request.default_priority,
             default_risk_level=request.default_risk_level,
             payload=request.payload,
+            mode=request.mode,
+            paused_until=request.paused_until,
+            pause_reason=request.pause_reason,
+            cooldown_until=request.cooldown_until,
+            policy=request.policy,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_automation_rule_response(rule)
+
+
+@router.get("/projects/{project_id}/automation-decisions", response_model=list[AutomationDecisionResponse])
+def list_project_automation_decisions(
+    project_id: str,
+    repository: RepositoryDep,
+    project_agent_run_id: Annotated[str | None, Query()] = None,
+    backlog_item_id: Annotated[str | None, Query()] = None,
+    rule_id: Annotated[str | None, Query()] = None,
+    mode: Annotated[str | None, Query()] = None,
+    decision: Annotated[str | None, Query()] = None,
+    would_run: Annotated[bool | None, Query()] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[AutomationDecisionResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_automation_decision_response(record)
+        for record in repository.list_automation_decisions(
+            project_id=project_id,
+            project_agent_run_id=project_agent_run_id,
+            backlog_item_id=backlog_item_id,
+            rule_id=rule_id,
+            mode=mode,
+            decision=decision,
+            would_run=would_run,
+            limit=limit,
+        )
+    ]
 
 
 @router.post(

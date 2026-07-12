@@ -579,6 +579,61 @@ def test_backlog_scheduler_no_backlog_does_not_call_temporal(sqlite_path):
     assert temporal.calls == []
 
 
+def test_automation_rule_create_exposes_mode_and_decisions_endpoint(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/automation-rules",
+        json={
+            "name": "Shadow docs",
+            "source_type": "todo-scan",
+            "mode": "shadow-auto-run",
+            "payload": {"files": ["docs/readme.md"], "diff_lines": 5},
+            "policy": {"daily_auto_candidate_cap": 1},
+        },
+    )
+    rule = response.json()
+    agent = repository.create_project_agent(project_id=project["id"])
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    item = repository.create_backlog_item(
+        project_id=project["id"],
+        title="Docs",
+        description="Docs",
+        source_type="todo-scan",
+        source_id="docs/readme.md:1:abc",
+        rule_id=rule["id"],
+    )
+    repository.record_automation_decision(
+        project_id=project["id"],
+        project_agent_id=agent.id,
+        project_agent_run_id=run.id,
+        rule_id=rule["id"],
+        backlog_item_id=item.id,
+        candidate_id=item.source_id,
+        mode="shadow-auto-run",
+        decision="would_run",
+        would_run=True,
+        risk_level="LOW",
+        idempotency_key="api:decision",
+    )
+
+    decisions = client.get(f"/projects/{project['id']}/automation-decisions?would_run=true")
+    invalid = client.post(
+        f"/projects/{project['id']}/automation-rules",
+        json={"name": "Bad", "source_type": "todo-scan", "mode": "auto-run-to-pr"},
+    )
+
+    assert response.status_code == 201
+    assert rule["mode"] == "shadow-auto-run"
+    assert rule["policy"] == {"daily_auto_candidate_cap": 1}
+    assert decisions.status_code == 200
+    assert decisions.json()[0]["decision"] == "would_run"
+    assert decisions.json()[0]["rule_id"] == rule["id"]
+    assert invalid.status_code == 422
+
+
 def test_automation_rule_fire_is_idempotent_per_window(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()

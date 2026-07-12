@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -207,6 +207,9 @@ class RunSchedulerResponse(BaseModel):
     items: list[BacklogItemResponse]
 
 
+AutomationRuleMode = Literal["propose-only", "approval-required", "shadow-auto-run", "disabled"]
+
+
 class CreateAutomationRuleRequest(BaseModel):
     name: str = Field(min_length=1, max_length=200)
     source_type: str = Field(min_length=1, max_length=100)
@@ -214,6 +217,11 @@ class CreateAutomationRuleRequest(BaseModel):
     default_priority: int = 0
     default_risk_level: str = Field(default="LOW", min_length=1, max_length=50)
     enabled: bool = True
+    mode: AutomationRuleMode = "propose-only"
+    paused_until: str | None = Field(default=None, min_length=1, max_length=100)
+    pause_reason: str | None = Field(default=None, min_length=1, max_length=1000)
+    cooldown_until: str | None = Field(default=None, min_length=1, max_length=100)
+    policy: dict[str, Any] = Field(default_factory=dict)
 
 
 class AutomationRuleResponse(BaseModel):
@@ -225,8 +233,38 @@ class AutomationRuleResponse(BaseModel):
     default_priority: int
     default_risk_level: str
     payload: dict[str, Any] | None
+    mode: str
+    paused_at: str | None
+    paused_until: str | None
+    pause_reason: str | None
+    cooldown_until: str | None
+    policy: dict[str, Any] | None
     created_at: str
     updated_at: str
+
+
+class AutomationDecisionResponse(BaseModel):
+    id: str
+    project_id: str
+    project_agent_id: str | None
+    project_agent_run_id: str | None
+    rule_id: str | None
+    backlog_item_id: str | None
+    candidate_id: str
+    mode: str
+    decision: str
+    would_run: bool
+    risk_level: str
+    risk_reasons: list[Any] | None
+    matched_allowlist: list[Any] | dict[str, Any] | None
+    matched_denylist: list[Any] | dict[str, Any] | None
+    budget_snapshot: dict[str, Any] | None
+    concurrency_snapshot: dict[str, Any] | None
+    storm_snapshot: dict[str, Any] | None
+    cooldown_snapshot: dict[str, Any] | None
+    trace: dict[str, Any] | None
+    idempotency_key: str
+    created_at: str
 
 
 class FireAutomationRuleRequest(BaseModel):

@@ -8,6 +8,8 @@ from typing import Any
 from temporalio import activity
 
 from app.db.repository import (
+    AUTOMATION_DECISION_WOULD_RUN,
+    AUTOMATION_MODE_SHADOW_AUTO_RUN,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_QUEUED,
@@ -23,6 +25,7 @@ from app.db.repository import (
     TaskRepository,
     current_timestamp,
 )
+from app.services.project_agent_policy import evaluate_shadow_policy
 
 DEFAULT_WAKEUP_SECONDS = 15 * 60
 MAX_TODO_CANDIDATES = 20
@@ -267,6 +270,145 @@ async def expire_due_project_agent_approvals(project_agent_id: str, run_id: str)
             source_run_id=run_id,
         )
     return {"expired_count": expired_count}
+
+
+@activity.defn
+async def evaluate_project_agent_shadow_autonomy(
+    project_agent_id: str,
+    run_id: str,
+    observation: dict[str, Any],
+    proposal_decision: dict[str, Any],
+) -> dict[str, Any]:
+    repository = TaskRepository()
+    agent = repository.get_project_agent(project_agent_id)
+    if agent is None:
+        raise ValueError(f"Project agent not found: {project_agent_id}")
+
+    today = current_timestamp()[:10]
+    budget_usage = repository.get_project_budget_usage(project_id=agent.project_id, usage_date=today)
+    budget_snapshot = {
+        "usage_date": today,
+        "daily_budget": agent.daily_budget,
+        "usage": budget_usage,
+        "exhausted": _budget_exhausted(repository, agent.project_id, agent.daily_budget),
+    }
+    active_count = _active_backlog_count(repository, agent.project_id)
+    concurrency_snapshot = {
+        "max_concurrent_tasks": agent.max_concurrent_tasks,
+        "active_child_workflows": active_count,
+        "available_capacity": max(0, agent.max_concurrent_tasks - active_count),
+    }
+    autonomy_settings = ((agent.settings or {}).get("autonomy") or {}) if agent.settings else {}
+    daily_cap = int(autonomy_settings.get("daily_auto_candidate_cap") or 3)
+    daily_would_run_count = repository.count_automation_decisions(
+        project_id=agent.project_id,
+        mode=AUTOMATION_MODE_SHADOW_AUTO_RUN,
+        would_run=True,
+        since=f"{today}T00:00:00",
+    )
+
+    proposal_ids = [str(item_id) for item_id in proposal_decision.get("proposal_ids") or []]
+    items = repository.list_backlog_items_for_policy(
+        project_id=agent.project_id,
+        backlog_item_ids=proposal_ids or None,
+        limit=int(autonomy_settings.get("policy_evaluation_limit") or 50),
+    )
+    decisions = []
+    counts: dict[str, int] = {}
+    top_reasons: dict[str, int] = {}
+
+    for item in items:
+        rule = repository.get_automation_rule(item.rule_id) if item.rule_id else None
+        pending_count = len(repository.list_backlog_items(project_id=agent.project_id, status=BACKLOG_STATUS_PENDING, limit=200))
+        rule_policy = (rule.policy or {}) if rule else {}
+        max_pending = int(rule_policy.get("max_pending_backlog") or autonomy_settings.get("max_pending_backlog_per_source") or 20)
+        storm_snapshot = {
+            "pending_count": pending_count,
+            "max_pending": max_pending,
+            "daily_would_run_count": daily_would_run_count,
+            "daily_cap": int(rule_policy.get("daily_auto_candidate_cap") or daily_cap),
+        }
+        cooldown_until = rule.cooldown_until if rule else None
+        cooldown_snapshot = {
+            "active": bool(cooldown_until and cooldown_until > current_timestamp()),
+            "cooldown_until": cooldown_until,
+        }
+        policy_decision = evaluate_shadow_policy(
+            agent=agent,
+            rule=rule,
+            item=item,
+            now=current_timestamp(),
+            budget_snapshot=budget_snapshot,
+            concurrency_snapshot=concurrency_snapshot,
+            storm_snapshot=storm_snapshot,
+            cooldown_snapshot=cooldown_snapshot,
+        )
+        idempotency_key = ":".join(
+            [
+                "automation-decision",
+                run_id,
+                item.id,
+                policy_decision.mode,
+            ]
+        )
+        record = repository.record_automation_decision(
+            project_id=agent.project_id,
+            project_agent_id=agent.id,
+            project_agent_run_id=run_id,
+            rule_id=rule.id if rule else None,
+            backlog_item_id=item.id,
+            candidate_id=item.source_id,
+            mode=policy_decision.mode,
+            decision=policy_decision.decision,
+            would_run=policy_decision.would_run,
+            risk_level=policy_decision.risk_level,
+            risk_reasons=policy_decision.risk_reasons,
+            matched_allowlist=policy_decision.matched_allowlist,
+            matched_denylist=policy_decision.matched_denylist,
+            budget_snapshot=budget_snapshot,
+            concurrency_snapshot=concurrency_snapshot,
+            storm_snapshot=storm_snapshot,
+            cooldown_snapshot=cooldown_snapshot,
+            trace=policy_decision.trace,
+            idempotency_key=idempotency_key,
+        )
+        if policy_decision.would_run:
+            daily_would_run_count += 1
+        counts[record.decision] = counts.get(record.decision, 0) + 1
+        for reason in policy_decision.risk_reasons:
+            top_reasons[reason] = top_reasons.get(reason, 0) + 1
+        decisions.append(
+            {
+                "automation_decision_id": record.id,
+                "backlog_item_id": item.id,
+                "rule_id": rule.id if rule else None,
+                "mode": record.mode,
+                "decision": record.decision,
+                "would_run": record.would_run,
+                "risk_level": record.risk_level,
+                "risk_reasons": policy_decision.risk_reasons,
+            }
+        )
+
+    summary = {
+        "run_id": run_id,
+        "evaluated_count": len(decisions),
+        "would_run_count": counts.get(AUTOMATION_DECISION_WOULD_RUN, 0),
+        "decision_counts": counts,
+        "decision_ids": [decision["automation_decision_id"] for decision in decisions],
+        "top_risk_reasons": [
+            {"reason": reason, "count": count}
+            for reason, count in sorted(top_reasons.items(), key=lambda item: (-item[1], item[0]))[:10]
+        ],
+        "decisions": decisions[:20],
+    }
+    repository.upsert_project_state(
+        project_id=agent.project_id,
+        key="last_shadow_autonomy_summary",
+        value=summary,
+        source_run_id=run_id,
+    )
+    return summary
 
 
 @activity.defn
