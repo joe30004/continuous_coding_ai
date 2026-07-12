@@ -304,7 +304,7 @@ def test_agent_configs_default_to_local_cli_backend():
 
     assert implement.backend.type == "local_cli"
     resolved = resolve_local_cli_backend_config(implement.backend)
-    assert resolved.command == ["claude", "-p"]
+    assert resolved.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
     assert resolved.timeout_seconds == 600
     assert review.backend.type == "local_cli"
     assert requirement.backend.type == "local_cli"
@@ -563,7 +563,7 @@ def test_workflow_default_agent_backend_uses_default_command():
     )
 
     resolved = resolve_local_cli_backend_config(workflow.spec.defaults.agent_backend)
-    assert resolved.command == ["claude", "-p"]
+    assert resolved.command == backend_profiles.DEFAULT_LOCAL_CLI_COMMAND
 
 
 def test_agent_implement_cli_uses_profile_backend_config(tmp_path, monkeypatch):
@@ -709,6 +709,49 @@ profiles:
     )
 
     assert result["status"] == "SUCCEEDED"
+
+
+def test_local_cli_backend_extracts_json_result(tmp_path, monkeypatch):
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    payload = '{"type":"result","result":"' + diff.replace("\n", "\\n") + '"}'
+    monkeypatch.setattr(
+        local_cli.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=payload, stderr=""),
+    )
+    backend = local_cli.LocalCliBackend(
+        command=["claude", "-p", "--output-format", "json"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    result = backend.generate_patch(prompt="prompt", repo_root=tmp_path)
+
+    assert result.text == diff.rstrip()
+
+
+def test_local_cli_backend_replaces_prompt_placeholder(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_run(argv, **kwargs):
+        captured["argv"] = argv
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
+    backend = local_cli.LocalCliBackend(
+        command=["agent", "--prompt", "{prompt}", "--json"],
+        timeout_seconds=123,
+        system_prompt="system",
+    )
+
+    backend.generate(prompt="prompt", repo_root=tmp_path)
+
+    assert captured["argv"] == [
+        "agent",
+        "--prompt",
+        "System instructions:\n\nsystem\n\nUser prompt:\n\nprompt",
+        "--json",
+    ]
 
 
 def test_local_cli_backend_tries_claude_cmd_when_claude_is_missing(tmp_path, monkeypatch):

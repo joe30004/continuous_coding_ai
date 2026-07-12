@@ -11,7 +11,16 @@ from app.config import Settings, get_settings
 from app.platform_nodes.agent_backends.base import AgentBackendError
 from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
 
-DEFAULT_LOCAL_CLI_COMMAND = ["claude", "-p"]
+DEFAULT_LOCAL_CLI_COMMAND = [
+    "claude",
+    "-p",
+    "--input-format",
+    "text",
+    "--output-format",
+    "json",
+    "--permission-mode",
+    "plan",
+]
 DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS = 600
 _MAX_PROFILE_CONFIG_BYTES = 64 * 1024
 _PROFILE_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -20,10 +29,16 @@ DEFAULT_BACKEND_PROFILES_YAML = """version: 1
 profiles:
   claude_code:
     type: local_cli
-    description: Claude Code CLI in print mode
+    description: Claude Code CLI in print mode with JSON result output
     command:
       - claude
       - -p
+      - --input-format
+      - text
+      - --output-format
+      - json
+      - --permission-mode
+      - plan
     timeout_seconds: 600
 
   codex:

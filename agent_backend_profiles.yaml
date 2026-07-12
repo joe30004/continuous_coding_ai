@@ -2,10 +2,16 @@ version: 1
 profiles:
   claude_code:
     type: local_cli
-    description: Claude Code CLI in print mode
+    description: Claude Code CLI in print mode with JSON result output
     command:
       - claude
       - -p
+      - --input-format
+      - text
+      - --output-format
+      - json
+      - --permission-mode
+      - plan
     timeout_seconds: 600
 
   codex:

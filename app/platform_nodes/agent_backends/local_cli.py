@@ -1,3 +1,4 @@
+import json
 import subprocess
 import time
 from pathlib import Path
@@ -30,6 +31,25 @@ def _combine_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
             prompt,
         ]
     )
+
+
+def _build_command(command: list[str], prompt: str) -> list[str]:
+    if "{prompt}" in command:
+        return [part if part != "{prompt}" else prompt for part in command]
+    return [*command, prompt]
+
+
+def _output_text(stdout: str) -> str:
+    stripped = stdout.strip()
+    if not stripped:
+        return ""
+    try:
+        payload = json.loads(stripped)
+    except json.JSONDecodeError:
+        return stripped
+    if isinstance(payload, dict) and isinstance(payload.get("result"), str):
+        return payload["result"].strip()
+    return stripped
 
 
 def _candidate_commands(command: list[str]) -> list[list[str]]:
@@ -72,7 +92,7 @@ class LocalCliBackend:
         repo_root: Path,
     ) -> AgentTextResponse:
         full_prompt = _combine_system_and_user_prompt(self.system_prompt, prompt)
-        command = [*self.command, full_prompt]
+        command = _build_command(self.command, full_prompt)
         started_at = time.monotonic()
         try:
             completed = _run_with_executable_fallback(
@@ -107,7 +127,7 @@ class LocalCliBackend:
             message = _limit_message(error_text) or f"exit {completed.returncode}"
             raise AgentBackendError("Agent CLI failed: " + message)
 
-        text = completed.stdout.strip()
+        text = _output_text(completed.stdout)
         if not text:
             raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
 
