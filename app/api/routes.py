@@ -91,6 +91,7 @@ from app.services.task_starter import (
     start_existing_task_workflow,
 )
 from app.temporal_app.client import get_temporal_client
+from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
@@ -164,6 +165,23 @@ def to_scheduler_firing_response(firing, backlog_item=None) -> SchedulerFiringRe
 
 def to_project_agent_response(agent) -> ProjectAgentResponse:
     return ProjectAgentResponse(**agent.__dict__)
+
+
+def normalize_project_agent_settings(settings: dict[str, Any] | None) -> dict[str, Any] | None:
+    if settings is None:
+        return None
+    normalized = dict(settings)
+    if "wakeup_seconds" in normalized:
+        normalized["wakeup_seconds"] = clamp_wakeup_seconds(normalized.get("wakeup_seconds"))
+    return normalized
+
+
+def project_agent_update_changed_fields(request: UpdateProjectAgentRequest) -> list[str]:
+    changed = []
+    for field in ("mode", "enabled", "max_concurrent_tasks", "daily_budget", "next_wakeup_at", "state", "settings"):
+        if getattr(request, field) is not None:
+            changed.append(field)
+    return changed
 
 
 def to_project_agent_run_response(run) -> ProjectAgentRunResponse:
@@ -1164,7 +1182,7 @@ def ui() -> str:
           </div>
           <div class="workflow-definition-actions">
             <button id="project-agent-create-button" type="button">创建/获取 Agent</button>
-            <button id="project-agent-start-button" type="button" class="secondary">启动 Supervisor</button>
+            <button id="project-agent-start-button" type="button" class="secondary">确保 Supervisor 运行</button>
             <button id="project-agent-wake-button" type="button" class="secondary">Wake Now</button>
           </div>
         </div>
@@ -1177,6 +1195,12 @@ def ui() -> str:
             <span id="project-agent-status" class="badge primary-soft">未加载</span>
           </div>
           <div id="project-agent-config" class="config-grid"></div>
+          <form id="project-agent-wakeup-form" class="row">
+            <label>Supervisor wake interval
+              <input id="project-agent-wakeup-seconds" type="number" min="60" max="86400" step="60" placeholder="900">
+            </label>
+            <button type="submit" class="secondary">保存间隔</button>
+          </form>
           <div class="row">
             <button id="project-agent-enable-button" type="button" class="secondary">Enable</button>
             <button id="project-agent-disable-button" type="button" class="secondary">Disable</button>
@@ -2859,6 +2883,7 @@ def ui() -> str:
       const runsTarget = document.querySelector('#project-agent-runs');
       const stateTarget = document.querySelector('#project-agent-state');
       const backlogTarget = document.querySelector('#project-agent-backlog');
+      const wakeupInput = document.querySelector('#project-agent-wakeup-seconds');
       const agent = state.projectAgent;
       if (!selectedProject()) {
         statusTarget.textContent = '未选择项目';
@@ -2866,13 +2891,18 @@ def ui() -> str:
         runsTarget.innerHTML = '';
         stateTarget.innerHTML = '';
         backlogTarget.innerHTML = '';
+        if (wakeupInput) wakeupInput.value = '';
         return;
       }
       if (!agent) {
         statusTarget.textContent = '未创建';
         configTarget.innerHTML = '<p class="muted">当前项目还没有 Project Agent。点击“创建/获取 Agent”创建默认 assisted supervisor。</p>';
+        if (wakeupInput) wakeupInput.value = '';
       } else {
         statusTarget.textContent = `${agent.mode} · ${agent.enabled ? 'enabled' : 'disabled'} · ${agent.state}`;
+        const settings = agent.settings || {};
+        const wakeupSeconds = settings.wakeup_seconds ?? 900;
+        if (wakeupInput) wakeupInput.value = wakeupSeconds;
         const rows = [
           ['Agent ID', agent.id],
           ['Mode', agent.mode],
@@ -2880,9 +2910,11 @@ def ui() -> str:
           ['State', agent.state],
           ['Max concurrency', agent.max_concurrent_tasks],
           ['Daily budget', agent.daily_budget ?? '未设置'],
+          ['Wake interval', `${wakeupSeconds} seconds`],
           ['Last observed', agent.last_observed_at || '未观察'],
           ['Next wakeup', agent.next_wakeup_at || '未设置'],
-          ['Settings', formatPayload(agent.settings || {})],
+          ['Wake mechanism', 'signal or timer wake'],
+          ['Settings', formatPayload(settings)],
         ];
         configTarget.innerHTML = rows.map(([label, value]) => `
           <div class="detail-item">
@@ -2956,7 +2988,12 @@ def ui() -> str:
       try {
         state.projectAgent = await api(`/projects/${state.selectedProjectId}/agent`, {
           method: 'POST',
-          body: JSON.stringify({ mode: 'ASSISTED', enabled: true, max_concurrent_tasks: 1 }),
+          body: JSON.stringify({
+            mode: 'ASSISTED',
+            enabled: true,
+            max_concurrent_tasks: 1,
+            settings: { wakeup_seconds: 900 },
+          }),
         });
         showMessage('Project Agent 已就绪（assisted mode）。', 'ok');
         await loadProjectAgent();
@@ -2969,7 +3006,10 @@ def ui() -> str:
       if (!state.selectedProjectId) return showMessage('请先选择项目。', 'warn');
       try {
         const result = await api(`/projects/${state.selectedProjectId}/agent/start`, { method: 'POST' });
-        showMessage(`ProjectAgentWorkflow 已启动：${result.workflow_id}`, 'ok');
+        const startMessage = result.status === 'ALREADY_RUNNING'
+          ? `ProjectAgentWorkflow 已在运行：${result.workflow_id}`
+          : `ProjectAgentWorkflow 已启动：${result.workflow_id}`;
+        showMessage(startMessage, 'ok');
         await loadProjectAgent();
       } catch (error) {
         showMessage(`Project Agent 启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
@@ -3001,6 +3041,27 @@ def ui() -> str:
         await loadProjectAgent();
       } catch (error) {
         showMessage(`Project Agent 更新失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function updateProjectAgentWakeupSeconds(event) {
+      event.preventDefault();
+      if (!state.selectedProjectId || !state.projectAgent) return showMessage('请先创建 Project Agent。', 'warn');
+      const input = document.querySelector('#project-agent-wakeup-seconds');
+      const wakeupSeconds = Number.parseInt(input.value, 10);
+      if (!Number.isFinite(wakeupSeconds) || wakeupSeconds < 60 || wakeupSeconds > 86400) {
+        return showMessage('唤醒间隔必须在 60 到 86400 秒之间。', 'warn');
+      }
+      try {
+        const settings = { ...(state.projectAgent.settings || {}), wakeup_seconds: wakeupSeconds };
+        await api(`/projects/${state.selectedProjectId}/agent`, {
+          method: 'PATCH',
+          body: JSON.stringify({ settings }),
+        });
+        showMessage('Project Agent 唤醒间隔已保存。', 'ok');
+        await loadProjectAgent();
+      } catch (error) {
+        showMessage(`Project Agent 唤醒间隔保存失败：${error.message}`, 'bad');
       }
     }
 
@@ -5883,6 +5944,7 @@ def ui() -> str:
       bindRequired('#project-agent-create-button', 'click', createOrGetProjectAgent);
       bindRequired('#project-agent-start-button', 'click', startProjectAgent);
       bindRequired('#project-agent-wake-button', 'click', wakeProjectAgent);
+      bindRequired('#project-agent-wakeup-form', 'submit', updateProjectAgentWakeupSeconds);
       bindRequired('#project-agent-enable-button', 'click', () => setProjectAgentEnabled(true));
       bindRequired('#project-agent-disable-button', 'click', () => setProjectAgentEnabled(false));
       document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
@@ -6308,7 +6370,7 @@ def create_project_agent(
             max_concurrent_tasks=request.max_concurrent_tasks,
             daily_budget=request.daily_budget,
             next_wakeup_at=request.next_wakeup_at,
-            settings=request.settings,
+            settings=normalize_project_agent_settings(request.settings),
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -6326,10 +6388,11 @@ def get_project_agent(project_id: str, repository: RepositoryDep) -> ProjectAgen
 
 
 @router.patch("/projects/{project_id}/agent", response_model=ProjectAgentResponse)
-def update_project_agent(
+async def update_project_agent(
     project_id: str,
     request: UpdateProjectAgentRequest,
     repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
 ) -> ProjectAgentResponse:
     agent = repository.get_project_agent_for_project(project_id)
     if agent is None:
@@ -6342,10 +6405,21 @@ def update_project_agent(
         daily_budget=request.daily_budget,
         next_wakeup_at=request.next_wakeup_at,
         state=request.state,
-        settings=request.settings,
+        settings=normalize_project_agent_settings(request.settings),
     )
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project agent not found")
+    await _signal_project_agent_for_project(
+        project_id=project_id,
+        repository=repository,
+        temporal_client=temporal_client,
+        project_agent_id=updated.id,
+        trigger={
+            "type": "config",
+            "source": "project_agent_update",
+            "changed": project_agent_update_changed_fields(request),
+        },
+    )
     return to_project_agent_response(updated)
 
 
@@ -6455,30 +6529,46 @@ def get_approval_request(approval_request_id: str, repository: RepositoryDep) ->
     return to_approval_request_response(approval_request)
 
 
-async def _wake_project_agent_after_approval(
-    approval_request,
+async def _signal_project_agent_for_project(
+    *,
+    project_id: str,
     repository: TaskRepository,
     temporal_client: object,
+    trigger: dict[str, Any],
+    project_agent_id: str | None = None,
 ) -> tuple[str | None, str]:
-    project_agent_id = approval_request.project_agent_id
     if project_agent_id is None:
-        agent = repository.get_project_agent_for_project(approval_request.project_id)
+        agent = repository.get_project_agent_for_project(project_id)
         project_agent_id = agent.id if agent else None
     if project_agent_id is None:
         return None, "SKIPPED"
     try:
         workflow_id = await signal_project_agent_workflow(
             project_agent_id=project_agent_id,
-            trigger={
-                "type": "approval_decision",
-                "approval_request_id": approval_request.id,
-                "decision": approval_request.status,
-            },
+            trigger=trigger,
             temporal_client=temporal_client,
         )
     except ProjectAgentStartTemporalError:
         return None, "FAILED"
     return workflow_id, "SIGNALED"
+
+
+async def _wake_project_agent_after_approval(
+    approval_request,
+    repository: TaskRepository,
+    temporal_client: object,
+) -> tuple[str | None, str]:
+    return await _signal_project_agent_for_project(
+        project_id=approval_request.project_id,
+        repository=repository,
+        temporal_client=temporal_client,
+        project_agent_id=approval_request.project_agent_id,
+        trigger={
+            "type": "approval_decision",
+            "approval_request_id": approval_request.id,
+            "decision": approval_request.status,
+        },
+    )
 
 
 @router.post("/approval-requests/{approval_request_id}/approve", response_model=ApprovalDecisionResponse)
@@ -6550,10 +6640,11 @@ async def reject_approval_request(
     response_model=BacklogItemResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_project_backlog_item(
+async def create_project_backlog_item(
     project_id: str,
     request: CreateBacklogItemRequest,
     repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
 ) -> BacklogItemResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -6570,6 +6661,17 @@ def create_project_backlog_item(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    await _signal_project_agent_for_project(
+        project_id=project_id,
+        repository=repository,
+        temporal_client=temporal_client,
+        trigger={
+            "type": "backlog_created",
+            "backlog_item_id": item.id,
+            "source_type": item.source_type,
+            "source_id": item.source_id,
+        },
+    )
     return to_backlog_item_response(item)
 
 
@@ -6632,10 +6734,11 @@ async def run_project_scheduler_once(
     response_model=AutomationRuleResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_project_automation_rule(
+async def create_project_automation_rule(
     project_id: str,
     request: CreateAutomationRuleRequest,
     repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
 ) -> AutomationRuleResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -6656,6 +6759,12 @@ def create_project_automation_rule(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    await _signal_project_agent_for_project(
+        project_id=project_id,
+        repository=repository,
+        temporal_client=temporal_client,
+        trigger={"type": "automation_rule_changed", "action": "created", "rule_id": rule.id},
+    )
     return to_automation_rule_response(rule)
 
 
@@ -6694,11 +6803,12 @@ def list_project_automation_decisions(
     "/projects/{project_id}/automation-rules/{rule_id}/fire",
     response_model=SchedulerFiringResponse,
 )
-def fire_project_automation_rule(
+async def fire_project_automation_rule(
     project_id: str,
     rule_id: str,
     request: FireAutomationRuleRequest,
     repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
 ) -> SchedulerFiringResponse:
     rule = repository.get_automation_rule(rule_id)
     if rule is None or rule.project_id != project_id:
@@ -6732,6 +6842,17 @@ def fire_project_automation_rule(
         backlog_item_id=item.id,
         completed=True,
     ) or firing
+    await _signal_project_agent_for_project(
+        project_id=project_id,
+        repository=repository,
+        temporal_client=temporal_client,
+        trigger={
+            "type": "automation_rule_fired",
+            "rule_id": rule.id,
+            "backlog_item_id": item.id,
+            "scheduler_firing_id": firing.id,
+        },
+    )
     return to_scheduler_firing_response(firing, item)
 
 

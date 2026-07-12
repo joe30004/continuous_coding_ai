@@ -428,9 +428,10 @@ async def test_approved_high_risk_item_becomes_runnable(sqlite_path, monkeypatch
 async def test_complete_and_fail_project_agent_cycle_update_run_and_agent(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Agent", "/repo/agent")
-    agent = repository.create_project_agent(project_id=project.id)
+    agent = repository.create_project_agent(project_id=project.id, settings={"wakeup_seconds": 120})
     run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
     patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "current_timestamp", lambda: "2026-07-12T10:00:00+08:00")
 
     completed = await activities.complete_project_agent_cycle(
         agent.id,
@@ -443,6 +444,7 @@ async def test_complete_and_fail_project_agent_cycle_update_run_and_agent(sqlite
     updated_agent = repository.get_project_agent(agent.id)
 
     assert completed["status"] == PROJECT_AGENT_RUN_SUCCEEDED
+    assert completed["next_wakeup_at"] == "2026-07-12T10:02:00+08:00"
     assert updated_run is not None
     assert updated_run.status == PROJECT_AGENT_RUN_SUCCEEDED
     assert updated_agent is not None
@@ -450,6 +452,7 @@ async def test_complete_and_fail_project_agent_cycle_update_run_and_agent(sqlite
     assert updated_agent.next_wakeup_at is not None
     assert updated_agent.last_observed_at is not None
 
+    repository.update_project_agent(agent.id, settings={"wakeup_seconds": 60})
     failed_run = repository.create_project_agent_run(
         project_agent_id=agent.id,
         trigger_type="timer",
@@ -458,4 +461,28 @@ async def test_complete_and_fail_project_agent_cycle_update_run_and_agent(sqlite
     failed = await activities.fail_project_agent_cycle(agent.id, failed_run.id, "boom")
 
     assert failed["status"] == PROJECT_AGENT_RUN_FAILED
+    assert failed["next_wakeup_at"] == "2026-07-12T10:01:00+08:00"
     assert repository.get_project_agent_run(failed_run.id).status == PROJECT_AGENT_RUN_FAILED
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [
+        (1, "2026-07-12T10:01:00+08:00"),
+        (999999, "2026-07-13T10:00:00+08:00"),
+        ("abc", "2026-07-12T10:15:00+08:00"),
+        (None, "2026-07-12T10:15:00+08:00"),
+    ],
+)
+async def test_project_agent_cycle_wakeup_seconds_clamp(sqlite_path, monkeypatch, setting, expected):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    settings = {"wakeup_seconds": setting} if setting is not None else {}
+    agent = repository.create_project_agent(project_id=project.id, settings=settings)
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "current_timestamp", lambda: "2026-07-12T10:00:00+08:00")
+
+    completed = await activities.complete_project_agent_cycle(agent.id, run.id, {}, {}, [])
+
+    assert completed["next_wakeup_at"] == expected

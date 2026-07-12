@@ -4,10 +4,11 @@ from datetime import timedelta
 from temporalio import workflow
 from temporalio.common import RetryPolicy
 
+from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
+
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=30)
 GRAPH_ACTIVITY_TIMEOUT = timedelta(minutes=5)
 PROJECT_AGENT_ACTIVITY_TIMEOUT = timedelta(minutes=2)
-PROJECT_AGENT_IDLE_TIMEOUT = timedelta(minutes=15)
 PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)
 GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
@@ -105,6 +106,7 @@ class ProjectAgentWorkflow:
     async def run(self, project_agent_id: str, pending_triggers: list[dict] | None = None, cycle_count: int = 0) -> dict:
         self._pending_triggers.extend(pending_triggers or [{"type": "started"}])
         cycles = cycle_count
+        wakeup_seconds = DEFAULT_WAKEUP_SECONDS
         last_result: dict = {"project_agent_id": project_agent_id, "status": "STARTED"}
 
         while True:
@@ -116,7 +118,7 @@ class ProjectAgentWorkflow:
             if not self._pending_triggers:
                 await workflow.wait_condition(
                     lambda: bool(self._pending_triggers) or self._enabled_override is not None,
-                    timeout=PROJECT_AGENT_IDLE_TIMEOUT,
+                    timeout=timedelta(seconds=wakeup_seconds),
                 )
 
             trigger = self._pending_triggers.pop(0) if self._pending_triggers else {"type": "timer"}
@@ -139,6 +141,8 @@ class ProjectAgentWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
                 run_id = context["run_id"]
+                settings = context.get("settings") or {}
+                wakeup_seconds = clamp_wakeup_seconds(settings.get("wakeup_seconds"))
                 if not context.get("enabled", False):
                     last_result = await workflow.execute_activity(
                         "complete_project_agent_cycle",

@@ -325,7 +325,7 @@ def test_project_agent_api_create_update_start_wake_list(sqlite_path):
     get_response = client.get(f"/projects/{project['id']}/agent")
     patch_response = client.patch(
         f"/projects/{project['id']}/agent",
-        json={"enabled": False, "max_concurrent_tasks": 2, "settings": {"scan_todos": False}},
+        json={"enabled": False, "max_concurrent_tasks": 2, "settings": {"scan_todos": False, "wakeup_seconds": 1}},
     )
     start_response = client.post(f"/projects/{project['id']}/agent/start")
     wake_response = client.post(
@@ -345,14 +345,20 @@ def test_project_agent_api_create_update_start_wake_list(sqlite_path):
     assert patch_response.status_code == 200
     assert patch_response.json()["enabled"] is False
     assert patch_response.json()["max_concurrent_tasks"] == 2
-    assert patch_response.json()["settings"] == {"scan_todos": False}
+    assert patch_response.json()["settings"] == {"scan_todos": False, "wakeup_seconds": 60}
     assert start_response.status_code == 200
     assert start_response.json()["workflow_id"] == f"project-agent-{agent['id']}"
     assert temporal.calls[0][0][0] == ProjectAgentWorkflow.run
     assert wake_response.status_code == 200
     workflow_id = f"project-agent-{agent['id']}"
     assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
-    assert temporal.handles[workflow_id].signals[0][1] == {"type": "manual", "source": "test"}
+    assert temporal.handles[workflow_id].signals[0][1] == {
+        "type": "config",
+        "source": "project_agent_update",
+        "changed": ["enabled", "max_concurrent_tasks", "settings"],
+    }
+    assert temporal.handles[workflow_id].signals[1][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[1][1] == {"type": "manual", "source": "test"}
     assert runs_response.status_code == 200
     assert state_response.status_code == 200
 
@@ -366,6 +372,29 @@ def test_project_agent_api_missing_agent_returns_404(sqlite_path):
 
     assert get_response.status_code == 404
     assert wake_response.status_code == 404
+
+
+def test_backlog_item_create_wakes_project_agent(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Backlog wake", "repo_path": "/repo/backlog"}).json()
+    agent = repository.create_project_agent(project_id=project["id"])
+
+    response = client.post(
+        f"/projects/{project['id']}/backlog-items",
+        json={"title": "Run task", "description": "Execute finite workflow", "source_type": "manual"},
+    )
+
+    assert response.status_code == 201
+    workflow_id = f"project-agent-{agent.id}"
+    assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[0][1] == {
+        "type": "backlog_created",
+        "backlog_item_id": response.json()["id"],
+        "source_type": "manual",
+        "source_id": response.json()["source_id"],
+    }
 
 
 def test_approval_request_api_lists_gets_approves_and_wakes_agent(sqlite_path):
@@ -583,9 +612,11 @@ def test_backlog_scheduler_no_backlog_does_not_call_temporal(sqlite_path):
 
 
 def test_automation_rule_create_exposes_mode_and_decisions_endpoint(sqlite_path):
-    client = build_client(sqlite_path)
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
     repository = TaskRepository(sqlite_path)
     project = client.post("/projects", json={"name": "Backlog", "repo_path": "/repo/backlog"}).json()
+    agent = repository.create_project_agent(project_id=project["id"])
 
     response = client.post(
         f"/projects/{project['id']}/automation-rules",
@@ -598,7 +629,13 @@ def test_automation_rule_create_exposes_mode_and_decisions_endpoint(sqlite_path)
         },
     )
     rule = response.json()
-    agent = repository.create_project_agent(project_id=project["id"])
+    workflow_id = f"project-agent-{agent.id}"
+    assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[0][1] == {
+        "type": "automation_rule_changed",
+        "action": "created",
+        "rule_id": rule["id"],
+    }
     run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
     item = repository.create_backlog_item(
         project_id=project["id"],
@@ -667,6 +704,39 @@ def test_automation_rule_fire_is_idempotent_per_window(sqlite_path):
     assert second.json()["backlog_item"]["id"] == first.json()["backlog_item"]["id"]
     list_response = client.get(f"/projects/{project['id']}/backlog-items")
     assert len(list_response.json()) == 1
+
+
+def test_automation_rule_fire_wakes_project_agent(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Fire wake", "repo_path": "/repo/fire"}).json()
+    agent = repository.create_project_agent(project_id=project["id"])
+    rule = client.post(
+        f"/projects/{project['id']}/automation-rules",
+        json={
+            "name": "Health scan",
+            "source_type": "code-health",
+            "payload": {"title": "Scan", "description": "Run scan", "source_id": "health"},
+        },
+    ).json()
+    workflow_id = f"project-agent-{agent.id}"
+    temporal.handles[workflow_id].signals.clear()
+
+    response = client.post(
+        f"/projects/{project['id']}/automation-rules/{rule['id']}/fire",
+        json={"window_start": "2026-07-11T10:00:00+08:00"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert temporal.handles[workflow_id].signals[0][0] == ProjectAgentWorkflow.wake
+    assert temporal.handles[workflow_id].signals[0][1] == {
+        "type": "automation_rule_fired",
+        "rule_id": rule["id"],
+        "backlog_item_id": body["backlog_item"]["id"],
+        "scheduler_firing_id": body["id"],
+    }
 
 
 def test_automation_rule_fire_scheduler_run_links_firing_and_does_not_duplicate(sqlite_path):

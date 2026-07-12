@@ -30,8 +30,8 @@ from app.db.repository import (
     current_timestamp,
 )
 from app.services.project_agent_policy import evaluate_shadow_policy
+from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
 
-DEFAULT_WAKEUP_SECONDS = 15 * 60
 MAX_TODO_CANDIDATES = 20
 MAX_TODO_FILES = 100
 TEXT_SUFFIXES = {".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".yml", ".yaml", ".txt"}
@@ -43,10 +43,11 @@ AUTO_RUN_TO_PR_PIPELINE = [
 ]
 
 
-def _next_wakeup_timestamp(seconds: int = DEFAULT_WAKEUP_SECONDS) -> str:
-    return (datetime.fromisoformat(current_timestamp()) + timedelta(seconds=max(60, seconds))).isoformat(
-        timespec="seconds"
+def _next_wakeup_timestamp(seconds: object = DEFAULT_WAKEUP_SECONDS) -> str:
+    next_wakeup = datetime.fromisoformat(current_timestamp()) + timedelta(
+        seconds=clamp_wakeup_seconds(seconds)
     )
+    return next_wakeup.isoformat(timespec="seconds")
 
 
 def _trigger_type(trigger: dict[str, Any] | None) -> str:
@@ -735,7 +736,7 @@ async def complete_project_agent_cycle(
         proposals_created=proposals_created,
         tasks_started=tasks_started,
     )
-    next_wakeup_at = _next_wakeup_timestamp(int((agent.settings or {}).get("wakeup_seconds") or DEFAULT_WAKEUP_SECONDS))
+    next_wakeup_at = _next_wakeup_timestamp((agent.settings or {}).get("wakeup_seconds"))
     repository.update_project_agent(
         project_agent_id,
         state=PROJECT_AGENT_STATE_IDLE if agent.enabled else PROJECT_AGENT_STATE_DISABLED,
@@ -763,7 +764,7 @@ async def fail_project_agent_cycle(
         raise ValueError(f"Project agent not found: {project_agent_id}")
     if run_id:
         repository.fail_project_agent_run(run_id, reason=reason)
-    next_wakeup_at = _next_wakeup_timestamp(DEFAULT_WAKEUP_SECONDS)
+    next_wakeup_at = _next_wakeup_timestamp((agent.settings or {}).get("wakeup_seconds"))
     repository.update_project_agent(
         project_agent_id,
         state=PROJECT_AGENT_STATE_IDLE if agent.enabled else PROJECT_AGENT_STATE_DISABLED,
