@@ -209,6 +209,20 @@ class RunTypecheckConfig(CommandWrapperConfig):
     pass
 
 
+class VerificationAutofixConfig(CommandWrapperConfig):
+    max_fix_attempts: int = Field(default=0, ge=0, le=10)
+    gate_type: str = "manual_intervention"
+    gate_title: str = "验证失败，需要人工介入"
+    gate_prompt: str = "Agent 已尝试自动修复但仍未通过验证，请确认下一步。"
+    risk_level: Literal["low", "medium", "high"] = "high"
+    allowed_actions: list[Literal["approve", "request_changes", "reject"]] = Field(
+        default_factory=lambda: ["request_changes", "reject"]
+    )
+    display_node: str = "verification_autofix"
+
+    model_config = ConfigDict(extra="forbid")
+
+
 def noop(state: TaskGraphState, config: NoopConfig, _runtime: dict[str, Any]) -> TaskGraphState:
     message = (
         generic._render_template(config.message, state)
@@ -943,6 +957,127 @@ def run_typecheck(
         name="Typecheck result",
         ui_title="Typecheck result",
     )
+
+
+def verification_autofix(
+    state: TaskGraphState,
+    config: VerificationAutofixConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    default_command = state["project"].get("verify_command") or "python -m pytest"
+    verified_state = _run_quality_command(
+        state,
+        config,
+        runtime,
+        default_argv=shlex.split(default_command),
+        artifact_type="VERIFY_RESULT",
+        name="Verification result",
+        ui_title="Verification result",
+    )
+    if verified_state.get("status") == "SUCCEEDED":
+        return verified_state
+
+    analysis_state = _append_failure_analysis(verified_state)
+    fix_log_state = _append_fix_attempt_log(analysis_state, max_fix_attempts=config.max_fix_attempts)
+    gate_config = HumanGateConfig(
+        gate_type=config.gate_type,
+        title=config.gate_title,
+        prompt=config.gate_prompt,
+        allowed_actions=config.allowed_actions,
+        on_request_changes="needs_human",
+        on_reject="needs_human",
+        risk_level=config.risk_level,
+        display_artifacts=[
+            HumanGateDisplayArtifact(node=config.display_node, artifact_type="VERIFY_RESULT"),
+            HumanGateDisplayArtifact(node=config.display_node, artifact_type="FAILURE_ANALYSIS"),
+            HumanGateDisplayArtifact(node=config.display_node, artifact_type="FIX_ATTEMPT_LOG"),
+        ],
+    )
+    return human_gate(fix_log_state, gate_config, runtime)
+
+
+def _append_failure_analysis(state: TaskGraphState) -> TaskGraphState:
+    verify_artifact = _latest_artifact_of_type(state, "VERIFY_RESULT")
+    verify_payload = verify_artifact.get("payload", {}) if verify_artifact else {}
+    timed_out = bool(verify_payload.get("timed_out"))
+    exit_code = verify_payload.get("exit_code")
+    command = verify_payload.get("command") or "unknown"
+    summary = (
+        "Verification command timed out."
+        if timed_out
+        else f"Verification command failed with exit code {exit_code}."
+    )
+    values = {
+        "status": "FAILED",
+        "source_artifact_type": verify_artifact.get("type") if verify_artifact else None,
+        "source_artifact_sequence": verify_artifact.get("sequence") if verify_artifact else None,
+        "command": command,
+        "argv": verify_payload.get("argv"),
+        "cwd": verify_payload.get("cwd"),
+        "exit_code": exit_code,
+        "timed_out": timed_out,
+        "stdout": verify_payload.get("stdout", ""),
+        "stderr": verify_payload.get("stderr", ""),
+        "summary": summary,
+        "suggested_next_steps": [
+            "Review stdout and stderr from the verification result.",
+            "Provide additional guidance or run a targeted fix workflow.",
+        ],
+    }
+    return _append_artifact(
+        state,
+        stage="VERIFY",
+        stage_status=STAGE_STATUS_FAILED,
+        artifact_type="FAILURE_ANALYSIS",
+        name="Failure analysis",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_FAILED,
+            summary=summary,
+            ui_title="Failure analysis",
+            values=values,
+            preview_fields=[
+                preview_field("Command", command),
+                preview_field("Exit code", exit_code),
+                preview_field("Timed out", timed_out),
+            ],
+        ),
+    )
+
+
+def _append_fix_attempt_log(state: TaskGraphState, *, max_fix_attempts: int) -> TaskGraphState:
+    values = {
+        "status": "not_attempted",
+        "attempts": 0,
+        "max_attempts": max_fix_attempts,
+        "reason": "Auto-fix loop is not enabled in MVP.",
+        "verification_passed_after_fix": False,
+    }
+    return _append_artifact(
+        state,
+        stage="VERIFY",
+        artifact_type="FIX_ATTEMPT_LOG",
+        name="Fix attempt log",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Auto-fix loop is not enabled in MVP.",
+            ui_title="Fix attempt log",
+            values=values,
+            preview_fields=[
+                preview_field("Attempts", 0),
+                preview_field("Max attempts", max_fix_attempts),
+                preview_field("Status", "not_attempted"),
+            ],
+        ),
+    )
+
+
+def _latest_artifact_of_type(state: TaskGraphState, artifact_type: str) -> dict[str, Any] | None:
+    for artifact in reversed(state["artifacts"]):
+        if artifact.get("type") == artifact_type:
+            return artifact
+    return None
 
 
 def _checkpoint(

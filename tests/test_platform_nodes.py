@@ -238,6 +238,88 @@ def test_run_verify_uses_project_verify_command_by_default(tmp_path, monkeypatch
     assert calls[0][1]["shell"] is False
 
 
+def test_verification_autofix_passes_without_gate(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr=""),
+    )
+
+    result = platform.verification_autofix(
+        make_state(tmp_path),
+        platform.VerificationAutofixConfig(),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == ["VERIFY_RESULT"]
+    assert result["artifacts"][0]["payload"]["accepted"] is True
+
+
+def test_verification_autofix_failure_requests_manual_intervention(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="",
+            stderr="1 failed\n",
+        ),
+    )
+
+    result = platform.verification_autofix(
+        make_state(tmp_path),
+        platform.VerificationAutofixConfig(),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "WAITING_FOR_APPROVAL"
+    assert [artifact["type"] for artifact in result["artifacts"]] == [
+        "VERIFY_RESULT",
+        "FAILURE_ANALYSIS",
+        "FIX_ATTEMPT_LOG",
+        "HUMAN_GATE_REQUEST",
+    ]
+    verify_payload = result["artifacts"][0]["payload"]
+    analysis_payload = result["artifacts"][1]["payload"]
+    fix_payload = result["artifacts"][2]["payload"]
+    gate_payload = result["artifacts"][3]["payload"]
+    assert verify_payload["exit_code"] == 1
+    assert analysis_payload["source_artifact_type"] == "VERIFY_RESULT"
+    assert analysis_payload["exit_code"] == 1
+    assert fix_payload["status"] == "not_attempted"
+    assert fix_payload["attempts"] == 0
+    assert gate_payload["gate_type"] == "manual_intervention"
+    assert gate_payload["risk_level"] == "high"
+    assert gate_payload["allowed_actions"] == ["request_changes", "reject"]
+    assert "cancel" not in gate_payload["allowed_actions"]
+    assert gate_payload["display_artifacts"] == [
+        {"node": "verification_autofix", "artifact_type": "VERIFY_RESULT"},
+        {"node": "verification_autofix", "artifact_type": "FAILURE_ANALYSIS"},
+        {"node": "verification_autofix", "artifact_type": "FIX_ATTEMPT_LOG"},
+    ]
+
+
+def test_verification_autofix_timeout_analysis_records_timeout(tmp_path, monkeypatch):
+    def fake_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, timeout=kwargs["timeout"], output="partial", stderr="slow")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.verification_autofix(
+        make_state(tmp_path),
+        platform.VerificationAutofixConfig(argv=["python", "-m", "pytest"]),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "WAITING_FOR_APPROVAL"
+    analysis_payload = result["artifacts"][1]["payload"]
+    assert analysis_payload["timed_out"] is True
+    assert analysis_payload["exit_code"] is None
+    assert analysis_payload["summary"] == "Verification command timed out."
+
+
 def test_run_tests_uses_shell_false_and_command_permissions(tmp_path, monkeypatch):
     calls = []
 

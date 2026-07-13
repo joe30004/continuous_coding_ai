@@ -1,0 +1,40 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: verification_autofix
+  version: 1
+  name: 验证与自动修复
+  description: 运行验证命令，失败时生成失败分析并请求人工介入。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: verification_autofix
+
+  phases:
+    - id: verify
+      name: 验证
+      order: 1
+    - id: gate
+      name: 人工介入
+      order: 2
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+
+  nodes:
+    - id: verification_autofix
+      uses: builtin:verification_autofix
+      phase: verify
+      with:
+        timeout_seconds: 600
+        max_fix_attempts: 0
+        display_node: verification_autofix
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: verify
+      needs: [verification_autofix]

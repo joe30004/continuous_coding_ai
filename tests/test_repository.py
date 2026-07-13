@@ -1321,6 +1321,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "scheduled_maintenance",
         "security_scan",
         "static_file_generation",
+        "verification_autofix",
     }
     assert [(definition.id, definition.version) for definition in second] == [
         (definition.id, definition.version) for definition in first
@@ -1344,6 +1345,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "agent_implementation",
         "development_implementation",
         "integration_merge",
+        "verification_autofix",
     }
     assert all(
         definition.category == "engineering"

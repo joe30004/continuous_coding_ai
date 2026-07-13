@@ -1003,6 +1003,75 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
     assert approvals[0].metadata["kind"] == "HUMAN_GATE"
 
 
+async def test_complete_pipeline_step_creates_manual_intervention_gate(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Verify implementation",
+        pipeline_steps=[
+            {
+                "step_key": "verification",
+                "step_name": "Verification",
+                "workflow_id": "verification_autofix",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="验证失败，需要人工介入",
+        stage="PLAN",
+        payload={
+            "gate_type": "manual_intervention",
+            "title": "验证失败，需要人工介入",
+            "prompt": "Agent 已尝试自动修复但仍未通过验证，请确认下一步。",
+            "risk_level": "high",
+            "allowed_actions": ["request_changes", "reject"],
+            "on_approve": "continue",
+            "on_request_changes": "needs_human",
+            "on_reject": "needs_human",
+            "node_id": "verification_autofix",
+            "display_artifacts": [
+                {"node": "verification_autofix", "artifact_type": "VERIFY_RESULT"},
+                {"node": "verification_autofix", "artifact_type": "FAILURE_ANALYSIS"},
+                {"node": "verification_autofix", "artifact_type": "FIX_ATTEMPT_LOG"},
+            ],
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        started["workflow_run_id"],
+    ).record_artifact_completed(artifact)
+
+    result = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+
+    assert result["human_gate"]["gate_type"] == "manual_intervention"
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_WAITING_FOR_APPROVAL
+    workflow_run = repository.get_workflow_run(started["workflow_run_id"])
+    assert workflow_run is not None
+    assert workflow_run.status == WORKFLOW_RUN_WAITING_FOR_APPROVAL
+    approvals = repository.list_approval_requests(task_id=task.id)
+    assert len(approvals) == 1
+    assert approvals[0].metadata["risk_level"] == "high"
+    assert approvals[0].metadata["allowed_actions"] == ["request_changes", "reject"]
+    assert approvals[0].metadata["display_artifacts"] == [
+        {"node": "verification_autofix", "artifact_type": "VERIFY_RESULT"},
+        {"node": "verification_autofix", "artifact_type": "FAILURE_ANALYSIS"},
+        {"node": "verification_autofix", "artifact_type": "FIX_ATTEMPT_LOG"},
+    ]
+
+
 async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(

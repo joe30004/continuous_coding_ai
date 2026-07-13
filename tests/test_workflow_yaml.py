@@ -85,6 +85,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:git_merge_worktree_branch" in registry.keys()
     assert "builtin:git_commit" in registry.keys()
     assert "builtin:run_verify" in registry.keys()
+    assert "builtin:verification_autofix" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
@@ -379,6 +380,14 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("merge_to_main", "builtin:git_merge_worktree_branch", []),
                 ("verify_after_merge", "builtin:run_verify", ["merge_to_main"]),
                 ("deliver", "builtin:deliver", ["verify_after_merge"]),
+            ],
+        ),
+        (
+            "verification_autofix_v1.yaml",
+            "verification_autofix",
+            [
+                ("verification_autofix", "builtin:verification_autofix", []),
+                ("deliver", "builtin:deliver", ["verification_autofix"]),
             ],
         ),
     ],

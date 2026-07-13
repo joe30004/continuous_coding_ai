@@ -1,4 +1,5 @@
 import json
+import subprocess
 
 import pytest
 
@@ -81,6 +82,106 @@ spec:
         "INTAKE_SUMMARY",
         "HUMAN_GATE_REQUEST",
     ]
+
+
+def test_verification_autofix_workflow_succeeds_and_delivers(tmp_path, monkeypatch):
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: verification-autofix-test
+  version: 1
+  name: Verification Autofix Test
+spec:
+  entrypoint: verification_autofix
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+  nodes:
+    - id: verification_autofix
+      uses: builtin:verification_autofix
+      with:
+        argv: ["python", "-m", "pytest"]
+    - id: deliver
+      uses: builtin:deliver
+      needs: [verification_autofix]
+"""
+    )
+    monkeypatch.setattr(
+        "app.platform_nodes.builtins.platform.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr=""),
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run verification autofix",
+        project={"repo_path": str(tmp_path)},
+        workflow=workflow,
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "VERIFY_RESULT",
+        "DELIVERY_REPORT",
+    ]
+    assert result.artifacts[0].payload["node_id"] == "verification_autofix"
+    assert result.artifacts[0].payload["node_type"] == "builtin:verification_autofix"
+
+
+def test_verification_autofix_workflow_failure_waits_for_human_gate(tmp_path, monkeypatch):
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: verification-autofix-test
+  version: 1
+  name: Verification Autofix Test
+spec:
+  entrypoint: verification_autofix
+  permissions:
+    commands:
+      allow:
+        - argv: ["python"]
+  nodes:
+    - id: verification_autofix
+      uses: builtin:verification_autofix
+      with:
+        argv: ["python", "-m", "pytest"]
+    - id: deliver
+      uses: builtin:deliver
+      needs: [verification_autofix]
+"""
+    )
+    monkeypatch.setattr(
+        "app.platform_nodes.builtins.platform.subprocess.run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, stdout="", stderr="1 failed\n"),
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run verification autofix",
+        project={"repo_path": str(tmp_path)},
+        workflow=workflow,
+    )
+
+    assert result.status == "WAITING_FOR_APPROVAL"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "VERIFY_RESULT",
+        "FAILURE_ANALYSIS",
+        "FIX_ATTEMPT_LOG",
+        "HUMAN_GATE_REQUEST",
+    ]
+    assert result.artifacts[-1].payload["gate_type"] == "manual_intervention"
+    assert all(artifact.payload["node_id"] == "verification_autofix" for artifact in result.artifacts)
+    assert all(
+        artifact.payload["node_type"] == "builtin:verification_autofix"
+        for artifact in result.artifacts
+    )
 
 
 def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):

@@ -408,6 +408,24 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Verification",
     )
     registry.register(
+        key="builtin:verification_autofix",
+        stage="VERIFY",
+        artifact_type="VERIFY_RESULT",
+        node_fn=platform.verification_autofix,
+        config_schema=platform.VerificationAutofixConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=(
+            "VERIFY_RESULT",
+            "FAILURE_ANALYSIS",
+            "FIX_ATTEMPT_LOG",
+            "HUMAN_GATE_REQUEST",
+        ),
+        title="Verification autofix",
+        description="Run verification and request human intervention when it fails.",
+        category="Verification",
+    )
+    registry.register(
         key="builtin:agent_review",
         stage="VERIFY",
         artifact_type="AGENT_REVIEW_RESULT",

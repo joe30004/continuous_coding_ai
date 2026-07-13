@@ -193,6 +193,7 @@ async def test_auto_run_to_pr_policy_decision_creates_autonomous_pipeline_task(s
     assert decision.artifacts_summary["auto_merge"] is False
     assert [step.workflow_id for step in pipeline_steps] == [
         "requirement_breakdown",
+        "implementation_planning",
         "development_implementation",
         "pr_review",
     ]

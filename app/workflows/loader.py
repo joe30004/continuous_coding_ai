@@ -32,6 +32,7 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_DIR / "agent_implementation_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "development_implementation_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "integration_merge_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "verification_autofix_v1.yaml",
 )
 
 
