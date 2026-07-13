@@ -906,6 +906,12 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow?.category" in response.text
     assert "workflow?.pinned" in response.text
     assert "workflow.sha256" not in response.text
+    assert "workflow-group-dialog" in response.text
+    assert "workflow-group-category" in response.text
+    assert "data-workflow-group" in response.text
+    assert "openWorkflowGroupDialog" in response.text
+    assert "saveWorkflowGroup" in response.text
+    assert "保存分组" in response.text
     assert "copyWorkflow" in response.text
     assert "deleteWorkflow" in response.text
     assert "data-workflow-delete" in response.text
@@ -943,7 +949,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workflow-phases-panel" in response.text
     assert "workflow-phases-list" in response.text
     assert "workflow-phases-status" in response.text
-    assert "data-workflow-phases" in response.text
+    assert "navigateWorkflowEdit(button.dataset.workflowPhases, 'phases')" not in response.text
     assert "renderWorkflowPhasesEditor" in response.text
     assert "syncWorkflowPhasesFromForm" in response.text
     assert "setWorkflowNodePhase" in response.text
@@ -1475,10 +1481,32 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
     assert display_response.status_code == 200
     assert display_response.json()["category"] == "release"
     assert display_response.json()["pinned"] is True
+    category_only_response = client.patch(
+        "/workflows/default_builtin/versions/1/display",
+        json={"category": "automation"},
+    )
+    assert category_only_response.status_code == 200
+    assert category_only_response.json()["category"] == "automation"
+    assert category_only_response.json()["pinned"] is True
+    pinned_only_response = client.patch(
+        "/workflows/default_builtin/versions/1/display",
+        json={"pinned": False},
+    )
+    assert pinned_only_response.status_code == 200
+    assert pinned_only_response.json()["category"] == "automation"
+    assert pinned_only_response.json()["pinned"] is False
+    blank_category_response = client.patch(
+        "/workflows/default_builtin/versions/1/display",
+        json={"category": "   "},
+    )
+    assert blank_category_response.status_code == 200
+    assert blank_category_response.json()["category"] == "default"
+    assert blank_category_response.json()["pinned"] is False
     filtered_response = client.get("/workflows")
     assert filtered_response.status_code == 200
     updated_default = next(item for item in filtered_response.json() if item["id"] == "default_builtin")
-    assert updated_default["pinned"] is True
+    assert updated_default["category"] == "default"
+    assert updated_default["pinned"] is False
     conflict_response = client.post(
         "/workflows",
         json={"yaml_text": yaml_text.replace("默认任务流程", "Changed workflow")},

@@ -1267,6 +1267,29 @@ def ui() -> str:
         </section>
       </section>
 
+      <dialog id="workflow-group-dialog" class="modal">
+        <form id="workflow-group-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>管理工作流分组</h3>
+              <p id="workflow-group-title" class="muted">选择 Workflow 后设置分组。</p>
+            </div>
+            <button id="close-workflow-group-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>分组名称
+            <input id="workflow-group-category" list="workflow-group-category-options"
+              maxlength="100" placeholder="例如：engineering、release、automation">
+          </label>
+          <datalist id="workflow-group-category-options"></datalist>
+          <p class="muted">分组用于 Workflow 列表筛选和整理；留空会保存为 default。</p>
+          <div id="workflow-group-result" class="muted"></div>
+          <div class="row">
+            <button id="cancel-workflow-group-dialog" class="secondary" type="button">取消</button>
+            <button id="save-workflow-group-button" type="submit">保存分组</button>
+          </div>
+        </form>
+      </dialog>
+
       <section id="page-workflow-view" class="page" data-page="workflow-view" hidden>
         <div class="page-header">
           <div>
@@ -1634,6 +1657,7 @@ def ui() -> str:
       workflowPinnedFilter: 'all',
       workflowPage: 1,
       workflowDetailsByKey: {},
+      workflowGroupKey: null,
       builtins: [],
       selectedBuiltinKey: null,
       builtinPage: 1,
@@ -1722,6 +1746,17 @@ def ui() -> str:
 
     function closeTaskCreateDialog() {
       const dialog = document.querySelector('#task-create-dialog');
+      if (typeof dialog.close === 'function') {
+        dialog.close();
+      } else {
+        dialog.removeAttribute('open');
+      }
+    }
+
+    function closeWorkflowGroupDialog() {
+      const dialog = document.querySelector('#workflow-group-dialog');
+      state.workflowGroupKey = null;
+      document.querySelector('#workflow-group-result').textContent = '';
       if (typeof dialog.close === 'function') {
         dialog.close();
       } else {
@@ -2021,6 +2056,68 @@ def ui() -> str:
           </option>
         `).join('')}
       `;
+    }
+
+    function workflowSummaryByKey(key) {
+      return state.workflows.find((workflow) => workflowKey(workflow.id, workflow.version) === key) || null;
+    }
+
+    function renderWorkflowGroupCategoryOptions() {
+      const options = document.querySelector('#workflow-group-category-options');
+      if (!options) return;
+      options.innerHTML = workflowCategories().map((category) => `
+        <option value="${escapeHtml(category)}"></option>
+      `).join('');
+    }
+
+    function openWorkflowGroupDialog(key) {
+      const workflow = workflowSummaryByKey(key);
+      if (!workflow) {
+        showMessage('未找到要分组的 Workflow。', 'bad');
+        return;
+      }
+      state.workflowGroupKey = key;
+      renderWorkflowGroupCategoryOptions();
+      document.querySelector('#workflow-group-title').textContent = [
+        workflow.name,
+        `(${workflow.id}@${workflow.version})`,
+      ].join(' ');
+      document.querySelector('#workflow-group-category').value = workflowCategory(workflow);
+      document.querySelector('#workflow-group-result').textContent = '';
+      const dialog = document.querySelector('#workflow-group-dialog');
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+      document.querySelector('#workflow-group-category').focus();
+    }
+
+    async function saveWorkflowGroup(event) {
+      event.preventDefault();
+      const key = state.workflowGroupKey;
+      const workflow = workflowSummaryByKey(key);
+      if (!workflow) {
+        showMessage('未找到要分组的 Workflow。', 'bad');
+        closeWorkflowGroupDialog();
+        return;
+      }
+      const button = document.querySelector('#save-workflow-group-button');
+      const result = document.querySelector('#workflow-group-result');
+      const categoryInput = document.querySelector('#workflow-group-category');
+      const category = categoryInput.value.trim() || 'default';
+      button.disabled = true;
+      result.textContent = '正在保存 Workflow 分组...';
+      try {
+        const updated = await updateWorkflowDisplay(key, { category });
+        closeWorkflowGroupDialog();
+        showMessage(`Workflow 分组已更新为 ${workflowCategory(updated)}。`, 'ok');
+      } catch (error) {
+        result.textContent = `更新 Workflow 分组失败：${error.message}`;
+        showMessage(`更新 Workflow 分组失败：${error.message}`, 'bad');
+      } finally {
+        button.disabled = false;
+      }
     }
 
     function selectedWorkflowSummary() {
@@ -3200,7 +3297,7 @@ def ui() -> str:
                 <button type="button" class="secondary"
                   data-workflow-edit="${escapeHtml(key)}">编辑</button>
                 <button type="button" class="secondary"
-                  data-workflow-phases="${escapeHtml(key)}">节点分组</button>
+                  data-workflow-group="${escapeHtml(key)}">工作流分组</button>
                 <button type="button" class="secondary"
                   data-workflow-copy="${escapeHtml(key)}">复制</button>
                 ${workflow.can_delete ? `
@@ -3240,8 +3337,8 @@ def ui() -> str:
       listTarget.querySelectorAll('[data-workflow-edit]').forEach((button) => {
         button.addEventListener('click', () => navigateWorkflowEdit(button.dataset.workflowEdit));
       });
-      listTarget.querySelectorAll('[data-workflow-phases]').forEach((button) => {
-        button.addEventListener('click', () => navigateWorkflowEdit(button.dataset.workflowPhases, 'phases'));
+      listTarget.querySelectorAll('[data-workflow-group]').forEach((button) => {
+        button.addEventListener('click', () => openWorkflowGroupDialog(button.dataset.workflowGroup));
       });
       listTarget.querySelectorAll('[data-workflow-copy]').forEach((button) => {
         button.addEventListener('click', () => copyWorkflow(button.dataset.workflowCopy));
@@ -3262,26 +3359,31 @@ def ui() -> str:
       });
     }
 
-    async function toggleWorkflowPinned(key) {
-      const workflow = state.workflows.find(
+    async function updateWorkflowDisplay(key, payload) {
+      const workflow = workflowSummaryByKey(key);
+      if (!workflow) throw new Error('Workflow not found');
+      const updated = await api(
+        `/workflows/${encodeURIComponent(workflow.id)}/versions/${encodeURIComponent(workflow.version)}/display`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify(payload),
+        },
+      );
+      const index = state.workflows.findIndex(
         (item) => workflowKey(item.id, item.version) === key
       );
+      if (index >= 0) state.workflows[index] = updated;
+      state.workflowDetailsByKey[key] = updated;
+      renderWorkflowSelectors();
+      renderWorkflowList();
+      return updated;
+    }
+
+    async function toggleWorkflowPinned(key) {
+      const workflow = workflowSummaryByKey(key);
       if (!workflow) return;
       try {
-        const updated = await api(
-          `/workflows/${encodeURIComponent(workflow.id)}/versions/${encodeURIComponent(workflow.version)}/display`,
-          {
-            method: 'PATCH',
-            body: JSON.stringify({ pinned: !workflowPinned(workflow) }),
-          },
-        );
-        const index = state.workflows.findIndex(
-          (item) => workflowKey(item.id, item.version) === key
-        );
-        if (index >= 0) state.workflows[index] = updated;
-        state.workflowDetailsByKey[key] = updated;
-        renderWorkflowSelectors();
-        renderWorkflowList();
+        const updated = await updateWorkflowDisplay(key, { pinned: !workflowPinned(workflow) });
         showMessage(updated.pinned ? 'Workflow 已置顶。' : 'Workflow 已取消置顶。', 'ok');
       } catch (error) {
         showMessage(`更新置顶状态失败：${error.message}`, 'bad');
@@ -5980,6 +6082,12 @@ def ui() -> str:
         if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#close-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
+      bindRequired('#cancel-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
+      bindRequired('#workflow-group-dialog', 'click', (event) => {
+        if (event.target === event.currentTarget) closeWorkflowGroupDialog();
+      });
+      bindRequired('#workflow-group-form', 'submit', saveWorkflowGroup);
       bindRequired('#task-execution-mode', 'change', updateTaskExecutionMode);
       bindRequired('#workflow-search', 'input', (event) => {
         state.workflowSearch = event.target.value;
