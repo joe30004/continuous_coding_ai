@@ -6,7 +6,6 @@ from pydantic import ValidationError
 from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 
-
 BACKEND_AWARE_NODE_KEYS = {
     "builtin:agent_implement",
     "builtin:agent_implement_cli",

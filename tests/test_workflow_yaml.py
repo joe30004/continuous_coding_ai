@@ -327,6 +327,16 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
             ],
         ),
         (
+            "requirement_analysis_with_human_gate_v1.yaml",
+            "requirement_analysis_with_human_gate",
+            [
+                ("intake", "builtin:intake", []),
+                ("requirement_breakdown", "builtin:requirement_breakdown", ["intake"]),
+                ("confirm_requirements", "builtin:human_gate", ["requirement_breakdown"]),
+                ("deliver", "builtin:deliver", ["confirm_requirements"]),
+            ],
+        ),
+        (
             "development_implementation_v1.yaml",
             "development_implementation",
             [
@@ -387,17 +397,18 @@ def test_one_sentence_to_product_workflow_declares_three_phases():
 
 
 def test_three_stage_pipeline_workflows_are_engineering_pinned_workflows():
-    for filename, phase_id in [
-        ("requirement_breakdown_v1.yaml", "understand"),
-        ("development_implementation_v1.yaml", "implement"),
-        ("integration_merge_v1.yaml", "integrate"),
+    for filename, phase_ids in [
+        ("requirement_breakdown_v1.yaml", ["understand"]),
+        ("requirement_analysis_with_human_gate_v1.yaml", ["understand", "gate"]),
+        ("development_implementation_v1.yaml", ["implement"]),
+        ("integration_merge_v1.yaml", ["integrate"]),
     ]:
         workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name(filename))
 
         assert workflow.metadata.category == "engineering"
         assert workflow.metadata.pinned is True
-        assert [phase.id for phase in workflow.spec.phases] == [phase_id]
-        assert {node.phase for node in workflow.spec.nodes} == {phase_id}
+        assert [phase.id for phase in workflow.spec.phases] == phase_ids
+        assert {node.phase for node in workflow.spec.nodes} == set(phase_ids)
 
 
 def test_workflow_validation_rejects_duplicate_phase_ids():

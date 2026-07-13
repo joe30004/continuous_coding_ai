@@ -62,7 +62,7 @@ def compile_workflow(
 
 def _next_node_or_end(dependents: list[str]):
     def route(state: TaskGraphState) -> str:
-        if state.get("status") == "FAILED" or not dependents:
+        if state.get("status") in {"FAILED", "NEEDS_HUMAN", "WAITING_FOR_APPROVAL"} or not dependents:
             return END
         return dependents[0]
 

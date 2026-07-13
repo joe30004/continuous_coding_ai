@@ -77,6 +77,30 @@ class ManualApprovalConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class HumanGateDisplayArtifact(BaseModel):
+    node: str
+    artifact_type: str
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class HumanGateConfig(BaseModel):
+    gate_type: str
+    title: str
+    prompt: str
+    required_decision: Literal["single"] = "single"
+    allowed_actions: list[Literal["approve", "request_changes", "reject"]] = Field(
+        default_factory=lambda: ["approve", "request_changes", "reject"]
+    )
+    on_approve: Literal["continue"] = "continue"
+    on_request_changes: Literal["needs_human"] = "needs_human"
+    on_reject: Literal["needs_human", "cancel"] = "needs_human"
+    risk_level: Literal["low", "medium", "high"] = "medium"
+    display_artifacts: list[HumanGateDisplayArtifact] = Field(default_factory=list)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class DebugConfig(BaseModel):
     include_artifacts: bool = True
     include_full_payloads: bool = False
@@ -308,6 +332,50 @@ def manual_approval(
         payload=payload,
     )
     return {**next_state, "status": "SUCCEEDED" if approved else "FAILED"}
+
+
+def human_gate(
+    state: TaskGraphState,
+    config: HumanGateConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    title = generic._render_template(config.title, state)
+    prompt = generic._render_template(config.prompt, state)
+    allowed_actions = list(dict.fromkeys(config.allowed_actions))
+    display_artifacts = [artifact.model_dump(mode="json") for artifact in config.display_artifacts]
+    payload = _artifact_payload(
+        stage="PLAN",
+        stage_status=STAGE_STATUS_COMPLETED,
+        summary=f"Human gate requested: {title}",
+        ui_title=title,
+        values={
+            "gate_type": config.gate_type,
+            "title": title,
+            "prompt": prompt,
+            "risk_level": config.risk_level,
+            "required_decision": config.required_decision,
+            "allowed_actions": allowed_actions,
+            "display_artifacts": display_artifacts,
+            "blocking": True,
+            "resume_supported": True,
+            "on_approve": config.on_approve,
+            "on_request_changes": config.on_request_changes,
+            "on_reject": config.on_reject,
+        },
+        preview_fields=[
+            preview_field("Gate type", config.gate_type),
+            preview_field("Risk level", config.risk_level),
+            preview_field("Actions", ", ".join(allowed_actions)),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="PLAN",
+        artifact_type="HUMAN_GATE_REQUEST",
+        name=title,
+        payload=payload,
+    )
+    return {**next_state, "status": "WAITING_FOR_APPROVAL"}
 
 
 def debug(state: TaskGraphState, config: DebugConfig, _runtime: dict[str, Any]) -> TaskGraphState:

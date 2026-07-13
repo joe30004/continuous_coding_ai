@@ -16,6 +16,15 @@ GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
 
 @workflow.defn
 class TaskWorkflow:
+    def __init__(self) -> None:
+        self._human_gate_decisions: dict[str, dict] = {}
+
+    @workflow.signal
+    async def submit_human_gate_decision(self, decision: dict) -> None:
+        approval_request_id = decision.get("approval_request_id")
+        if isinstance(approval_request_id, str) and approval_request_id:
+            self._human_gate_decisions[approval_request_id] = decision
+
     @workflow.run
     async def run(self, task_id: str) -> dict:
         try:
@@ -52,6 +61,24 @@ class TaskWorkflow:
                         start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                         retry_policy=SHORT_RETRY,
                     )
+                    human_gate = result.get("human_gate")
+                    if human_gate:
+                        approval_request_id = human_gate["approval_request_id"]
+                        await workflow.wait_condition(
+                            lambda approval_request_id=approval_request_id: (
+                                approval_request_id in self._human_gate_decisions
+                            )
+                        )
+                        decision = self._human_gate_decisions.pop(approval_request_id)
+                        decision_result = await workflow.execute_activity(
+                            "resolve_human_gate_decision",
+                            args=[task_id, human_gate, decision],
+                            start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
+                        if not decision_result.get("continue"):
+                            return decision_result
+                        result = {**result, "status": "SUCCEEDED"}
                     results.append(result)
                 return await workflow.execute_activity(
                     "finalize_pipeline_task",
@@ -186,11 +213,16 @@ class ProjectAgentWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
 
-                async def run_child(item: dict) -> dict:
+                async def run_child(item: dict, run_id: str) -> dict:
                     if item.get("execution_mode") == "auto-run-to-pr":
                         child = await workflow.execute_activity(
                             "create_auto_run_to_pr_task",
-                            args=[project_agent_id, run_id, item["backlog_item_id"], item["automation_decision_id"]],
+                            args=[
+                                project_agent_id,
+                                run_id,
+                                item["backlog_item_id"],
+                                item["automation_decision_id"],
+                            ],
                             start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
                             retry_policy=SHORT_RETRY,
                         )
@@ -217,12 +249,20 @@ class ProjectAgentWorkflow:
                     except Exception as child_exc:
                         return await workflow.execute_activity(
                             "record_project_child_completed",
-                            args=[project_agent_id, run_id, child, None, {"reason": str(child_exc)}],
+                            args=[
+                                project_agent_id,
+                                run_id,
+                                child,
+                                None,
+                                {"reason": str(child_exc)},
+                            ],
                             start_to_close_timeout=PROJECT_AGENT_ACTIVITY_TIMEOUT,
                             retry_policy=SHORT_RETRY,
                         )
 
-                child_results = await asyncio.gather(*(run_child(item) for item in runnable))
+                child_results = await asyncio.gather(
+                    *(run_child(item, run_id) for item in runnable)
+                )
 
                 last_result = await workflow.execute_activity(
                     "complete_project_agent_cycle",

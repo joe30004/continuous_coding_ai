@@ -4,11 +4,19 @@ import pytest
 
 from app.db.connection import open_connection
 from app.db.repository import (
+    APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_CHANGES_REQUESTED,
+    APPROVAL_STATUS_PENDING,
     TASK_STATUS_FAILED,
+    TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    TASK_STATUS_WAITING_FOR_APPROVAL,
     WORKFLOW_RUN_FAILED,
+    WORKFLOW_RUN_NEEDS_HUMAN,
     WORKFLOW_RUN_RUNNING,
+    WORKFLOW_RUN_SUCCEEDED,
+    WORKFLOW_RUN_WAITING_FOR_APPROVAL,
     TaskRepository,
 )
 from app.graph.schemas import GraphArtifact, GraphResult
@@ -893,6 +901,125 @@ async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite
     assert captured_initial_artifacts[1][0]["sequence"] == 1
     assert captured_initial_artifacts[1][0]["payload"]["node_id"] == "requirement_breakdown"
     assert captured_initial_artifacts[1][0]["payload"]["package"] == "Goal: ship it"
+
+
+async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Confirm requirements",
+        pipeline_steps=[
+            {
+                "step_key": "requirements",
+                "step_name": "Requirements",
+                "workflow_id": "requirement_breakdown",
+            },
+            {"step_key": "implement", "step_name": "Implement", "workflow_id": "default_builtin"},
+            {"step_key": "integrate", "step_name": "Integrate", "workflow_id": "default_builtin"},
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认需求分析结果",
+        stage="PLAN",
+        payload={
+            "gate_type": "requirement_confirmation",
+            "title": "确认需求分析结果",
+            "prompt": "请确认需求分析结果是否准确。",
+            "risk_level": "medium",
+            "allowed_actions": ["approve", "request_changes", "reject"],
+            "on_approve": "continue",
+            "on_request_changes": "needs_human",
+            "on_reject": "needs_human",
+            "node_id": "confirm_requirements",
+            "display_artifacts": [
+                {"node": "requirement_breakdown", "artifact_type": "REQUIREMENT_PACKAGE"}
+            ],
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        started["workflow_run_id"],
+    ).record_artifact_completed(artifact)
+
+    result = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+    retry_result = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+
+    assert result["human_gate"]["gate_type"] == "requirement_confirmation"
+    assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_WAITING_FOR_APPROVAL
+    workflow_run = repository.get_workflow_run(started["workflow_run_id"])
+    assert workflow_run is not None
+    assert workflow_run.status == WORKFLOW_RUN_WAITING_FOR_APPROVAL
+    approvals = repository.list_approval_requests(task_id=task.id)
+    assert len(approvals) == 1
+    assert approvals[0].status == APPROVAL_STATUS_PENDING
+    assert approvals[0].metadata["kind"] == "HUMAN_GATE"
+
+
+async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Confirm requirements",
+        pipeline_steps=[
+            {"step_key": "requirements", "step_name": "Requirements", "workflow_id": "default_builtin"},
+            {"step_key": "implement", "step_name": "Implement", "workflow_id": "default_builtin"},
+            {"step_key": "integrate", "step_name": "Integrate", "workflow_id": "default_builtin"},
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    approval = repository.create_approval_request(
+        project_id=task.project_id,
+        risk_level="medium",
+        risk_reason="Confirm requirements",
+        task_id=task.id,
+        workflow_id=task.workflow_id,
+        workflow_run_id=started["workflow_run_id"],
+        metadata={"kind": "HUMAN_GATE", "gate_type": "requirement_confirmation"},
+    )
+    repository.mark_workflow_run_waiting_for_approval(started["workflow_run_id"])
+
+    approved = await activities.resolve_human_gate_decision(
+        task.id,
+        {"approval_request_id": approval.id, "workflow_run_id": started["workflow_run_id"]},
+        {"action": APPROVAL_STATUS_APPROVED, "reason": "ok"},
+    )
+
+    assert approved["continue"] is True
+    assert repository.get_task(task.id).status == TASK_STATUS_RUNNING
+    assert repository.get_workflow_run(started["workflow_run_id"]).status == WORKFLOW_RUN_SUCCEEDED
+
+    second = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=1, input={}, status=WORKFLOW_RUN_RUNNING)
+    changes = await activities.resolve_human_gate_decision(
+        task.id,
+        {"approval_request_id": "approval-2", "workflow_run_id": second.id},
+        {"action": APPROVAL_STATUS_CHANGES_REQUESTED, "reason": "revise"},
+    )
+
+    assert changes["continue"] is False
+    assert repository.get_task(task.id).status == TASK_STATUS_NEEDS_HUMAN
+    assert repository.get_workflow_run(second.id).status == WORKFLOW_RUN_NEEDS_HUMAN
 
 
 async def test_pipeline_step_failure_stops_before_downstream_step(sqlite_path, monkeypatch):

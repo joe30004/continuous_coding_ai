@@ -3,6 +3,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
+
 from app.api.schemas import (
     AgentBackendResponse,
     ApprovalDecisionRequest,
@@ -38,10 +39,8 @@ from app.api.schemas import (
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
-    UpdateProjectAgentRequest,
-    WorkflowNodeRunResponse,
-    WorkflowRunResponse,
     UpdateBackendProfilesRequest,
+    UpdateProjectAgentRequest,
     UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
     ValidateBackendProfilesResponse,
@@ -51,6 +50,8 @@ from app.api.schemas import (
     WorkflowDefinitionSummary,
     WorkflowDraftResponse,
     WorkflowEditableResponse,
+    WorkflowNodeRunResponse,
+    WorkflowRunResponse,
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
@@ -74,7 +75,6 @@ from app.platform_nodes.agent_backends.registry import (
     BackendCatalogEntry,
     list_agent_backend_catalog,
 )
-from app.platform_nodes.builtins import agent
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.registry import NodeRegistration
 from app.services.backlog_scheduler import run_backlog_scheduler_once
@@ -92,6 +92,7 @@ from app.services.task_starter import (
 )
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
+from app.temporal_app.workflows import TaskWorkflow
 from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
@@ -6682,6 +6683,55 @@ async def _signal_project_agent_for_project(
     return workflow_id, "SIGNALED"
 
 
+async def _signal_task_workflow_after_human_gate_decision(
+    approval_request,
+    temporal_client: object,
+) -> tuple[str | None, str]:
+    metadata = approval_request.metadata or {}
+    if metadata.get("kind") != "HUMAN_GATE":
+        return None, "SKIPPED"
+    if not approval_request.task_id:
+        return None, "SKIPPED"
+    workflow_id = approval_request.workflow_id or f"task-{approval_request.task_id}"
+    get_handle = getattr(temporal_client, "get_workflow_handle", None)
+    if get_handle is None:
+        return workflow_id, "FAILED"
+    handle = get_handle(workflow_id)
+    signal = getattr(handle, "signal", None)
+    if signal is None:
+        return workflow_id, "FAILED"
+    await signal(
+        TaskWorkflow.submit_human_gate_decision,
+        {
+            "type": "human_gate_decision",
+            "approval_request_id": approval_request.id,
+            "task_id": approval_request.task_id,
+            "workflow_run_id": approval_request.workflow_run_id,
+            "action": approval_request.status,
+            "reason": approval_request.decision_reason,
+            "decided_by": approval_request.approved_by,
+        },
+    )
+    return workflow_id, "SIGNALED"
+
+
+async def _wake_after_approval_decision(
+    approval_request,
+    repository: TaskRepository,
+    temporal_client: object,
+) -> tuple[str | None, str]:
+    if (approval_request.metadata or {}).get("kind") == "HUMAN_GATE":
+        return await _signal_task_workflow_after_human_gate_decision(
+            approval_request,
+            temporal_client,
+        )
+    return await _wake_project_agent_after_approval(
+        approval_request,
+        repository,
+        temporal_client,
+    )
+
+
 async def _wake_project_agent_after_approval(
     approval_request,
     repository: TaskRepository,
@@ -6719,7 +6769,39 @@ async def approve_approval_request(
     )
     if approval_request is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
-    workflow_id, wake_status = await _wake_project_agent_after_approval(
+    workflow_id, wake_status = await _wake_after_approval_decision(
+        approval_request,
+        repository,
+        temporal_client,
+    )
+    return ApprovalDecisionResponse(
+        approval_request=to_approval_request_response(approval_request),
+        project_agent_id=approval_request.project_agent_id,
+        workflow_id=workflow_id,
+        wake_status=wake_status,
+    )
+
+
+@router.post("/approval-requests/{approval_request_id}/request-changes", response_model=ApprovalDecisionResponse)
+async def request_changes_approval_request(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    existing = repository.get_approval_request(approval_request_id)
+    if existing is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    if existing.status != APPROVAL_STATUS_PENDING:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
+    approval_request = repository.request_changes_approval_request(
+        approval_request_id,
+        requested_by=request.decided_by,
+        reason=request.reason,
+    )
+    if approval_request is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    workflow_id, wake_status = await _wake_after_approval_decision(
         approval_request,
         repository,
         temporal_client,
@@ -6751,7 +6833,7 @@ async def reject_approval_request(
     )
     if approval_request is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
-    workflow_id, wake_status = await _wake_project_agent_after_approval(
+    workflow_id, wake_status = await _wake_after_approval_decision(
         approval_request,
         repository,
         temporal_client,
@@ -7058,6 +7140,27 @@ def list_tasks(
     return [
         to_task_summary(task)
         for task in repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    ]
+
+
+@router.get("/tasks/{task_id}/human-gates", response_model=list[ApprovalRequestResponse])
+def list_task_human_gates(
+    task_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[ApprovalRequestResponse]:
+    task = repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    return [
+        to_approval_request_response(approval_request)
+        for approval_request in repository.list_approval_requests(
+            task_id=task_id,
+            status=status_filter,
+            limit=limit,
+        )
+        if (approval_request.metadata or {}).get("kind") == "HUMAN_GATE"
     ]
 
 

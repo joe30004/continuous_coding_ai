@@ -1,0 +1,77 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: requirement_analysis_with_human_gate
+  version: 1
+  name: 需求分析与人工确认
+  description: 生成需求分析包，并通过 HUMAN_GATE 等待用户确认后再继续。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: intake
+
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
+  phases:
+    - id: understand
+      name: 需求分析
+      order: 1
+    - id: gate
+      name: 人工确认
+      order: 2
+
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - argv: ["claude"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: understand
+
+    - id: requirement_breakdown
+      uses: builtin:requirement_breakdown
+      phase: understand
+      needs: [intake]
+      with:
+        instruction: |
+          Analyze the user's requirement and produce a confirmation-ready package.
+          Include normalized requirement, assumptions, acceptance criteria,
+          implementation tasks, risks, open questions, and test plan.
+
+    - id: confirm_requirements
+      uses: builtin:human_gate
+      phase: gate
+      needs: [requirement_breakdown]
+      with:
+        gate_type: requirement_confirmation
+        title: 确认需求分析结果
+        prompt: 请确认需求分析结果是否准确，是否允许进入实现阶段。
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: medium
+        display_artifacts:
+          - node: requirement_breakdown
+            artifact_type: REQUIREMENT_PACKAGE
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: gate
+      needs: [confirm_requirements]

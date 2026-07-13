@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
 
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
@@ -17,7 +16,6 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_SUCCEEDED,
-    WORKFLOW_START_OUTBOX_ACKED,
     WORKFLOW_START_OUTBOX_FAILED,
     WORKFLOW_START_OUTBOX_PENDING,
     WORKFLOW_START_OUTBOX_STARTING,

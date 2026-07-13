@@ -10,7 +10,6 @@ from temporalio import activity
 from app.db.repository import (
     AUTOMATION_DECISION_WOULD_RUN,
     AUTOMATION_EXECUTION_FAILED,
-    AUTOMATION_EXECUTION_STARTED,
     AUTOMATION_EXECUTION_SUCCEEDED,
     AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
@@ -25,7 +24,6 @@ from app.db.repository import (
     PROJECT_AGENT_STATE_DISABLED,
     PROJECT_AGENT_STATE_IDLE,
     PROJECT_AGENT_STATE_RUNNING,
-    TASK_STATUS_SUCCEEDED,
     TaskRepository,
     current_timestamp,
 )
@@ -129,7 +127,7 @@ def _safe_todo_candidates(project_id: str, repo_path: str) -> list[dict[str, Any
             if marker is None:
                 continue
             relative_path = str(path.relative_to(root)).replace("\\", "/")
-            digest = hashlib.sha256(f"{relative_path}:{line_number}:{line.strip()}".encode("utf-8")).hexdigest()[:16]
+            digest = hashlib.sha256(f"{relative_path}:{line_number}:{line.strip()}".encode()).hexdigest()[:16]
             title = f"Review {marker} in {relative_path}:{line_number}"
             candidates.append(
                 {

@@ -7,8 +7,8 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from app.config import Settings
 from app.db.repository import (
     BACKLOG_STATUS_RETRY_LATER,
-    TASK_STATUS_QUEUED,
     STARTABLE_STATUSES,
+    TASK_STATUS_QUEUED,
     TaskRepository,
 )
 from app.temporal_app.workflows import TaskWorkflow

@@ -5,9 +5,12 @@ from temporalio import activity
 
 from app.config import get_settings
 from app.db.repository import (
+    APPROVAL_STATUS_APPROVED,
     TASK_STATUS_FAILED,
+    TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    TASK_STATUS_WAITING_FOR_APPROVAL,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
@@ -544,6 +547,50 @@ async def start_pipeline_step(task_id: str, step_order: int, previous_results: l
     return {"workflow_run_id": workflow_run.id, "step_order": step_order}
 
 
+def _latest_human_gate_artifact(repository: TaskRepository, workflow_run_id: str):
+    artifacts = repository.list_artifacts_for_workflow_runs([workflow_run_id])
+    human_gate_artifacts = [artifact for artifact in artifacts if artifact.type == "HUMAN_GATE_REQUEST"]
+    return human_gate_artifacts[-1] if human_gate_artifacts else None
+
+
+def _create_or_get_human_gate_approval(repository: TaskRepository, task, workflow_run, artifact):
+    payload = artifact.payload or {}
+    gate_type = str(payload.get("gate_type") or "human_gate")
+    existing = repository.find_pending_human_gate_approval(
+        task_id=task.id,
+        workflow_run_id=workflow_run.id,
+        artifact_id=artifact.id,
+        gate_type=gate_type,
+    )
+    if existing is not None:
+        return existing
+    metadata = {
+        "kind": "HUMAN_GATE",
+        "gate_type": gate_type,
+        "task_id": task.id,
+        "workflow_run_id": workflow_run.id,
+        "node_id": payload.get("node_id"),
+        "artifact_id": artifact.id,
+        "resume_target": "task_workflow",
+        "risk_level": payload.get("risk_level", "medium"),
+        "allowed_actions": payload.get("allowed_actions", ["approve", "request_changes", "reject"]),
+        "on_approve": payload.get("on_approve", "continue"),
+        "on_request_changes": payload.get("on_request_changes", "needs_human"),
+        "on_reject": payload.get("on_reject", "needs_human"),
+        "display_artifacts": payload.get("display_artifacts", []),
+    }
+    return repository.create_approval_request(
+        project_id=task.project_id,
+        risk_level=str(payload.get("risk_level") or "medium"),
+        risk_reason=str(payload.get("prompt") or payload.get("title") or "Human gate approval required."),
+        task_id=task.id,
+        workflow_id=task.workflow_id,
+        workflow_run_id=workflow_run.id,
+        requested_by="task_workflow",
+        metadata=metadata,
+    )
+
+
 @activity.defn
 async def complete_pipeline_step(result: dict) -> dict:
     task_id = result["task_id"]
@@ -555,7 +602,39 @@ async def complete_pipeline_step(result: dict) -> dict:
         raise ValueError(f"Workflow run not found: {workflow_run_id}")
     if workflow_run.task_id != task_id:
         raise ValueError(f"Workflow run {workflow_run_id} does not belong to task {task_id}")
-    _require_task(repository, task_id)
+    task = _require_task(repository, task_id)
+    if status == TASK_STATUS_WAITING_FOR_APPROVAL:
+        artifact = _latest_human_gate_artifact(repository, workflow_run_id)
+        if artifact is None:
+            raise RuntimeError(f"Human gate artifact not found for workflow run: {workflow_run_id}")
+        approval_request = _create_or_get_human_gate_approval(repository, task, workflow_run, artifact)
+        repository.update_task_status(task_id, TASK_STATUS_WAITING_FOR_APPROVAL)
+        repository.mark_workflow_run_waiting_for_approval(
+            workflow_run_id,
+            {"artifact_count": result.get("artifact_count", 0), "approval_request_id": approval_request.id},
+        )
+        human_gate = {
+            "approval_request_id": approval_request.id,
+            "gate_type": (approval_request.metadata or {}).get("gate_type"),
+            "workflow_run_id": workflow_run_id,
+            "artifact_id": artifact.id,
+        }
+        repository.append_event(
+            task_id,
+            "PIPELINE_STEP_WAITING_FOR_HUMAN_GATE",
+            f"Pipeline step waiting for human gate: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}",
+            {
+                "workflow_run_id": workflow_run_id,
+                "pipeline_step_order": workflow_run.pipeline_step_order,
+                "pipeline_step_key": workflow_run.pipeline_step_key,
+                "pipeline_step_name": workflow_run.pipeline_step_name,
+                "artifact_id": artifact.id,
+                "approval_request_id": approval_request.id,
+                "gate_type": human_gate["gate_type"],
+            },
+            idempotency_key=f"human-gate-waiting:{workflow_run_id}:{artifact.id}:{approval_request.id}",
+        )
+        return {**result, "human_gate": human_gate}
     if status == TASK_STATUS_SUCCEEDED:
         repository.complete_workflow_run(
             workflow_run_id,
@@ -588,6 +667,51 @@ async def complete_pipeline_step(result: dict) -> dict:
         },
     )
     raise RuntimeError(f"Pipeline step failed: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}")
+
+
+@activity.defn
+async def resolve_human_gate_decision(task_id: str, human_gate: dict, decision: dict) -> dict:
+    repository = TaskRepository()
+    _require_task(repository, task_id)
+    workflow_run_id = human_gate["workflow_run_id"]
+    approval_request_id = human_gate["approval_request_id"]
+    action = decision.get("action") or decision.get("status")
+    result = {
+        "task_id": task_id,
+        "workflow_run_id": workflow_run_id,
+        "approval_request_id": approval_request_id,
+        "status": action,
+        "decision": decision,
+    }
+    if action == APPROVAL_STATUS_APPROVED:
+        repository.update_task_status(task_id, TASK_STATUS_RUNNING)
+        repository.complete_workflow_run(workflow_run_id, {"human_gate": result})
+        repository.append_event(
+            task_id,
+            "HUMAN_GATE_APPROVED",
+            "Human gate approved; task workflow will continue.",
+            result,
+            idempotency_key=f"human-gate-approved:{approval_request_id}",
+        )
+        return {**result, "continue": True}
+
+    repository.update_task_status(task_id, TASK_STATUS_NEEDS_HUMAN)
+    repository.mark_workflow_run_needs_human(workflow_run_id, {"human_gate": result})
+    repository.fail_backlog_item_for_task(
+        task_id,
+        reason=decision.get("reason") or "Human gate requires human follow-up.",
+        error={"human_gate": result},
+        workflow_run_id=workflow_run_id,
+        status=TASK_STATUS_NEEDS_HUMAN,
+    )
+    repository.append_event(
+        task_id,
+        "HUMAN_GATE_NEEDS_HUMAN",
+        "Human gate stopped the task workflow for human follow-up.",
+        result,
+        idempotency_key=f"human-gate-needs-human:{approval_request_id}",
+    )
+    return {**result, "continue": False, "status": TASK_STATUS_NEEDS_HUMAN}
 
 
 @activity.defn

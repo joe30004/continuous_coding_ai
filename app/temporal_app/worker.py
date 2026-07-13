@@ -11,6 +11,7 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.db.schema import init_db
+from app.services.reconciler import reconcile_once
 from app.temporal_app.activities import (
     complete_pipeline_step,
     finalize_pipeline_task,
@@ -18,10 +19,12 @@ from app.temporal_app.activities import (
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
+    resolve_human_gate_decision,
     run_task_graph,
     run_task_graph_for_workflow_run,
     start_pipeline_step,
 )
+from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_activities import (
     apply_project_agent_enabled,
     complete_project_agent_cycle,
@@ -36,8 +39,6 @@ from app.temporal_app.project_agent_activities import (
     record_project_child_completed,
     select_runnable_project_backlog,
 )
-from app.services.reconciler import reconcile_once
-from app.temporal_app.client import get_temporal_client
 from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
 
 
@@ -109,6 +110,7 @@ async def main() -> None:
             finalize_pipeline_task,
             finalize_task,
             mark_task_failed,
+            resolve_human_gate_decision,
             apply_project_agent_enabled,
             load_project_agent_context,
             observe_project,

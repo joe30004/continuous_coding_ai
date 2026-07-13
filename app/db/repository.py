@@ -147,10 +147,12 @@ PROJECT_AGENT_RUN_FAILED = "FAILED"
 APPROVAL_STATUS_PENDING = "PENDING"
 APPROVAL_STATUS_APPROVED = "APPROVED"
 APPROVAL_STATUS_REJECTED = "REJECTED"
+APPROVAL_STATUS_CHANGES_REQUESTED = "CHANGES_REQUESTED"
 APPROVAL_STATUS_EXPIRED = "EXPIRED"
 APPROVAL_TERMINAL_STATUSES = {
     APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_REJECTED,
+    APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_EXPIRED,
 }
 
@@ -2181,6 +2183,7 @@ class TaskRepository:
         project_id: str | None = None,
         status: str | None = None,
         backlog_item_id: str | None = None,
+        task_id: str | None = None,
         limit: int = 50,
     ) -> list[ApprovalRequestRecord]:
         limit = max(1, min(limit, 200))
@@ -2195,6 +2198,9 @@ class TaskRepository:
         if backlog_item_id is not None:
             clauses.append("backlog_item_id = ?")
             parameters.append(backlog_item_id)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            parameters.append(task_id)
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with open_connection(self.sqlite_path) as connection:
             rows = connection.execute(
@@ -2207,6 +2213,30 @@ class TaskRepository:
                 (*parameters, limit),
             ).fetchall()
         return [_approval_request_from_row(row) for row in rows]
+
+    def find_pending_human_gate_approval(
+        self,
+        *,
+        task_id: str,
+        workflow_run_id: str,
+        artifact_id: int,
+        gate_type: str,
+    ) -> ApprovalRequestRecord | None:
+        approvals = self.list_approval_requests(
+            task_id=task_id,
+            status=APPROVAL_STATUS_PENDING,
+            limit=200,
+        )
+        for approval in approvals:
+            metadata = approval.metadata or {}
+            if (
+                metadata.get("kind") == "HUMAN_GATE"
+                and metadata.get("workflow_run_id") == workflow_run_id
+                and metadata.get("artifact_id") == artifact_id
+                and metadata.get("gate_type") == gate_type
+            ):
+                return approval
+        return None
 
     def approve_approval_request(
         self,
@@ -2233,6 +2263,20 @@ class TaskRepository:
             approval_request_id,
             status=APPROVAL_STATUS_REJECTED,
             decided_by=rejected_by,
+            reason=reason,
+        )
+
+    def request_changes_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        requested_by: str,
+        reason: str | None = None,
+    ) -> ApprovalRequestRecord | None:
+        return self._decide_approval_request(
+            approval_request_id,
+            status=APPROVAL_STATUS_CHANGES_REQUESTED,
+            decided_by=requested_by,
             reason=reason,
         )
 
@@ -2287,6 +2331,9 @@ class TaskRepository:
         elif status == APPROVAL_STATUS_REJECTED:
             backlog_status = BACKLOG_STATUS_CANCELLED
             backlog_reason = reason or "Approval rejected."
+        elif status == APPROVAL_STATUS_CHANGES_REQUESTED:
+            backlog_status = BACKLOG_STATUS_NEEDS_HUMAN
+            backlog_reason = reason or "Changes requested."
         elif status == APPROVAL_STATUS_EXPIRED:
             backlog_status = BACKLOG_STATUS_NEEDS_HUMAN
             backlog_reason = reason or "Approval request expired."
@@ -3667,7 +3714,6 @@ class TaskRepository:
         artifacts_summary: dict[str, Any] | None = None,
         usage_snapshot: dict[str, Any] | None = None,
     ) -> AutomationDecisionRecord | None:
-        now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute(
                 """
@@ -4776,6 +4822,29 @@ class TaskRepository:
             workflow_run_id,
             status=WORKFLOW_RUN_SUCCEEDED,
             output=output,
+            completed_at=current_timestamp(),
+        )
+
+    def mark_workflow_run_waiting_for_approval(
+        self,
+        workflow_run_id: str,
+        output: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_WAITING_FOR_APPROVAL,
+            output=output,
+        )
+
+    def mark_workflow_run_needs_human(
+        self,
+        workflow_run_id: str,
+        error: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_NEEDS_HUMAN,
+            error=error,
             completed_at=current_timestamp(),
         )
 

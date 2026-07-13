@@ -21,13 +21,13 @@ from app.db.repository import (
     PROJECT_AGENT_RUN_RUNNING,
     PROJECT_AGENT_RUN_SUCCEEDED,
     PROJECT_AGENT_STATE_IDLE,
-    SIDE_EFFECT_COMPLETED,
-    SIDE_EFFECT_RUNNING,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
     RUNTIME_COMPONENT_UNAVAILABLE,
     SCHEDULER_FIRING_RUNNING,
+    SIDE_EFFECT_COMPLETED,
+    SIDE_EFFECT_RUNNING,
     TASK_STATUS_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     TaskRepository,
@@ -432,6 +432,34 @@ def test_repository_approval_lifecycle_updates_backlog_status(sqlite_path):
     assert approved.decision_reason == "Looks safe"
     assert repository.get_approved_approval_for_backlog_item(item.id) == approved
     assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_PENDING
+
+
+def test_repository_request_changes_approval_request(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Human Gate", "/repo/human-gate")
+    task = repository.create_task("Human gate", "Confirm requirements", project_id=project.id)
+    approval = repository.create_approval_request(
+        project_id=project.id,
+        task_id=task.id,
+        workflow_id=f"task-{task.id}",
+        workflow_run_id="workflow-run-1",
+        risk_level="medium",
+        risk_reason="Confirm requirements",
+        metadata={"kind": "HUMAN_GATE", "gate_type": "requirement_confirmation"},
+    )
+
+    decided = repository.request_changes_approval_request(
+        approval.id,
+        requested_by="operator@example.com",
+        reason="Need edits",
+    )
+
+    assert decided is not None
+    assert decided.status == "CHANGES_REQUESTED"
+    assert decided.approved_by == "operator@example.com"
+    assert decided.decision == "CHANGES_REQUESTED"
+    assert decided.decision_reason == "Need edits"
+    assert repository.list_approval_requests(task_id=task.id) == [decided]
 
 
 def test_repository_rejects_and_expires_approval_requests(sqlite_path):
@@ -1279,6 +1307,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "one_sentence_to_product",
         "pr_review",
         "release",
+        "requirement_analysis_with_human_gate",
         "requirement_breakdown",
         "scheduled_maintenance",
         "security_scan",
@@ -1301,6 +1330,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
     engineering_ids = {
         "one_sentence_to_product",
         "requirement_breakdown",
+        "requirement_analysis_with_human_gate",
         "development_implementation",
         "integration_merge",
     }

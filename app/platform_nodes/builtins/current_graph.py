@@ -219,6 +219,17 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Control",
     )
     registry.register(
+        key="builtin:human_gate",
+        stage="PLAN",
+        artifact_type="HUMAN_GATE_REQUEST",
+        node_fn=platform.human_gate,
+        config_schema=platform.HumanGateConfig,
+        output_artifacts=("HUMAN_GATE_REQUEST",),
+        title="Human gate",
+        description="Record a blocking human decision request for the task workflow.",
+        category="Control",
+    )
+    registry.register(
         key="builtin:debug",
         stage="VERIFY",
         artifact_type="DEBUG_INFO",

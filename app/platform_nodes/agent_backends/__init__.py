@@ -13,7 +13,10 @@ from app.platform_nodes.agent_backends.config import (
     AnthropicSdkBackendConfig,
     LocalCliBackendConfig,
 )
-from app.platform_nodes.agent_backends.registry import build_agent_patch_backend, build_agent_text_backend
+from app.platform_nodes.agent_backends.registry import (
+    build_agent_patch_backend,
+    build_agent_text_backend,
+)
 
 __all__ = [
     "AgentBackendEmptyOutputError",

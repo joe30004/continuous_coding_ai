@@ -4,6 +4,7 @@ import pytest
 
 from app.graph import task_graph
 from app.graph.task_graph import GraphCallbacks, GraphStepEvent, run_task_graph
+from app.workflows.loader import load_workflow_yaml_text
 
 SUCCESS_PAYLOAD = {
     "command": "python -m pytest",
@@ -39,6 +40,47 @@ PROJECT_CONTEXT = {
     "verify_command": "python -m pytest",
     "verify_timeout_seconds": 120.0,
 }
+
+
+def test_graph_stops_at_human_gate_before_deliver():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: human-gate-test
+  version: 1
+  name: Human Gate Test
+spec:
+  entrypoint: intake
+  nodes:
+    - id: intake
+      uses: builtin:intake
+    - id: gate
+      uses: builtin:human_gate
+      needs: [intake]
+      with:
+        gate_type: requirement_confirmation
+        title: Confirm requirements
+        prompt: Confirm requirements?
+    - id: deliver
+      uses: builtin:deliver
+      needs: [gate]
+"""
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        workflow=workflow,
+    )
+
+    assert result.status == "WAITING_FOR_APPROVAL"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "INTAKE_SUMMARY",
+        "HUMAN_GATE_REQUEST",
+    ]
 
 
 def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):

@@ -11,6 +11,7 @@ from app.api import routes as api_routes
 from app.api.routes import get_repository, get_temporal_client
 from app.config import Settings, get_settings
 from app.db.repository import (
+    APPROVAL_STATUS_CHANGES_REQUESTED,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_RETRY_LATER,
@@ -449,6 +450,44 @@ def test_approval_request_api_lists_gets_approves_and_wakes_agent(sqlite_path):
     )
     assert conflict_response.status_code == 409
     assert len(temporal.handles[workflow_id].signals) == 1
+
+
+def test_human_gate_api_lists_requests_changes_and_signals_task_workflow(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project, task = create_project_task(client, title="Human Gate", description="Confirm requirements")
+    approval = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="medium",
+        risk_reason="Confirm requirements",
+        task_id=task["id"],
+        workflow_id=f"task-{task['id']}",
+        workflow_run_id="workflow-run-1",
+        metadata={
+            "kind": "HUMAN_GATE",
+            "gate_type": "requirement_confirmation",
+            "allowed_actions": ["approve", "request_changes", "reject"],
+        },
+    )
+
+    list_response = client.get(f"/tasks/{task['id']}/human-gates")
+    response = client.post(
+        f"/approval-requests/{approval.id}/request-changes",
+        json={"decided_by": "operator@example.com", "reason": "Please clarify scope"},
+    )
+
+    assert list_response.status_code == 200
+    assert [gate["id"] for gate in list_response.json()] == [approval.id]
+    assert response.status_code == 200
+    body = response.json()
+    assert body["approval_request"]["status"] == APPROVAL_STATUS_CHANGES_REQUESTED
+    assert body["wake_status"] == "SIGNALED"
+    workflow_id = f"task-{task['id']}"
+    assert temporal.handles[workflow_id].signals[0][0] == TaskWorkflow.submit_human_gate_decision
+    assert temporal.handles[workflow_id].signals[0][1]["approval_request_id"] == approval.id
+    assert temporal.handles[workflow_id].signals[0][1]["action"] == APPROVAL_STATUS_CHANGES_REQUESTED
+
 
 
 def test_approval_request_api_rejects_and_wakes_agent(sqlite_path):
