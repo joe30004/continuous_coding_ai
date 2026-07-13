@@ -186,6 +186,7 @@ def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, mon
     assert result_payload["status"] == "patch_generated"
     assert result_payload["applied"] is False
     assert result_payload["files_touched"] == ["src/hello.py"]
+    assert result_payload["diff"] == diff
     assert result_payload["backend_type"] == "anthropic_sdk"
 
 

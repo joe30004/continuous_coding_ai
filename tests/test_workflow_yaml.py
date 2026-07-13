@@ -182,7 +182,8 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("explore", "builtin:explore", ["intake"]),
                 ("plan", "builtin:plan", ["explore"]),
                 ("implement", "builtin:agent_implement", ["plan"]),
-                ("verify", "builtin:run_tests", ["implement"]),
+                ("apply_patch", "builtin:apply_patch", ["implement"]),
+                ("verify", "builtin:run_tests", ["apply_patch"]),
                 ("review", "builtin:agent_review", ["verify"]),
                 ("deliver", "builtin:deliver", ["review"]),
             ],
@@ -360,6 +361,10 @@ def test_priority_software_workflows_validate_against_builtin_registry(
     validate_workflow(workflow, build_default_registry())
     assert workflow.metadata.id == workflow_id
     assert [(node.id, node.uses, node.needs) for node in workflow.spec.nodes] == expected_nodes
+    if filename == "agent_implement_v1.yaml":
+        nodes_by_id = {node.id: node for node in workflow.spec.nodes}
+        assert nodes_by_id["apply_patch"].config["patch"] == "{{ artifacts.implement.diff }}"
+        assert nodes_by_id["verify"].needs == ["apply_patch"]
 
 
 def test_builtin_workflow_catalog_paths_exist_and_validate():

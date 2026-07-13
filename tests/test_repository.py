@@ -1378,6 +1378,45 @@ def test_repository_rejects_mutating_existing_workflow_version(sqlite_path):
         raise AssertionError("Expected immutable workflow definition conflict")
 
 
+def test_repository_refreshes_changed_builtin_workflow_definition(sqlite_path, monkeypatch, tmp_path):
+    first_yaml = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow_path = tmp_path / "default_builtin_v1.yaml"
+    workflow_path.write_text(first_yaml, encoding="utf-8")
+    monkeypatch.setattr("app.db.repository.BUILTIN_WORKFLOW_PATHS", (workflow_path,))
+    repository = TaskRepository(sqlite_path)
+
+    created = repository.ensure_builtin_workflow_definitions()[0]
+    changed_yaml = first_yaml.replace(
+        "  name: 默认任务流程",
+        "  name: 默认任务流程\n  description: Updated builtin workflow",
+        1,
+    )
+    workflow_path.write_text(changed_yaml, encoding="utf-8")
+
+    refreshed = repository.ensure_builtin_workflow_definitions()[0]
+
+    assert refreshed.id == created.id
+    assert refreshed.version == created.version
+    assert refreshed.sha256 != created.sha256
+    assert refreshed.description == "Updated builtin workflow"
+    assert refreshed.is_builtin is True
+    assert refreshed.is_active is True
+    assert repository.get_workflow_definition(created.id, created.version) == refreshed
+
+
+def test_repository_does_not_refresh_non_builtin_workflow_definition(sqlite_path, monkeypatch, tmp_path):
+    first_yaml = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")
+    workflow_path = tmp_path / "default_builtin_v1.yaml"
+    workflow_path.write_text(first_yaml, encoding="utf-8")
+    monkeypatch.setattr("app.db.repository.BUILTIN_WORKFLOW_PATHS", (workflow_path,))
+    repository = TaskRepository(sqlite_path)
+    repository.create_workflow_definition(first_yaml)
+    workflow_path.write_text(first_yaml.replace("默认任务流程", "Changed workflow"), encoding="utf-8")
+
+    with pytest.raises(WorkflowDefinitionConflictError):
+        repository.ensure_builtin_workflow_definitions()
+
+
 def test_repository_publish_same_version_draft_bumps_version(sqlite_path):
     repository = TaskRepository(sqlite_path)
     yaml_text = DEFAULT_WORKFLOW_PATH.read_text(encoding="utf-8")

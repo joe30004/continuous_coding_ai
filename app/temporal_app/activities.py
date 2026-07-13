@@ -19,6 +19,7 @@ from app.graph.schemas import (
     GRAPH_SCHEMA_VERSION,
     STAGE_STATUS_COMPLETED,
     STAGE_STATUS_FAILED,
+    STAGE_STATUS_SKIPPED,
     STAGE_STATUS_STARTED,
     GraphArtifact,
 )
@@ -249,7 +250,16 @@ class GraphProgressRecorder:
         )
         if artifact.type in {"VERIFY_RESULT", "TEST_RESULT", "LINT_RESULT", "TYPECHECK_RESULT"}:
             passed = bool(artifact.payload.get("passed"))
-            stage_status = artifact.stage_status if passed else STAGE_STATUS_FAILED
+            accepted = bool(artifact.payload.get("accepted", passed))
+            allowed_exit_code = bool(artifact.payload.get("allowed_exit_code", False))
+            if passed:
+                stage_status = STAGE_STATUS_COMPLETED
+            elif accepted:
+                stage_status = artifact.payload.get("stage_status") or artifact.stage_status
+                if stage_status == STAGE_STATUS_FAILED:
+                    stage_status = STAGE_STATUS_SKIPPED
+            else:
+                stage_status = STAGE_STATUS_FAILED
             verify_payload = {
                 "schema_version": GRAPH_SCHEMA_VERSION,
                 "stage": artifact.stage,
@@ -257,17 +267,20 @@ class GraphProgressRecorder:
                 "artifact_id": persisted_artifact.id,
                 "artifact_type": artifact.type,
                 "passed": passed,
+                "accepted": accepted,
+                "allowed_exit_code": allowed_exit_code,
                 "exit_code": artifact.payload.get("exit_code"),
                 "command": artifact.payload.get("command"),
+                "summary": artifact.payload.get("summary"),
             }
             if isinstance(node_id, str):
                 verify_payload.update(
                     {"workflow_run_id": self.workflow_run_id, "node_run_id": node_run_id}
                 )
-            status_label = "completed" if passed else "failed"
+            status_label = "completed" if passed else "skipped" if accepted else "failed"
             self.repository.append_event(
                 self.task_id,
-                "VERIFY_COMPLETED" if passed else "VERIFY_FAILED",
+                "VERIFY_COMPLETED" if accepted else "VERIFY_FAILED",
                 f"Verification command {status_label}: {artifact.type}",
                 verify_payload,
                 idempotency_key=(

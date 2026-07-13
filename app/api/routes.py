@@ -4983,6 +4983,9 @@ def ui() -> str:
           return `${eventStage(event) || 'Graph step'} failed: ${prefix}${message}`;
         }
         if (event.type === 'VERIFY_FAILED') {
+          if (payload.accepted || payload.allowed_exit_code || payload.stage_status === 'SKIPPED') {
+            continue;
+          }
           const command = payload.command || 'verify command';
           const exitCode = payload.exit_code ?? 'unknown';
           return `Verification failed: ${command} exited with ${exitCode}`;
@@ -5011,9 +5014,27 @@ def ui() -> str:
           </div>
         `;
       }
+      if (event.type === 'VERIFY_COMPLETED' && (payload.stage_status === 'SKIPPED' || (payload.accepted && payload.passed === false) || payload.allowed_exit_code)) {
+        const command = payload.command || 'verify command';
+        const exitCode = payload.exit_code ?? 'unknown';
+        const summary = payload.summary || 'Verification accepted.';
+        return `
+          <div class="event-summary">
+            <strong>Verify accepted:</strong> ${escapeHtml(command)} · exit ${escapeHtml(exitCode)} · ${escapeHtml(summary)}
+          </div>
+        `;
+      }
       if (event.type === 'VERIFY_FAILED') {
         const command = payload.command || 'verify command';
         const exitCode = payload.exit_code ?? 'unknown';
+        if (payload.accepted || payload.allowed_exit_code || payload.stage_status === 'SKIPPED') {
+          const summary = payload.summary || 'Verification accepted.';
+          return `
+            <div class="event-summary">
+              <strong>Verify accepted:</strong> ${escapeHtml(command)} · exit ${escapeHtml(exitCode)} · ${escapeHtml(summary)}
+            </div>
+          `;
+        }
         return `
           <div class="event-summary">
             <strong>Verify failed:</strong> ${escapeHtml(command)} · exit ${escapeHtml(exitCode)}

@@ -130,7 +130,8 @@ def apply_patch(
 ) -> TaskGraphState:
     repo_root = _project_root(state)
     permissions = runtime.get("permissions", {})
-    patched_files = _parse_unified_patch(config.patch, repo_root)
+    patch_text = _render_template(config.patch, state)
+    patched_files = _parse_unified_patch(patch_text, repo_root)
 
     prepared_files = []
     for relative_path, patched_content in patched_files.items():
@@ -154,7 +155,7 @@ def apply_patch(
             summary=f"Applied patch to {len(prepared_files)} file(s).",
             ui_title="Patch preview",
             values={
-                "diff": config.patch,
+                "diff": patch_text,
                 "files": [relative_path for relative_path, *_ in prepared_files],
             },
             preview_fields=[preview_field("Patched files", len(prepared_files))],

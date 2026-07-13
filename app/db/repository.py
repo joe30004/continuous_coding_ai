@@ -2450,6 +2450,77 @@ class TaskRepository:
             ).fetchone()
         return _workflow_definition_from_row(row)
 
+    def _update_builtin_workflow_definition(
+        self,
+        yaml_text: str,
+        *,
+        is_active: bool = False,
+    ) -> WorkflowDefinitionRecord:
+        workflow = load_workflow_yaml_text(yaml_text)
+        validate_workflow(workflow, build_default_registry())
+        workflow_id = workflow.metadata.id
+        version = str(workflow.metadata.version)
+        normalized_json = workflow_normalized_json(workflow)
+        sha256 = workflow_sha256(workflow)
+        category = _normalize_workflow_category(workflow.metadata.category)
+        pinned = bool(workflow.metadata.pinned)
+        now = current_timestamp()
+
+        with open_connection(self.sqlite_path) as connection:
+            existing = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, version),
+            ).fetchone()
+            if existing is None:
+                raise WorkflowDefinitionNotFoundError(
+                    f"Workflow definition not found: {workflow_id}@{version}"
+                )
+            existing_record = _workflow_definition_from_row(existing)
+            if not existing_record.is_builtin:
+                raise WorkflowDefinitionConflictError(
+                    f"Workflow definition already exists with different content: "
+                    f"{workflow_id}@{version}"
+                )
+            if is_active:
+                connection.execute(
+                    "UPDATE workflow_definitions SET is_active = 0, updated_at = ? WHERE id = ?",
+                    (now, workflow_id),
+                )
+            connection.execute(
+                """
+                UPDATE workflow_definitions
+                SET name = ?,
+                    description = ?,
+                    yaml_text = ?,
+                    normalized_json = ?,
+                    sha256 = ?,
+                    is_active = CASE WHEN ? THEN 1 ELSE is_active END,
+                    is_builtin = 1,
+                    category = ?,
+                    pinned = ?,
+                    updated_at = ?
+                WHERE id = ? AND version = ?
+                """,
+                (
+                    workflow.metadata.name,
+                    workflow.metadata.description,
+                    yaml_text,
+                    normalized_json,
+                    sha256,
+                    1 if is_active else 0,
+                    category,
+                    1 if pinned else 0,
+                    now,
+                    workflow_id,
+                    version,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM workflow_definitions WHERE id = ? AND version = ?",
+                (workflow_id, version),
+            ).fetchone()
+        return _workflow_definition_from_row(row)
+
     def ensure_builtin_workflow_definitions(self) -> list[WorkflowDefinitionRecord]:
         records: list[WorkflowDefinitionRecord] = []
         for path in BUILTIN_WORKFLOW_PATHS:
@@ -2457,11 +2528,12 @@ class TaskRepository:
             if workflow_path.exists():
                 yaml_text = workflow_path.read_text(encoding="utf-8")
                 workflow = load_workflow_yaml_text(yaml_text)
+                should_activate = self.get_active_workflow_definition(workflow.metadata.id) is None
                 try:
                     records.append(
                         self.create_workflow_definition(
                             yaml_text,
-                            is_active=self.get_active_workflow_definition(workflow.metadata.id) is None,
+                            is_active=should_activate,
                             is_builtin=True,
                         )
                     )
@@ -2470,9 +2542,14 @@ class TaskRepository:
                         workflow.metadata.id,
                         workflow.metadata.version,
                     )
-                    if existing is None:
+                    if existing is None or not existing.is_builtin:
                         raise
-                    records.append(existing)
+                    records.append(
+                        self._update_builtin_workflow_definition(
+                            yaml_text,
+                            is_active=should_activate,
+                        )
+                    )
         return records
 
     def get_workflow_definition(

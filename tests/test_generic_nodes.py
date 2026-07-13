@@ -126,6 +126,27 @@ def test_apply_patch_applies_unified_diff(tmp_path):
     ]
 
 
+def test_apply_patch_renders_artifact_template_at_runtime(tmp_path):
+    patch = "--- app/index.html\n+++ app/index.html\n@@ -0,0 +1 @@\n+hello\n"
+    state = make_state(tmp_path)
+    state["artifacts"].append(
+        {
+            "type": "IMPLEMENT_RESULT",
+            "payload": {"node_id": "implement", "diff": patch},
+        }
+    )
+
+    result = generic.apply_patch(
+        state,
+        generic.ApplyPatchConfig(patch="{{ artifacts.implement.diff }}"),
+        {"permissions": {"filesystem": {"write": ["app/**"]}}},
+    )
+
+    assert (tmp_path / "app" / "index.html").read_text(encoding="utf-8") == "hello\n"
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][-2]["payload"]["diff"] == patch
+
+
 def test_apply_patch_rejects_conflicting_context(tmp_path):
     (tmp_path / "hello.txt").write_text("actual\n", encoding="utf-8")
     patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"

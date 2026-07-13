@@ -504,8 +504,11 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "artifact_id": detail.artifacts[0].id,
         "artifact_type": "VERIFY_RESULT",
         "passed": True,
+        "accepted": True,
+        "allowed_exit_code": False,
         "exit_code": 0,
         "command": "python -m pytest",
+        "summary": None,
     }
 
 
@@ -567,8 +570,74 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
         "artifact_id": detail.artifacts[0].id,
         "artifact_type": "VERIFY_RESULT",
         "passed": False,
+        "accepted": False,
+        "allowed_exit_code": False,
         "exit_code": 1,
         "command": "python -m pytest",
+        "summary": None,
+    }
+
+
+async def test_run_task_graph_persists_accepted_no_tests_as_verify_completed(
+    sqlite_path, monkeypatch
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run verification")
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
+        artifact = graph_artifact(
+            artifact_type="TEST_RESULT",
+            name="Test result",
+            stage="VERIFY",
+            stage_status="SKIPPED",
+            sequence=4,
+            payload={
+                "command": "python -m pytest",
+                "stdout": "collected 0 items\nno tests ran\n",
+                "stderr": "",
+                "exit_code": 5,
+                "passed": False,
+                "accepted": True,
+                "allowed_exit_code": True,
+                "summary": "Test command collected no tests.",
+            },
+        )
+        emit_artifact(callbacks, task_id, artifact)
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[artifact])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    await activities.run_task_graph(task.id)
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.artifacts[0].payload["stage_status"] == "SKIPPED"
+    completed_event = next(event for event in detail.events if event.type == "GRAPH_STEP_COMPLETED")
+    assert completed_event.payload["stage"] == "VERIFY"
+    assert completed_event.payload["stage_status"] == "SKIPPED"
+    assert all(event.type != "VERIFY_FAILED" for event in detail.events)
+    verify_event = detail.events[-1]
+    assert verify_event.type == "VERIFY_COMPLETED"
+    assert verify_event.payload == {
+        "schema_version": 1,
+        "stage": "VERIFY",
+        "stage_status": "SKIPPED",
+        "artifact_id": detail.artifacts[0].id,
+        "artifact_type": "TEST_RESULT",
+        "passed": False,
+        "accepted": True,
+        "allowed_exit_code": True,
+        "exit_code": 5,
+        "command": "python -m pytest",
+        "summary": "Test command collected no tests.",
     }
 
 

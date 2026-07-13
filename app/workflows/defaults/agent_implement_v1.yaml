@@ -5,7 +5,7 @@ metadata:
   id: agent_implement
   version: 1
   name: Agent 代码实现
-  description: 探索、规划并调用 Agent 生成 patch 提案，再运行测试和审查
+  description: 探索、规划并调用 Agent 生成 patch 提案，应用后再运行测试和审查
 
 spec:
   entrypoint: intake
@@ -68,9 +68,15 @@ spec:
         model: claude-opus-4-8
         effort: high
 
+    - id: apply_patch
+      uses: builtin:apply_patch
+      needs: [implement]
+      with:
+        patch: "{{ artifacts.implement.diff }}"
+
     - id: verify
       uses: builtin:run_tests
-      needs: [implement]
+      needs: [apply_patch]
       with:
         cwd: "{{ project.repo_path }}"
         argv:
