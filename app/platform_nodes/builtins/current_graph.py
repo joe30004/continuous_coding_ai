@@ -177,6 +177,17 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:diff_review_package",
+        stage="VERIFY",
+        artifact_type="DIFF_REVIEW_PACKAGE",
+        node_fn=platform.diff_review_package,
+        config_schema=platform.DiffReviewPackageConfig,
+        output_artifacts=("DIFF_REVIEW_PACKAGE",),
+        title="Diff review package",
+        description="Build a human-reviewable package from diff and verification artifacts.",
+        category="Verification",
+    )
+    registry.register(
         key="builtin:noop",
         stage="PLAN",
         artifact_type="NOOP_RESULT",

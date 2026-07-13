@@ -1616,7 +1616,9 @@ def ui() -> str:
       EXPLORE_REPORT: 'EXPLORE',
       IMPLEMENT_PLAN: 'PLAN',
       IMPLEMENTATION_PLAN: 'PLAN',
+      REQUIREMENT_PACKAGE: 'PLAN',
       DIFF_PREVIEW: 'IMPLEMENT',
+      DIFF_SUMMARY: 'IMPLEMENT',
       IMPLEMENT_RESULT: 'IMPLEMENT',
       NOOP_RESULT: 'PLAN',
       SWITCH_RESULT: 'PLAN',
@@ -1633,8 +1635,12 @@ def ui() -> str:
       TEST_RESULT: 'VERIFY',
       LINT_RESULT: 'VERIFY',
       TYPECHECK_RESULT: 'VERIFY',
+      FAILURE_ANALYSIS: 'VERIFY',
+      FIX_ATTEMPT_LOG: 'VERIFY',
       AGENT_REVIEW_RESULT: 'VERIFY',
       DEBUG_INFO: 'VERIFY',
+      DIFF_REVIEW_PACKAGE: 'VERIFY',
+      HUMAN_GATE_REQUEST: 'PLAN',
       DELIVERY_REPORT: 'DELIVER',
     };
     const STAGE_ORDER = ['INTAKE', 'EXPLORE', 'PLAN', 'IMPLEMENT', 'VERIFY', 'DELIVER'];
@@ -1681,6 +1687,7 @@ def ui() -> str:
       projectAgentBacklog: [],
       selectedTaskId: null,
       selectedTaskDetail: null,
+      selectedTaskHumanGates: [],
       selectedFilter: 'ALL',
       workerStatus: 'unknown',
       autoRefreshTimer: null,
@@ -5236,6 +5243,50 @@ def ui() -> str:
       `;
     }
 
+    function renderListItems(items) {
+      if (!Array.isArray(items) || !items.length) return '<p class="muted">无。</p>';
+      return `<ul>${items.map((item) => `<li>${escapeHtml(previewValue(item))}</li>`).join('')}</ul>`;
+    }
+
+    function renderDiffReviewPackage(payload) {
+      if (!payload || typeof payload !== 'object') return '';
+      const commands = payload.test_results?.commands || [];
+      return `
+        <section class="diff-review-package" aria-label="Diff review package">
+          <h4>变更审核包</h4>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">测试状态</small>
+              <div>${escapeHtml(payload.test_results?.status || 'UNKNOWN')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">建议</small>
+              <div>${escapeHtml(payload.recommendation || 'manual_review')}</div>
+            </div>
+          </div>
+          <h5>变更摘要</h5>
+          <p>${escapeHtml(payload.summary || '')}</p>
+          <h5>修改文件列表</h5>
+          ${renderListItems(payload.changed_files)}
+          <h5>关键 diff</h5>
+          ${renderListItems(payload.notable_diffs)}
+          ${payload.diff_preview ? `<details><summary>Diff preview</summary><pre>${escapeHtml(payload.diff_preview)}</pre></details>` : ''}
+          <h5>测试结果</h5>
+          ${commands.length ? `<div class="detail-grid">${commands.map((command) => `
+            <div class="detail-item">
+              <small class="muted">${escapeHtml(command.artifact_type || 'command')}</small>
+              <div>${escapeHtml(command.command || (command.argv || []).join(' ') || 'unknown')}</div>
+              <small class="muted">${escapeHtml(command.stage_status || command.exit_code || '')}</small>
+            </div>
+          `).join('')}</div>` : '<p class="muted">无测试结果。</p>'}
+          <h5>风险点</h5>
+          ${renderListItems(payload.risk_notes)}
+          <h5>未解决问题</h5>
+          ${renderListItems(payload.unresolved_issues)}
+        </section>
+      `;
+    }
+
     function renderArtifact(artifact) {
       const payload = formatPayload(artifact.payload);
       const stage = artifactStage(artifact);
@@ -5256,6 +5307,7 @@ def ui() -> str:
           </div>
           ${payloadPreview(artifact.payload)}
           ${artifact.type === 'DIFF_PREVIEW' ? renderPatchPreview(artifact.payload) : ''}
+          ${artifact.type === 'DIFF_REVIEW_PACKAGE' ? renderDiffReviewPackage(artifact.payload) : ''}
           ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type)
             ? renderVerifyOutput(artifact.payload)
             : ''}
@@ -5590,6 +5642,78 @@ def ui() -> str:
       return renderArtifact(artifact).replace('class="artifact"', 'class="artifact stage-card"');
     }
 
+    function renderHumanGateCard(gate) {
+      const metadata = gate.metadata || {};
+      const isPending = gate.status === 'PENDING';
+      const gateType = metadata.gate_type || 'human_gate';
+      const title = gateType === 'diff_review' ? 'HUMAN_GATE：确认代码变更' : `HUMAN_GATE：${gateType}`;
+      const actions = isPending ? `
+        <div class="row">
+          <button type="button" data-human-gate-action="approve" data-human-gate-id="${escapeHtml(gate.id)}">确认并创建 PR</button>
+          <button class="secondary" type="button" data-human-gate-action="request-changes" data-human-gate-id="${escapeHtml(gate.id)}">要求修改</button>
+          <button class="secondary" type="button" data-human-gate-action="reject" data-human-gate-id="${escapeHtml(gate.id)}">拒绝</button>
+        </div>
+      ` : '';
+      return `
+        <article class="artifact stage-card ${isPending ? 'pending' : 'completed'}">
+          <div class="row">
+            <div>
+              <strong>${escapeHtml(title)}</strong>
+              <p class="muted">Gate Type：${escapeHtml(gateType)}</p>
+            </div>
+            <span class="badge ${badgeClass(gate.status)}">${escapeHtml(gate.status)}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">风险等级</small>
+              <div>${escapeHtml(gate.risk_level || metadata.risk_level || 'medium')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">显示产物</small>
+              <div>${escapeHtml(previewValue(metadata.display_artifacts || []))}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">原因</small>
+              <div>${escapeHtml(gate.risk_reason || '')}</div>
+            </div>
+          </div>
+          ${actions}
+        </article>
+      `;
+    }
+
+    function renderHumanGates(gates) {
+      if (!Array.isArray(gates) || !gates.length) return '';
+      return `
+        <h3>Human Gates</h3>
+        <div class="artifact-list human-gate-list">
+          ${gates.map(renderHumanGateCard).join('')}
+        </div>
+      `;
+    }
+
+    async function decideHumanGate(approvalRequestId, action) {
+      const reason = action === 'approve' ? null : window.prompt('请输入原因（可选）') || null;
+      await api(`/human-gates/${approvalRequestId}/${action}`, {
+        method: 'POST',
+        body: JSON.stringify({ decided_by: 'ui', reason }),
+      });
+      showMessage('Human gate decision submitted.', 'ok');
+      if (state.selectedTaskId) await selectTask(state.selectedTaskId, { navigateToDetail: false });
+    }
+
+    function bindHumanGateActions() {
+      document.querySelectorAll('[data-human-gate-action]').forEach((button) => {
+        button.addEventListener('click', async () => {
+          try {
+            await decideHumanGate(button.dataset.humanGateId, button.dataset.humanGateAction);
+          } catch (error) {
+            showMessage(`Human gate decision failed: ${error.message}`, 'bad');
+          }
+        });
+      });
+    }
+
     function renderDetail(detail, workflowDefinition = null) {
       const task = detail.task;
       const events = detail.events || [];
@@ -5612,6 +5736,7 @@ def ui() -> str:
       const artifactsHtml = STAGE_ORDER.map((stage) => (
         renderStageArtifact(stage, artifactForStage(stage, artifacts), artifacts, events)
       )).join('');
+      const humanGatesHtml = renderHumanGates(state.selectedTaskHumanGates);
       const pipelineStagesHtml = renderPipelineStages(detail);
       const workflowDefinitionText = (detail.pipeline_steps || []).length
         ? '3 Workflow Pipeline'
@@ -5628,6 +5753,7 @@ def ui() -> str:
         </div>
         <p>${escapeHtml(task.description)}</p>
         ${failureHtml}
+        ${humanGatesHtml}
         <div class="detail-grid">
           <div class="detail-item">
             <small class="muted">Project</small>
@@ -5675,6 +5801,7 @@ def ui() -> str:
         </div>
       `;
       document.querySelector('#start-task-button').addEventListener('click', startSelectedTask);
+      bindHumanGateActions();
     }
 
     async function selectTask(taskId, { navigateToDetail = true } = {}) {
@@ -5682,6 +5809,12 @@ def ui() -> str:
       renderBoard();
       const detail = await api(`/tasks/${taskId}`);
       state.selectedTaskDetail = detail;
+      try {
+        state.selectedTaskHumanGates = await api(`/tasks/${taskId}/human-gates`);
+      } catch (error) {
+        state.selectedTaskHumanGates = [];
+        showMessage(`Human gates 加载失败：${error.message}`, 'warn');
+      }
       let workflowDefinition = null;
       try {
         workflowDefinition = await workflowDefinitionForTask(detail.task);
@@ -6845,6 +6978,63 @@ async def reject_approval_request(
         project_agent_id=approval_request.project_agent_id,
         workflow_id=workflow_id,
         wake_status=wake_status,
+    )
+
+
+def _require_human_gate_approval(approval_request_id: str, repository: TaskRepository):
+    approval_request = repository.get_approval_request(approval_request_id)
+    if approval_request is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Human gate not found")
+    if (approval_request.metadata or {}).get("kind") != "HUMAN_GATE":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Human gate not found")
+    return approval_request
+
+
+@router.post("/human-gates/{approval_request_id}/approve", response_model=ApprovalDecisionResponse)
+async def approve_human_gate(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    _require_human_gate_approval(approval_request_id, repository)
+    return await approve_approval_request(
+        approval_request_id,
+        request,
+        repository,
+        temporal_client,
+    )
+
+
+@router.post("/human-gates/{approval_request_id}/request-changes", response_model=ApprovalDecisionResponse)
+async def request_changes_human_gate(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    _require_human_gate_approval(approval_request_id, repository)
+    return await request_changes_approval_request(
+        approval_request_id,
+        request,
+        repository,
+        temporal_client,
+    )
+
+
+@router.post("/human-gates/{approval_request_id}/reject", response_model=ApprovalDecisionResponse)
+async def reject_human_gate(
+    approval_request_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> ApprovalDecisionResponse:
+    _require_human_gate_approval(approval_request_id, repository)
+    return await reject_approval_request(
+        approval_request_id,
+        request,
+        repository,
+        temporal_client,
     )
 
 

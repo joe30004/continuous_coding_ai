@@ -184,6 +184,54 @@ spec:
     )
 
 
+def test_diff_review_workflow_builds_package_then_waits_for_human_gate():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: diff-review-test
+  version: 1
+  name: Diff Review Test
+spec:
+  entrypoint: build_diff_review_package
+  nodes:
+    - id: build_diff_review_package
+      uses: builtin:diff_review_package
+    - id: diff_review_gate
+      uses: builtin:human_gate
+      needs: [build_diff_review_package]
+      with:
+        gate_type: diff_review
+        title: Confirm diff
+        prompt: Confirm diff review?
+        risk_level: high
+        display_artifacts:
+          - node: build_diff_review_package
+            artifact_type: DIFF_REVIEW_PACKAGE
+    - id: deliver
+      uses: builtin:deliver
+      needs: [diff_review_gate]
+"""
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run diff review",
+        workflow=workflow,
+    )
+
+    assert result.status == "WAITING_FOR_APPROVAL"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "DIFF_REVIEW_PACKAGE",
+        "HUMAN_GATE_REQUEST",
+    ]
+    assert result.artifacts[0].payload["recommendation"] == "manual_review"
+    assert result.artifacts[-1].payload["gate_type"] == "diff_review"
+
+
+
 def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):
     captured = {}
 

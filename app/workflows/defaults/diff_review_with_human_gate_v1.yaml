@@ -1,0 +1,60 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: diff_review_with_human_gate
+  version: 1
+  name: 变更审核与人工确认
+  description: 汇总代码变更、验证结果与风险，并等待用户确认是否允许创建 PR。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: build_diff_review_package
+
+  phases:
+    - id: review
+      name: 变更审核
+      order: 1
+    - id: gate
+      name: 人工确认
+      order: 2
+
+  nodes:
+    - id: build_diff_review_package
+      uses: builtin:diff_review_package
+      phase: review
+      with:
+        input_artifacts:
+          - REQUIREMENT_PACKAGE
+          - IMPLEMENTATION_PLAN
+          - DIFF_SUMMARY
+          - CHANGED_FILES
+          - VERIFY_RESULT
+          - TEST_RESULT
+
+    - id: diff_review_gate
+      uses: builtin:human_gate
+      phase: gate
+      needs: [build_diff_review_package]
+      with:
+        gate_type: diff_review
+        title: 确认代码变更
+        prompt: 请审核本次代码变更和测试结果，确认是否允许创建 PR。
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: high
+        display_artifacts:
+          - node: build_diff_review_package
+            artifact_type: DIFF_REVIEW_PACKAGE
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: gate
+      needs: [diff_review_gate]

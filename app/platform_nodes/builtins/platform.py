@@ -223,6 +223,23 @@ class VerificationAutofixConfig(CommandWrapperConfig):
     model_config = ConfigDict(extra="forbid")
 
 
+class DiffReviewPackageConfig(BaseModel):
+    input_artifacts: list[str] = Field(
+        default_factory=lambda: [
+            "REQUIREMENT_PACKAGE",
+            "IMPLEMENTATION_PLAN",
+            "DIFF_SUMMARY",
+            "CHANGED_FILES",
+            "VERIFY_RESULT",
+            "TEST_RESULT",
+        ]
+    )
+    max_notable_diffs: int = Field(default=20, ge=1, le=100)
+    max_diff_chars: int = Field(default=12000, ge=0, le=50000)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 def noop(state: TaskGraphState, config: NoopConfig, _runtime: dict[str, Any]) -> TaskGraphState:
     message = (
         generic._render_template(config.message, state)
@@ -959,6 +976,115 @@ def run_typecheck(
     )
 
 
+def diff_review_package(
+    state: TaskGraphState,
+    config: DiffReviewPackageConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    source_artifacts = {
+        artifact_type: (
+            artifact.get("sequence")
+            if (artifact := _latest_artifact_of_type(state, artifact_type)) is not None
+            else None
+        )
+        for artifact_type in config.input_artifacts
+    }
+    requirement_artifact = _latest_artifact_of_type(state, "REQUIREMENT_PACKAGE")
+    plan_artifact = _latest_artifact_of_type(state, "IMPLEMENTATION_PLAN")
+    diff_artifact = _latest_artifact_of_type(state, "DIFF_SUMMARY")
+    changed_files_artifact = _latest_artifact_of_type(state, "CHANGED_FILES")
+    verify_artifact = _latest_artifact_of_type(state, "VERIFY_RESULT")
+    test_artifact = _latest_artifact_of_type(state, "TEST_RESULT")
+    diff_payload = _artifact_payload_dict(diff_artifact)
+    changed_payload = _artifact_payload_dict(changed_files_artifact)
+
+    changed_files = _dedupe_strings(
+        [
+            *_string_list(diff_payload.get("changed_files")),
+            *_string_list(diff_payload.get("files_changed")),
+            *_string_list(changed_payload.get("changed_files")),
+            *_string_list(changed_payload.get("files_changed")),
+            *_string_list(changed_payload.get("files")),
+            *_string_list(changed_payload.get("paths")),
+        ]
+    )
+    notable_diffs = _notable_diffs(diff_payload, changed_files, config.max_notable_diffs)
+    test_results = _diff_review_test_results([verify_artifact, test_artifact])
+    requirement_coverage = _diff_review_requirement_coverage(
+        requirement_artifact,
+        plan_artifact,
+    )
+
+    unresolved_issues: list[str] = []
+    if diff_artifact is None:
+        unresolved_issues.append("No DIFF_SUMMARY artifact was available.")
+    if not changed_files:
+        unresolved_issues.append("No changed files were reported.")
+    if verify_artifact is None and test_artifact is None:
+        unresolved_issues.append("No verification or test result artifact was available.")
+    if test_results["status"] == "FAILED":
+        unresolved_issues.append(
+            "One or more verification/test commands failed or were not accepted."
+        )
+    if requirement_artifact is None:
+        unresolved_issues.append("No requirement package was available for coverage comparison.")
+    if plan_artifact is None:
+        unresolved_issues.append("No implementation plan was available for coverage comparison.")
+
+    risk_notes = _dedupe_strings(_string_list(diff_payload.get("risk_notes")))
+    if verify_artifact is None and test_artifact is None:
+        risk_notes.append("Verification/test results are incomplete.")
+    if test_results["status"] == "FAILED":
+        risk_notes.append("Verification/test command failed or was not accepted.")
+    if not changed_files:
+        risk_notes.append("No changed files were reported.")
+    risk_notes = _dedupe_strings(risk_notes)
+
+    if test_results["status"] == "FAILED":
+        recommendation = "request_changes"
+    elif unresolved_issues or risk_notes:
+        recommendation = "manual_review"
+    else:
+        recommendation = "approve_for_pr"
+
+    raw_diff = diff_payload.get("diff_preview") or diff_payload.get("patch") or ""
+    diff_preview, diff_truncated = _truncate_text(str(raw_diff), config.max_diff_chars)
+    summary = f"Prepared diff review package for {len(changed_files)} changed file(s)."
+    next_state = _append_artifact(
+        state,
+        stage="VERIFY",
+        artifact_type="DIFF_REVIEW_PACKAGE",
+        name="Diff review package",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=summary,
+            ui_title="Diff review package",
+            values={
+                "summary": summary,
+                "requirement_coverage": requirement_coverage,
+                "changed_files": changed_files,
+                "notable_diffs": notable_diffs,
+                "test_results": test_results,
+                "risk_notes": risk_notes,
+                "unresolved_issues": unresolved_issues,
+                "recommendation": recommendation,
+                "source_artifacts": source_artifacts,
+                "diff_preview": diff_preview,
+                "diff_truncated": bool(diff_payload.get("diff_truncated")) or diff_truncated,
+            },
+            preview_fields=[
+                preview_field("Changed files", len(changed_files)),
+                preview_field("Test status", test_results["status"]),
+                preview_field("Risk notes", len(risk_notes)),
+                preview_field("Recommendation", recommendation),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
+
 def verification_autofix(
     state: TaskGraphState,
     config: VerificationAutofixConfig,
@@ -1078,6 +1204,116 @@ def _latest_artifact_of_type(state: TaskGraphState, artifact_type: str) -> dict[
         if artifact.get("type") == artifact_type:
             return artifact
     return None
+
+
+def _artifact_payload_dict(artifact: dict[str, Any] | None) -> dict[str, Any]:
+    payload = artifact.get("payload") if artifact else None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _string_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, (list, tuple, set)):
+        return [str(item) for item in value if item is not None and str(item)]
+    return [str(value)]
+
+
+def _dedupe_strings(values: list[str]) -> list[str]:
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for value in values:
+        if value in seen:
+            continue
+        seen.add(value)
+        deduped.append(value)
+    return deduped
+
+
+def _truncate_text(value: str, max_chars: int) -> tuple[str, bool]:
+    if max_chars <= 0:
+        return "", bool(value)
+    if len(value) <= max_chars:
+        return value, False
+    return value[:max_chars], True
+
+
+def _compact_summary(payload: dict[str, Any], preferred_key: str) -> str | None:
+    value = payload.get(preferred_key) or payload.get("summary")
+    if isinstance(value, str):
+        return value[:500]
+    if isinstance(value, list):
+        return "; ".join(str(item) for item in value[:5])[:500]
+    if value is not None:
+        return str(value)[:500]
+    return None
+
+
+def _diff_review_requirement_coverage(
+    requirement_artifact: dict[str, Any] | None,
+    plan_artifact: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    requirement_payload = _artifact_payload_dict(requirement_artifact)
+    plan_payload = _artifact_payload_dict(plan_artifact)
+    return [
+        {
+            "source": "REQUIREMENT_PACKAGE",
+            "status": "available" if requirement_artifact else "missing",
+            "summary": _compact_summary(requirement_payload, "package"),
+        },
+        {
+            "source": "IMPLEMENTATION_PLAN",
+            "status": "available" if plan_artifact else "missing",
+            "summary": _compact_summary(plan_payload, "plan"),
+        },
+    ]
+
+
+def _notable_diffs(
+    diff_payload: dict[str, Any], changed_files: list[str], max_notable_diffs: int
+) -> list[str]:
+    notable = _string_list(diff_payload.get("notable_changes"))
+    if not notable:
+        notable = [f"Updated {path}" for path in changed_files]
+    return notable[:max_notable_diffs]
+
+
+def _diff_review_command_summary(artifact: dict[str, Any]) -> dict[str, Any]:
+    payload = _artifact_payload_dict(artifact)
+    return {
+        "artifact_type": artifact.get("type"),
+        "artifact_sequence": artifact.get("sequence"),
+        "command": payload.get("command"),
+        "argv": payload.get("argv"),
+        "cwd": payload.get("cwd"),
+        "exit_code": payload.get("exit_code"),
+        "passed": payload.get("passed"),
+        "accepted": payload.get("accepted", payload.get("passed")),
+        "timed_out": payload.get("timed_out", False),
+        "duration_ms": payload.get("duration_ms"),
+        "summary": payload.get("summary"),
+        "stage_status": payload.get("stage_status") or artifact.get("stage_status"),
+    }
+
+
+def _diff_review_test_results(artifacts: list[dict[str, Any] | None]) -> dict[str, Any]:
+    commands = [_diff_review_command_summary(artifact) for artifact in artifacts if artifact is not None]
+    if not commands:
+        status = "UNKNOWN"
+    elif any(
+        command.get("accepted") is False or command.get("stage_status") == STAGE_STATUS_FAILED
+        for command in commands
+    ):
+        status = "FAILED"
+    elif any(command.get("stage_status") == STAGE_STATUS_SKIPPED for command in commands):
+        status = "SKIPPED"
+    elif all(command.get("accepted", command.get("passed")) for command in commands):
+        status = "SUCCEEDED"
+    else:
+        status = "UNKNOWN"
+    return {"status": status, "commands": commands}
 
 
 def _checkpoint(

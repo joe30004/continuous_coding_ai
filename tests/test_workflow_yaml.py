@@ -81,6 +81,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:requirement_breakdown" in registry.keys()
     assert "builtin:agent_implement_in_worktree" in registry.keys()
     assert "builtin:diff_summary" in registry.keys()
+    assert "builtin:diff_review_package" in registry.keys()
     assert "builtin:git_worktree_create" in registry.keys()
     assert "builtin:git_merge_worktree_branch" in registry.keys()
     assert "builtin:git_commit" in registry.keys()
@@ -91,6 +92,9 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
     assert registry.get("builtin:diff_summary").capabilities == ()
     assert registry.get("builtin:diff_summary").output_artifacts == ("DIFF_SUMMARY",)
+    assert registry.get("builtin:diff_review_package").output_artifacts == (
+        "DIFF_REVIEW_PACKAGE",
+    )
     assert registry.get("builtin:agent_implement_cli").capabilities == (
         "llm.call",
         "process.exec",
@@ -390,6 +394,15 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("deliver", "builtin:deliver", ["verification_autofix"]),
             ],
         ),
+        (
+            "diff_review_with_human_gate_v1.yaml",
+            "diff_review_with_human_gate",
+            [
+                ("build_diff_review_package", "builtin:diff_review_package", []),
+                ("diff_review_gate", "builtin:human_gate", ["build_diff_review_package"]),
+                ("deliver", "builtin:deliver", ["diff_review_gate"]),
+            ],
+        ),
     ],
 )
 def test_priority_software_workflows_validate_against_builtin_registry(
@@ -433,6 +446,7 @@ def test_pipeline_workflows_are_engineering_pinned_workflows():
         ("agent_implementation_v1.yaml", ["implement", "summarize"]),
         ("development_implementation_v1.yaml", ["implement"]),
         ("integration_merge_v1.yaml", ["integrate"]),
+        ("diff_review_with_human_gate_v1.yaml", ["review", "gate"]),
     ]:
         workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name(filename))
 

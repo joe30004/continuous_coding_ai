@@ -500,6 +500,63 @@ def test_human_gate_api_lists_requests_changes_and_signals_task_workflow(sqlite_
 
 
 
+def test_human_gate_alias_approves_diff_review_and_signals_task_workflow(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    repository = TaskRepository(sqlite_path)
+    project, task = create_project_task(client, title="Diff Review", description="Confirm diff")
+    approval = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="high",
+        risk_reason="Review diff",
+        task_id=task["id"],
+        workflow_id=f"task-{task['id']}",
+        workflow_run_id="workflow-run-1",
+        metadata={
+            "kind": "HUMAN_GATE",
+            "gate_type": "diff_review",
+            "allowed_actions": ["approve", "request_changes", "reject"],
+            "display_artifacts": [
+                {"node": "build_diff_review_package", "artifact_type": "DIFF_REVIEW_PACKAGE"}
+            ],
+        },
+    )
+
+    response = client.post(
+        f"/human-gates/{approval.id}/approve",
+        json={"decided_by": "operator@example.com", "reason": "Diff looks good"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["approval_request"]["status"] == "APPROVED"
+    assert body["wake_status"] == "SIGNALED"
+    workflow_id = f"task-{task['id']}"
+    assert temporal.handles[workflow_id].signals[0][0] == TaskWorkflow.submit_human_gate_decision
+    assert temporal.handles[workflow_id].signals[0][1]["approval_request_id"] == approval.id
+    assert temporal.handles[workflow_id].signals[0][1]["action"] == "APPROVED"
+
+
+
+def test_human_gate_alias_rejects_non_human_gate(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    project = client.post("/projects", json={"name": "Approval", "repo_path": "/repo/approval"}).json()
+    approval = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="HIGH",
+        risk_reason="Project agent approval",
+    )
+
+    response = client.post(
+        f"/human-gates/{approval.id}/approve",
+        json={"decided_by": "operator@example.com"},
+    )
+
+    assert response.status_code == 404
+
+
+
 def test_approval_request_api_rejects_and_wakes_agent(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
@@ -1060,6 +1117,14 @@ def test_ui_prototype_renders(sqlite_path):
     assert "stderr" in response.text
     assert "Patch 提案" in response.text
     assert "patch proposal only" in response.text
+    assert "DIFF_REVIEW_PACKAGE" in response.text
+    assert "renderDiffReviewPackage" in response.text
+    assert "HUMAN_GATE：确认代码变更" in response.text
+    assert "/tasks/${taskId}/human-gates" in response.text
+    assert "/human-gates/${approvalRequestId}/${action}" in response.text
+    assert "确认并创建 PR" in response.text
+    assert "要求修改" in response.text
+    assert "拒绝" in response.text
     assert "Raw artifact JSON" in response.text
     assert "app-shell" in response.text
     assert "sidebar" in response.text

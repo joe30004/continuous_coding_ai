@@ -1003,6 +1003,65 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
     assert approvals[0].metadata["kind"] == "HUMAN_GATE"
 
 
+async def test_complete_pipeline_step_creates_diff_review_gate(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Review diff",
+        pipeline_steps=[
+            {
+                "step_key": "diff_review",
+                "step_name": "Diff review",
+                "workflow_id": "diff_review_with_human_gate",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认代码变更",
+        stage="PLAN",
+        payload={
+            "gate_type": "diff_review",
+            "title": "确认代码变更",
+            "prompt": "请审核本次代码变更和测试结果，确认是否允许创建 PR。",
+            "risk_level": "high",
+            "allowed_actions": ["approve", "request_changes", "reject"],
+            "on_approve": "continue",
+            "on_request_changes": "needs_human",
+            "on_reject": "needs_human",
+            "node_id": "diff_review_gate",
+            "display_artifacts": [
+                {"node": "build_diff_review_package", "artifact_type": "DIFF_REVIEW_PACKAGE"}
+            ],
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        started["workflow_run_id"],
+    ).record_artifact_completed(artifact)
+
+    result = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+
+    assert result["human_gate"]["gate_type"] == "diff_review"
+    approvals = repository.list_approval_requests(task_id=task.id)
+    assert len(approvals) == 1
+    assert approvals[0].metadata["gate_type"] == "diff_review"
+    assert approvals[0].metadata["risk_level"] == "high"
+    assert approvals[0].metadata["display_artifacts"] == [
+        {"node": "build_diff_review_package", "artifact_type": "DIFF_REVIEW_PACKAGE"}
+    ]
+
+
 async def test_complete_pipeline_step_creates_manual_intervention_gate(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(

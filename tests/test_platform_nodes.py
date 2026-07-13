@@ -68,6 +68,7 @@ def test_manual_approval_fails_until_approved(tmp_path):
     [
         ("requirement_confirmation", "requirement_breakdown", "REQUIREMENT_PACKAGE"),
         ("design_review", "plan_implementation", "IMPLEMENTATION_PLAN"),
+        ("diff_review", "build_diff_review_package", "DIFF_REVIEW_PACKAGE"),
     ],
 )
 def test_human_gate_emits_blocking_request(tmp_path, gate_type, node_id, artifact_type):
@@ -98,6 +99,115 @@ def test_human_gate_emits_blocking_request(tmp_path, gate_type, node_id, artifac
     assert artifact["payload"]["display_artifacts"] == [
         {"node": node_id, "artifact_type": artifact_type}
     ]
+
+
+def test_diff_review_package_aggregates_artifacts(tmp_path):
+    diff = "--- a/app/foo.py\n+++ b/app/foo.py\n@@ -1 +1 @@\n-old\n+new\n"
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "REQUIREMENT_PACKAGE",
+            "name": "Requirement package",
+            "payload": {"package": "Ship the feature"},
+        },
+        {
+            "sequence": 2,
+            "type": "IMPLEMENTATION_PLAN",
+            "name": "Implementation plan",
+            "payload": {"plan": "Update app/foo.py and add tests"},
+        },
+        {
+            "sequence": 3,
+            "type": "DIFF_SUMMARY",
+            "name": "Diff summary",
+            "payload": {
+                "changed_files": ["app/foo.py", "tests/test_foo.py"],
+                "notable_changes": ["Updated foo behavior"],
+                "risk_notes": [],
+                "patch": diff,
+            },
+        },
+        {
+            "sequence": 4,
+            "type": "VERIFY_RESULT",
+            "name": "Verification result",
+            "stage_status": "COMPLETED",
+            "payload": {
+                "command": "python -m pytest",
+                "argv": ["python", "-m", "pytest"],
+                "cwd": str(tmp_path),
+                "exit_code": 0,
+                "passed": True,
+                "accepted": True,
+                "stage_status": "COMPLETED",
+            },
+        },
+    ]
+
+    result = platform.diff_review_package(state, platform.DiffReviewPackageConfig(), {})
+
+    assert result["status"] == "SUCCEEDED"
+    artifact = result["artifacts"][-1]
+    assert artifact["type"] == "DIFF_REVIEW_PACKAGE"
+    assert artifact["stage"] == "VERIFY"
+    payload = artifact["payload"]
+    assert payload["changed_files"] == ["app/foo.py", "tests/test_foo.py"]
+    assert payload["notable_diffs"] == ["Updated foo behavior"]
+    assert payload["test_results"]["status"] == "SUCCEEDED"
+    assert payload["test_results"]["commands"][0]["artifact_type"] == "VERIFY_RESULT"
+    assert payload["risk_notes"] == []
+    assert payload["unresolved_issues"] == []
+    assert payload["recommendation"] == "approve_for_pr"
+    assert payload["source_artifacts"]["DIFF_SUMMARY"] == 3
+    assert payload["diff_preview"] == diff
+
+
+
+def test_diff_review_package_failed_verification_requests_changes(tmp_path):
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "DIFF_SUMMARY",
+            "name": "Diff summary",
+            "payload": {"changed_files": ["app/foo.py"]},
+        },
+        {
+            "sequence": 2,
+            "type": "VERIFY_RESULT",
+            "name": "Verification result",
+            "stage_status": "FAILED",
+            "payload": {
+                "exit_code": 1,
+                "passed": False,
+                "accepted": False,
+                "stage_status": "FAILED",
+            },
+        },
+    ]
+
+    result = platform.diff_review_package(state, platform.DiffReviewPackageConfig(), {})
+
+    payload = result["artifacts"][-1]["payload"]
+    assert payload["test_results"]["status"] == "FAILED"
+    assert payload["recommendation"] == "request_changes"
+    assert "One or more verification/test commands failed or were not accepted." in payload[
+        "unresolved_issues"
+    ]
+
+
+
+def test_diff_review_package_tolerates_missing_artifacts(tmp_path):
+    result = platform.diff_review_package(make_state(tmp_path), platform.DiffReviewPackageConfig(), {})
+
+    payload = result["artifacts"][-1]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert payload["test_results"]["status"] == "UNKNOWN"
+    assert payload["recommendation"] == "manual_review"
+    assert payload["source_artifacts"]["VERIFY_RESULT"] is None
+    assert "No DIFF_SUMMARY artifact was available." in payload["unresolved_issues"]
+
 
 
 def test_debug_redacts_sensitive_values(tmp_path):
