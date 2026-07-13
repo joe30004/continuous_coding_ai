@@ -1312,8 +1312,10 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "development_implementation",
         "implementation_planning",
         "integration_merge",
+        "diff_review_with_human_gate",
         "issue_triage",
         "one_sentence_to_product",
+        "pr_delivery",
         "pr_review",
         "release",
         "requirement_analysis_with_human_gate",
@@ -1345,6 +1347,8 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "agent_implementation",
         "development_implementation",
         "integration_merge",
+        "diff_review_with_human_gate",
+        "pr_delivery",
         "verification_autofix",
     }
     assert all(

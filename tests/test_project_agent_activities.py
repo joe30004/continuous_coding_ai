@@ -195,7 +195,8 @@ async def test_auto_run_to_pr_policy_decision_creates_autonomous_pipeline_task(s
         "requirement_breakdown",
         "implementation_planning",
         "development_implementation",
-        "pr_review",
+        "diff_review_with_human_gate",
+        "pr_delivery",
     ]
     assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_QUEUED
 

@@ -341,6 +341,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Git",
     )
     registry.register(
+        key="builtin:create_pr",
+        stage="DELIVER",
+        artifact_type="PR_RESULT",
+        node_fn=platform.create_pr,
+        config_schema=platform.CreatePrConfig,
+        capabilities=("process.exec",),
+        side_effect_level="command",
+        output_artifacts=("PR_RESULT",),
+        title="Create PR",
+        description="Create a pull request from the current branch and emit a PR link.",
+        category="Git",
+    )
+    registry.register(
         key="builtin:upload_artifact",
         stage="IMPLEMENT",
         artifact_type="ARTIFACT_UPLOAD_RESULT",

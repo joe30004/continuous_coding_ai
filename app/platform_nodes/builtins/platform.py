@@ -32,6 +32,8 @@ SENSITIVE_KEY_PARTS = (
     "apikey",
 )
 
+RiskLevel = Literal["low", "medium", "high", "critical"]
+
 
 class NoopConfig(BaseModel):
     message: str | None = None
@@ -95,7 +97,7 @@ class HumanGateConfig(BaseModel):
     on_approve: Literal["continue"] = "continue"
     on_request_changes: Literal["needs_human"] = "needs_human"
     on_reject: Literal["needs_human", "cancel"] = "needs_human"
-    risk_level: Literal["low", "medium", "high"] = "medium"
+    risk_level: RiskLevel = "medium"
     display_artifacts: list[HumanGateDisplayArtifact] = Field(default_factory=list)
 
     model_config = ConfigDict(extra="forbid")
@@ -159,6 +161,18 @@ class GitMergeWorktreeBranchConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class CreatePrConfig(BaseModel):
+    cwd: str | None = None
+    title: str | None = None
+    body: str | None = None
+    base_branch: str | None = None
+    head_branch: str | None = None
+    draft: bool = False
+    timeout_seconds: float = Field(default=300, gt=0, le=600)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class UploadArtifactConfig(BaseModel):
     path: str
     artifact_name: str | None = None
@@ -214,7 +228,7 @@ class VerificationAutofixConfig(CommandWrapperConfig):
     gate_type: str = "manual_intervention"
     gate_title: str = "验证失败，需要人工介入"
     gate_prompt: str = "Agent 已尝试自动修复但仍未通过验证，请确认下一步。"
-    risk_level: Literal["low", "medium", "high"] = "high"
+    risk_level: RiskLevel = "high"
     allowed_actions: list[Literal["approve", "request_changes", "reject"]] = Field(
         default_factory=lambda: ["request_changes", "reject"]
     )
@@ -813,6 +827,95 @@ def git_commit(
     return {**next_state, "status": "SUCCEEDED"}
 
 
+def create_pr(
+    state: TaskGraphState,
+    config: CreatePrConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    repo_root = generic._project_root(state)
+    permissions = runtime.get("permissions", {})
+    cwd_text = generic._render_template(config.cwd, state) if config.cwd is not None else str(repo_root)
+    cwd = _resolve_git_cwd(repo_root, cwd_text)
+    _ensure_command_allowed_by_name("gh", permissions)
+
+    if config.head_branch:
+        head_branch = _sanitize_branch_name(generic._render_template(config.head_branch, state))
+    else:
+        _ensure_command_allowed_by_name("git", permissions)
+        branch_result = _run_subprocess(
+            ["git", "branch", "--show-current"],
+            cwd=cwd,
+            timeout_seconds=config.timeout_seconds,
+        )
+        if branch_result["exit_code"] != 0 or branch_result["timed_out"]:
+            raise RuntimeError(branch_result["stderr"] or "git branch --show-current failed")
+        head_branch = _sanitize_branch_name(branch_result["stdout"].strip())
+
+    base_text = generic._render_template(config.base_branch, state).strip() if config.base_branch else ""
+    base_branch = _sanitize_branch_name(base_text or state["project"].get("default_branch") or "main")
+    title = (generic._render_template(config.title, state).strip() if config.title else "") or state["title"]
+    body = generic._render_template(config.body, state) if config.body is not None else _build_pr_body(state)
+
+    argv = [
+        "gh",
+        "pr",
+        "create",
+        "--base",
+        base_branch,
+        "--head",
+        head_branch,
+        "--title",
+        title,
+        "--body",
+        body,
+    ]
+    if config.draft:
+        argv.append("--draft")
+    result = _run_subprocess(argv, cwd=cwd, timeout_seconds=config.timeout_seconds)
+    pr_url = _extract_first_url(result["stdout"])
+    created = result["exit_code"] == 0 and not result["timed_out"] and pr_url is not None
+    stage_status = STAGE_STATUS_COMPLETED if created else STAGE_STATUS_FAILED
+    summary = f"Created pull request: {pr_url}" if created else "Pull request creation failed."
+    payload = _artifact_payload(
+        stage="DELIVER",
+        stage_status=stage_status,
+        summary=summary,
+        ui_title="PR result",
+        values={
+            "type": "PR_RESULT",
+            "created": created,
+            "pr_url": pr_url,
+            "pr_link": pr_url,
+            "title": title,
+            "body": body,
+            "base_branch": base_branch,
+            "head_branch": head_branch,
+            "draft": config.draft,
+            "command": " ".join(shlex.quote(part) for part in argv),
+            "argv": argv,
+            "cwd": str(cwd),
+            "source_artifacts": _pr_source_artifacts(state),
+            **result,
+        },
+        preview_fields=[
+            preview_field("Created", created),
+            preview_field("PR", pr_url or "Not created"),
+            preview_field("Base", base_branch),
+            preview_field("Head", head_branch),
+            preview_field("Draft", config.draft),
+        ],
+    )
+    next_state = _append_artifact(
+        state,
+        stage="DELIVER",
+        stage_status=stage_status,
+        artifact_type="PR_RESULT",
+        name="PR result",
+        payload=payload,
+    )
+    return {**next_state, "status": "SUCCEEDED" if created else "FAILED"}
+
+
 def upload_artifact(
     state: TaskGraphState,
     config: UploadArtifactConfig,
@@ -1204,6 +1307,93 @@ def _latest_artifact_of_type(state: TaskGraphState, artifact_type: str) -> dict[
         if artifact.get("type") == artifact_type:
             return artifact
     return None
+
+
+def _pr_source_artifacts(state: TaskGraphState) -> dict[str, int | None]:
+    return {
+        artifact_type: (
+            artifact.get("sequence")
+            if (artifact := _latest_artifact_of_type(state, artifact_type)) is not None
+            else None
+        )
+        for artifact_type in (
+            "DIFF_REVIEW_PACKAGE",
+            "DIFF_SUMMARY",
+            "VERIFY_RESULT",
+            "TEST_RESULT",
+            "CHANGED_FILES",
+        )
+    }
+
+
+def _build_pr_body(state: TaskGraphState) -> str:
+    diff_review_payload = _artifact_payload_dict(_latest_artifact_of_type(state, "DIFF_REVIEW_PACKAGE"))
+    diff_payload = _artifact_payload_dict(_latest_artifact_of_type(state, "DIFF_SUMMARY"))
+    changed_payload = _artifact_payload_dict(_latest_artifact_of_type(state, "CHANGED_FILES"))
+    changed_files = _dedupe_strings(
+        [
+            *_string_list(diff_review_payload.get("changed_files")),
+            *_string_list(diff_payload.get("changed_files")),
+            *_string_list(diff_payload.get("files_changed")),
+            *_string_list(changed_payload.get("changed_files")),
+            *_string_list(changed_payload.get("files_changed")),
+            *_string_list(changed_payload.get("files")),
+            *_string_list(changed_payload.get("paths")),
+        ]
+    )
+    test_results = diff_review_payload.get("test_results")
+    test_status = test_results.get("status") if isinstance(test_results, dict) else None
+    risk_notes = _string_list(diff_review_payload.get("risk_notes"))
+    unresolved_issues = _string_list(diff_review_payload.get("unresolved_issues"))
+    notable_diffs = _string_list(diff_review_payload.get("notable_diffs")) or _string_list(
+        diff_payload.get("notable_changes")
+    )
+    sections = [
+        f"# {state['title']}",
+        "",
+        "## Requirement",
+        state["description"].strip() or "No task description provided.",
+        "",
+        "## Change Summary",
+        _compact_summary(diff_review_payload, "summary")
+        or _compact_summary(diff_payload, "summary")
+        or "No diff summary artifact was available.",
+    ]
+    if changed_files:
+        sections.extend(["", "## Changed Files", *_format_markdown_items(changed_files, 30)])
+    if notable_diffs:
+        sections.extend(["", "## Notable Changes", *_format_markdown_items(notable_diffs, 10)])
+    sections.extend(
+        [
+            "",
+            "## Verification",
+            f"Status: {test_status or 'UNKNOWN'}",
+        ]
+    )
+    if risk_notes:
+        sections.extend(["", "## Risk Notes", *_format_markdown_items(risk_notes, 10)])
+    if unresolved_issues:
+        sections.extend(["", "## Unresolved Issues", *_format_markdown_items(unresolved_issues, 10)])
+    sections.extend(
+        [
+            "",
+            "---",
+            "Created by task-manager Stage 6 PR delivery after human-gated diff review.",
+        ]
+    )
+    return "\n".join(sections)
+
+
+def _format_markdown_items(values: list[str], limit: int) -> list[str]:
+    items = [f"- {value}" for value in values[:limit]]
+    if len(values) > limit:
+        items.append(f"- ... and {len(values) - limit} more")
+    return items
+
+
+def _extract_first_url(value: str) -> str | None:
+    match = re.search(r"https?://\S+", value)
+    return match.group(0).rstrip(".,);]") if match else None
 
 
 def _artifact_payload_dict(artifact: dict[str, Any] | None) -> dict[str, Any]:

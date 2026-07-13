@@ -1500,6 +1500,7 @@ def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
         "builtin:upload_artifact",
         "builtin:download_artifact",
         "builtin:git_merge_worktree_branch",
+        "builtin:create_pr",
         "builtin:run_verify",
         "builtin:run_tests",
         "builtin:run_lint",

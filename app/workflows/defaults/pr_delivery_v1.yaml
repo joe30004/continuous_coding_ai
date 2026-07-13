@@ -1,0 +1,41 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: pr_delivery
+  version: 1
+  name: 创建 PR 并交付链接
+  description: 在 diff review 通过后创建 PR，并生成交付结果。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: create_pr
+
+  phases:
+    - id: pr
+      name: PR 创建
+      order: 1
+    - id: deliver
+      name: 交付
+      order: 2
+
+  permissions:
+    commands:
+      allow:
+        - argv: ["gh"]
+        - argv: ["git"]
+
+  nodes:
+    - id: create_pr
+      uses: builtin:create_pr
+      phase: pr
+      with:
+        cwd: "{{ project.repo_path }}"
+        base_branch: "{{ project.default_branch }}"
+        title: "{{ task.title }}"
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: deliver
+      needs: [create_pr]

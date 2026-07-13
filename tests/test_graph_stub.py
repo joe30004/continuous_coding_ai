@@ -5,6 +5,7 @@ import pytest
 
 from app.graph import task_graph
 from app.graph.task_graph import GraphCallbacks, GraphStepEvent, run_task_graph
+from app.platform_nodes.builtins import platform
 from app.workflows.loader import load_workflow_yaml_text
 
 SUCCESS_PAYLOAD = {
@@ -82,6 +83,131 @@ spec:
         "INTAKE_SUMMARY",
         "HUMAN_GATE_REQUEST",
     ]
+
+
+def test_pr_delivery_workflow_creates_pr_and_delivers(tmp_path, monkeypatch):
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: pr-delivery-test
+  version: 1
+  name: PR Delivery Test
+spec:
+  entrypoint: create_pr
+  permissions:
+    commands:
+      allow:
+        - argv: ["git"]
+        - argv: ["gh"]
+  nodes:
+    - id: create_pr
+      uses: builtin:create_pr
+      with:
+        cwd: "{{ project.repo_path }}"
+        base_branch: "{{ project.default_branch }}"
+    - id: deliver
+      uses: builtin:deliver
+      needs: [create_pr]
+"""
+    )
+
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="feature/task\n", stderr="")
+        if argv[:3] == ["gh", "pr", "create"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="https://github.com/example/repo/pull/12\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        project={"repo_path": str(tmp_path), "default_branch": "main"},
+        workflow=workflow,
+        initial_artifacts=[
+            {
+                "sequence": 1,
+                "stage": "VERIFY",
+                "stage_status": "COMPLETED",
+                "type": "DIFF_REVIEW_PACKAGE",
+                "name": "Diff review package",
+                "payload": {
+                    "summary": "Prepared diff review package.",
+                    "changed_files": ["app/demo.py"],
+                    "test_results": {"status": "SUCCEEDED"},
+                },
+            }
+        ],
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "DIFF_REVIEW_PACKAGE",
+        "PR_RESULT",
+        "DELIVERY_REPORT",
+    ]
+    assert result.artifacts[1].payload["pr_url"] == "https://github.com/example/repo/pull/12"
+
+
+def test_pr_delivery_workflow_stops_on_pr_failure(tmp_path, monkeypatch):
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: pr-delivery-failure-test
+  version: 1
+  name: PR Delivery Failure Test
+spec:
+  entrypoint: create_pr
+  permissions:
+    commands:
+      allow:
+        - argv: ["gh"]
+  nodes:
+    - id: create_pr
+      uses: builtin:create_pr
+      with:
+        base_branch: main
+        head_branch: feature/task
+    - id: deliver
+      uses: builtin:deliver
+      needs: [create_pr]
+"""
+    )
+
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="",
+            stderr="branch is not pushed",
+        ),
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        project={"repo_path": str(tmp_path), "default_branch": "main"},
+        workflow=workflow,
+    )
+
+    assert result.status == "FAILED"
+    assert [artifact.type for artifact in result.artifacts] == ["PR_RESULT"]
+    assert result.artifacts[0].payload["created"] is False
+    assert result.artifacts[0].payload["stderr"] == "branch is not pushed"
 
 
 def test_verification_autofix_workflow_succeeds_and_delivers(tmp_path, monkeypatch):

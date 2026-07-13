@@ -38,7 +38,8 @@ AUTO_RUN_TO_PR_PIPELINE = [
     {"step_key": "requirements", "step_name": "需求理解与安全边界", "workflow_id": "requirement_breakdown"},
     {"step_key": "implementation_planning", "step_name": "实现方案规划与确认", "workflow_id": "implementation_planning"},
     {"step_key": "development", "step_name": "隔离分支实现与验证", "workflow_id": "development_implementation"},
-    {"step_key": "pr_review", "step_name": "PR 生成前审查", "workflow_id": "pr_review"},
+    {"step_key": "diff_review", "step_name": "变更审核与人工确认", "workflow_id": "diff_review_with_human_gate"},
+    {"step_key": "pr_delivery", "step_name": "创建 PR 并交付链接", "workflow_id": "pr_delivery"},
 ]
 
 

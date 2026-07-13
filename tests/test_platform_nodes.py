@@ -725,3 +725,110 @@ def test_git_commit_commits_changes_and_emits_artifact(tmp_path, monkeypatch):
         ["git", "rev-parse"],
         ["git", "branch"],
     ]
+
+
+def test_human_gate_accepts_critical_risk_level(tmp_path):
+    result = platform.human_gate(
+        make_state(tmp_path),
+        platform.HumanGateConfig(
+            gate_type="deployment_approval",
+            title="确认生产发布",
+            prompt="请确认是否允许发布到生产环境。",
+            allowed_actions=["approve", "reject"],
+            risk_level="critical",
+        ),
+        {},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "WAITING_FOR_APPROVAL"
+    assert payload["gate_type"] == "deployment_approval"
+    assert payload["risk_level"] == "critical"
+    assert payload["allowed_actions"] == ["approve", "reject"]
+
+
+def test_create_pr_creates_pr_result_artifact(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="feature/task\n", stderr="")
+        if argv[:3] == ["gh", "pr", "create"]:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout="https://github.com/example/repo/pull/12\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["default_branch"] = "main"
+    state["artifacts"].append(
+        {
+            "sequence": 1,
+            "type": "DIFF_REVIEW_PACKAGE",
+            "name": "Diff review package",
+            "payload": {
+                "summary": "Prepared diff review package.",
+                "changed_files": ["app/demo.py"],
+                "test_results": {"status": "SUCCEEDED"},
+                "recommendation": "approve_for_pr",
+            },
+        }
+    )
+
+    result = platform.create_pr(
+        state,
+        platform.CreatePrConfig(base_branch="{{ project.default_branch }}", title="Ship {{ task.title }}"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}, {"argv": ["gh"]}]}}},
+    )
+
+    payload = result["artifacts"][-1]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][-1]["type"] == "PR_RESULT"
+    assert payload["created"] is True
+    assert payload["pr_url"] == "https://github.com/example/repo/pull/12"
+    assert payload["pr_link"] == payload["pr_url"]
+    assert payload["base_branch"] == "main"
+    assert payload["head_branch"] == "feature/task"
+    assert payload["title"] == "Ship Demo"
+    assert payload["source_artifacts"]["DIFF_REVIEW_PACKAGE"] == 1
+    assert [call[0][:3] for call in calls] == [
+        ["git", "branch", "--show-current"],
+        ["gh", "pr", "create"],
+    ]
+
+
+def test_create_pr_records_failed_result(tmp_path, monkeypatch):
+    def fake_run(argv, **kwargs):
+        if argv[:3] == ["gh", "pr", "create"]:
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="branch is not pushed")
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr="unexpected")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.create_pr(
+        make_state(tmp_path),
+        platform.CreatePrConfig(base_branch="main", head_branch="feature/task"),
+        {"permissions": {"commands": {"allow": [{"argv": ["gh"]}]}}},
+    )
+
+    payload = result["artifacts"][-1]["payload"]
+    assert result["status"] == "FAILED"
+    assert result["artifacts"][-1]["stage_status"] == "FAILED"
+    assert payload["created"] is False
+    assert payload["pr_url"] is None
+    assert payload["stderr"] == "branch is not pushed"
+    assert payload["exit_code"] == 1
+
+
+def test_create_pr_requires_gh_permission(tmp_path):
+    with pytest.raises(generic.PermissionError, match="gh"):
+        platform.create_pr(
+            make_state(tmp_path),
+            platform.CreatePrConfig(base_branch="main", head_branch="feature/task"),
+            {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+        )
