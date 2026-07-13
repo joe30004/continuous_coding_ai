@@ -28,7 +28,7 @@ class CreateTaskPipelineStepRequest(BaseModel):
 
 
 class CreateTaskPipelineRequest(BaseModel):
-    steps: list[CreateTaskPipelineStepRequest] = Field(min_length=3, max_length=3)
+    steps: list[CreateTaskPipelineStepRequest] = Field(min_length=1, max_length=8)
 
 
 class CreateTaskRequest(BaseModel):

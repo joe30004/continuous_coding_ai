@@ -1,0 +1,73 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: implementation_planning
+  version: 1
+  name: 实现方案规划
+  description: 基于已确认需求包生成实现计划，并通过 HUMAN_GATE 等待用户确认后再继续。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: plan_implementation
+
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
+  phases:
+    - id: plan
+      name: 方案规划
+      order: 1
+    - id: gate
+      name: 方案确认
+      order: 2
+
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - argv: ["claude"]
+
+  nodes:
+    - id: plan_implementation
+      uses: builtin:agent_plan
+      phase: plan
+      with:
+        instruction: |
+          Generate a technical implementation plan from the confirmed requirement package.
+          Identify affected backend, frontend, database, and test areas; likely files;
+          API/data model/UI/security changes; execution order; rollback plan; risk level;
+          and whether design review is required.
+
+    - id: design_gate
+      uses: builtin:human_gate
+      phase: gate
+      needs: [plan_implementation]
+      with:
+        gate_type: design_review
+        title: 确认实现方案
+        prompt: 请确认该实现方案是否合理，是否允许进入编码阶段。
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: medium
+        display_artifacts:
+          - node: plan_implementation
+            artifact_type: IMPLEMENTATION_PLAN
+
+    - id: deliver
+      uses: builtin:deliver
+      phase: gate
+      needs: [design_gate]

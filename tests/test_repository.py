@@ -550,7 +550,7 @@ def test_repository_creates_pipeline_task_with_three_steps(sqlite_path):
     assert detail.events[0].payload["execution_mode"] == "pipeline"
 
 
-def test_repository_creates_real_three_stage_pipeline_task(sqlite_path):
+def test_repository_creates_real_four_stage_pipeline_task(sqlite_path):
     repository = TaskRepository(sqlite_path)
 
     task = repository.create_task(
@@ -561,6 +561,11 @@ def test_repository_creates_real_three_stage_pipeline_task(sqlite_path):
                 "step_key": "requirements",
                 "step_name": "需求理解与任务拆分",
                 "workflow_id": "requirement_breakdown",
+            },
+            {
+                "step_key": "implementation_planning",
+                "step_name": "实现方案规划",
+                "workflow_id": "implementation_planning",
             },
             {
                 "step_key": "development",
@@ -579,11 +584,13 @@ def test_repository_creates_real_three_stage_pipeline_task(sqlite_path):
     assert detail is not None
     assert [step.step_key for step in detail.pipeline_steps] == [
         "requirements",
+        "implementation_planning",
         "development",
         "integration",
     ]
     assert [step.workflow_id for step in detail.pipeline_steps] == [
         "requirement_breakdown",
+        "implementation_planning",
         "development_implementation",
         "integration_merge",
     ]
@@ -1302,6 +1309,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "docs_publish",
         "infra_plan_apply",
         "development_implementation",
+        "implementation_planning",
         "integration_merge",
         "issue_triage",
         "one_sentence_to_product",
@@ -1331,6 +1339,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "one_sentence_to_product",
         "requirement_breakdown",
         "requirement_analysis_with_human_gate",
+        "implementation_planning",
         "development_implementation",
         "integration_merge",
     }

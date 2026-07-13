@@ -2849,8 +2849,8 @@ class TaskRepository:
         resolved_pipeline_steps: list[tuple[int, str, str, WorkflowDefinitionRecord]] = []
         workflow_definition: WorkflowDefinitionRecord | None = None
         if pipeline_steps is not None:
-            if len(pipeline_steps) != 3:
-                raise ValueError("Pipeline tasks require exactly 3 workflow steps")
+            if not 1 <= len(pipeline_steps) <= 8:
+                raise ValueError("Pipeline tasks require between 1 and 8 workflow steps")
             for index, step in enumerate(pipeline_steps, start=1):
                 step_workflow_id = str(step.get("workflow_id") or "").strip()
                 if not step_workflow_id:

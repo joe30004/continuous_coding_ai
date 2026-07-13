@@ -36,6 +36,7 @@ TEXT_SUFFIXES = {".md", ".py", ".js", ".ts", ".tsx", ".jsx", ".yml", ".yaml", ".
 SKIPPED_DIRS = {".git", ".claude", ".venv", "venv", "node_modules", "__pycache__"}
 AUTO_RUN_TO_PR_PIPELINE = [
     {"step_key": "requirements", "step_name": "需求理解与安全边界", "workflow_id": "requirement_breakdown"},
+    {"step_key": "implementation_planning", "step_name": "实现方案规划与确认", "workflow_id": "implementation_planning"},
     {"step_key": "development", "step_name": "隔离分支实现与验证", "workflow_id": "development_implementation"},
     {"step_key": "pr_review", "step_name": "PR 生成前审查", "workflow_id": "pr_review"},
 ]

@@ -195,7 +195,7 @@ def test_task_detail_api_includes_workflow_node_runs(sqlite_path):
     }
 
 
-def test_project_task_api_accepts_real_three_stage_pipeline_selection(sqlite_path):
+def test_project_task_api_accepts_real_four_stage_pipeline_selection(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(
         "/projects",
@@ -213,6 +213,11 @@ def test_project_task_api_accepts_real_three_stage_pipeline_selection(sqlite_pat
                         "step_key": "requirements",
                         "step_name": "需求理解与任务拆分",
                         "workflow_id": "requirement_breakdown",
+                    },
+                    {
+                        "step_key": "implementation_planning",
+                        "step_name": "实现方案规划",
+                        "workflow_id": "implementation_planning",
                     },
                     {
                         "step_key": "development",
@@ -237,11 +242,13 @@ def test_project_task_api_accepts_real_three_stage_pipeline_selection(sqlite_pat
     assert detail["task"]["workflow_definition_id"] is None
     assert [step["step_key"] for step in detail["pipeline_steps"]] == [
         "requirements",
+        "implementation_planning",
         "development",
         "integration",
     ]
     assert [step["workflow_id"] for step in detail["pipeline_steps"]] == [
         "requirement_breakdown",
+        "implementation_planning",
         "development_implementation",
         "integration_merge",
     ]
@@ -466,8 +473,11 @@ def test_human_gate_api_lists_requests_changes_and_signals_task_workflow(sqlite_
         workflow_run_id="workflow-run-1",
         metadata={
             "kind": "HUMAN_GATE",
-            "gate_type": "requirement_confirmation",
+            "gate_type": "design_review",
             "allowed_actions": ["approve", "request_changes", "reject"],
+            "display_artifacts": [
+                {"node": "plan_implementation", "artifact_type": "IMPLEMENTATION_PLAN"}
+            ],
         },
     )
 

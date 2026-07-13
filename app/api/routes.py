@@ -1615,6 +1615,7 @@ def ui() -> str:
       INTAKE_SUMMARY: 'INTAKE',
       EXPLORE_REPORT: 'EXPLORE',
       IMPLEMENT_PLAN: 'PLAN',
+      IMPLEMENTATION_PLAN: 'PLAN',
       DIFF_PREVIEW: 'IMPLEMENT',
       IMPLEMENT_RESULT: 'IMPLEMENT',
       NOOP_RESULT: 'PLAN',
@@ -1642,6 +1643,7 @@ def ui() -> str:
     );
     const PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER = [
       'requirement_breakdown',
+      'implementation_planning',
       'development_implementation',
       'integration_merge',
     ];

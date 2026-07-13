@@ -63,17 +63,24 @@ def test_manual_approval_fails_until_approved(tmp_path):
     assert approved["artifacts"][0]["payload"]["approved"] is True
 
 
-def test_human_gate_emits_blocking_request(tmp_path):
+@pytest.mark.parametrize(
+    ("gate_type", "node_id", "artifact_type"),
+    [
+        ("requirement_confirmation", "requirement_breakdown", "REQUIREMENT_PACKAGE"),
+        ("design_review", "plan_implementation", "IMPLEMENTATION_PLAN"),
+    ],
+)
+def test_human_gate_emits_blocking_request(tmp_path, gate_type, node_id, artifact_type):
     result = platform.human_gate(
         make_state(tmp_path),
         platform.HumanGateConfig(
-            gate_type="requirement_confirmation",
+            gate_type=gate_type,
             title="确认需求分析结果",
             prompt="请确认需求分析结果是否准确。",
             display_artifacts=[
                 platform.HumanGateDisplayArtifact(
-                    node="requirement_breakdown",
-                    artifact_type="REQUIREMENT_PACKAGE",
+                    node=node_id,
+                    artifact_type=artifact_type,
                 )
             ],
         ),
@@ -84,12 +91,12 @@ def test_human_gate_emits_blocking_request(tmp_path):
     artifact = result["artifacts"][0]
     assert artifact["type"] == "HUMAN_GATE_REQUEST"
     assert artifact["name"] == "确认需求分析结果"
-    assert artifact["payload"]["gate_type"] == "requirement_confirmation"
+    assert artifact["payload"]["gate_type"] == gate_type
     assert artifact["payload"]["blocking"] is True
     assert artifact["payload"]["resume_supported"] is True
     assert artifact["payload"]["allowed_actions"] == ["approve", "request_changes", "reject"]
     assert artifact["payload"]["display_artifacts"] == [
-        {"node": "requirement_breakdown", "artifact_type": "REQUIREMENT_PACKAGE"}
+        {"node": node_id, "artifact_type": artifact_type}
     ]
 
 

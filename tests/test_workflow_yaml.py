@@ -337,6 +337,15 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
             ],
         ),
         (
+            "implementation_planning_v1.yaml",
+            "implementation_planning",
+            [
+                ("plan_implementation", "builtin:agent_plan", []),
+                ("design_gate", "builtin:human_gate", ["plan_implementation"]),
+                ("deliver", "builtin:deliver", ["design_gate"]),
+            ],
+        ),
+        (
             "development_implementation_v1.yaml",
             "development_implementation",
             [
@@ -396,10 +405,11 @@ def test_one_sentence_to_product_workflow_declares_three_phases():
     assert workflow.metadata.pinned is True
 
 
-def test_three_stage_pipeline_workflows_are_engineering_pinned_workflows():
+def test_pipeline_workflows_are_engineering_pinned_workflows():
     for filename, phase_ids in [
         ("requirement_breakdown_v1.yaml", ["understand"]),
         ("requirement_analysis_with_human_gate_v1.yaml", ["understand", "gate"]),
+        ("implementation_planning_v1.yaml", ["plan", "gate"]),
         ("development_implementation_v1.yaml", ["implement"]),
         ("integration_merge_v1.yaml", ["integrate"]),
     ]:

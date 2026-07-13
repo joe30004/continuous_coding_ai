@@ -140,6 +140,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:agent_plan",
+        stage="PLAN",
+        artifact_type="IMPLEMENTATION_PLAN",
+        node_fn=agent.agent_plan,
+        config_schema=agent.AgentPlanConfig,
+        capabilities=("llm.call",),
+        side_effect_level="external",
+        output_artifacts=("IMPLEMENTATION_PLAN",),
+        title="Agent plan",
+        description="Ask the configured agent backend to produce a reviewable implementation plan.",
+        category="Agent",
+    )
+    registry.register(
         key="builtin:agent_implement_in_worktree",
         stage="IMPLEMENT",
         artifact_type="IMPLEMENT_RESULT",

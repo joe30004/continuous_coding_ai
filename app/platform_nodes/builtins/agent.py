@@ -50,6 +50,17 @@ class RequirementBreakdownConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class AgentPlanConfig(BaseModel):
+    instruction: str | None = None
+    model: str = "claude-opus-4-8"
+    effort: EffortLevel = "high"
+    max_tokens: int = Field(default=16000, gt=0, le=128000)
+    context_artifact_limit: int = Field(default=8, ge=0, le=20)
+    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class AgentImplementConfig(AgentImplementBaseConfig):
     backend: AgentBackendConfig = Field(default_factory=_default_patch_local_cli_backend)
 
@@ -161,6 +172,12 @@ REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT = (
     "Do not write code or modify files."
 )
 
+AGENT_PLAN_SYSTEM_PROMPT = (
+    "You are a technical implementation planner for a YAML-configured task workflow platform.\n"
+    "Create a clear, reviewable implementation plan from confirmed requirements and project context.\n"
+    "Do not produce a patch. Do not write code or modify files."
+)
+
 
 def requirement_breakdown(
     state: TaskGraphState,
@@ -206,6 +223,56 @@ def requirement_breakdown(
                 preview_field("Model", config.model),
                 preview_field("Effort", config.effort),
                 preview_field("Package chars", len(response.text)),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
+def agent_plan(
+    state: TaskGraphState,
+    config: AgentPlanConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    permissions = runtime.get("permissions", {})
+    instruction = (
+        generic._render_template(config.instruction, state)
+        if config.instruction is not None
+        else "Generate an implementation plan from the confirmed requirement package."
+    )
+    prompt = _build_agent_plan_prompt(state, config, instruction)
+    _ensure_project_budget_available(state)
+    response = _generate_backend_response(
+        prompt,
+        config,
+        generic._project_root(state),
+        permissions,
+        system_prompt=AGENT_PLAN_SYSTEM_PROMPT,
+        output_label="implementation plan",
+    )
+    next_state = _append_artifact(
+        state,
+        stage="PLAN",
+        artifact_type="IMPLEMENTATION_PLAN",
+        name="Implementation plan",
+        payload=_artifact_payload(
+            stage="PLAN",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Generated implementation plan.",
+            ui_title="Implementation plan",
+            values={
+                "plan": response.text,
+                "backend_type": config.backend.type,
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
+            },
+            preview_fields=[
+                preview_field("Backend", config.backend.type),
+                preview_field("Model", config.model),
+                preview_field("Effort", config.effort),
+                preview_field("Plan chars", len(response.text)),
             ],
         ),
     )
@@ -574,6 +641,65 @@ def _build_requirement_prompt(
     )
 
 
+def _build_agent_plan_prompt(
+    state: TaskGraphState,
+    config: AgentPlanConfig,
+    instruction: str,
+) -> str:
+    artifacts = state["artifacts"][-config.context_artifact_limit :]
+    artifact_summaries = []
+    for artifact in artifacts:
+        payload = artifact.get("payload", {})
+        summary: dict[str, Any] = {
+            "type": artifact.get("type"),
+            "name": artifact.get("name"),
+            "summary": payload.get("summary") if isinstance(payload, dict) else None,
+        }
+        if isinstance(payload, dict):
+            for key in ("package", "plan", "status"):
+                value = payload.get(key)
+                if value is not None:
+                    summary[key] = str(value)[:4000]
+        artifact_summaries.append(summary)
+    return "\n".join(
+        [
+            "Task title:",
+            state["title"],
+            "",
+            "Task description:",
+            state["description"],
+            "",
+            "Planning instruction:",
+            instruction,
+            "",
+            "Project:",
+            f"- id: {state['project'].get('id', '')}",
+            f"- name: {state['project'].get('name', '')}",
+            f"- repo_path: {state['project'].get('repo_path', '')}",
+            f"- default_branch: {state['project'].get('default_branch', '')}",
+            "",
+            "Recent workflow artifacts:",
+            repr(artifact_summaries),
+            "",
+            "Return an implementation plan with these sections or JSON-compatible keys:",
+            "1. summary",
+            "2. scope: backend, frontend, database, tests",
+            "3. files_likely_touched",
+            "4. api_changes",
+            "5. data_model_changes",
+            "6. ui_changes",
+            "7. security_considerations",
+            "8. test_strategy",
+            "9. rollback_plan",
+            "10. execution_order",
+            "11. risk_level: low | medium | high",
+            "12. requires_design_review: true | false",
+            "",
+            "Do not produce code, patches, or file modifications.",
+        ]
+    )
+
+
 def _build_patch_prompt(
     state: TaskGraphState,
     config: AgentImplementBaseConfig,
@@ -583,14 +709,17 @@ def _build_patch_prompt(
     artifact_summaries = []
     for artifact in artifacts:
         payload = artifact.get("payload", {})
-        artifact_summaries.append(
-            {
-                "type": artifact.get("type"),
-                "name": artifact.get("name"),
-                "summary": payload.get("summary"),
-                "status": payload.get("status"),
-            }
-        )
+        summary = {
+            "type": artifact.get("type"),
+            "name": artifact.get("name"),
+            "summary": payload.get("summary"),
+            "status": payload.get("status"),
+        }
+        for key in ("package", "plan"):
+            value = payload.get(key) if isinstance(payload, dict) else None
+            if value is not None:
+                summary[key] = str(value)[:4000]
+        artifact_summaries.append(summary)
 
     return "\n".join(
         [
@@ -893,7 +1022,7 @@ def _generate_patch_response(
 
 def _generate_backend_response(
     prompt: str,
-    config: RequirementBreakdownConfig | AgentReviewConfig,
+    config: RequirementBreakdownConfig | AgentPlanConfig | AgentReviewConfig,
     repo_root: Path,
     permissions: dict[str, Any],
     *,

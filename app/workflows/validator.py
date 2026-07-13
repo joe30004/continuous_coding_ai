@@ -11,6 +11,7 @@ BACKEND_AWARE_NODE_KEYS = {
     "builtin:agent_implement_cli",
     "builtin:agent_implement_in_worktree",
     "builtin:agent_review",
+    "builtin:agent_plan",
     "builtin:requirement_breakdown",
 }
 

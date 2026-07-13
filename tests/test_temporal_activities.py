@@ -865,6 +865,16 @@ async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite
             )
             emit_artifact(callbacks, task_id, artifact)
             return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[artifact])
+        if project.get("pipeline_step_order") == 2:
+            artifact = graph_artifact(
+                artifact_type="IMPLEMENTATION_PLAN",
+                name="Implementation plan",
+                stage="PLAN",
+                sequence=len(initial_artifacts) + 1,
+                payload={"node_id": "plan_implementation", "plan": "Do it safely"},
+            )
+            emit_artifact(callbacks, task_id, artifact)
+            return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[*initial_artifacts, artifact])
         artifact = graph_artifact(
             artifact_type="IMPLEMENT_RESULT",
             name="Implementation result",
@@ -893,6 +903,12 @@ async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite
         task.id,
         second["workflow_run_id"],
     )
+    await activities.complete_pipeline_step(second_result)
+    third = await activities.start_pipeline_step(task.id, 3, [first_result, second_result])
+    await activities.run_task_graph_for_workflow_run(
+        task.id,
+        third["workflow_run_id"],
+    )
 
     assert first_result["artifact_count"] == 1
     assert second_result["artifact_count"] == 1
@@ -901,6 +917,12 @@ async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite
     assert captured_initial_artifacts[1][0]["sequence"] == 1
     assert captured_initial_artifacts[1][0]["payload"]["node_id"] == "requirement_breakdown"
     assert captured_initial_artifacts[1][0]["payload"]["package"] == "Goal: ship it"
+    assert [artifact["type"] for artifact in captured_initial_artifacts[2]] == [
+        "REQUIREMENT_PACKAGE",
+        "IMPLEMENTATION_PLAN",
+    ]
+    assert captured_initial_artifacts[2][1]["payload"]["node_id"] == "plan_implementation"
+    assert captured_initial_artifacts[2][1]["payload"]["plan"] == "Do it safely"
 
 
 async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, monkeypatch):
@@ -914,28 +936,33 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
                 "step_name": "Requirements",
                 "workflow_id": "requirement_breakdown",
             },
+            {
+                "step_key": "implementation_planning",
+                "step_name": "Implementation planning",
+                "workflow_id": "implementation_planning",
+            },
             {"step_key": "implement", "step_name": "Implement", "workflow_id": "default_builtin"},
             {"step_key": "integrate", "step_name": "Integrate", "workflow_id": "default_builtin"},
         ],
     )
     patch_activity_repository(monkeypatch, sqlite_path)
-    started = await activities.start_pipeline_step(task.id, 1, [])
+    started = await activities.start_pipeline_step(task.id, 2, [])
     artifact = graph_artifact(
         artifact_type="HUMAN_GATE_REQUEST",
-        name="确认需求分析结果",
+        name="确认实现方案",
         stage="PLAN",
         payload={
-            "gate_type": "requirement_confirmation",
-            "title": "确认需求分析结果",
-            "prompt": "请确认需求分析结果是否准确。",
+            "gate_type": "design_review",
+            "title": "确认实现方案",
+            "prompt": "请确认该实现方案是否合理。",
             "risk_level": "medium",
             "allowed_actions": ["approve", "request_changes", "reject"],
             "on_approve": "continue",
             "on_request_changes": "needs_human",
             "on_reject": "needs_human",
-            "node_id": "confirm_requirements",
+            "node_id": "design_gate",
             "display_artifacts": [
-                {"node": "requirement_breakdown", "artifact_type": "REQUIREMENT_PACKAGE"}
+                {"node": "plan_implementation", "artifact_type": "IMPLEMENTATION_PLAN"}
             ],
         },
     )
@@ -962,7 +989,7 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
         }
     )
 
-    assert result["human_gate"]["gate_type"] == "requirement_confirmation"
+    assert result["human_gate"]["gate_type"] == "design_review"
     assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
     detail = repository.get_task_detail(task.id)
     assert detail is not None

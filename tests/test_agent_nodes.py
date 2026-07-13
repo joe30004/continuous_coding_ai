@@ -395,6 +395,37 @@ def test_requirement_breakdown_emits_requirement_package(tmp_path, monkeypatch):
     assert payload["model"] == "claude-opus-4-8"
 
 
+def test_agent_plan_emits_implementation_plan(tmp_path, monkeypatch):
+    stub_text(monkeypatch, "Summary: implement it safely")
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {
+            "type": "REQUIREMENT_PACKAGE",
+            "name": "Requirement package",
+            "payload": {"node_id": "requirement_breakdown", "package": "Goal: ship it"},
+        }
+    ]
+
+    result = agent.agent_plan(
+        state,
+        agent.AgentPlanConfig(
+            instruction="Plan it",
+            backend={"type": "anthropic_sdk"},
+        ),
+        {},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == [
+        "REQUIREMENT_PACKAGE",
+        "IMPLEMENTATION_PLAN",
+    ]
+    payload = result["artifacts"][1]["payload"]
+    assert payload["plan"] == "Summary: implement it safely"
+    assert payload["model"] == "claude-opus-4-8"
+    assert payload["backend_type"] == "anthropic_sdk"
+
+
 def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, monkeypatch):
     worktree = tmp_path / "worktree"
     source = worktree / "src" / "hello.py"
@@ -424,6 +455,7 @@ def test_agent_configs_default_to_local_cli_backend():
     implement_cli = agent.AgentImplementCliConfig(allowed_paths=["src/**"])
     review = agent.AgentReviewConfig()
     requirement = agent.RequirementBreakdownConfig()
+    plan = agent.AgentPlanConfig()
 
     assert implement.backend.type == "local_cli"
     assert implement.backend.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
@@ -435,6 +467,8 @@ def test_agent_configs_default_to_local_cli_backend():
     assert review.backend.profile == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE
     assert requirement.backend.type == "local_cli"
     assert requirement.backend.profile is None
+    assert plan.backend.type == "local_cli"
+    assert plan.backend.profile is None
     review_resolved = resolve_local_cli_backend_config(review.backend)
     assert review_resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
 
