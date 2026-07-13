@@ -450,6 +450,96 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
     assert result["artifacts"][0]["payload"]["worktree_path"] == str(worktree.resolve())
 
 
+def test_diff_summary_emits_stage_three_contract_from_implement_result(tmp_path):
+    diff = "--- a/auth/login.py\n+++ b/auth/login.py\n@@ -1 +1 @@\n-old\n+new\n"
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "IMPLEMENT_RESULT",
+            "name": "Agent worktree implementation result",
+            "payload": {
+                "node_id": "implement",
+                "status": "patch_applied",
+                "applied": True,
+                "files_touched": ["auth/login.py"],
+                "diff": diff,
+                "worktree_path": str(tmp_path / "worktree"),
+                "backend_type": "anthropic_sdk",
+                "model": "claude-opus-4-8",
+                "effort": "high",
+                "request_id": "req_impl",
+                "usage": {"total_tokens": 10},
+            },
+        }
+    ]
+
+    result = agent.diff_summary(
+        state,
+        agent.DiffSummaryConfig(source_node="implement"),
+        {},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    artifact = result["artifacts"][-1]
+    assert artifact["type"] == "DIFF_SUMMARY"
+    payload = artifact["payload"]
+    assert payload["files_changed"] == ["auth/login.py"]
+    assert payload["changed_files"] == ["auth/login.py"]
+    assert payload["patch"] == diff
+    assert payload["diff_preview"] == diff
+    assert payload["diff_truncated"] is False
+    assert payload["implementation_log"]["worktree_path"] == str(tmp_path / "worktree")
+    assert payload["implementation_log"]["applied"] is True
+    assert payload["implementation_log"]["status"] == "patch_applied"
+    assert payload["implementation_log"]["request_id"] == "req_impl"
+    assert payload["risk_notes"] == ["Touches high-risk area(s): auth."]
+    assert payload["test_recommendations"] == [
+        "Run project verification and targeted tests for changed files."
+    ]
+
+
+def test_diff_summary_falls_back_to_diff_preview(tmp_path):
+    diff = "--- a/tests/test_demo.py\n+++ b/tests/test_demo.py\n@@ -1 +1 @@\n-0\n+1\n"
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "DIFF_PREVIEW",
+            "name": "Agent patch",
+            "payload": {
+                "node_id": "implement",
+                "applied": False,
+                "files": ["tests/test_demo.py"],
+                "diff": diff,
+            },
+        }
+    ]
+
+    result = agent.diff_summary(
+        state,
+        agent.DiffSummaryConfig(source_node="implement", max_diff_chars=10),
+        {},
+    )
+
+    payload = result["artifacts"][-1]["payload"]
+    assert payload["files_changed"] == ["tests/test_demo.py"]
+    assert payload["patch"] == diff
+    assert payload["diff_preview"] == diff[:10]
+    assert payload["diff_truncated"] is True
+    assert payload["implementation_log"]["source_artifact_type"] == "DIFF_PREVIEW"
+    assert payload["test_recommendations"] == ["Run the updated test suite."]
+
+
+def test_diff_summary_requires_implementation_artifact(tmp_path):
+    with pytest.raises(ValueError, match="No implementation artifact found"):
+        agent.diff_summary(
+            make_state(tmp_path),
+            agent.DiffSummaryConfig(),
+            {},
+        )
+
+
 def test_agent_configs_default_to_local_cli_backend():
     implement = agent.AgentImplementConfig(allowed_paths=["src/**"])
     implement_cli = agent.AgentImplementCliConfig(allowed_paths=["src/**"])

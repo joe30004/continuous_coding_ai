@@ -29,6 +29,7 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_DIR / "requirement_breakdown_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "requirement_analysis_with_human_gate_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "implementation_planning_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "agent_implementation_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "development_implementation_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "integration_merge_v1.yaml",
 )

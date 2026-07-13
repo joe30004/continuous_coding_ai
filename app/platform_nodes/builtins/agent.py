@@ -87,6 +87,14 @@ class AgentReviewConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DiffSummaryConfig(BaseModel):
+    source_node: str | None = None
+    max_diff_chars: int = Field(default=12000, ge=0, le=100000)
+    include_diff: bool = True
+
+    model_config = ConfigDict(extra="forbid")
+
+
 AgentReviewResponse = AgentTextResponse
 
 
@@ -542,6 +550,138 @@ def _run_agent_implement(
         ),
     )
     return {**result_state, "status": "SUCCEEDED"}
+
+
+def _artifact_matches_source_node(artifact: dict[str, Any], source_node: str | None) -> bool:
+    if source_node is None:
+        return True
+    payload = artifact.get("payload")
+    return isinstance(payload, dict) and payload.get("node_id") == source_node
+
+
+def _latest_implementation_artifact(
+    state: TaskGraphState,
+    source_node: str | None,
+) -> dict[str, Any]:
+    for artifact_type in ("IMPLEMENT_RESULT", "DIFF_PREVIEW"):
+        for artifact in reversed(state["artifacts"]):
+            if artifact.get("type") == artifact_type and _artifact_matches_source_node(
+                artifact,
+                source_node,
+            ):
+                return artifact
+    source = f" for node {source_node}" if source_node else ""
+    raise ValueError(f"No implementation artifact found{source}.")
+
+
+def _payload_list(value: Any) -> list[str]:
+    if isinstance(value, list):
+        return [str(item) for item in value]
+    return []
+
+
+def _diff_risk_notes(files_changed: list[str]) -> list[str]:
+    risk_notes: list[str] = []
+    high_risk_dirs = {"migrations", "infra", "auth", "permissions"}
+    touched_risk_dirs = sorted(
+        {
+            part
+            for path in files_changed
+            for part in path.replace("\\", "/").split("/")
+            if part in high_risk_dirs
+        }
+    )
+    if touched_risk_dirs:
+        risk_notes.append(
+            "Touches high-risk area(s): " + ", ".join(touched_risk_dirs) + "."
+        )
+    if len(files_changed) > 20:
+        risk_notes.append(
+            f"Touches {len(files_changed)} files, exceeding the 20-file review threshold."
+        )
+    if not files_changed:
+        risk_notes.append("No files changed.")
+    return risk_notes
+
+
+def _test_recommendations(files_changed: list[str]) -> list[str]:
+    if not files_changed:
+        return ["No tests are required until implementation changes files."]
+    has_non_test_changes = any(
+        not path.replace("\\", "/").startswith("tests/") for path in files_changed
+    )
+    if has_non_test_changes:
+        return ["Run project verification and targeted tests for changed files."]
+    return ["Run the updated test suite."]
+
+
+def diff_summary(
+    state: TaskGraphState,
+    config: DiffSummaryConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    source_artifact = _latest_implementation_artifact(state, config.source_node)
+    source_payload = source_artifact.get("payload", {})
+    if not isinstance(source_payload, dict):
+        source_payload = {}
+
+    patch = str(source_payload.get("diff") or "")
+    files_changed = _payload_list(
+        source_payload.get("files_touched") or source_payload.get("files") or []
+    )
+    applied = bool(source_payload.get("applied"))
+    status = str(source_payload.get("status") or ("patch_applied" if applied else "diff_preview"))
+    diff_preview = patch[: config.max_diff_chars] if config.include_diff else ""
+    diff_truncated = config.include_diff and len(patch) > config.max_diff_chars
+    summary = f"Summarized agent implementation diff touching {len(files_changed)} file(s)."
+    notable_changes = [f"Updated {path}" for path in files_changed]
+    if not notable_changes:
+        notable_changes = ["No file-level changes were reported."]
+    implementation_log = {
+        "source_artifact_type": source_artifact.get("type"),
+        "source_artifact_sequence": source_artifact.get("sequence"),
+        "source_node_id": source_payload.get("node_id"),
+        "status": status,
+        "applied": applied,
+        "worktree_path": source_payload.get("worktree_path"),
+        "backend_type": source_payload.get("backend_type"),
+        "model": source_payload.get("model"),
+        "effort": source_payload.get("effort"),
+        "request_id": source_payload.get("request_id"),
+        "usage": source_payload.get("usage"),
+    }
+
+    next_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type="DIFF_SUMMARY",
+        name="Diff summary",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=summary,
+            ui_title="Diff summary",
+            values={
+                "summary": summary,
+                "files_changed": files_changed,
+                "changed_files": files_changed,
+                "notable_changes": notable_changes,
+                "risk_notes": _diff_risk_notes(files_changed),
+                "test_recommendations": _test_recommendations(files_changed),
+                "patch": patch,
+                "diff_preview": diff_preview,
+                "diff_truncated": diff_truncated,
+                "diff_char_count": len(patch),
+                "implementation_log": implementation_log,
+            },
+            preview_fields=[
+                preview_field("Files changed", len(files_changed)),
+                preview_field("Applied", applied),
+                preview_field("Risk notes", len(_diff_risk_notes(files_changed))),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
 
 
 def agent_review(

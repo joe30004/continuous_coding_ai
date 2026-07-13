@@ -80,6 +80,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:agent_implement_cli" in registry.keys()
     assert "builtin:requirement_breakdown" in registry.keys()
     assert "builtin:agent_implement_in_worktree" in registry.keys()
+    assert "builtin:diff_summary" in registry.keys()
     assert "builtin:git_worktree_create" in registry.keys()
     assert "builtin:git_merge_worktree_branch" in registry.keys()
     assert "builtin:git_commit" in registry.keys()
@@ -87,6 +88,8 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
     assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
+    assert registry.get("builtin:diff_summary").capabilities == ()
+    assert registry.get("builtin:diff_summary").output_artifacts == ("DIFF_SUMMARY",)
     assert registry.get("builtin:agent_implement_cli").capabilities == (
         "llm.call",
         "process.exec",
@@ -346,6 +349,14 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
             ],
         ),
         (
+            "agent_implementation_v1.yaml",
+            "agent_implementation",
+            [
+                ("implement", "builtin:agent_implement_in_worktree", []),
+                ("summarize_diff", "builtin:diff_summary", ["implement"]),
+            ],
+        ),
+        (
             "development_implementation_v1.yaml",
             "development_implementation",
             [
@@ -410,6 +421,7 @@ def test_pipeline_workflows_are_engineering_pinned_workflows():
         ("requirement_breakdown_v1.yaml", ["understand"]),
         ("requirement_analysis_with_human_gate_v1.yaml", ["understand", "gate"]),
         ("implementation_planning_v1.yaml", ["plan", "gate"]),
+        ("agent_implementation_v1.yaml", ["implement", "summarize"]),
         ("development_implementation_v1.yaml", ["implement"]),
         ("integration_merge_v1.yaml", ["integrate"]),
     ]:

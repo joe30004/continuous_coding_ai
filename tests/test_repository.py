@@ -1300,6 +1300,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
 
     assert {definition.id for definition in first} == {
         "agent_implement",
+        "agent_implementation",
         "agent_implement_preview",
         "ci_test",
         "code_quality_check",
@@ -1340,6 +1341,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "requirement_breakdown",
         "requirement_analysis_with_human_gate",
         "implementation_planning",
+        "agent_implementation",
         "development_implementation",
         "integration_merge",
     }

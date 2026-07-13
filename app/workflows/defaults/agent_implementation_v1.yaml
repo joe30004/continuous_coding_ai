@@ -1,0 +1,83 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: agent_implementation
+  version: 1
+  name: 自动实现
+  description: 基于已确认需求和实现计划在隔离 worktree 中完成代码修改并汇总 diff。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: implement
+
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
+  phases:
+    - id: implement
+      name: 自动实现
+      description: 在前置阶段创建的隔离 worktree 中执行 agent 实现。
+      order: 1
+    - id: summarize
+      name: 变更摘要
+      description: 汇总代码变更并为后续验证和 diff review 准备输入。
+      order: 2
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+    commands:
+      allow:
+        - argv: ["claude"]
+        - profile: claude_patch
+
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_in_worktree
+      phase: implement
+      with:
+        backend:
+          type: local_cli
+          profile: claude_patch
+          command: null
+          timeout_seconds: 600
+        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Implement the confirmed requirement package in the prepared worktree.
+
+          Requirement package:
+          {{ artifacts.requirement_breakdown.package }}
+
+          Implementation plan:
+          {{ artifacts.plan_implementation.plan }}
+
+          Stay within the approved implementation scope.
+          Add or update tests where appropriate.
+        allowed_paths:
+          - "app/**"
+          - "src/**"
+          - "tests/**"
+          - "DOCS/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: summarize_diff
+      uses: builtin:diff_summary
+      phase: summarize
+      needs: [implement]
+      with:
+        source_node: implement
+        include_diff: true

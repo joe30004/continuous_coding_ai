@@ -166,6 +166,17 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:diff_summary",
+        stage="IMPLEMENT",
+        artifact_type="DIFF_SUMMARY",
+        node_fn=agent.diff_summary,
+        config_schema=agent.DiffSummaryConfig,
+        output_artifacts=("DIFF_SUMMARY",),
+        title="Diff summary",
+        description="Summarize agent implementation diff for verification and review stages.",
+        category="Agent",
+    )
+    registry.register(
         key="builtin:noop",
         stage="PLAN",
         artifact_type="NOOP_RESULT",
