@@ -188,6 +188,17 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Verification",
     )
     registry.register(
+        key="builtin:delivery_report",
+        stage="DELIVER",
+        artifact_type="DELIVERY_REPORT",
+        node_fn=platform.delivery_report,
+        config_schema=platform.DeliveryReportConfig,
+        output_artifacts=("DELIVERY_REPORT",),
+        title="Delivery report",
+        description="Summarize requirements, implementation, verification, approvals, and delivery results.",
+        category="Delivery",
+    )
+    registry.register(
         key="builtin:noop",
         stage="PLAN",
         artifact_type="NOOP_RESULT",

@@ -288,6 +288,7 @@ async def test_run_task_graph_passes_project_context(sqlite_path, monkeypatch):
         "default_branch": "master",
         "verify_command": "python -m pytest",
         "verify_timeout_seconds": 120.0,
+        "human_gate_decisions": [],
     }
 
 
@@ -831,6 +832,49 @@ async def test_pipeline_activities_run_distinct_steps_in_order(sqlite_path, monk
     assert {run.status for run in detail.workflow_runs} == {"SUCCEEDED"}
 
 
+async def test_run_task_graph_injects_human_gate_decisions(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Inject approvals")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    approval = repository.create_approval_request(
+        project_id=task.project_id,
+        risk_level="high",
+        risk_reason="Review diff",
+        task_id=task.id,
+        workflow_id=task.workflow_id,
+        workflow_run_id=workflow_run.id,
+        metadata={
+            "kind": "HUMAN_GATE",
+            "gate_type": "diff_review",
+            "artifact_id": 123,
+            "display_artifacts": [{"node": "review", "artifact_type": "DIFF_REVIEW_PACKAGE"}],
+        },
+    )
+    repository.approve_approval_request(approval.id, approved_by="alice", reason="ok")
+    captured_project = {}
+
+    def fake_run_langgraph_task(*, task_id, title, description, project=None, callbacks=None, workflow=None, initial_artifacts=None):
+        captured_project.update(project or {})
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    await activities.run_task_graph_for_workflow_run(task.id, workflow_run.id)
+
+    decisions = captured_project["human_gate_decisions"]
+    assert decisions[0]["approval_request_id"] == approval.id
+    assert decisions[0]["gate_type"] == "diff_review"
+    assert decisions[0]["status"] == APPROVAL_STATUS_APPROVED
+    assert decisions[0]["decided_by"] == "alice"
+    assert decisions[0]["decision_reason"] == "ok"
+    assert decisions[0]["linked_artifact"] == {
+        "artifact_id": 123,
+        "display_artifacts": [{"node": "review", "artifact_type": "DIFF_REVIEW_PACKAGE"}],
+    }
+
+
+
 async def test_pipeline_hydrates_artifacts_from_successful_previous_steps(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(
@@ -1175,6 +1219,40 @@ async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monk
     assert changes["continue"] is False
     assert repository.get_task(task.id).status == TASK_STATUS_NEEDS_HUMAN
     assert repository.get_workflow_run(second.id).status == WORKFLOW_RUN_NEEDS_HUMAN
+
+
+async def test_finalize_pipeline_task_references_latest_delivery_report(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Run workflow",
+        pipeline_steps=[
+            {"step_key": "report", "step_name": "Report", "workflow_id": "default_builtin"},
+        ],
+    )
+    workflow_run = repository.create_workflow_run_for_task_step(
+        task_id=task.id,
+        step_order=1,
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    report = repository.create_artifact(
+        task.id,
+        "DELIVERY_REPORT",
+        "Delivery report",
+        {"summary": "done"},
+        workflow_run_id=workflow_run.id,
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.finalize_pipeline_task(
+        task.id,
+        [{"workflow_run_id": workflow_run.id, "artifact_count": 1}],
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert result["delivery_report_artifact_id"] == report.id
+    assert detail.events[-1].payload["delivery_report_artifact_id"] == report.id
+
 
 
 async def test_pipeline_step_failure_stops_before_downstream_step(sqlite_path, monkeypatch):

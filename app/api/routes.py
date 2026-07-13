@@ -1566,7 +1566,7 @@ def ui() -> str:
           <label>执行模式
             <select id="task-execution-mode">
               <option value="single">单 Workflow</option>
-              <option value="pipeline">3 Workflow Pipeline</option>
+              <option value="pipeline">Human Gate Pipeline</option>
             </select>
           </label>
           <div id="task-single-workflow-fields">
@@ -1651,7 +1651,9 @@ def ui() -> str:
       'requirement_breakdown',
       'implementation_planning',
       'development_implementation',
-      'integration_merge',
+      'diff_review_with_human_gate',
+      'pr_delivery',
+      'delivery_report',
     ];
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const DEFAULT_TABLE_PAGE_SIZE = 20;
@@ -5068,6 +5070,10 @@ def ui() -> str:
       return artifacts.find((artifact) => artifactStage(artifact) === stage) || null;
     }
 
+    function latestArtifactOfType(artifacts, type) {
+      return [...(artifacts || [])].reverse().find((artifact) => artifact.type === type) || null;
+    }
+
     function eventsForStage(stage, events) {
       return events.filter((event) => eventStage(event) === stage);
     }
@@ -5287,6 +5293,59 @@ def ui() -> str:
       `;
     }
 
+    function renderDeliveryReport(payload) {
+      if (!payload || typeof payload !== 'object') return '';
+      const commands = payload.test_results?.commands || [];
+      const decisions = Array.isArray(payload.human_gate_decisions) ? payload.human_gate_decisions : [];
+      return `
+        <section class="delivery-report" aria-label="Delivery report">
+          <h3>交付总结</h3>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">任务状态</small>
+              <div>${escapeHtml(payload.task_status || payload.status || 'UNKNOWN')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">验证结果</small>
+              <div>${escapeHtml(payload.test_results?.status || 'UNKNOWN')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">PR 链接</small>
+              <div>${payload.pr_link ? `<a href="${escapeHtml(payload.pr_link)}" target="_blank" rel="noreferrer">${escapeHtml(payload.pr_link)}</a>` : '无'}</div>
+            </div>
+          </div>
+          <h4>需求摘要</h4>
+          <p>${escapeHtml(payload.requirement_summary || '无。')}</p>
+          <h4>实现摘要</h4>
+          <p>${escapeHtml(payload.implementation_summary || payload.task_summary || '无。')}</p>
+          <h4>修改文件</h4>
+          ${renderListItems(payload.changed_files)}
+          <h4>验证结果</h4>
+          ${commands.length ? `<div class="detail-grid">${commands.map((command) => `
+            <div class="detail-item">
+              <small class="muted">${escapeHtml(command.artifact_type || 'command')}</small>
+              <div>${escapeHtml(command.command || (command.argv || []).join(' ') || 'unknown')}</div>
+              <small class="muted">${escapeHtml(command.stage_status || command.exit_code || '')}</small>
+            </div>
+          `).join('')}</div>` : '<p class="muted">无验证命令记录。</p>'}
+          <h4>人工审批记录</h4>
+          ${decisions.length ? `<ul>${decisions.map((decision) => `
+            <li>
+              ${escapeHtml(decision.gate_type || 'human_gate')}：${escapeHtml(decision.decision || decision.status || 'UNKNOWN')}
+              by ${escapeHtml(decision.decided_by || 'unknown')}
+              ${decision.decision_reason ? `，${escapeHtml(decision.decision_reason)}` : ''}
+            </li>
+          `).join('')}</ul>` : '<p class="muted">无人工审批记录。</p>'}
+          <h4>PR / 发布结果</h4>
+          <pre>${escapeHtml(formatPayload({ pr_result: payload.pr_result, merge_result: payload.merge_result, deployment_result: payload.deployment_result }))}</pre>
+          <h4>遗留问题</h4>
+          ${renderListItems(payload.known_issues)}
+          <h4>后续建议</h4>
+          ${renderListItems(payload.follow_up_recommendations)}
+        </section>
+      `;
+    }
+
     function renderArtifact(artifact) {
       const payload = formatPayload(artifact.payload);
       const stage = artifactStage(artifact);
@@ -5308,6 +5367,7 @@ def ui() -> str:
           ${payloadPreview(artifact.payload)}
           ${artifact.type === 'DIFF_PREVIEW' ? renderPatchPreview(artifact.payload) : ''}
           ${artifact.type === 'DIFF_REVIEW_PACKAGE' ? renderDiffReviewPackage(artifact.payload) : ''}
+          ${artifact.type === 'DELIVERY_REPORT' ? renderDeliveryReport(artifact.payload) : ''}
           ${['VERIFY_RESULT', 'COMMAND_OUTPUT'].includes(artifact.type)
             ? renderVerifyOutput(artifact.payload)
             : ''}
@@ -5737,9 +5797,11 @@ def ui() -> str:
         renderStageArtifact(stage, artifactForStage(stage, artifacts), artifacts, events)
       )).join('');
       const humanGatesHtml = renderHumanGates(state.selectedTaskHumanGates);
+      const deliveryReport = latestArtifactOfType(artifacts, 'DELIVERY_REPORT');
+      const deliveryReportHtml = deliveryReport ? renderDeliveryReport(deliveryReport.payload) : '';
       const pipelineStagesHtml = renderPipelineStages(detail);
       const workflowDefinitionText = (detail.pipeline_steps || []).length
-        ? '3 Workflow Pipeline'
+        ? 'Human Gate Pipeline'
         : task.workflow_definition_id
           ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
           : '未设置';
@@ -5754,6 +5816,7 @@ def ui() -> str:
         <p>${escapeHtml(task.description)}</p>
         ${failureHtml}
         ${humanGatesHtml}
+        ${deliveryReportHtml}
         <div class="detail-grid">
           <div class="detail-item">
             <small class="muted">Project</small>
@@ -7354,6 +7417,17 @@ def list_task_human_gates(
         )
         if (approval_request.metadata or {}).get("kind") == "HUMAN_GATE"
     ]
+
+
+@router.get("/tasks/{task_id}/delivery-report", response_model=ArtifactResponse)
+def get_task_delivery_report(task_id: str, repository: RepositoryDep) -> ArtifactResponse:
+    task = repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    artifact = repository.get_latest_artifact_for_task(task_id, "DELIVERY_REPORT")
+    if artifact is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery report not found")
+    return ArtifactResponse(**artifact.__dict__)
 
 
 @router.get("/tasks/{task_id}", response_model=TaskDetailResponse)

@@ -35,6 +35,7 @@ BUILTIN_WORKFLOW_PATHS = (
     DEFAULT_WORKFLOW_DIR / "verification_autofix_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "diff_review_with_human_gate_v1.yaml",
     DEFAULT_WORKFLOW_DIR / "pr_delivery_v1.yaml",
+    DEFAULT_WORKFLOW_DIR / "delivery_report_v1.yaml",
 )
 
 

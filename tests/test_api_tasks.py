@@ -144,6 +144,33 @@ def test_project_task_api_accepts_pipeline_selection(sqlite_path):
     assert detail["workflow_runs"] == []
 
 
+def test_task_delivery_report_api_returns_latest_report(sqlite_path):
+    client = build_client(sqlite_path)
+    _project, task = create_project_task(client)
+    repository = TaskRepository(sqlite_path)
+    repository.create_artifact(task["id"], "DELIVERY_REPORT", "Old report", {"summary": "old"})
+    latest = repository.create_artifact(task["id"], "DELIVERY_REPORT", "New report", {"summary": "new"})
+
+    response = client.get(f"/tasks/{task['id']}/delivery-report")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["id"] == latest.id
+    assert body["payload"]["summary"] == "new"
+
+
+
+def test_task_delivery_report_api_returns_404_when_missing(sqlite_path):
+    client = build_client(sqlite_path)
+    _project, task = create_project_task(client)
+
+    response = client.get(f"/tasks/{task['id']}/delivery-report")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Delivery report not found"
+
+
+
 def test_task_detail_api_includes_workflow_node_runs(sqlite_path):
     client = build_client(sqlite_path)
     _project, task = create_project_task(
@@ -1178,6 +1205,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
     assert "'task-detail'" in response.text
     assert "navigate('task-detail')" in response.text
+    assert "renderDeliveryReport" in response.text
+    assert "交付总结" in response.text
+    assert "人工审批记录" in response.text
+    assert "后续建议" in response.text
     assert "hashchange" in response.text
     assert "renderRoute" in response.text
     assert "getRouteFromHash" in response.text
@@ -1501,6 +1532,7 @@ def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
         "builtin:download_artifact",
         "builtin:git_merge_worktree_branch",
         "builtin:create_pr",
+        "builtin:delivery_report",
         "builtin:run_verify",
         "builtin:run_tests",
         "builtin:run_lint",
@@ -1528,6 +1560,7 @@ def test_workflow_api_lists_validates_creates_and_gets_definitions(sqlite_path):
         "ci_test",
         "code_quality_check",
         "default_builtin",
+        "delivery_report",
         "dependency_update",
         "deploy",
         "docs_publish",

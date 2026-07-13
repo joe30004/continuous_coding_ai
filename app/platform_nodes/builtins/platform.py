@@ -254,6 +254,25 @@ class DiffReviewPackageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class DeliveryReportConfig(BaseModel):
+    input_artifacts: list[str] = Field(
+        default_factory=lambda: [
+            "REQUIREMENT_PACKAGE",
+            "IMPLEMENTATION_PLAN",
+            "DIFF_SUMMARY",
+            "VERIFY_RESULT",
+            "DIFF_REVIEW_PACKAGE",
+            "PR_RESULT",
+            "MERGE_RESULT",
+            "DEPLOYMENT_RESULT",
+        ]
+    )
+    max_changed_files: int = Field(default=200, ge=1, le=1000)
+    max_known_issues: int = Field(default=100, ge=0, le=500)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 def noop(state: TaskGraphState, config: NoopConfig, _runtime: dict[str, Any]) -> TaskGraphState:
     message = (
         generic._render_template(config.message, state)
@@ -1186,6 +1205,189 @@ def diff_review_package(
     )
     return {**next_state, "status": "SUCCEEDED"}
 
+
+_DELIVERY_CORE_ARTIFACTS = (
+    "REQUIREMENT_PACKAGE",
+    "IMPLEMENTATION_PLAN",
+    "DIFF_SUMMARY",
+    "VERIFY_RESULT",
+    "DIFF_REVIEW_PACKAGE",
+)
+
+
+_ARTIFACT_REF_KEYS = {
+    "REQUIREMENT_PACKAGE": "requirement_package",
+    "IMPLEMENTATION_PLAN": "implementation_plan",
+    "DIFF_SUMMARY": "diff_summary",
+    "VERIFY_RESULT": "verify_result",
+    "DIFF_REVIEW_PACKAGE": "diff_review_package",
+    "PR_RESULT": "pr_result",
+    "MERGE_RESULT": "merge_result",
+    "DEPLOYMENT_RESULT": "deployment_result",
+}
+
+
+def _artifact_ref(artifact: dict[str, Any] | None) -> dict[str, Any] | None:
+    if artifact is None:
+        return None
+    return {
+        "type": artifact.get("type"),
+        "sequence": artifact.get("sequence"),
+        "name": artifact.get("name"),
+        "node_id": _artifact_payload_dict(artifact).get("node_id"),
+    }
+
+
+def _summary_from_payload(payload: dict[str, Any], keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        summary = _compact_summary(payload, key)
+        if summary:
+            return summary
+    return None
+
+
+def _compact_delivery_result(artifact: dict[str, Any] | None, keys: tuple[str, ...]) -> dict[str, Any] | None:
+    if artifact is None:
+        return None
+    payload = _artifact_payload_dict(artifact)
+    return {key: payload.get(key) for key in keys if key in payload}
+
+
+def delivery_report(
+    state: TaskGraphState,
+    config: DeliveryReportConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    artifacts_by_type = {
+        artifact_type: _latest_artifact_of_type(state, artifact_type)
+        for artifact_type in config.input_artifacts
+    }
+    requirement_payload = _artifact_payload_dict(artifacts_by_type.get("REQUIREMENT_PACKAGE"))
+    plan_payload = _artifact_payload_dict(artifacts_by_type.get("IMPLEMENTATION_PLAN"))
+    diff_payload = _artifact_payload_dict(artifacts_by_type.get("DIFF_SUMMARY"))
+    review_payload = _artifact_payload_dict(artifacts_by_type.get("DIFF_REVIEW_PACKAGE"))
+    pr_payload = _artifact_payload_dict(artifacts_by_type.get("PR_RESULT"))
+
+    changed_files = _dedupe_strings(
+        [
+            *_string_list(diff_payload.get("changed_files")),
+            *_string_list(diff_payload.get("files_changed")),
+            *_string_list(review_payload.get("changed_files")),
+        ]
+    )[: config.max_changed_files]
+    test_results = _diff_review_test_results(
+        [
+            artifacts_by_type.get("VERIFY_RESULT"),
+            _latest_artifact_of_type(state, "TEST_RESULT"),
+        ]
+    )
+    review_test_results = review_payload.get("test_results")
+    if test_results["status"] == "UNKNOWN" and isinstance(review_test_results, dict):
+        test_results = review_test_results
+
+    human_gate_decisions = state.get("project", {}).get("human_gate_decisions", [])
+    if not isinstance(human_gate_decisions, list):
+        human_gate_decisions = []
+
+    report_generation_warnings = [
+        f"Missing required artifact: {artifact_type}"
+        for artifact_type in _DELIVERY_CORE_ARTIFACTS
+        if artifacts_by_type.get(artifact_type) is None
+    ]
+    known_issues = _dedupe_strings(
+        [
+            *_string_list(review_payload.get("unresolved_issues")),
+            *_string_list(review_payload.get("risk_notes")),
+            *report_generation_warnings,
+        ]
+    )
+    if test_results.get("status") == "FAILED":
+        known_issues.append("Verification or test result failed.")
+    if pr_payload and pr_payload.get("created") is False:
+        known_issues.append("Pull request creation failed.")
+    merge_payload = _artifact_payload_dict(artifacts_by_type.get("MERGE_RESULT"))
+    deployment_payload = _artifact_payload_dict(artifacts_by_type.get("DEPLOYMENT_RESULT"))
+    if merge_payload and merge_payload.get("merged") is False:
+        known_issues.append("Merge did not complete successfully.")
+    if deployment_payload and deployment_payload.get("deployed") is False:
+        known_issues.append("Deployment did not complete successfully.")
+    known_issues = _dedupe_strings(known_issues)[: config.max_known_issues]
+
+    follow_up_recommendations: list[str] = []
+    recommendation = review_payload.get("recommendation")
+    if recommendation and recommendation != "approve_for_pr":
+        follow_up_recommendations.append(f"Review diff recommendation: {recommendation}.")
+    if test_results.get("status") == "FAILED":
+        follow_up_recommendations.append("Fix failing verification or test commands and rerun verification.")
+    if pr_payload and pr_payload.get("created") is False:
+        follow_up_recommendations.append("Review PR creation error and retry PR delivery.")
+    if known_issues and not follow_up_recommendations:
+        follow_up_recommendations.append("Review known issues before considering the task fully closed.")
+
+    artifact_refs = {
+        ref_key: _artifact_ref(artifacts_by_type.get(artifact_type))
+        for artifact_type, ref_key in _ARTIFACT_REF_KEYS.items()
+        if artifact_type in config.input_artifacts
+    }
+    pr_link = pr_payload.get("pr_link") or pr_payload.get("pr_url")
+    requirement_summary = _summary_from_payload(
+        requirement_payload,
+        ("summary", "package", "normalized_requirement", "requirement"),
+    ) or state["description"].strip()
+    implementation_summary = _summary_from_payload(
+        plan_payload,
+        ("summary", "plan", "steps"),
+    ) or _summary_from_payload(diff_payload, ("summary", "notable_changes"))
+    task_summary = f"Task completed with {len(changed_files)} changed file(s)."
+    summary = "Generated delivery report."
+
+    next_state = _append_artifact(
+        state,
+        stage="DELIVER",
+        artifact_type="DELIVERY_REPORT",
+        name="Delivery report",
+        payload=_artifact_payload(
+            stage="DELIVER",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=summary,
+            ui_title="Delivery report",
+            values={
+                "status": "SUCCEEDED",
+                "task_status": "SUCCEEDED",
+                "task_summary": task_summary,
+                "requirement_summary": requirement_summary,
+                "implementation_summary": implementation_summary,
+                "changed_files": changed_files,
+                "test_results": test_results,
+                "human_gate_decisions": human_gate_decisions,
+                "pr_link": pr_link,
+                "pr_result": _compact_delivery_result(
+                    artifacts_by_type.get("PR_RESULT"),
+                    ("created", "pr_url", "pr_link", "title", "base_branch", "head_branch", "draft"),
+                ),
+                "merge_result": _compact_delivery_result(
+                    artifacts_by_type.get("MERGE_RESULT"),
+                    ("merged", "target_branch", "source_branch", "commit", "summary"),
+                ),
+                "deployment_result": _compact_delivery_result(
+                    artifacts_by_type.get("DEPLOYMENT_RESULT"),
+                    ("deployed", "environment", "url", "summary"),
+                ),
+                "known_issues": known_issues,
+                "follow_up_recommendations": _dedupe_strings(follow_up_recommendations),
+                "artifact_refs": artifact_refs,
+                "report_generation_warnings": report_generation_warnings,
+            },
+            preview_fields=[
+                preview_field("Task status", "SUCCEEDED"),
+                preview_field("Changed files", len(changed_files)),
+                preview_field("Test status", test_results.get("status")),
+                preview_field("Human gates", len(human_gate_decisions)),
+                preview_field("PR", pr_link or "None"),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
 
 
 def verification_autofix(

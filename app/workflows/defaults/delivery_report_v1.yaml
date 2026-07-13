@@ -1,0 +1,33 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: delivery_report
+  version: 1
+  name: 交付总结
+  description: 汇总需求、实现、验证、审批记录与 PR/合并/发布结果，生成最终交付报告。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: build_delivery_report
+
+  phases:
+    - id: deliver
+      name: 交付总结
+      order: 1
+
+  nodes:
+    - id: build_delivery_report
+      uses: builtin:delivery_report
+      phase: deliver
+      with:
+        input_artifacts:
+          - REQUIREMENT_PACKAGE
+          - IMPLEMENTATION_PLAN
+          - DIFF_SUMMARY
+          - VERIFY_RESULT
+          - DIFF_REVIEW_PACKAGE
+          - PR_RESULT
+          - MERGE_RESULT
+          - DEPLOYMENT_RESULT

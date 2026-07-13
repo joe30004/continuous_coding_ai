@@ -5014,6 +5014,23 @@ class TaskRepository:
             ).fetchall()
         return [_artifact_from_row(row) for row in rows]
 
+    def get_latest_artifact_for_task(
+        self,
+        task_id: str,
+        artifact_type: str,
+    ) -> ArtifactRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM artifacts
+                WHERE task_id = ? AND type = ?
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (task_id, artifact_type),
+            ).fetchone()
+        return _artifact_from_row(row) if row else None
+
     def create_artifact(
         self,
         task_id: str,

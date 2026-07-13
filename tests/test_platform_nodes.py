@@ -210,6 +210,79 @@ def test_diff_review_package_tolerates_missing_artifacts(tmp_path):
 
 
 
+def test_delivery_report_aggregates_required_artifacts(tmp_path):
+    state = make_state(tmp_path)
+    state["project"]["human_gate_decisions"] = [
+        {
+            "gate_type": "diff_review",
+            "decision": "APPROVED",
+            "decided_by": "alice",
+            "decision_reason": "Looks good",
+            "decided_at": "2026-07-14T10:00:00+08:00",
+            "linked_artifact": {"artifact_id": 42},
+        }
+    ]
+    state["artifacts"] = [
+        {"sequence": 1, "type": "REQUIREMENT_PACKAGE", "name": "Requirement", "payload": {"package": "Ship reports"}},
+        {"sequence": 2, "type": "IMPLEMENTATION_PLAN", "name": "Plan", "payload": {"plan": ["Add node", "Add tests"]}},
+        {"sequence": 3, "type": "DIFF_SUMMARY", "name": "Diff", "payload": {"changed_files": ["app/foo.py"], "notable_changes": ["Added report"]}},
+        {"sequence": 4, "type": "VERIFY_RESULT", "name": "Verify", "stage_status": "COMPLETED", "payload": {"command": "pytest", "passed": True, "accepted": True, "stage_status": "COMPLETED"}},
+        {"sequence": 5, "type": "DIFF_REVIEW_PACKAGE", "name": "Review", "payload": {"changed_files": ["app/foo.py"], "test_results": {"status": "SUCCEEDED", "commands": []}, "recommendation": "approve_for_pr"}},
+        {"sequence": 6, "type": "PR_RESULT", "name": "PR", "payload": {"created": True, "pr_url": "https://github.com/example/repo/pull/1", "base_branch": "main", "head_branch": "feature"}},
+    ]
+
+    result = platform.delivery_report(state, platform.DeliveryReportConfig(), {})
+
+    assert result["status"] == "SUCCEEDED"
+    artifact = result["artifacts"][-1]
+    assert artifact["type"] == "DELIVERY_REPORT"
+    payload = artifact["payload"]
+    assert payload["requirement_summary"] == "Ship reports"
+    assert payload["changed_files"] == ["app/foo.py"]
+    assert payload["test_results"]["status"] == "SUCCEEDED"
+    assert payload["human_gate_decisions"][0]["gate_type"] == "diff_review"
+    assert payload["pr_link"] == "https://github.com/example/repo/pull/1"
+    assert payload["artifact_refs"]["requirement_package"]["sequence"] == 1
+    assert payload["artifact_refs"]["pr_result"]["sequence"] == 6
+
+
+
+def test_delivery_report_tolerates_missing_optional_artifacts(tmp_path):
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {"sequence": 1, "type": "REQUIREMENT_PACKAGE", "name": "Requirement", "payload": {"summary": "Need report"}},
+        {"sequence": 2, "type": "IMPLEMENTATION_PLAN", "name": "Plan", "payload": {"summary": "Build report"}},
+        {"sequence": 3, "type": "DIFF_SUMMARY", "name": "Diff", "payload": {"changed_files": ["app/foo.py"]}},
+        {"sequence": 4, "type": "VERIFY_RESULT", "name": "Verify", "stage_status": "COMPLETED", "payload": {"passed": True, "accepted": True, "stage_status": "COMPLETED"}},
+        {"sequence": 5, "type": "DIFF_REVIEW_PACKAGE", "name": "Review", "payload": {"changed_files": ["app/foo.py"], "test_results": {"status": "SUCCEEDED", "commands": []}}},
+    ]
+
+    payload = platform.delivery_report(state, platform.DeliveryReportConfig(), {})["artifacts"][-1]["payload"]
+
+    assert payload["pr_link"] is None
+    assert payload["pr_result"] is None
+    assert payload["merge_result"] is None
+    assert payload["deployment_result"] is None
+    assert payload["report_generation_warnings"] == []
+
+
+
+def test_delivery_report_records_known_issues_for_failed_verification(tmp_path):
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {"sequence": 1, "type": "VERIFY_RESULT", "name": "Verify", "stage_status": "FAILED", "payload": {"command": "pytest", "passed": False, "accepted": False, "stage_status": "FAILED"}},
+        {"sequence": 2, "type": "DIFF_REVIEW_PACKAGE", "name": "Review", "payload": {"unresolved_issues": ["Tests failed"], "risk_notes": ["Needs fix"], "recommendation": "request_changes"}},
+    ]
+
+    payload = platform.delivery_report(state, platform.DeliveryReportConfig(), {})["artifacts"][-1]["payload"]
+
+    assert payload["test_results"]["status"] == "FAILED"
+    assert "Tests failed" in payload["known_issues"]
+    assert "Verification or test result failed." in payload["known_issues"]
+    assert "Fix failing verification or test commands and rerun verification." in payload["follow_up_recommendations"]
+
+
+
 def test_debug_redacts_sensitive_values(tmp_path):
     state = make_state(tmp_path)
     state["project"]["api_key"] = "secret-value"

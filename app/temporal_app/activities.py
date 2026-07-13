@@ -90,6 +90,33 @@ def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -
     ]
 
 
+def _load_task_human_gate_decisions(repository: TaskRepository, task_id: str) -> list[dict]:
+    decisions = []
+    approvals = repository.list_approval_requests(task_id=task_id, limit=200)
+    for approval in reversed(approvals):
+        metadata = approval.metadata or {}
+        if metadata.get("kind") != "HUMAN_GATE":
+            continue
+        decisions.append(
+            {
+                "approval_request_id": approval.id,
+                "gate_type": metadata.get("gate_type") or "human_gate",
+                "status": approval.status,
+                "decision": approval.decision or approval.status,
+                "decided_by": approval.approved_by,
+                "decision_reason": approval.decision_reason,
+                "decided_at": approval.decided_at,
+                "requested_at": approval.requested_at,
+                "workflow_run_id": approval.workflow_run_id,
+                "linked_artifact": {
+                    "artifact_id": metadata.get("artifact_id"),
+                    "display_artifacts": metadata.get("display_artifacts", []),
+                },
+            }
+        )
+    return decisions
+
+
 def _usage_int(metadata: dict, key: str) -> int:
     try:
         return max(0, int(metadata.get(key) or 0))
@@ -439,6 +466,7 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
         "default_branch": project.default_branch,
         "verify_command": settings.verify_command,
         "verify_timeout_seconds": settings.verify_timeout_seconds,
+        "human_gate_decisions": _load_task_human_gate_decisions(repository, task_id),
     }
     if workflow_run.pipeline_step_order is not None:
         project_context.update(
@@ -720,6 +748,10 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
     _require_task(repository, task_id)
     artifact_count = sum(int(result.get("artifact_count", 0)) for result in results)
     workflow_run_ids = [result.get("workflow_run_id") for result in results if result.get("workflow_run_id")]
+    latest_delivery_report = repository.get_latest_artifact_for_task(task_id, "DELIVERY_REPORT")
+    event_payload = {"artifact_count": artifact_count, "workflow_run_ids": workflow_run_ids}
+    if latest_delivery_report is not None:
+        event_payload["delivery_report_artifact_id"] = latest_delivery_report.id
     repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
     repository.complete_backlog_item_for_task(
         task_id,
@@ -729,13 +761,18 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
         task_id,
         "TASK_SUCCEEDED",
         "Pipeline task completed successfully",
-        {"artifact_count": artifact_count, "workflow_run_ids": workflow_run_ids},
+        event_payload,
     )
     return {
         "task_id": task_id,
         "status": TASK_STATUS_SUCCEEDED,
         "artifact_count": artifact_count,
         "workflow_run_ids": workflow_run_ids,
+        **(
+            {"delivery_report_artifact_id": latest_delivery_report.id}
+            if latest_delivery_report is not None
+            else {}
+        ),
     }
 
 

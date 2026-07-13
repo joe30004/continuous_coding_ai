@@ -964,6 +964,17 @@ def test_repository_creates_and_reads_task_detail(sqlite_path):
     assert detail.artifacts == [artifact]
 
 
+def test_repository_get_latest_artifact_for_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Read latest report")
+    repository.create_artifact(task.id, "DELIVERY_REPORT", "Old report", {"summary": "old"})
+    latest = repository.create_artifact(task.id, "DELIVERY_REPORT", "New report", {"summary": "new"})
+
+    assert repository.get_latest_artifact_for_task(task.id, "DELIVERY_REPORT") == latest
+    assert repository.get_latest_artifact_for_task(task.id, "PR_RESULT") is None
+
+
+
 def test_repository_lists_artifacts_for_workflow_runs_in_requested_order(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(
@@ -1305,6 +1316,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "ci_test",
         "code_quality_check",
         "default_builtin",
+        "delivery_report",
         "dependency_update",
         "deploy",
         "docs_publish",
@@ -1349,6 +1361,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "integration_merge",
         "diff_review_with_human_gate",
         "pr_delivery",
+        "delivery_report",
         "verification_autofix",
     }
     assert all(

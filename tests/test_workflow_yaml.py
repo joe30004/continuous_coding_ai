@@ -82,6 +82,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:agent_implement_in_worktree" in registry.keys()
     assert "builtin:diff_summary" in registry.keys()
     assert "builtin:diff_review_package" in registry.keys()
+    assert "builtin:delivery_report" in registry.keys()
     assert "builtin:git_worktree_create" in registry.keys()
     assert "builtin:git_merge_worktree_branch" in registry.keys()
     assert "builtin:git_commit" in registry.keys()
@@ -414,6 +415,13 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("deliver", "builtin:deliver", ["create_pr"]),
             ],
         ),
+        (
+            "delivery_report_v1.yaml",
+            "delivery_report",
+            [
+                ("build_delivery_report", "builtin:delivery_report", []),
+            ],
+        ),
     ],
 )
 def test_priority_software_workflows_validate_against_builtin_registry(
@@ -459,6 +467,7 @@ def test_pipeline_workflows_are_engineering_pinned_workflows():
         ("integration_merge_v1.yaml", ["integrate"]),
         ("diff_review_with_human_gate_v1.yaml", ["review", "gate"]),
         ("pr_delivery_v1.yaml", ["pr", "deliver"]),
+        ("delivery_report_v1.yaml", ["deliver"]),
     ]:
         workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name(filename))
 

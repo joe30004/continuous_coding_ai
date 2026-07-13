@@ -158,6 +158,89 @@ spec:
     assert result.artifacts[1].payload["pr_url"] == "https://github.com/example/repo/pull/12"
 
 
+def test_delivery_report_workflow_generates_rich_report(tmp_path):
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: delivery-report-test
+  version: 1
+  name: Delivery Report Test
+spec:
+  entrypoint: build_delivery_report
+  nodes:
+    - id: build_delivery_report
+      uses: builtin:delivery_report
+"""
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        project={
+            "repo_path": str(tmp_path),
+            "default_branch": "main",
+            "human_gate_decisions": [
+                {"gate_type": "diff_review", "decision": "APPROVED", "decided_by": "alice"}
+            ],
+        },
+        workflow=workflow,
+        initial_artifacts=[
+            {
+                "sequence": 1,
+                "stage": "PLAN",
+                "stage_status": "COMPLETED",
+                "type": "REQUIREMENT_PACKAGE",
+                "name": "Requirement package",
+                "payload": {"package": "Ship the feature"},
+            },
+            {
+                "sequence": 2,
+                "stage": "PLAN",
+                "stage_status": "COMPLETED",
+                "type": "IMPLEMENTATION_PLAN",
+                "name": "Implementation plan",
+                "payload": {"plan": "Build it safely"},
+            },
+            {
+                "sequence": 3,
+                "stage": "IMPLEMENT",
+                "stage_status": "COMPLETED",
+                "type": "DIFF_SUMMARY",
+                "name": "Diff summary",
+                "payload": {"changed_files": ["app/demo.py"]},
+            },
+            {
+                "sequence": 4,
+                "stage": "VERIFY",
+                "stage_status": "COMPLETED",
+                "type": "VERIFY_RESULT",
+                "name": "Verify result",
+                "payload": {"passed": True, "accepted": True, "stage_status": "COMPLETED"},
+            },
+            {
+                "sequence": 5,
+                "stage": "VERIFY",
+                "stage_status": "COMPLETED",
+                "type": "DIFF_REVIEW_PACKAGE",
+                "name": "Diff review package",
+                "payload": {"changed_files": ["app/demo.py"], "recommendation": "approve_for_pr"},
+            },
+        ],
+    )
+
+    assert result.status == "SUCCEEDED"
+    payload = result.artifacts[-1].payload
+    assert result.artifacts[-1].type == "DELIVERY_REPORT"
+    assert payload["requirement_summary"] == "Ship the feature"
+    assert payload["implementation_summary"] == "Build it safely"
+    assert payload["changed_files"] == ["app/demo.py"]
+    assert payload["human_gate_decisions"][0]["gate_type"] == "diff_review"
+
+
+
 def test_pr_delivery_workflow_stops_on_pr_failure(tmp_path, monkeypatch):
     workflow = load_workflow_yaml_text(
         """
