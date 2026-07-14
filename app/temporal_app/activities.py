@@ -36,6 +36,7 @@ from app.graph.task_graph import (
     run_task_graph as run_langgraph_task,
 )
 from app.observability.logging import get_logger, log_event, log_exception
+from app.workflows.compiler import next_node_after
 from app.workflows.loader import load_workflow_yaml_text
 
 logger = get_logger(__name__)
@@ -102,13 +103,40 @@ def _artifact_record_to_graph_artifact(record, sequence: int) -> dict:
     }
 
 
-def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -> list[dict]:
-    workflow_run_ids = _previous_workflow_run_ids(workflow_run.input)
-    records = repository.list_artifacts_for_workflow_runs(workflow_run_ids)
+def _artifact_records_to_graph_artifacts(records: list) -> list[dict]:
     return [
         _artifact_record_to_graph_artifact(record, sequence=index)
         for index, record in enumerate(records, start=1)
     ]
+
+
+def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -> list[dict]:
+    workflow_run_ids = _previous_workflow_run_ids(workflow_run.input)
+    records = repository.list_artifacts_for_workflow_runs(workflow_run_ids)
+    return _artifact_records_to_graph_artifacts(records)
+
+
+def _load_workflow_run_artifacts(repository: TaskRepository, workflow_run_id: str) -> list[dict]:
+    records = repository.list_artifacts_for_workflow_runs([workflow_run_id])
+    return _artifact_records_to_graph_artifacts(records)
+
+
+def _load_resume_initial_artifacts(
+    repository: TaskRepository,
+    workflow_run,
+    gate_artifact_id: int,
+) -> list[dict]:
+    previous_run_ids = _previous_workflow_run_ids(workflow_run.input)
+    previous_records = repository.list_artifacts_for_workflow_runs(previous_run_ids)
+    current_records = repository.list_artifacts_for_workflow_runs([workflow_run.id])
+    gate_index = None
+    for index, record in enumerate(current_records):
+        if record.id == gate_artifact_id:
+            gate_index = index
+            break
+    if gate_index is None:
+        raise RuntimeError(f"Human gate artifact not found for workflow run: {workflow_run.id}")
+    return _artifact_records_to_graph_artifacts(previous_records + current_records[: gate_index + 1])
 
 
 def _load_task_human_gate_decisions(repository: TaskRepository, task_id: str) -> list[dict]:
@@ -635,7 +663,14 @@ async def plan_task_execution(task_id: str) -> dict:
     return result
 
 
-def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict:
+def _run_task_graph_for_workflow_run(
+    task_id: str,
+    workflow_run_id: str,
+    *,
+    initial_artifacts: list[dict] | None = None,
+    entrypoint: str | None = None,
+    initial_status: str = TASK_STATUS_RUNNING,
+) -> dict:
     started_at = time.monotonic()
     log_event(
         logger,
@@ -692,12 +727,15 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
                     "pipeline_step_name": workflow_run.pipeline_step_name,
                 }
             )
-        initial_artifacts = _load_pipeline_initial_artifacts(repository, workflow_run)
+        if initial_artifacts is None:
+            initial_artifacts = _load_pipeline_initial_artifacts(repository, workflow_run)
         log_event(
             logger,
             "activity.run_task_graph_for_workflow_run.graph_started",
             task_id=task_id,
             initial_artifact_count=len(initial_artifacts),
+            entrypoint=entrypoint,
+            initial_status=initial_status,
             **_workflow_run_fields(workflow_run),
         )
         recorder = GraphProgressRecorder(repository, task_id, workflow_run.id)
@@ -723,6 +761,10 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
             graph_kwargs["workflow"] = workflow
         if "initial_artifacts" in graph_parameters:
             graph_kwargs["initial_artifacts"] = initial_artifacts
+        if "entrypoint" in graph_parameters:
+            graph_kwargs["entrypoint"] = entrypoint
+        if "initial_status" in graph_parameters:
+            graph_kwargs["initial_status"] = initial_status
         result = run_langgraph_task(**graph_kwargs)
 
         workflow_result = asdict(
@@ -753,6 +795,116 @@ def _run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict
         **_workflow_run_fields(workflow_run),
     )
     return workflow_result
+
+
+def _workflow_for_run(repository: TaskRepository, workflow_run):
+    workflow_definition = repository.get_workflow_definition(
+        workflow_run.workflow_id,
+        workflow_run.workflow_version,
+    )
+    if workflow_definition is None:
+        raise ValueError(
+            "Workflow definition not found: "
+            f"{workflow_run.workflow_id}@{workflow_run.workflow_version}"
+        )
+    if workflow_definition.sha256 != workflow_run.workflow_sha256:
+        raise ValueError(
+            "Workflow definition hash mismatch: "
+            f"{workflow_run.workflow_id}@{workflow_run.workflow_version}"
+        )
+    return load_workflow_yaml_text(workflow_definition.yaml_text)
+
+
+def _resolve_human_gate_node_id(repository: TaskRepository, human_gate: dict) -> str:
+    node_id = human_gate.get("node_id")
+    if isinstance(node_id, str) and node_id:
+        return node_id
+    approval_request_id = human_gate.get("approval_request_id")
+    if isinstance(approval_request_id, str):
+        approval_request = repository.get_approval_request(approval_request_id)
+        metadata = approval_request.metadata if approval_request is not None else None
+        node_id = metadata.get("node_id") if isinstance(metadata, dict) else None
+        if isinstance(node_id, str) and node_id:
+            return node_id
+    raise RuntimeError("Cannot resume human gate because gate node_id is unknown")
+
+
+@activity.defn
+async def resume_task_graph_after_human_gate(task_id: str, human_gate: dict) -> dict:
+    started_at = time.monotonic()
+    workflow_run_id = human_gate["workflow_run_id"]
+    log_event(
+        logger,
+        "activity.resume_task_graph_after_human_gate.started",
+        task_id=task_id,
+        workflow_run_id=workflow_run_id,
+        approval_request_id=human_gate.get("approval_request_id"),
+    )
+    try:
+        repository = TaskRepository()
+        _require_task(repository, task_id)
+        workflow_run = repository.get_workflow_run(workflow_run_id)
+        if workflow_run is None:
+            raise ValueError(f"Workflow run not found: {workflow_run_id}")
+        if workflow_run.task_id != task_id:
+            raise ValueError(f"Workflow run {workflow_run_id} does not belong to task {task_id}")
+        workflow = _workflow_for_run(repository, workflow_run)
+        gate_node_id = _resolve_human_gate_node_id(repository, human_gate)
+        resume_entrypoint = next_node_after(workflow, gate_node_id)
+        if resume_entrypoint is None:
+            result = asdict(
+                TaskWorkflowResult(
+                    task_id=task_id,
+                    status=TASK_STATUS_SUCCEEDED,
+                    artifact_count=0,
+                    workflow_run_id=workflow_run.id,
+                )
+            )
+        else:
+            gate_artifact_id = human_gate.get("artifact_id")
+            if gate_artifact_id is None:
+                approval_request_id = human_gate.get("approval_request_id")
+                approval_request = (
+                    repository.get_approval_request(approval_request_id)
+                    if isinstance(approval_request_id, str)
+                    else None
+                )
+                metadata = approval_request.metadata if approval_request is not None else None
+                gate_artifact_id = metadata.get("artifact_id") if isinstance(metadata, dict) else None
+            if gate_artifact_id is None:
+                raise RuntimeError("Cannot resume human gate because artifact_id is unknown")
+            initial_artifacts = _load_resume_initial_artifacts(
+                repository,
+                workflow_run,
+                int(gate_artifact_id),
+            )
+            result = _run_task_graph_for_workflow_run(
+                task_id,
+                workflow_run_id,
+                initial_artifacts=initial_artifacts,
+                entrypoint=resume_entrypoint,
+                initial_status=TASK_STATUS_SUCCEEDED,
+            )
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.resume_task_graph_after_human_gate.failed",
+            task_id=task_id,
+            workflow_run_id=workflow_run_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.resume_task_graph_after_human_gate.completed",
+        task_id=task_id,
+        workflow_run_id=workflow_run_id,
+        status=result.get("status"),
+        artifact_count=result.get("artifact_count"),
+        duration_ms=_duration_ms(started_at),
+    )
+    return result
 
 
 @activity.defn
@@ -974,6 +1126,7 @@ async def complete_pipeline_step(result: dict) -> dict:
                 "gate_type": (approval_request.metadata or {}).get("gate_type"),
                 "workflow_run_id": workflow_run_id,
                 "artifact_id": artifact.id,
+                "node_id": (artifact.payload or {}).get("node_id"),
             }
             repository.append_event(
                 task_id,
@@ -1065,7 +1218,7 @@ async def resolve_human_gate_decision(task_id: str, human_gate: dict, decision: 
     }
     if action == APPROVAL_STATUS_APPROVED:
         repository.update_task_status(task_id, TASK_STATUS_RUNNING)
-        repository.complete_workflow_run(workflow_run_id, {"human_gate": result})
+        repository.mark_workflow_run_running(workflow_run_id)
         repository.append_event(
             task_id,
             "HUMAN_GATE_APPROVED",
@@ -1194,6 +1347,7 @@ async def finalize_task(result: dict) -> dict:
                 "gate_type": (approval_request.metadata or {}).get("gate_type"),
                 "workflow_run_id": workflow_run.id,
                 "artifact_id": artifact.id,
+                "node_id": (artifact.payload or {}).get("node_id"),
             }
             repository.append_event(
                 task_id,

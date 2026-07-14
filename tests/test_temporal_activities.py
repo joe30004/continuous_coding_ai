@@ -199,6 +199,7 @@ async def test_finalize_task_creates_human_gate_approval(sqlite_path, monkeypatc
     )
 
     assert result["human_gate"]["gate_type"] == "requirement_confirmation"
+    assert result["human_gate"]["node_id"] == "confirm_requirements"
     assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
     detail = repository.get_task_detail(task.id)
     assert detail is not None
@@ -219,6 +220,96 @@ async def test_finalize_task_creates_human_gate_approval(sqlite_path, monkeypatc
     ]
     assert detail.events[-1].type == "TASK_WAITING_FOR_HUMAN_GATE"
     assert not any(event.type == "TASK_FAILED" for event in detail.events)
+
+
+async def test_resume_task_graph_after_human_gate_runs_downstream_deliver(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: human-gate-deliver
+  version: 1
+  name: Human Gate Deliver
+spec:
+  entrypoint: intake
+  nodes:
+    - id: intake
+      uses: builtin:intake
+    - id: confirm_requirements
+      uses: builtin:human_gate
+      needs: [intake]
+      with:
+        gate_type: requirement_confirmation
+        title: Confirm requirements
+        prompt: Confirm requirements?
+    - id: deliver
+      uses: builtin:deliver
+      needs: [confirm_requirements]
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Demo",
+        "Confirm then deliver",
+        workflow_id="human-gate-deliver",
+        workflow_version=1,
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    graph_result = await activities.run_task_graph(task.id)
+    workflow_run = repository.get_latest_workflow_run_for_task(task.id)
+    assert workflow_run is not None
+    waiting = await activities.finalize_task({**graph_result, "workflow_run_id": workflow_run.id})
+
+    assert waiting["human_gate"]["node_id"] == "confirm_requirements"
+    assert repository.get_latest_artifact_for_task(task.id, "DELIVERY_REPORT") is None
+    approval_request_id = waiting["human_gate"]["approval_request_id"]
+    repository.approve_approval_request(approval_request_id, approved_by="test", reason="ok")
+
+    decision_result = await activities.resolve_human_gate_decision(
+        task.id,
+        waiting["human_gate"],
+        {
+            "action": APPROVAL_STATUS_APPROVED,
+            "approval_request_id": approval_request_id,
+            "task_id": task.id,
+            "workflow_run_id": workflow_run.id,
+            "decided_by": "test",
+            "reason": "ok",
+        },
+    )
+    resumed = await activities.resume_task_graph_after_human_gate(task.id, waiting["human_gate"])
+
+    assert decision_result["continue"] is True
+    assert resumed["status"] == TASK_STATUS_SUCCEEDED
+    assert resumed["artifact_count"] == 1
+    delivery_report = repository.get_latest_artifact_for_task(task.id, "DELIVERY_REPORT")
+    assert delivery_report is not None
+    assert delivery_report.workflow_run_id == workflow_run.id
+    assert delivery_report.node_run_id is not None
+    assert delivery_report.payload["task_status"] == TASK_STATUS_SUCCEEDED
+    artifacts = repository.list_artifacts_for_workflow_runs([workflow_run.id])
+    assert [artifact.type for artifact in artifacts] == [
+        "INTAKE_SUMMARY",
+        "HUMAN_GATE_REQUEST",
+        "DELIVERY_REPORT",
+    ]
+    with open_connection(sqlite_path) as connection:
+        deliver_run = connection.execute(
+            """
+            SELECT * FROM workflow_node_runs
+            WHERE workflow_run_id = ? AND node_id = ?
+            """,
+            (workflow_run.id, "deliver"),
+        ).fetchone()
+    assert deliver_run is not None
+    assert deliver_run["status"] == "SUCCEEDED"
+
+    finalized = await activities.finalize_task(resumed)
+
+    assert finalized["status"] == TASK_STATUS_SUCCEEDED
+    assert repository.get_task(task.id).status == TASK_STATUS_SUCCEEDED
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_SUCCEEDED
 
 
 async def test_finalize_task_marks_failed_when_graph_result_failed(sqlite_path, monkeypatch):
@@ -1281,7 +1372,7 @@ async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monk
 
     assert approved["continue"] is True
     assert repository.get_task(task.id).status == TASK_STATUS_RUNNING
-    assert repository.get_workflow_run(started["workflow_run_id"]).status == WORKFLOW_RUN_SUCCEEDED
+    assert repository.get_workflow_run(started["workflow_run_id"]).status == WORKFLOW_RUN_RUNNING
 
     second = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=1, input={}, status=WORKFLOW_RUN_RUNNING)
     changes = await activities.resolve_human_gate_decision(

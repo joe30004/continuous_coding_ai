@@ -22,6 +22,7 @@ from app.temporal_app.activities import (
     mark_task_running,
     plan_task_execution,
     resolve_human_gate_decision,
+    resume_task_graph_after_human_gate,
     run_task_graph,
     run_task_graph_for_workflow_run,
     start_pipeline_step,
@@ -170,6 +171,7 @@ async def main() -> None:
             finalize_task,
             mark_task_failed,
             resolve_human_gate_decision,
+            resume_task_graph_after_human_gate,
             apply_project_agent_enabled,
             load_project_agent_context,
             observe_project,
@@ -189,7 +191,7 @@ async def main() -> None:
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
         workflow_count=2,
-        activity_count=22,
+        activity_count=23,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

@@ -85,6 +85,71 @@ spec:
     ]
 
 
+def test_graph_resumes_after_human_gate_and_delivers():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: human-gate-test
+  version: 1
+  name: Human Gate Test
+spec:
+  entrypoint: intake
+  nodes:
+    - id: intake
+      uses: builtin:intake
+    - id: gate
+      uses: builtin:human_gate
+      needs: [intake]
+      with:
+        gate_type: requirement_confirmation
+        title: Confirm requirements
+        prompt: Confirm requirements?
+    - id: deliver
+      uses: builtin:deliver
+      needs: [gate]
+"""
+    )
+
+    result = run_task_graph(
+        task_id="task-1",
+        title="Demo task",
+        description="Run the graph",
+        workflow=workflow,
+        entrypoint="deliver",
+        initial_status="SUCCEEDED",
+        initial_artifacts=[
+            {
+                "schema_version": 1,
+                "stage": "INTAKE",
+                "stage_status": "COMPLETED",
+                "sequence": 1,
+                "type": "INTAKE_SUMMARY",
+                "name": "Intake summary",
+                "payload": {"summary": "Captured task requirement."},
+            },
+            {
+                "schema_version": 1,
+                "stage": "PLAN",
+                "stage_status": "COMPLETED",
+                "sequence": 2,
+                "type": "HUMAN_GATE_REQUEST",
+                "name": "Confirm requirements",
+                "payload": {"summary": "Human gate requested."},
+            },
+        ],
+    )
+
+    assert result.status == "SUCCEEDED"
+    assert [artifact.type for artifact in result.artifacts] == [
+        "INTAKE_SUMMARY",
+        "HUMAN_GATE_REQUEST",
+        "DELIVERY_REPORT",
+    ]
+    assert result.artifacts[-1].payload["task_status"] == "SUCCEEDED"
+
+
 def test_pr_delivery_workflow_creates_pr_and_delivers(tmp_path, monkeypatch):
     workflow = load_workflow_yaml_text(
         """

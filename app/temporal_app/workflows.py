@@ -78,7 +78,18 @@ class TaskWorkflow:
                         )
                         if not decision_result.get("continue"):
                             return decision_result
-                        result = {**result, "status": "SUCCEEDED"}
+                        result = await workflow.execute_activity(
+                            "resume_task_graph_after_human_gate",
+                            args=[task_id, human_gate],
+                            start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                            retry_policy=GRAPH_RETRY,
+                        )
+                        result = await workflow.execute_activity(
+                            "complete_pipeline_step",
+                            result,
+                            start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                            retry_policy=SHORT_RETRY,
+                        )
                     results.append(result)
                 return await workflow.execute_activity(
                     "finalize_pipeline_task",
@@ -117,8 +128,14 @@ class TaskWorkflow:
                 if not decision_result.get("continue"):
                     return decision_result
                 result = await workflow.execute_activity(
+                    "resume_task_graph_after_human_gate",
+                    args=[task_id, human_gate],
+                    start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                    retry_policy=GRAPH_RETRY,
+                )
+                result = await workflow.execute_activity(
                     "finalize_task",
-                    {**result, "status": "SUCCEEDED"},
+                    result,
                     start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )

@@ -30,8 +30,12 @@ def compile_workflow(
     workflow: WorkflowDefinition,
     registry: NodeRegistry,
     callbacks: GraphCallbacks | None = None,
+    entrypoint: str | None = None,
 ):
     validate_workflow(workflow, registry)
+    node_ids = {node.id for node in workflow.spec.nodes}
+    if entrypoint is not None and entrypoint not in node_ids:
+        raise ValueError(f"Workflow resume entrypoint not found: {entrypoint}")
 
     graph = StateGraph(TaskGraphState)
     runtime = {"permissions": workflow.spec.permissions}
@@ -53,7 +57,7 @@ def compile_workflow(
             ),
         )
 
-    graph.set_entry_point(workflow.spec.entrypoint)
+    graph.set_entry_point(entrypoint or workflow.spec.entrypoint)
     dependents = _dependents(workflow.spec.nodes)
     for node in workflow.spec.nodes:
         graph.add_conditional_edges(
@@ -71,6 +75,15 @@ def _next_node_or_end(dependents: list[str]):
         return dependents[0]
 
     return route
+
+
+def next_node_after(workflow: WorkflowDefinition, node_id: str) -> str | None:
+    node_ids = {node.id for node in workflow.spec.nodes}
+    if node_id not in node_ids:
+        raise ValueError(f"Workflow node not found: {node_id}")
+    dependents = _dependents(workflow.spec.nodes)
+    downstream = dependents.get(node_id, [])
+    return downstream[0] if downstream else None
 
 
 def _dependents(nodes: list[WorkflowNodeSpec]) -> dict[str, list[str]]:

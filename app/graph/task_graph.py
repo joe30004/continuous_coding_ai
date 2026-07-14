@@ -360,6 +360,7 @@ DEFAULT_NODE_DEFINITIONS = NODE_DEFINITIONS
 def build_task_graph(
     callbacks: GraphCallbacks | None = None,
     workflow: WorkflowDefinition | None = None,
+    entrypoint: str | None = None,
 ):
     if workflow is None and NODE_DEFINITIONS != DEFAULT_NODE_DEFINITIONS:
         return _build_legacy_task_graph(callbacks=callbacks)
@@ -372,6 +373,7 @@ def build_task_graph(
         workflow or load_default_workflow(),
         build_default_registry(),
         callbacks=callbacks,
+        entrypoint=entrypoint,
     )
 
 
@@ -401,6 +403,8 @@ def run_task_graph(
     workflow: WorkflowDefinition | None = None,
     callbacks: GraphCallbacks | None = None,
     initial_artifacts: list[dict[str, Any]] | None = None,
+    entrypoint: str | None = None,
+    initial_status: str = "RUNNING",
 ) -> GraphResult:
     initial_state: TaskGraphState = {
         "task_id": task_id,
@@ -409,9 +413,9 @@ def run_task_graph(
         "project": project or {},
         "current_stage": "START",
         "artifacts": list(initial_artifacts or []),
-        "status": "RUNNING",
+        "status": initial_status,
     }
-    result = build_task_graph(callbacks=callbacks, workflow=workflow).invoke(initial_state)
+    result = build_task_graph(callbacks=callbacks, workflow=workflow, entrypoint=entrypoint).invoke(initial_state)
     return GraphResult(
         task_id=task_id,
         status=result["status"],
