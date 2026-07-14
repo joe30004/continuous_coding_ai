@@ -1160,6 +1160,7 @@ def ui() -> str:
       background: #fff;
       border: 1px solid var(--border);
       border-radius: 0.65rem;
+      color: var(--text);
       cursor: pointer;
       padding: 0.55rem 0.65rem;
       text-align: left;
