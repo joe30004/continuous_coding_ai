@@ -93,12 +93,35 @@ class TaskWorkflow:
                 start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
                 retry_policy=GRAPH_RETRY,
             )
-            await workflow.execute_activity(
+            result = await workflow.execute_activity(
                 "finalize_task",
                 result,
                 start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                 retry_policy=SHORT_RETRY,
             )
+            human_gate = result.get("human_gate")
+            if human_gate:
+                approval_request_id = human_gate["approval_request_id"]
+                await workflow.wait_condition(
+                    lambda approval_request_id=approval_request_id: (
+                        approval_request_id in self._human_gate_decisions
+                    )
+                )
+                decision = self._human_gate_decisions.pop(approval_request_id)
+                decision_result = await workflow.execute_activity(
+                    "resolve_human_gate_decision",
+                    args=[task_id, human_gate, decision],
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                if not decision_result.get("continue"):
+                    return decision_result
+                result = await workflow.execute_activity(
+                    "finalize_task",
+                    {**result, "status": "SUCCEEDED"},
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
             return result
         except Exception as exc:
             await workflow.execute_activity(

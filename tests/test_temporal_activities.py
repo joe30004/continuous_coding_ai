@@ -147,6 +147,80 @@ async def test_finalize_task_marks_linked_backlog_item_succeeded(sqlite_path, mo
     assert updated.result_summary == "Task completed successfully with 3 artifact(s)."
 
 
+async def test_finalize_task_creates_human_gate_approval(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Confirm requirements")
+    workflow_run = repository.get_or_create_workflow_run_for_task(
+        task_id=task.id,
+        input={"title": task.title, "description": task.description, "project_id": task.project_id},
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认需求理解",
+        stage="PLAN",
+        payload={
+            "gate_type": "requirement_confirmation",
+            "title": "确认需求理解",
+            "prompt": "请确认需求拆解是否准确。",
+            "risk_level": "medium",
+            "allowed_actions": ["approve", "request_changes", "reject"],
+            "on_approve": "continue",
+            "on_request_changes": "needs_human",
+            "on_reject": "needs_human",
+            "node_id": "confirm_requirements",
+            "display_artifacts": [
+                {"node": "requirement_breakdown", "artifact_type": "REQUIREMENT_PACKAGE"}
+            ],
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        workflow_run.id,
+    ).record_artifact_completed(artifact)
+
+    result = await activities.finalize_task(
+        {
+            "task_id": task.id,
+            "workflow_run_id": workflow_run.id,
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 3,
+        }
+    )
+    retry_result = await activities.finalize_task(
+        {
+            "task_id": task.id,
+            "workflow_run_id": workflow_run.id,
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 3,
+        }
+    )
+
+    assert result["human_gate"]["gate_type"] == "requirement_confirmation"
+    assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_WAITING_FOR_APPROVAL
+    updated_run = repository.get_workflow_run(workflow_run.id)
+    assert updated_run is not None
+    assert updated_run.status == WORKFLOW_RUN_WAITING_FOR_APPROVAL
+    assert updated_run.output["approval_request_id"] == result["human_gate"]["approval_request_id"]
+    approvals = repository.list_approval_requests(task_id=task.id)
+    assert len(approvals) == 1
+    assert approvals[0].status == APPROVAL_STATUS_PENDING
+    assert approvals[0].metadata["kind"] == "HUMAN_GATE"
+    assert approvals[0].metadata["gate_type"] == "requirement_confirmation"
+    assert approvals[0].metadata["resume_target"] == "task_workflow"
+    assert approvals[0].metadata["workflow_run_id"] == workflow_run.id
+    assert approvals[0].metadata["display_artifacts"] == [
+        {"node": "requirement_breakdown", "artifact_type": "REQUIREMENT_PACKAGE"}
+    ]
+    assert detail.events[-1].type == "TASK_WAITING_FOR_HUMAN_GATE"
+    assert not any(event.type == "TASK_FAILED" for event in detail.events)
+
+
 async def test_finalize_task_marks_failed_when_graph_result_failed(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Fail workflow")

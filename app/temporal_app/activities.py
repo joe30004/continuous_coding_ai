@@ -1156,7 +1156,7 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
 
 
 @activity.defn
-async def finalize_task(result: dict) -> None:
+async def finalize_task(result: dict) -> dict:
     started_at = time.monotonic()
     task_id = result["task_id"]
     status = result.get("status", TASK_STATUS_SUCCEEDED)
@@ -1171,13 +1171,44 @@ async def finalize_task(result: dict) -> None:
     )
     try:
         repository = TaskRepository()
-        _require_task(repository, task_id)
+        task = _require_task(repository, task_id)
         workflow_run = (
             repository.get_workflow_run(workflow_run_id)
             if workflow_run_id
             else repository.get_latest_workflow_run_for_task(task_id)
         )
-        if status == TASK_STATUS_SUCCEEDED:
+        if status == TASK_STATUS_WAITING_FOR_APPROVAL:
+            if workflow_run is None:
+                raise RuntimeError(f"Workflow run not found for task: {task_id}")
+            artifact = _latest_human_gate_artifact(repository, workflow_run.id)
+            if artifact is None:
+                raise RuntimeError(f"Human gate artifact not found for workflow run: {workflow_run.id}")
+            approval_request = _create_or_get_human_gate_approval(repository, task, workflow_run, artifact)
+            repository.update_task_status(task_id, TASK_STATUS_WAITING_FOR_APPROVAL)
+            repository.mark_workflow_run_waiting_for_approval(
+                workflow_run.id,
+                {"artifact_count": result.get("artifact_count", 0), "approval_request_id": approval_request.id},
+            )
+            human_gate = {
+                "approval_request_id": approval_request.id,
+                "gate_type": (approval_request.metadata or {}).get("gate_type"),
+                "workflow_run_id": workflow_run.id,
+                "artifact_id": artifact.id,
+            }
+            repository.append_event(
+                task_id,
+                "TASK_WAITING_FOR_HUMAN_GATE",
+                "Task workflow waiting for human gate",
+                {
+                    "workflow_run_id": workflow_run.id,
+                    "artifact_id": artifact.id,
+                    "approval_request_id": approval_request.id,
+                    "gate_type": human_gate["gate_type"],
+                },
+                idempotency_key=f"human-gate-waiting:{workflow_run.id}:{artifact.id}:{approval_request.id}",
+            )
+            finalized_result = {**result, "human_gate": human_gate}
+        elif status == TASK_STATUS_SUCCEEDED:
             repository.update_task_status(task_id, TASK_STATUS_SUCCEEDED)
             if workflow_run and workflow_run.status != WORKFLOW_RUN_SUCCEEDED:
                 repository.complete_workflow_run(
@@ -1195,6 +1226,7 @@ async def finalize_task(result: dict) -> None:
                 "Task workflow completed successfully",
                 {"artifact_count": result.get("artifact_count", 0)},
             )
+            finalized_result = result
         else:
             repository.update_task_status(task_id, TASK_STATUS_FAILED)
             if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
@@ -1211,6 +1243,7 @@ async def finalize_task(result: dict) -> None:
                 "Task graph returned a failed status",
                 result,
             )
+            finalized_result = result
     except Exception as exc:
         log_exception(
             logger,
@@ -1230,6 +1263,7 @@ async def finalize_task(result: dict) -> None:
         status=status,
         duration_ms=_duration_ms(started_at),
     )
+    return finalized_result
 
 
 @activity.defn
