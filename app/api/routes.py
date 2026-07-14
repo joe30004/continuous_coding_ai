@@ -1,5 +1,5 @@
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path, PurePath
 from typing import Annotated, Any
@@ -27,6 +27,8 @@ from app.api.schemas import (
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
     FireAutomationRuleRequest,
+    HumanParticipationItemResponse,
+    HumanParticipationResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -61,7 +63,11 @@ from app.api.schemas import (
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
 from app.db.repository import (
+    APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_CHANGES_REQUESTED,
+    APPROVAL_STATUS_EXPIRED,
     APPROVAL_STATUS_PENDING,
+    APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
@@ -325,7 +331,7 @@ def _diagnostics_root(settings: Settings) -> Path:
 
 
 def _diagnostics_modified_at(path: Path) -> str:
-    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+    return datetime.fromtimestamp(path.stat().st_mtime, UTC).isoformat()
 
 
 def _is_allowed_log_name(log_name: str) -> bool:
@@ -343,7 +349,7 @@ def _diagnostic_log_summary(path: Path) -> DiagnosticLogSummary:
     return DiagnosticLogSummary(
         name=path.name,
         size_bytes=stat.st_size,
-        modified_at=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        modified_at=datetime.fromtimestamp(stat.st_mtime, UTC).isoformat(),
         rotated=bool(re.search(r"\.log\.\d+$", path.name)),
     )
 
@@ -1244,6 +1250,9 @@ def ui() -> str:
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
+        <a class="nav-link" data-route="human-participation" href="#/human-participation">
+          <span class="nav-icon">人</span><span class="nav-label">人工参与</span>
+        </a>
         <a class="nav-link" data-route="logs" href="#/logs">
           <span class="nav-icon">☰</span><span class="nav-label">日志</span>
         </a>
@@ -1716,6 +1725,52 @@ def ui() -> str:
         </div>
       </section>
 
+      <section id="page-human-participation" class="page" data-page="human-participation" hidden>
+        <div class="page-header">
+          <div>
+            <h2>人工参与</h2>
+            <p class="muted">集中查看当前项目需要人工处理的任务，以及已经处理过的 human gate 历史。</p>
+          </div>
+          <div class="stack">
+            <span id="human-participation-last-refresh" class="muted">尚未刷新</span>
+            <span id="human-participation-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>人工参与任务</h3>
+              <p class="muted">待处理项排在前面；已确认、要求修改、拒绝和过期记录也会保留在这里。</p>
+            </div>
+            <button id="human-participation-refresh-button" type="button" class="secondary">刷新人工参与</button>
+          </div>
+          <div id="human-participation-summary" class="summary-grid"></div>
+          <div class="row workflow-filter-bar">
+            <label>处理状态
+              <select id="human-participation-filter">
+                <option value="ALL">全部</option>
+                <option value="PENDING">待处理</option>
+                <option value="HANDLED">已处理</option>
+              </select>
+            </label>
+            <label>审批结果
+              <select id="human-participation-status-filter">
+                <option value="ALL">全部</option>
+                <option value="PENDING">PENDING</option>
+                <option value="APPROVED">APPROVED</option>
+                <option value="CHANGES_REQUESTED">CHANGES_REQUESTED</option>
+                <option value="REJECTED">REJECTED</option>
+                <option value="EXPIRED">EXPIRED</option>
+              </select>
+            </label>
+            <label>Search
+              <input id="human-participation-search" placeholder="搜索任务标题、ID、gate type 或原因">
+            </label>
+          </div>
+          <div id="human-participation-list" class="artifact-list human-gate-list"></div>
+        </section>
+      </section>
+
       <dialog id="task-create-dialog" class="modal">
         <form id="task-form" class="stack">
           <div class="row">
@@ -1859,6 +1914,11 @@ def ui() -> str:
       selectedTaskId: null,
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
+      humanParticipation: [],
+      humanParticipationCounts: {},
+      humanParticipationFilter: 'ALL',
+      humanParticipationStatusFilter: 'ALL',
+      humanParticipationSearch: '',
       selectedFilter: 'ALL',
       workerStatus: 'unknown',
       autoRefreshTimer: null,
@@ -1896,10 +1956,11 @@ def ui() -> str:
     }
 
     function badgeClass(status) {
-      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED'].includes(status)) return 'ok';
-      if (['unavailable', 'not_ready', 'failed', 'FAILED'].includes(status)) return 'bad';
+      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED'].includes(status)) return 'ok';
+      if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'EXPIRED'].includes(status)) return 'bad';
       if ([
         'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
+        'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'CHANGES_REQUESTED',
       ].includes(status)) return 'warn';
       if (['PENDING'].includes(status)) return 'neutral';
       return 'neutral';
@@ -1971,7 +2032,7 @@ def ui() -> str:
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
         'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
-        'logs',
+        'human-participation', 'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
@@ -3139,6 +3200,7 @@ def ui() -> str:
         select.innerHTML = options;
         select.disabled = !state.projects.length;
       });
+      renderHumanParticipationProjectScope();
       const taskSubmitButton = document.querySelector('#task-form button[type="submit"]');
       if (taskSubmitButton) taskSubmitButton.disabled = !state.selectedProjectId;
       const taskCreateButton = document.querySelector('#open-task-create-dialog');
@@ -3169,6 +3231,13 @@ def ui() -> str:
 
     function renderTaskProjectScope() {
       const target = document.querySelector('#task-project-scope');
+      if (!target) return;
+      const project = selectedProject();
+      target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
+    }
+
+    function renderHumanParticipationProjectScope() {
+      const target = document.querySelector('#human-participation-project-scope');
       if (!target) return;
       const project = selectedProject();
       target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
@@ -5199,6 +5268,149 @@ def ui() -> str:
       document.querySelector('#last-refresh').textContent = `刷新于 ${refreshTime}`;
     }
 
+    function humanParticipationStatusGroup(item) {
+      return item?.human_gate?.status === 'PENDING' ? 'PENDING' : 'HANDLED';
+    }
+
+    function filteredHumanParticipationItems() {
+      const search = state.humanParticipationSearch.trim().toLowerCase();
+      return [...state.humanParticipation]
+        .filter((item) => {
+          const gate = item.human_gate || {};
+          const task = item.task || {};
+          const metadata = gate.metadata || {};
+          if (state.humanParticipationFilter !== 'ALL'
+            && humanParticipationStatusGroup(item) !== state.humanParticipationFilter) {
+            return false;
+          }
+          if (state.humanParticipationStatusFilter !== 'ALL'
+            && gate.status !== state.humanParticipationStatusFilter) {
+            return false;
+          }
+          if (!search) return true;
+          return [
+            task.title,
+            task.id,
+            gate.id,
+            gate.status,
+            gate.risk_reason,
+            gate.decision_reason,
+            metadata.gate_type,
+            metadata.node_id,
+          ].some((value) => String(value || '').toLowerCase().includes(search));
+        })
+        .sort((left, right) => {
+          const leftPending = left.human_gate?.status === 'PENDING' ? 0 : 1;
+          const rightPending = right.human_gate?.status === 'PENDING' ? 0 : 1;
+          if (leftPending !== rightPending) return leftPending - rightPending;
+          return String(right.human_gate?.requested_at || '').localeCompare(String(left.human_gate?.requested_at || ''));
+        });
+    }
+
+    function renderHumanParticipationSummary(counts = state.humanParticipationCounts) {
+      const summary = [
+        ['Total', counts.TOTAL || state.humanParticipation.length, '全部人工参与记录'],
+        ['Pending', counts.PENDING || 0, '等待人工处理'],
+        ['Approved', counts.APPROVED || 0, '已确认继续'],
+        ['Changes', counts.CHANGES_REQUESTED || 0, '要求修改'],
+        ['Rejected/Expired', (counts.REJECTED || 0) + (counts.EXPIRED || 0), '拒绝或过期'],
+      ];
+      document.querySelector('#human-participation-summary').innerHTML = summary.map(([label, value, note]) => `
+        <article class="panel summary-card">
+          <span class="muted">${escapeHtml(label)}</span>
+          <strong>${escapeHtml(value)}</strong>
+          <small class="muted">${escapeHtml(note)}</small>
+        </article>
+      `).join('');
+    }
+
+    function renderHumanParticipationItem(item) {
+      const gate = item.human_gate || {};
+      const task = item.task || {};
+      const metadata = gate.metadata || {};
+      const isPending = gate.status === 'PENDING';
+      const gateType = metadata.gate_type || 'human_gate';
+      const actions = isPending ? `
+        <div class="row">
+          <button type="button" data-human-gate-action="approve" data-human-gate-id="${escapeHtml(gate.id)}">确认</button>
+          <button class="secondary" type="button" data-human-gate-action="request-changes" data-human-gate-id="${escapeHtml(gate.id)}">要求修改</button>
+          <button class="secondary" type="button" data-human-gate-action="reject" data-human-gate-id="${escapeHtml(gate.id)}">拒绝</button>
+        </div>
+      ` : '';
+      return `
+        <article class="artifact stage-card ${isPending ? 'pending' : 'completed'}">
+          <div class="row">
+            <div>
+              <strong title="${escapeHtml(task.id || '')}">${escapeHtml(task.title || task.id || '未知任务')}</strong>
+              <p class="muted">Gate Type：${escapeHtml(gateType)} · ${escapeHtml(gate.id || '')}</p>
+            </div>
+            <div class="row">
+              <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status || 'UNKNOWN')}</span>
+              <span class="badge ${badgeClass(gate.status)}">${escapeHtml(gate.status || 'UNKNOWN')}</span>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">风险等级</small>
+              <div>${escapeHtml(gate.risk_level || metadata.risk_level || 'medium')}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">请求时间</small>
+              <div>${escapeHtml(formatDateTime(gate.requested_at))}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">处理时间</small>
+              <div>${escapeHtml(formatDateTime(gate.decided_at))}</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">原因</small>
+              <div>${escapeHtml(gate.decision_reason || gate.risk_reason || '')}</div>
+            </div>
+          </div>
+          <div class="row">
+            <button class="secondary" type="button" data-human-participation-task-id="${escapeHtml(task.id || '')}">查看任务</button>
+          </div>
+          ${actions}
+        </article>
+      `;
+    }
+
+    function renderHumanParticipation(counts = state.humanParticipationCounts) {
+      renderHumanParticipationProjectScope();
+      renderHumanParticipationSummary(counts);
+      const groupFilter = document.querySelector('#human-participation-filter');
+      const statusFilter = document.querySelector('#human-participation-status-filter');
+      const searchInput = document.querySelector('#human-participation-search');
+      if (groupFilter) groupFilter.value = state.humanParticipationFilter;
+      if (statusFilter) statusFilter.value = state.humanParticipationStatusFilter;
+      if (searchInput) searchInput.value = state.humanParticipationSearch;
+      const items = filteredHumanParticipationItems();
+      document.querySelector('#human-participation-list').innerHTML = items.length
+        ? items.map(renderHumanParticipationItem).join('')
+        : '<p class="muted">暂无需要人工参与或已处理的任务。</p>';
+      document.querySelectorAll('[data-human-participation-task-id]').forEach((button) => {
+        button.addEventListener('click', () => selectTask(button.dataset.humanParticipationTaskId));
+      });
+      bindHumanGateActions();
+    }
+
+    async function loadHumanParticipation() {
+      renderHumanParticipationProjectScope();
+      if (!state.selectedProjectId) {
+        state.humanParticipation = [];
+        state.humanParticipationCounts = {};
+        renderHumanParticipation();
+        document.querySelector('#human-participation-last-refresh').textContent = '请先创建或选择项目';
+        return;
+      }
+      const response = await api(`/projects/${state.selectedProjectId}/human-participation?limit=200`);
+      state.humanParticipation = response.items || [];
+      state.humanParticipationCounts = response.counts || {};
+      renderHumanParticipation(state.humanParticipationCounts);
+      const refreshTime = new Date().toLocaleTimeString();
+      document.querySelector('#human-participation-last-refresh').textContent = `刷新于 ${refreshTime}`;
+    }
+
     function previewValue(value) {
       if (Array.isArray(value)) return value.join(', ');
       if (value && typeof value === 'object') return JSON.stringify(value);
@@ -5947,6 +6159,7 @@ def ui() -> str:
         body: JSON.stringify({ decided_by: 'ui', reason }),
       });
       showMessage('Human gate decision submitted.', 'ok');
+      if (state.route === 'human-participation') await loadHumanParticipation();
       if (state.selectedTaskId) await selectTask(state.selectedTaskId, { navigateToDetail: false });
     }
 
@@ -6451,6 +6664,9 @@ def ui() -> str:
           await loadProjects();
           await loadWorkflows({ mode: 'list' });
           await loadBoard();
+        } else if (state.route === 'human-participation') {
+          await loadProjects();
+          await loadHumanParticipation();
         } else if (state.route === 'task-detail') {
           await loadReadiness();
           if (state.selectedTaskId) {
@@ -6490,8 +6706,10 @@ def ui() -> str:
       renderProjects();
       renderProjectConfig();
       renderTaskProjectScope();
+      renderHumanParticipationProjectScope();
       renderProjectAgentPanel();
       if (state.route === 'project-agent') await loadProjectAgent();
+      if (state.route === 'human-participation') await loadHumanParticipation();
       await loadBoard();
       renderEmptyTaskDetail();
     }
@@ -6601,6 +6819,19 @@ def ui() -> str:
       bindRequired('#validate-backend-profiles-button', 'click', validateBackendProfiles);
       bindRequired('#save-backend-profiles-button', 'click', saveBackendProfiles);
       bindRequired('#reload-backend-profiles-button', 'click', loadBackendProfiles);
+      bindRequired('#human-participation-refresh-button', 'click', () => loadHumanParticipation());
+      bindRequired('#human-participation-filter', 'change', (event) => {
+        state.humanParticipationFilter = event.target.value || 'ALL';
+        renderHumanParticipation();
+      });
+      bindRequired('#human-participation-status-filter', 'change', (event) => {
+        state.humanParticipationStatusFilter = event.target.value || 'ALL';
+        renderHumanParticipation();
+      });
+      bindRequired('#human-participation-search', 'input', (event) => {
+        state.humanParticipationSearch = event.target.value;
+        renderHumanParticipation();
+      });
       bindRequired('#logs-refresh-button', 'click', () => loadLogs());
       bindRequired('#logs-tail-chars', 'change', () => loadLogs());
       requiredElement('#logs-list').addEventListener('click', async (event) => {
@@ -7100,6 +7331,61 @@ def list_project_approval_requests(
             limit=limit,
         )
     ]
+
+
+HUMAN_PARTICIPATION_HANDLED_STATUSES = {
+    APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_CHANGES_REQUESTED,
+    APPROVAL_STATUS_REJECTED,
+    APPROVAL_STATUS_EXPIRED,
+}
+HUMAN_PARTICIPATION_STATUSES = HUMAN_PARTICIPATION_HANDLED_STATUSES | {APPROVAL_STATUS_PENDING}
+
+
+@router.get("/projects/{project_id}/human-participation", response_model=HumanParticipationResponse)
+def list_project_human_participation(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 200,
+) -> HumanParticipationResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    normalized_status = (status_filter or "ALL").upper()
+    if normalized_status == "ALL":
+        approval_status = None
+    elif normalized_status == "HANDLED":
+        approval_status = None
+    elif normalized_status in HUMAN_PARTICIPATION_STATUSES:
+        approval_status = normalized_status
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported human participation status")
+
+    approvals = repository.list_human_gate_approval_requests(
+        project_id=project_id,
+        status=approval_status,
+        limit=limit,
+    )
+    if normalized_status == "HANDLED":
+        approvals = [approval for approval in approvals if approval.status in HUMAN_PARTICIPATION_HANDLED_STATUSES]
+
+    counts = {approval_status: 0 for approval_status in sorted(HUMAN_PARTICIPATION_STATUSES)}
+    items = []
+    for approval in approvals:
+        counts[approval.status] = counts.get(approval.status, 0) + 1
+        if approval.task_id is None:
+            continue
+        task = repository.get_task(approval.task_id)
+        if task is None:
+            continue
+        items.append(
+            HumanParticipationItemResponse(
+                task=to_task_summary(task),
+                human_gate=to_approval_request_response(approval),
+            )
+        )
+    counts["TOTAL"] = sum(counts.values())
+    return HumanParticipationResponse(items=items, counts=counts)
 
 
 @router.get("/approval-requests/{approval_request_id}", response_model=ApprovalRequestResponse)

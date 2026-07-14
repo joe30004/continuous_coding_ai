@@ -12,7 +12,10 @@ from app.api import routes as api_routes
 from app.api.routes import get_repository, get_temporal_client
 from app.config import Settings, get_settings
 from app.db.repository import (
+    APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_CHANGES_REQUESTED,
+    APPROVAL_STATUS_PENDING,
+    APPROVAL_STATUS_REJECTED,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_RETRY_LATER,
@@ -485,6 +488,90 @@ def test_approval_request_api_lists_gets_approves_and_wakes_agent(sqlite_path):
     )
     assert conflict_response.status_code == 409
     assert len(temporal.handles[workflow_id].signals) == 1
+
+
+def test_project_human_participation_api_lists_task_human_gates(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    project, task = create_project_task(client, title="Human Participation", description="Review gate")
+    human_gate = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="medium",
+        risk_reason="Confirm requirements",
+        task_id=task["id"],
+        workflow_id=f"task-{task['id']}",
+        workflow_run_id="workflow-run-1",
+        metadata={"kind": "HUMAN_GATE", "gate_type": "requirement_confirmation"},
+    )
+    repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="HIGH",
+        risk_reason="Project agent approval",
+    )
+
+    response = client.get(f"/projects/{project['id']}/human-participation")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["counts"][APPROVAL_STATUS_PENDING] == 1
+    assert body["counts"]["TOTAL"] == 1
+    assert [item["human_gate"]["id"] for item in body["items"]] == [human_gate.id]
+    assert body["items"][0]["task"]["id"] == task["id"]
+    assert body["items"][0]["task"]["title"] == "Human Participation"
+
+
+
+def test_project_human_participation_api_filters_pending_and_handled(sqlite_path):
+    client = build_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    project, pending_task = create_project_task(client, title="Pending Gate", description="Review pending")
+    _project, approved_task = create_project_task(client, title="Approved Gate", description="Review approved")
+    _project, rejected_task = create_project_task(client, title="Rejected Gate", description="Review rejected")
+    pending = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="medium",
+        risk_reason="Pending review",
+        task_id=pending_task["id"],
+        metadata={"kind": "HUMAN_GATE", "gate_type": "pending"},
+    )
+    approved = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="medium",
+        risk_reason="Approved review",
+        task_id=approved_task["id"],
+        metadata={"kind": "HUMAN_GATE", "gate_type": "approved"},
+    )
+    rejected = repository.create_approval_request(
+        project_id=project["id"],
+        risk_level="medium",
+        risk_reason="Rejected review",
+        task_id=rejected_task["id"],
+        metadata={"kind": "HUMAN_GATE", "gate_type": "rejected"},
+    )
+    repository.approve_approval_request(approved.id, approved_by="ui")
+    repository.reject_approval_request(rejected.id, rejected_by="ui")
+
+    pending_response = client.get(
+        f"/projects/{project['id']}/human-participation?status={APPROVAL_STATUS_PENDING}"
+    )
+    handled_response = client.get(f"/projects/{project['id']}/human-participation?status=HANDLED")
+
+    assert pending_response.status_code == 200
+    assert [item["human_gate"]["id"] for item in pending_response.json()["items"]] == [pending.id]
+    assert handled_response.status_code == 200
+    handled_statuses = {item["human_gate"]["status"] for item in handled_response.json()["items"]}
+    assert handled_statuses == {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}
+    assert APPROVAL_STATUS_PENDING not in handled_statuses
+
+
+
+def test_project_human_participation_api_rejects_missing_project(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/projects/missing/human-participation")
+
+    assert response.status_code == 404
+
 
 
 def test_human_gate_api_lists_requests_changes_and_signals_task_workflow(sqlite_path):
@@ -1273,8 +1360,15 @@ def test_ui_prototype_renders(sqlite_path):
     assert 'data-route="backends"' in response.text
     assert 'data-route="backend-profiles"' in response.text
     assert 'data-route="tasks"' in response.text
+    assert 'data-route="human-participation"' in response.text
     assert 'data-route="logs"' in response.text
+    assert 'data-page="human-participation"' in response.text
     assert 'data-page="logs"' in response.text
+    assert "page-human-participation" in response.text
+    assert "human-participation-list" in response.text
+    assert "loadHumanParticipation" in response.text
+    assert "renderHumanParticipation" in response.text
+    assert "/projects/${state.selectedProjectId}/human-participation" in response.text
     assert "loadLogs" in response.text
     assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
@@ -1352,6 +1446,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         "backends",
         "backend-profiles",
         "tasks",
+        "human-participation",
     ]
     for route in sidebar_routes:
         assert f'data-route="{route}"' in response.text

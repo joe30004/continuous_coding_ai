@@ -20,7 +20,7 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.graph.schemas import GraphArtifact, GraphResult
-from app.graph.task_graph import GraphSideEffectEvent, GraphStepEvent
+from app.graph.task_graph import GraphStepEvent
 from app.platform_nodes.builtins import platform
 from app.temporal_app import activities
 

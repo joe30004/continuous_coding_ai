@@ -2214,6 +2214,37 @@ class TaskRepository:
             ).fetchall()
         return [_approval_request_from_row(row) for row in rows]
 
+    def list_human_gate_approval_requests(
+        self,
+        *,
+        project_id: str,
+        status: str | None = None,
+        limit: int = 200,
+    ) -> list[ApprovalRequestRecord]:
+        limit = max(1, min(limit, 200))
+        clauses = ["project_id = ?", "task_id IS NOT NULL"]
+        parameters: list[Any] = [project_id]
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM approval_requests
+                WHERE {' AND '.join(clauses)}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit * 5),
+            ).fetchall()
+        approvals = [_approval_request_from_row(row) for row in rows]
+        human_gates = [
+            approval
+            for approval in approvals
+            if (approval.metadata or {}).get("kind") == "HUMAN_GATE"
+        ]
+        return human_gates[:limit]
+
     def find_pending_human_gate_approval(
         self,
         *,

@@ -438,6 +438,16 @@ class ApprovalDecisionResponse(BaseModel):
     wake_status: str = "SKIPPED"
 
 
+class HumanParticipationItemResponse(BaseModel):
+    task: TaskSummary
+    human_gate: ApprovalRequestResponse
+
+
+class HumanParticipationResponse(BaseModel):
+    items: list[HumanParticipationItemResponse]
+    counts: dict[str, int]
+
+
 class FailureReasonSummary(BaseModel):
     reason: str
     count: int

@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.graph.schemas import STAGE_STATUS_COMPLETED, STAGE_STATUS_FAILED
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
+from app.observability.logging import get_logger, log_event
 from app.platform_nodes.agent_backends import (
     AgentBackendConfig,
     AgentPatchResponse,
@@ -15,7 +16,6 @@ from app.platform_nodes.agent_backends import (
     build_agent_patch_backend,
     build_agent_text_backend,
 )
-from app.observability.logging import get_logger, log_event
 from app.platform_nodes.agent_backends.profiles import (
     DEFAULT_PATCH_LOCAL_CLI_PROFILE,
     resolve_local_cli_backend_config,
