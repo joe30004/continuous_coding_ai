@@ -151,12 +151,92 @@ def test_apply_patch_rejects_conflicting_context(tmp_path):
     (tmp_path / "hello.txt").write_text("actual\n", encoding="utf-8")
     patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\n-old\n+new\n"
 
-    with pytest.raises(ValueError, match="does not match"):
+    with pytest.raises(ValueError, match="Patch removal does not match.*expected 'old'.*found 'actual'"):
         generic.apply_patch(
             make_state(tmp_path),
             generic.ApplyPatchConfig(patch=patch),
             {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
         )
+
+
+def test_apply_patch_matches_lf_patch_against_crlf_file(tmp_path):
+    (tmp_path / "hello.txt").write_text("old\r\nkeep\r\n", encoding="utf-8", newline="")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n"
+
+    generic.apply_patch(
+        make_state(tmp_path),
+        generic.ApplyPatchConfig(patch=patch),
+        {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+    )
+
+    with (tmp_path / "hello.txt").open(encoding="utf-8", newline="") as file:
+        assert file.read() == "new\r\nkeep\r\n"
+
+
+def test_apply_patch_relocates_hunk_when_context_is_unique(tmp_path):
+    (tmp_path / "hello.txt").write_text("prefix\nold\nkeep\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n"
+
+    generic.apply_patch(
+        make_state(tmp_path),
+        generic.ApplyPatchConfig(patch=patch),
+        {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+    )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "prefix\nnew\nkeep\n"
+
+
+def test_apply_patch_rejects_ambiguous_relocated_hunk(tmp_path):
+    (tmp_path / "hello.txt").write_text("prefix\nold\nkeep\nold\nkeep\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n"
+
+    with pytest.raises(ValueError, match="ambiguous"):
+        generic.apply_patch(
+            make_state(tmp_path),
+            generic.ApplyPatchConfig(patch=patch),
+            {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+        )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "prefix\nold\nkeep\nold\nkeep\n"
+
+
+def test_apply_patch_rejects_new_file_patch_for_existing_file(tmp_path):
+    (tmp_path / "hello.txt").write_text("old\n", encoding="utf-8")
+    patch = "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+new\n"
+
+    with pytest.raises(ValueError, match="creates existing file"):
+        generic.apply_patch(
+            make_state(tmp_path),
+            generic.ApplyPatchConfig(patch=patch),
+            {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+        )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "old\n"
+
+
+def test_apply_patch_creates_new_file_from_dev_null(tmp_path):
+    patch = "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1 @@\n+new\n"
+
+    generic.apply_patch(
+        make_state(tmp_path),
+        generic.ApplyPatchConfig(patch=patch),
+        {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+    )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "new\n"
+
+
+def test_apply_patch_handles_removed_line_that_looks_like_file_header(tmp_path):
+    (tmp_path / "hello.txt").write_text("before\n-- section\nafter\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,3 +1,2 @@\n before\n--- section\n after\n"
+
+    generic.apply_patch(
+        make_state(tmp_path),
+        generic.ApplyPatchConfig(patch=patch),
+        {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+    )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "before\nafter\n"
 
 
 def test_run_command_captures_success(tmp_path):

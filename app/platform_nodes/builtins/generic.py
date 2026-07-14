@@ -369,74 +369,227 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
     index = 0
     patched: dict[str, str] = {}
     while index < len(lines):
-        if not lines[index].startswith("--- "):
+        if not _is_patch_file_header(lines, index):
             index += 1
             continue
         old_header = lines[index]
-        if index + 1 >= len(lines) or not lines[index + 1].startswith("+++ "):
-            raise ValueError("Invalid unified diff: missing +++ header")
         new_header = lines[index + 1]
+        old_path = _patch_path(old_header[4:].strip())
         relative_path = _patch_path(new_header[4:].strip())
+        creates_file = old_path == "/dev/null"
         if relative_path == "/dev/null":
-            relative_path = _patch_path(old_header[4:].strip())
+            relative_path = old_path
         _safe_relative_path, target_path = _resolve_project_path(repo_root, relative_path)
+        if creates_file and target_path.exists():
+            raise ValueError(f"Patch creates existing file: {relative_path}")
         original_lines = (
             target_path.read_text(encoding="utf-8").splitlines(keepends=True)
             if target_path.exists()
             else []
         )
+        dominant_eol = _dominant_eol(original_lines)
         output_lines: list[str] = []
         source_position = 0
         index += 2
-        while index < len(lines) and not lines[index].startswith("--- "):
+        while index < len(lines) and not _is_patch_file_header(lines, index):
             if not lines[index].startswith("@@"):
                 index += 1
                 continue
+            hunk_header = lines[index].strip()
             match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
             if match is None:
-                raise ValueError(f"Invalid unified diff hunk header: {lines[index].strip()}")
+                raise ValueError(f"Invalid unified diff hunk header: {hunk_header}")
             old_start = int(match.group(1))
+            old_count = int(match.group(2) or "1")
+            if old_start == 0 and old_count == 0 and original_lines:
+                raise ValueError(f"Patch creates existing file: {relative_path}")
             hunk_start = max(old_start - 1, 0)
-            if hunk_start < source_position:
-                raise ValueError(f"Overlapping patch hunk for {relative_path}")
-            output_lines.extend(original_lines[source_position:hunk_start])
-            source_position = hunk_start
             index += 1
+            hunk_lines: list[str] = []
             while (
                 index < len(lines)
                 and not lines[index].startswith("@@")
-                and not lines[index].startswith("--- ")
+                and not _is_patch_file_header(lines, index)
             ):
-                line = lines[index]
-                if line.startswith(" "):
-                    expected = line[1:]
-                    if (
-                        source_position >= len(original_lines)
-                        or original_lines[source_position] != expected
-                    ):
-                        raise ValueError(f"Patch context does not match for {relative_path}")
-                    output_lines.append(original_lines[source_position])
-                    source_position += 1
-                elif line.startswith("-"):
-                    expected = line[1:]
-                    if (
-                        source_position >= len(original_lines)
-                        or original_lines[source_position] != expected
-                    ):
-                        raise ValueError(f"Patch removal does not match for {relative_path}")
-                    source_position += 1
-                elif line.startswith("+"):
-                    output_lines.append(line[1:])
-                elif line.startswith("\\ No newline at end of file"):
-                    pass
-                else:
-                    raise ValueError(f"Unsupported patch line for {relative_path}: {line!r}")
+                hunk_lines.append(lines[index])
                 index += 1
+
+            matched_start = _find_hunk_start(
+                original_lines,
+                hunk_lines,
+                hunk_start,
+                source_position,
+                relative_path,
+                hunk_header,
+            )
+            output_lines.extend(original_lines[source_position:matched_start])
+            source_position = matched_start
+            source_position = _apply_hunk_lines(
+                original_lines,
+                output_lines,
+                hunk_lines,
+                source_position,
+                relative_path,
+                hunk_header,
+                dominant_eol,
+            )
         output_lines.extend(original_lines[source_position:])
         patched[relative_path] = "".join(output_lines)
     if not patched:
         raise ValueError("Patch did not contain any file changes")
     return patched
+
+
+def _is_patch_file_header(lines: list[str], index: int) -> bool:
+    return (
+        index + 1 < len(lines)
+        and lines[index].startswith("--- ")
+        and lines[index + 1].startswith("+++ ")
+    )
+
+
+def _split_eol(line: str) -> tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    if line.endswith("\r"):
+        return line[:-1], "\r"
+    return line, ""
+
+
+def _line_body(line: str) -> str:
+    return _split_eol(line)[0]
+
+
+def _dominant_eol(lines: list[str]) -> str:
+    counts = {"\r\n": 0, "\n": 0, "\r": 0}
+    for line in lines:
+        _body, eol = _split_eol(line)
+        if eol:
+            counts[eol] += 1
+    return max(counts, key=counts.get) if any(counts.values()) else "\n"
+
+
+def _hunk_old_pattern(hunk_lines: list[str]) -> list[str]:
+    pattern: list[str] = []
+    for line in hunk_lines:
+        if line.startswith((" ", "-")):
+            pattern.append(_line_body(line[1:]))
+    return pattern
+
+
+def _find_hunk_start(
+    original_lines: list[str],
+    hunk_lines: list[str],
+    hunk_start: int,
+    source_position: int,
+    relative_path: str,
+    hunk_header: str,
+) -> int:
+    pattern = _hunk_old_pattern(hunk_lines)
+    if not pattern:
+        if hunk_start < source_position:
+            raise ValueError(f"Overlapping patch hunk for {relative_path} at {hunk_header}")
+        return hunk_start
+    if _old_pattern_matches(original_lines, pattern, hunk_start):
+        if hunk_start < source_position:
+            raise ValueError(f"Overlapping patch hunk for {relative_path} at {hunk_header}")
+        return hunk_start
+
+    candidates = [
+        position
+        for position in range(source_position, len(original_lines) - len(pattern) + 1)
+        if _old_pattern_matches(original_lines, pattern, position)
+    ]
+    if len(candidates) == 1:
+        return candidates[0]
+    if candidates:
+        raise ValueError(
+            f"Patch hunk is ambiguous for {relative_path} at {hunk_header}: "
+            f"matched {len(candidates)} locations"
+        )
+    return max(hunk_start, source_position)
+
+
+def _old_pattern_matches(original_lines: list[str], pattern: list[str], position: int) -> bool:
+    if position < 0 or position + len(pattern) > len(original_lines):
+        return False
+    return all(_line_body(original_lines[position + offset]) == expected for offset, expected in enumerate(pattern))
+
+
+def _apply_hunk_lines(
+    original_lines: list[str],
+    output_lines: list[str],
+    hunk_lines: list[str],
+    source_position: int,
+    relative_path: str,
+    hunk_header: str,
+    dominant_eol: str,
+) -> int:
+    previous_output_kind: str | None = None
+    for line in hunk_lines:
+        if line.startswith(" "):
+            expected = _line_body(line[1:])
+            if source_position >= len(original_lines) or _line_body(original_lines[source_position]) != expected:
+                raise ValueError(
+                    _patch_mismatch_message(
+                        "context",
+                        relative_path,
+                        hunk_header,
+                        source_position,
+                        expected,
+                        original_lines,
+                    )
+                )
+            output_lines.append(original_lines[source_position])
+            source_position += 1
+            previous_output_kind = "context"
+        elif line.startswith("-"):
+            expected = _line_body(line[1:])
+            if source_position >= len(original_lines) or _line_body(original_lines[source_position]) != expected:
+                raise ValueError(
+                    _patch_mismatch_message(
+                        "removal",
+                        relative_path,
+                        hunk_header,
+                        source_position,
+                        expected,
+                        original_lines,
+                    )
+                )
+            source_position += 1
+            previous_output_kind = "remove"
+        elif line.startswith("+"):
+            body, eol = _split_eol(line[1:])
+            output_lines.append(body + (dominant_eol if eol else ""))
+            previous_output_kind = "add"
+        elif line.startswith("\\ No newline at end of file"):
+            if previous_output_kind == "add" and output_lines:
+                output_lines[-1] = _line_body(output_lines[-1])
+        else:
+            raise ValueError(f"Unsupported patch line for {relative_path} at {hunk_header}: {line!r}")
+    return source_position
+
+
+def _patch_mismatch_message(
+    kind: str,
+    relative_path: str,
+    hunk_header: str,
+    source_position: int,
+    expected: str,
+    original_lines: list[str],
+) -> str:
+    actual = _line_body(original_lines[source_position]) if source_position < len(original_lines) else "<EOF>"
+    return (
+        f"Patch {kind} does not match for {relative_path} at {hunk_header} "
+        f"near line {source_position + 1}: expected {_short_preview(expected)!r}, "
+        f"found {_short_preview(actual)!r}"
+    )
+
+
+def _short_preview(value: str, limit: int = 120) -> str:
+    return value if len(value) <= limit else value[: limit - 3] + "..."
 
 
 def _patch_path(raw_path: str) -> str:
