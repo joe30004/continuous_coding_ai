@@ -1,4 +1,7 @@
+import re
+from datetime import datetime, timezone
 from inspect import isawaitable
+from pathlib import Path, PurePath
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
@@ -21,6 +24,8 @@ from app.api.schemas import (
     CreateProjectRequest,
     CreateTaskRequest,
     CreateWorkflowRequest,
+    DiagnosticLogReadResponse,
+    DiagnosticLogSummary,
     FireAutomationRuleRequest,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
@@ -311,9 +316,107 @@ def project_agent_observability_response(
     return ProjectAgentObservabilityResponse(**summary)
 
 
+_LOG_FILE_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+\.log(?:\.\d+)?$")
+_MAX_LOG_TAIL_CHARS = 200_000
+
+
+def _diagnostics_root(settings: Settings) -> Path:
+    return Path(settings.diagnostics_log_dir).resolve()
+
+
+def _diagnostics_modified_at(path: Path) -> str:
+    return datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
+
+
+def _is_allowed_log_name(log_name: str) -> bool:
+    if not log_name or log_name in {".", ".."}:
+        return False
+    if log_name != PurePath(log_name).name:
+        return False
+    if "/" in log_name or "\\" in log_name or ".." in log_name:
+        return False
+    return bool(_LOG_FILE_PATTERN.fullmatch(log_name))
+
+
+def _diagnostic_log_summary(path: Path) -> DiagnosticLogSummary:
+    stat = path.stat()
+    return DiagnosticLogSummary(
+        name=path.name,
+        size_bytes=stat.st_size,
+        modified_at=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+        rotated=bool(re.search(r"\.log\.\d+$", path.name)),
+    )
+
+
+def _safe_diagnostics_log_path(settings: Settings, log_name: str) -> Path:
+    if not _is_allowed_log_name(log_name):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
+    root = _diagnostics_root(settings)
+    raw_target = root / log_name
+    if raw_target.is_symlink():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
+    try:
+        target = raw_target.resolve(strict=True)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found") from exc
+    if root != target and root not in target.parents:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
+    if target.is_symlink() or not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
+    return target
+
+
+def _tail_text(path: Path, tail_chars: int) -> tuple[str, bool]:
+    data = path.read_bytes()
+    text = data.decode("utf-8", errors="replace")
+    if len(text) <= tail_chars:
+        return text, False
+    return text[-tail_chars:], True
+
+
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+@router.get("/diagnostics/logs", response_model=list[DiagnosticLogSummary])
+def list_diagnostics_logs(settings: SettingsDep) -> list[DiagnosticLogSummary]:
+    if not settings.diagnostics_enabled:
+        return []
+    root = _diagnostics_root(settings)
+    if not root.exists() or not root.is_dir():
+        return []
+    summaries = []
+    for path in root.iterdir():
+        if path.is_symlink() or not path.is_file() or not _is_allowed_log_name(path.name):
+            continue
+        summaries.append(_diagnostic_log_summary(path))
+    return sorted(summaries, key=lambda item: (item.name.count(".log."), item.name))
+
+
+@router.get("/diagnostics/logs/{log_name}", response_model=DiagnosticLogReadResponse)
+def read_diagnostics_log(
+    log_name: str,
+    settings: SettingsDep,
+    tail_chars: Annotated[int | None, Query(ge=1, le=_MAX_LOG_TAIL_CHARS)] = None,
+) -> DiagnosticLogReadResponse:
+    if not settings.diagnostics_enabled:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
+    path = _safe_diagnostics_log_path(settings, log_name)
+    requested_tail_chars = tail_chars or min(
+        max(1, settings.diagnostics_failure_tail_chars),
+        _MAX_LOG_TAIL_CHARS,
+    )
+    content, truncated = _tail_text(path, requested_tail_chars)
+    stat = path.stat()
+    return DiagnosticLogReadResponse(
+        name=path.name,
+        size_bytes=stat.st_size,
+        modified_at=_diagnostics_modified_at(path),
+        content=content,
+        tail_chars=requested_tail_chars,
+        truncated=truncated,
+    )
 
 
 @router.get("/ready")
@@ -1044,6 +1147,31 @@ def ui() -> str:
     .heartbeat-details { margin-top: 0.35rem; }
     .verify-output, .patch-preview { margin-top: 0.7rem; }
     .output-block pre { max-height: 18rem; }
+    .log-viewer-layout {
+      display: grid;
+      gap: 1rem;
+      grid-template-columns: minmax(220px, 0.35fr) minmax(0, 1fr);
+    }
+    .log-file-list {
+      display: grid;
+      gap: 0.45rem;
+    }
+    .log-file-button {
+      background: #fff;
+      border: 1px solid var(--border);
+      border-radius: 0.65rem;
+      cursor: pointer;
+      padding: 0.55rem 0.65rem;
+      text-align: left;
+    }
+    .log-file-button.active {
+      border-color: var(--primary);
+      box-shadow: 0 0 0 2px rgb(37 99 235 / 0.12);
+    }
+    .log-content {
+      max-height: 34rem;
+      min-height: 18rem;
+    }
     details { margin-top: 0.5rem; }
     pre {
       background: #0f172a;
@@ -1115,6 +1243,9 @@ def ui() -> str:
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
+        <a class="nav-link" data-route="logs" href="#/logs">
+          <span class="nav-icon">☰</span><span class="nav-label">日志</span>
+        </a>
       </nav>
       <div class="toolbar">
         <label class="auto-refresh">
@@ -1136,6 +1267,43 @@ def ui() -> str:
         </div>
         <section id="readiness-panel" class="status-grid"></section>
         <section id="summary-panel" class="summary-grid"></section>
+      </section>
+
+      <section id="page-logs" class="page" data-page="logs" hidden>
+        <div class="page-header">
+          <div>
+            <h2>日志</h2>
+            <p class="muted">查看本机 diagnostics 日志尾部内容；只读且限制返回大小。</p>
+          </div>
+          <div class="row">
+            <label>Tail chars
+              <input id="logs-tail-chars" type="number" min="1" max="200000" step="1000" value="4000">
+            </label>
+            <button id="logs-refresh-button" type="button">刷新日志</button>
+          </div>
+        </div>
+        <section class="log-viewer-layout">
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3>日志文件</h3>
+                <p class="muted">仅显示 .log 和轮转 .log.N 文件。</p>
+              </div>
+              <span id="logs-count" class="badge primary-soft">0 files</span>
+            </div>
+            <div id="logs-list" class="log-file-list"></div>
+          </div>
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3 id="logs-selected-title">未选择日志</h3>
+                <p id="logs-selected-meta" class="muted">选择左侧日志文件查看尾部内容。</p>
+              </div>
+              <span id="logs-truncated" class="badge">-</span>
+            </div>
+            <pre id="logs-content" class="log-content">暂无日志内容。</pre>
+          </div>
+        </section>
       </section>
 
       <section id="page-projects" class="page" data-page="projects" hidden>
@@ -1697,6 +1865,10 @@ def ui() -> str:
       loadedEditableWorkflowId: null,
       workflowEditFocus: null,
       workflowEditDefinition: null,
+      logs: [],
+      selectedLogName: null,
+      selectedLog: null,
+      logTailChars: 4000,
     };
     const messageArea = document.querySelector('#message-area');
 
@@ -1798,6 +1970,7 @@ def ui() -> str:
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
         'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
+        'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
@@ -1912,6 +2085,20 @@ def ui() -> str:
     function formatPayload(value) {
       if (value === null || value === undefined) return '';
       return JSON.stringify(value, null, 2);
+    }
+
+    function formatBytes(value) {
+      const bytes = Number(value || 0);
+      if (bytes < 1024) return `${bytes} B`;
+      if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+      return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+    }
+
+    function formatDateTime(value) {
+      if (!value) return '-';
+      const date = new Date(value);
+      if (Number.isNaN(date.getTime())) return value;
+      return date.toLocaleString();
     }
 
     function allTasks() {
@@ -6130,6 +6317,62 @@ def ui() -> str:
       }
     }
 
+    function preferredLogName(logs) {
+      const names = logs.map((log) => log.name);
+      if (names.includes(state.selectedLogName)) return state.selectedLogName;
+      if (names.includes('temporal-worker.log')) return 'temporal-worker.log';
+      if (names.includes('api.log')) return 'api.log';
+      return names[0] || null;
+    }
+
+    function renderLogs() {
+      document.querySelector('#logs-count').textContent = `${state.logs.length} files`;
+      const list = document.querySelector('#logs-list');
+      if (!state.logs.length) {
+        list.innerHTML = '<p class="muted">暂无可查看日志。请确认 diagnostics 已启用且日志目录存在。</p>';
+      } else {
+        list.innerHTML = state.logs.map((log) => `
+          <button class="log-file-button ${log.name === state.selectedLogName ? 'active' : ''}"
+            type="button" data-log-name="${escapeHtml(log.name)}">
+            <strong>${escapeHtml(log.name)}</strong>
+            <small class="muted">${formatBytes(log.size_bytes)} · ${formatDateTime(log.modified_at)}</small>
+          </button>
+        `).join('');
+      }
+
+      const selected = state.selectedLog;
+      document.querySelector('#logs-selected-title').textContent = selected?.name || '未选择日志';
+      document.querySelector('#logs-selected-meta').textContent = selected
+        ? `${formatBytes(selected.size_bytes)} · modified ${formatDateTime(selected.modified_at)} · tail ${selected.tail_chars} chars`
+        : '选择左侧日志文件查看尾部内容。';
+      const truncated = document.querySelector('#logs-truncated');
+      truncated.textContent = selected ? (selected.truncated ? '已截断' : '完整') : '-';
+      truncated.className = selected?.truncated ? 'badge warn' : 'badge primary-soft';
+      document.querySelector('#logs-content').textContent = selected?.content || '暂无日志内容。';
+    }
+
+    async function loadLogs() {
+      state.logTailChars = Math.min(
+        200000,
+        Math.max(1, Number(document.querySelector('#logs-tail-chars').value || state.logTailChars || 4000)),
+      );
+      const logs = await api('/diagnostics/logs');
+      state.logs = logs;
+      state.selectedLogName = preferredLogName(logs);
+      state.selectedLog = null;
+      if (state.selectedLogName) {
+        state.selectedLog = await api(
+          `/diagnostics/logs/${encodeURIComponent(state.selectedLogName)}?tail_chars=${state.logTailChars}`,
+        );
+      }
+      renderLogs();
+    }
+
+    async function selectLog(logName) {
+      state.selectedLogName = logName;
+      await loadLogs();
+    }
+
     async function createProject(event) {
       event.preventDefault();
       clearMessage();
@@ -6214,6 +6457,8 @@ def ui() -> str:
           } else {
             renderEmptyTaskDetail();
           }
+        } else if (state.route === 'logs') {
+          await loadLogs();
         }
       } catch (error) {
         showMessage(`刷新失败：${error.message}`, 'bad');
@@ -6355,6 +6600,13 @@ def ui() -> str:
       bindRequired('#validate-backend-profiles-button', 'click', validateBackendProfiles);
       bindRequired('#save-backend-profiles-button', 'click', saveBackendProfiles);
       bindRequired('#reload-backend-profiles-button', 'click', loadBackendProfiles);
+      bindRequired('#logs-refresh-button', 'click', () => loadLogs());
+      bindRequired('#logs-tail-chars', 'change', () => loadLogs());
+      requiredElement('#logs-list').addEventListener('click', async (event) => {
+        const button = event.target.closest('[data-log-name]');
+        if (!button) return;
+        await selectLog(button.dataset.logName);
+      });
       bindRequired('#refresh-button', 'click', () => refreshCurrentPage());
       bindRequired('#auto-refresh', 'change', (event) => {
         setAutoRefresh(event.target.checked);

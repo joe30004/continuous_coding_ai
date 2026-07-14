@@ -105,6 +105,22 @@ class TaskPipelineStepResponse(BaseModel):
     updated_at: str
 
 
+class DiagnosticLogSummary(BaseModel):
+    name: str
+    size_bytes: int
+    modified_at: str
+    rotated: bool = False
+
+
+class DiagnosticLogReadResponse(BaseModel):
+    name: str
+    size_bytes: int
+    modified_at: str
+    content: str
+    tail_chars: int
+    truncated: bool
+
+
 class WorkflowRunResponse(BaseModel):
     id: str
     task_id: str

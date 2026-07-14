@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import subprocess
@@ -936,6 +937,76 @@ def test_task_start_temporal_failure_records_local_failed_intent(sqlite_path):
     ]
 
 
+def test_diagnostics_logs_list_and_read_tail(sqlite_path, tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "api.log").write_bytes(b"alpha\nbeta\ngamma\n")
+    (log_dir / "temporal-worker.log.1").write_bytes(b"rotated\n")
+    (log_dir / "notes.txt").write_bytes(b"ignore\n")
+    settings = Settings(sqlite_path=sqlite_path, diagnostics_log_dir=str(log_dir))
+    client = build_client(sqlite_path, settings_override=lambda: settings)
+
+    response = client.get("/diagnostics/logs")
+
+    assert response.status_code == 200
+    names = [item["name"] for item in response.json()]
+    assert names == ["api.log", "temporal-worker.log.1"]
+
+    read_response = client.get("/diagnostics/logs/api.log", params={"tail_chars": 6})
+
+    assert read_response.status_code == 200
+    body = read_response.json()
+    assert body["name"] == "api.log"
+    assert body["content"] == "gamma\n"
+    assert body["tail_chars"] == 6
+    assert body["truncated"] is True
+
+
+def test_diagnostics_logs_rejects_unsafe_names(sqlite_path, tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "api.log").write_text("ok\n", encoding="utf-8")
+    settings = Settings(sqlite_path=sqlite_path, diagnostics_log_dir=str(log_dir))
+    client = build_client(sqlite_path, settings_override=lambda: settings)
+
+    for name in ("..%2Fsecret.log", "foo%2Fbar.log", "foo%5Cbar.log", "secret.txt"):
+        response = client.get(f"/diagnostics/logs/{name}")
+        assert response.status_code == 404
+
+
+def test_diagnostics_logs_disabled_returns_no_logs(sqlite_path, tmp_path):
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    (log_dir / "api.log").write_text("ok\n", encoding="utf-8")
+    settings = Settings(
+        sqlite_path=sqlite_path,
+        diagnostics_enabled=False,
+        diagnostics_log_dir=str(log_dir),
+    )
+    client = build_client(sqlite_path, settings_override=lambda: settings)
+
+    assert client.get("/diagnostics/logs").json() == []
+    assert client.get("/diagnostics/logs/api.log").status_code == 404
+
+
+def test_diagnostics_logs_rejects_symlinks(sqlite_path, tmp_path):
+    if not hasattr(os, "symlink"):
+        pytest.skip("symlinks are not supported on this platform")
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    target = tmp_path / "secret.log"
+    target.write_text("secret\n", encoding="utf-8")
+    try:
+        os.symlink(target, log_dir / "api.log")
+    except (OSError, NotImplementedError):
+        pytest.skip("symlink creation is not permitted")
+    settings = Settings(sqlite_path=sqlite_path, diagnostics_log_dir=str(log_dir))
+    client = build_client(sqlite_path, settings_override=lambda: settings)
+
+    assert client.get("/diagnostics/logs").json() == []
+    assert client.get("/diagnostics/logs/api.log").status_code == 404
+
+
 def test_health_remains_ok(sqlite_path):
     client = build_client(sqlite_path)
 
@@ -1202,6 +1273,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert 'data-route="backends"' in response.text
     assert 'data-route="backend-profiles"' in response.text
     assert 'data-route="tasks"' in response.text
+    assert 'data-route="logs"' in response.text
+    assert 'data-page="logs"' in response.text
+    assert "loadLogs" in response.text
+    assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
     assert "'task-detail'" in response.text
     assert "navigate('task-detail')" in response.text
