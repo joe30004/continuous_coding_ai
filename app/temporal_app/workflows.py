@@ -7,7 +7,7 @@ from temporalio.common import RetryPolicy
 from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
 
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=30)
-GRAPH_ACTIVITY_TIMEOUT = timedelta(minutes=5)
+GRAPH_ACTIVITY_TIMEOUT = timedelta(minutes=12)
 PROJECT_AGENT_ACTIVITY_TIMEOUT = timedelta(minutes=2)
 PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)

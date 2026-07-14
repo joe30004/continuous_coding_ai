@@ -40,7 +40,7 @@ PROJECT_CONTEXT = {
     "repo_path": "/repo/project",
     "default_branch": "main",
     "verify_command": "python -m pytest",
-    "verify_timeout_seconds": 120.0,
+    "verify_timeout_seconds": 600.0,
 }
 
 
@@ -480,7 +480,7 @@ def test_graph_returns_succeeded_with_real_verify_payload(monkeypatch):
     assert captured == {
         "command": "python -m pytest",
         "cwd": "/repo/project",
-        "timeout_seconds": 120.0,
+        "timeout_seconds": 600.0,
     }
     assert result.artifacts[0].payload["project"] == {
         "id": "project-1",

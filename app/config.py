@@ -26,7 +26,7 @@ class Settings(BaseSettings):
     worker_reconcile_interval_seconds: float = 30.0
     worker_runtime_component_name: str = "temporal-worker"
     verify_command: str = "python -m pytest"
-    verify_timeout_seconds: float = 120.0
+    verify_timeout_seconds: float = 600.0
     claude_model: str = "claude-opus-4-8"
     claude_max_tokens: int = 64000
     claude_effort: str = "high"

@@ -287,7 +287,7 @@ async def test_run_task_graph_passes_project_context(sqlite_path, monkeypatch):
         "repo_path": "D:/work/prj_task_manager",
         "default_branch": "master",
         "verify_command": "python -m pytest",
-        "verify_timeout_seconds": 120.0,
+        "verify_timeout_seconds": 600.0,
         "human_gate_decisions": [],
     }
 
