@@ -164,6 +164,41 @@ def test_task_delivery_report_api_returns_latest_report(sqlite_path):
 
 
 
+def test_task_detail_can_omit_delivery_report_payload(sqlite_path):
+    client = build_client(sqlite_path)
+    _project, task = create_project_task(client)
+    repository = TaskRepository(sqlite_path)
+    report = repository.create_artifact(
+        task["id"],
+        "DELIVERY_REPORT",
+        "Large report",
+        {"summary": "full", "large": ["payload"]},
+    )
+
+    detail_response = client.get(
+        f"/tasks/{task['id']}?include_delivery_report_payload=false"
+    )
+    report_response = client.get(f"/tasks/{task['id']}/delivery-report")
+
+    assert detail_response.status_code == 200
+    detail_body = detail_response.json()
+    assert detail_body["artifacts"] == [
+        {
+            "id": report.id,
+            "type": "DELIVERY_REPORT",
+            "name": "Large report",
+            "payload": {},
+            "workflow_run_id": None,
+            "node_run_id": None,
+            "idempotency_key": None,
+            "created_at": report.created_at,
+        }
+    ]
+    assert report_response.status_code == 200
+    assert report_response.json()["payload"] == {"summary": "full", "large": ["payload"]}
+
+
+
 def test_task_delivery_report_api_returns_404_when_missing(sqlite_path):
     client = build_client(sqlite_path)
     _project, task = create_project_task(client)
@@ -1311,6 +1346,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "要求修改" in response.text
     assert "拒绝" in response.text
     assert "Raw artifact JSON" in response.text
+    assert "task-delivery-report" in response.text
+    assert "renderDeliveryReportLink" in response.text
+    assert "/tasks/${encodeURIComponent(taskId)}/delivery-report" in response.text
+    assert "include_delivery_report_payload=false" in response.text
     assert "app-shell" in response.text
     assert "sidebar" in response.text
     assert "main-content" in response.text
@@ -1373,7 +1412,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
     assert "'task-detail'" in response.text
-    assert "navigate('task-detail')" in response.text
+    assert "navigateTaskDetail" in response.text
     assert "renderDeliveryReport" in response.text
     assert "交付总结" in response.text
     assert "人工审批记录" in response.text

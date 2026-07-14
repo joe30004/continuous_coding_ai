@@ -1830,6 +1830,26 @@ def ui() -> str:
           <p class="muted">请先在任务页选择或创建一个任务。</p>
         </section>
       </section>
+
+      <section id="page-task-delivery-report" class="page" data-page="task-delivery-report" hidden>
+        <div class="page-header">
+          <div>
+            <h2>交付报告</h2>
+            <p class="muted">单独加载 DELIVERY_REPORT，避免在任务详情页渲染大型内容。</p>
+          </div>
+          <a id="delivery-report-back-link" class="nav-link" href="#/tasks">返回任务详情</a>
+        </div>
+        <section class="panel stack">
+          <div id="delivery-report-summary">
+            <h2>交付报告</h2>
+            <p class="muted">请先从任务详情页打开交付报告。</p>
+          </div>
+          <details>
+            <summary>Raw delivery report JSON</summary>
+            <pre id="delivery-report-raw" class="log-content"></pre>
+          </details>
+        </section>
+      </section>
     </main>
   </div>
   <script>
@@ -1914,6 +1934,7 @@ def ui() -> str:
       selectedTaskId: null,
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
+      selectedDeliveryReport: null,
       humanParticipation: [],
       humanParticipationCounts: {},
       humanParticipationFilter: 'ALL',
@@ -2027,12 +2048,17 @@ def ui() -> str:
       return decodeURIComponent(parts[0]);
     }
 
+    function taskIdFromRouteParts(parts) {
+      if (!parts.length) return null;
+      return decodeURIComponent(parts[0]);
+    }
+
     function getRouteFromHash() {
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
         'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
-        'human-participation', 'logs',
+        'task-delivery-report', 'human-participation', 'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
@@ -2041,6 +2067,10 @@ def ui() -> str:
       }
       if (route === 'builtin-detail') {
         state.selectedBuiltinKey = builtinKeyFromRouteParts(parts);
+      }
+      if (['task-detail', 'task-delivery-report'].includes(route)) {
+        const taskId = taskIdFromRouteParts(parts);
+        if (taskId) state.selectedTaskId = taskId;
       }
       return route;
     }
@@ -2091,6 +2121,34 @@ def ui() -> str:
       return `#/builtin-detail/${encodeURIComponent(key)}`;
     }
 
+    function taskDetailRouteHash(taskId) {
+      return taskId ? `#/task-detail/${encodeURIComponent(taskId)}` : '#/task-detail';
+    }
+
+    function taskDeliveryReportRouteHash(taskId) {
+      return taskId ? `#/task-delivery-report/${encodeURIComponent(taskId)}` : '#/tasks';
+    }
+
+    function navigateTaskDetail(taskId = state.selectedTaskId) {
+      if (taskId) state.selectedTaskId = taskId;
+      const nextHash = taskDetailRouteHash(state.selectedTaskId);
+      if (location.hash === nextHash) {
+        renderRoute();
+        return;
+      }
+      location.hash = nextHash;
+    }
+
+    function navigateTaskDeliveryReport(taskId = state.selectedTaskId) {
+      if (taskId) state.selectedTaskId = taskId;
+      const nextHash = taskDeliveryReportRouteHash(state.selectedTaskId);
+      if (location.hash === nextHash) {
+        renderRoute();
+        return;
+      }
+      location.hash = nextHash;
+    }
+
     function navigateBuiltinDetail(key = state.selectedBuiltinKey) {
       if (key) state.selectedBuiltinKey = key;
       const nextHash = builtinRouteHash(state.selectedBuiltinKey);
@@ -2106,6 +2164,17 @@ def ui() -> str:
         <h2>任务详情</h2>
         <p class="muted">请先在任务页选择或创建一个任务。</p>
       `;
+    }
+
+    function renderEmptyDeliveryReport(message = '请先从任务详情页打开交付报告。') {
+      document.querySelector('#delivery-report-back-link').href = state.selectedTaskId
+        ? taskDetailRouteHash(state.selectedTaskId)
+        : '#/tasks';
+      document.querySelector('#delivery-report-summary').innerHTML = `
+        <h2>交付报告</h2>
+        <p class="muted">${escapeHtml(message)}</p>
+      `;
+      document.querySelector('#delivery-report-raw').textContent = '';
     }
 
     function applySidebarState() {
@@ -2133,13 +2202,16 @@ def ui() -> str:
           ? 'workflows'
           : state.route === 'builtin-detail'
             ? 'builtins'
-            : state.route === 'task-detail'
+            : ['task-detail', 'task-delivery-report'].includes(state.route)
               ? 'tasks'
               : state.route;
         link.classList.toggle('active', link.dataset.route === activeRoute);
       });
       if (state.route === 'task-detail' && !state.selectedTaskId) {
         renderEmptyTaskDetail();
+      }
+      if (state.route === 'task-delivery-report' && !state.selectedTaskId) {
+        renderEmptyDeliveryReport();
       }
       if (refresh) await refreshCurrentPage({ keepMessage: true });
     }
@@ -5746,7 +5818,28 @@ def ui() -> str:
       `;
     }
 
+    function renderDeliveryReportLink(taskId, artifact = null) {
+      if (!taskId || !artifact) return '';
+      const href = taskDeliveryReportRouteHash(taskId);
+      return `
+        <article class="artifact">
+          <div class="row">
+            <div>
+              <strong>交付报告已生成</strong>
+              <p class="muted">${escapeHtml(artifact.type || 'DELIVERY_REPORT')} · ${escapeHtml(artifact.name || `Artifact ${artifact.id}`)}</p>
+              <small class="muted">${escapeHtml(artifact.created_at || '')}</small>
+            </div>
+            <a class="nav-link" href="${escapeHtml(href)}">查看交付报告</a>
+          </div>
+          <p class="muted">报告可能较大，将在独立页面按需加载完整内容。</p>
+        </article>
+      `;
+    }
+
     function renderArtifact(artifact) {
+      if (artifact.type === 'DELIVERY_REPORT') {
+        return renderDeliveryReportLink(state.selectedTaskId, artifact);
+      }
       const payload = formatPayload(artifact.payload);
       const stage = artifactStage(artifact);
       const stageStatus = artifactStageStatus(artifact);
@@ -6199,7 +6292,7 @@ def ui() -> str:
       )).join('');
       const humanGatesHtml = renderHumanGates(state.selectedTaskHumanGates);
       const deliveryReport = latestArtifactOfType(artifacts, 'DELIVERY_REPORT');
-      const deliveryReportHtml = deliveryReport ? renderDeliveryReport(deliveryReport.payload) : '';
+      const deliveryReportHtml = renderDeliveryReportLink(task.id, deliveryReport);
       const pipelineStagesHtml = renderPipelineStages(detail);
       const workflowDefinitionText = (detail.pipeline_steps || []).length
         ? 'Human Gate Pipeline'
@@ -6271,7 +6364,7 @@ def ui() -> str:
     async function selectTask(taskId, { navigateToDetail = true } = {}) {
       state.selectedTaskId = taskId;
       renderBoard();
-      const detail = await api(`/tasks/${taskId}`);
+      const detail = await api(`/tasks/${encodeURIComponent(taskId)}?include_delivery_report_payload=false`);
       state.selectedTaskDetail = detail;
       try {
         state.selectedTaskHumanGates = await api(`/tasks/${taskId}/human-gates`);
@@ -6286,7 +6379,34 @@ def ui() -> str:
         showMessage(`Workflow 详情加载失败：${error.message}`, 'warn');
       }
       renderDetail(detail, workflowDefinition);
-      if (navigateToDetail) navigate('task-detail');
+      if (navigateToDetail) navigateTaskDetail(taskId);
+    }
+
+    async function loadTaskDeliveryReport() {
+      const taskId = state.selectedTaskId;
+      if (!taskId) {
+        renderEmptyDeliveryReport('缺少任务 ID。请从任务详情页进入交付报告。');
+        return;
+      }
+      const backLink = document.querySelector('#delivery-report-back-link');
+      const summaryTarget = document.querySelector('#delivery-report-summary');
+      const rawTarget = document.querySelector('#delivery-report-raw');
+      backLink.href = taskDetailRouteHash(taskId);
+      summaryTarget.innerHTML = '<p class="muted">正在加载交付报告...</p>';
+      rawTarget.textContent = '';
+      const artifact = await api(`/tasks/${encodeURIComponent(taskId)}/delivery-report`);
+      state.selectedDeliveryReport = artifact;
+      summaryTarget.innerHTML = `
+        <div class="row">
+          <div>
+            <h2>${escapeHtml(artifact.name || 'Delivery report')}</h2>
+            <p class="muted">${escapeHtml(artifact.type)} · Artifact ${escapeHtml(artifact.id)} · ${escapeHtml(artifact.created_at || '')}</p>
+          </div>
+          <span class="badge primary-soft">${escapeHtml(artifact.type || 'DELIVERY_REPORT')}</span>
+        </div>
+        ${renderDeliveryReport(artifact.payload)}
+      `;
+      rawTarget.textContent = formatPayload(artifact.payload);
     }
 
     function updateTaskExecutionMode() {
@@ -6673,6 +6793,12 @@ def ui() -> str:
             await selectTask(state.selectedTaskId, { navigateToDetail: false });
           } else {
             renderEmptyTaskDetail();
+          }
+        } else if (state.route === 'task-delivery-report') {
+          if (state.selectedTaskId) {
+            await loadTaskDeliveryReport();
+          } else {
+            renderEmptyDeliveryReport('缺少任务 ID。请从任务详情页进入交付报告。');
           }
         } else if (state.route === 'logs') {
           await loadLogs();
@@ -7970,14 +8096,29 @@ def get_task_delivery_report(task_id: str, repository: RepositoryDep) -> Artifac
 
 
 @router.get("/tasks/{task_id}", response_model=TaskDetailResponse)
-def get_task(task_id: str, repository: RepositoryDep) -> TaskDetailResponse:
+def get_task(
+    task_id: str,
+    repository: RepositoryDep,
+    include_delivery_report_payload: bool = True,
+) -> TaskDetailResponse:
     detail = repository.get_task_detail(task_id)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    artifacts = [
+        ArtifactResponse(
+            **{
+                **artifact.__dict__,
+                "payload": {}
+                if artifact.type == "DELIVERY_REPORT" and not include_delivery_report_payload
+                else artifact.payload,
+            }
+        )
+        for artifact in detail.artifacts
+    ]
     return TaskDetailResponse(
         task=to_task_response(detail.task),
         events=[TaskEventResponse(**event.__dict__) for event in detail.events],
-        artifacts=[ArtifactResponse(**artifact.__dict__) for artifact in detail.artifacts],
+        artifacts=artifacts,
         pipeline_steps=[to_task_pipeline_step_response(step) for step in detail.pipeline_steps],
         workflow_runs=[to_workflow_run_response(run) for run in detail.workflow_runs],
         workflow_node_runs=[
