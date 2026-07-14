@@ -4,6 +4,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from app.observability.logging import bounded_text_tail, get_logger, log_event
 from app.platform_nodes.agent_backends.base import (
     AgentBackendEmptyOutputError,
     AgentBackendError,
@@ -14,6 +15,12 @@ from app.platform_nodes.agent_backends.base import (
 )
 
 _MAX_ERROR_CHARS = 4000
+
+logger = get_logger(__name__)
+
+
+def _duration_ms(started_at: float) -> float:
+    return round((time.monotonic() - started_at) * 1000, 3)
 
 
 def _limit_message(text: str) -> str:
@@ -144,6 +151,14 @@ class LocalCliBackend:
             system_prompt=self.system_prompt,
         )
         started_at = time.monotonic()
+        log_event(
+            logger,
+            "agent.local_cli.started",
+            command=self.command,
+            cwd=str(repo_root),
+            timeout_seconds=self.timeout_seconds,
+            stdin_provided=invocation.stdin is not None,
+        )
         try:
             completed = _run_with_executable_fallback(
                 invocation.command,
@@ -158,11 +173,31 @@ class LocalCliBackend:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
+            log_event(
+                logger,
+                "agent.local_cli.timeout",
+                level="warning",
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=_duration_ms(started_at),
+            )
             raise AgentBackendTimeoutError(
                 f"Agent CLI timed out after {self.timeout_seconds} seconds"
             ) from exc
         except OSError as exc:
             message = _limit_message(str(exc))
+            log_event(
+                logger,
+                "agent.local_cli.start_failed",
+                level="warning",
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                error_type=type(exc).__name__,
+                error=message,
+                duration_ms=_duration_ms(started_at),
+            )
             raise AgentBackendError(f"Agent CLI failed to start: {message}") from exc
         latency_seconds = time.monotonic() - started_at
         stdout = completed.stdout or ""
@@ -177,13 +212,50 @@ class LocalCliBackend:
             latency_seconds=latency_seconds,
         )
 
+        log_event(
+            logger,
+            "agent.local_cli.completed",
+            command=self.command,
+            cwd=str(repo_root),
+            timeout_seconds=self.timeout_seconds,
+            exit_code=completed.returncode,
+            stdout_bytes=usage.stdout_bytes,
+            stderr_bytes=usage.stderr_bytes,
+            duration_ms=round(latency_seconds * 1000, 3),
+        )
+
         if completed.returncode != 0:
             error_text = stderr.strip() or stdout.strip()
             message = _limit_message(error_text) or f"exit {completed.returncode}"
+            log_event(
+                logger,
+                "agent.local_cli.failed",
+                level="warning",
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                exit_code=completed.returncode,
+                stdout_bytes=usage.stdout_bytes,
+                stderr_bytes=usage.stderr_bytes,
+                failure_tail=bounded_text_tail(error_text, max_chars=_MAX_ERROR_CHARS),
+                duration_ms=round(latency_seconds * 1000, 3),
+            )
             raise AgentBackendError("Agent CLI failed: " + message)
 
         text = _output_text(stdout)
         if not text:
+            log_event(
+                logger,
+                "agent.local_cli.empty_output",
+                level="warning",
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                exit_code=completed.returncode,
+                stdout_bytes=usage.stdout_bytes,
+                stderr_bytes=usage.stderr_bytes,
+                duration_ms=round(latency_seconds * 1000, 3),
+            )
             raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
 
         return AgentTextResponse(text=text, usage=usage)

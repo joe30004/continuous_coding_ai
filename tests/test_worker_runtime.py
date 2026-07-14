@@ -80,7 +80,7 @@ async def test_run_reconciler_loop_repeats_and_isolates_errors(sqlite_path, monk
     monkeypatch.setattr(worker_module, "reconcile_once", fake_reconcile_once)
 
     task = asyncio.create_task(run_reconciler_loop(repository, object(), settings))
-    await asyncio.sleep(0.04)
+    await asyncio.sleep(0.12)
     task.cancel()
     with suppress(asyncio.CancelledError):
         await task

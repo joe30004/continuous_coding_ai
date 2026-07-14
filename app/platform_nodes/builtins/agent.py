@@ -1,3 +1,4 @@
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -14,6 +15,7 @@ from app.platform_nodes.agent_backends import (
     build_agent_patch_backend,
     build_agent_text_backend,
 )
+from app.observability.logging import get_logger, log_event
 from app.platform_nodes.agent_backends.profiles import (
     DEFAULT_PATCH_LOCAL_CLI_PROFILE,
     resolve_local_cli_backend_config,
@@ -21,7 +23,13 @@ from app.platform_nodes.agent_backends.profiles import (
 from app.platform_nodes.builtins import generic
 from app.workflows.compiler import NodeFailedWithState
 
+logger = get_logger(__name__)
+
 EffortLevel = Literal["low", "medium", "high", "xhigh", "max"]
+
+
+def _duration_ms(started_at: float) -> float:
+    return round((time.monotonic() - started_at) * 1000, 3)
 
 
 def _default_patch_local_cli_backend() -> LocalCliBackendConfig:
@@ -458,9 +466,35 @@ def _run_agent_implement(
     )
     prompt = _build_patch_prompt(state, config, instruction)
     _ensure_project_budget_available(state)
+    started_at = time.monotonic()
+    log_event(
+        logger,
+        "agent.patch_generation.started",
+        task_id=state["task_id"],
+        source=source,
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+    )
     try:
         patch_result = _generate_extractable_patch(prompt, config, repo_root, permissions)
     except PatchExtractionFailure as exc:
+        log_event(
+            logger,
+            "agent.patch_generation.failed",
+            level="warning",
+            task_id=state["task_id"],
+            source=source,
+            backend_type=config.backend.type,
+            model=config.model,
+            effort=config.effort,
+            initial_request_id=exc.initial_response.request_id,
+            retry_request_id=_retry_request_id(exc.retry_response),
+            retry_attempted=exc.retry_response is not None,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            duration_ms=_duration_ms(started_at),
+        )
         failed_state = _append_patch_extraction_failed_artifact(
             state,
             config,
@@ -473,6 +507,22 @@ def _run_agent_implement(
     patch_text = patch_result.patch_text
     patched_files = generic._parse_unified_patch(patch_text, repo_root)
     touched_files = sorted(patched_files)
+    log_event(
+        logger,
+        "agent.patch_generation.completed",
+        task_id=state["task_id"],
+        source=source,
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+        request_id=response.request_id,
+        initial_request_id=patch_result.initial_response.request_id,
+        retry_request_id=_retry_request_id(patch_result.retry_response),
+        retry_attempted=patch_result.retry_attempted,
+        retry_succeeded=patch_result.retry_succeeded,
+        touched_file_count=len(touched_files),
+        duration_ms=_duration_ms(started_at),
+    )
 
     for relative_path in touched_files:
         _ensure_agent_path_allowed(relative_path, config.allowed_paths)
@@ -1052,12 +1102,41 @@ def _generate_extractable_patch(
     repo_root: Path,
     permissions: dict[str, Any],
 ) -> PatchExtractionResult:
+    started_at = time.monotonic()
+    log_event(
+        logger,
+        "agent.patch_extraction.initial_started",
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+    )
     initial_response = _generate_patch_response(prompt, config, repo_root, permissions)
     try:
         patch_text = _extract_unified_diff(initial_response.text)
     except ValueError as initial_exc:
         initial_error = str(initial_exc)
+        log_event(
+            logger,
+            "agent.patch_extraction.initial_failed",
+            level="warning",
+            backend_type=config.backend.type,
+            model=config.model,
+            effort=config.effort,
+            request_id=initial_response.request_id,
+            error_type=type(initial_exc).__name__,
+            error=initial_error,
+            duration_ms=_duration_ms(started_at),
+        )
     else:
+        log_event(
+            logger,
+            "agent.patch_extraction.initial_completed",
+            backend_type=config.backend.type,
+            model=config.model,
+            effort=config.effort,
+            request_id=initial_response.request_id,
+            duration_ms=_duration_ms(started_at),
+        )
         return PatchExtractionResult(
             patch_text=patch_text,
             response=initial_response,
@@ -1067,18 +1146,50 @@ def _generate_extractable_patch(
             retry_error=None,
         )
 
+    log_event(
+        logger,
+        "agent.patch_extraction.retry_started",
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+        initial_request_id=initial_response.request_id,
+    )
     retry_prompt = _build_patch_retry_prompt(prompt, initial_response.text, initial_error)
     retry_response = _generate_patch_response(retry_prompt, config, repo_root, permissions)
     try:
         patch_text = _extract_unified_diff(retry_response.text)
     except ValueError as retry_exc:
+        retry_error = str(retry_exc)
+        log_event(
+            logger,
+            "agent.patch_extraction.retry_failed",
+            level="warning",
+            backend_type=config.backend.type,
+            model=config.model,
+            effort=config.effort,
+            initial_request_id=initial_response.request_id,
+            retry_request_id=retry_response.request_id,
+            error_type=type(retry_exc).__name__,
+            error=retry_error,
+            duration_ms=_duration_ms(started_at),
+        )
         raise PatchExtractionFailure(
             initial_response=initial_response,
             retry_response=retry_response,
             initial_error=initial_error,
-            retry_error=str(retry_exc),
+            retry_error=retry_error,
         ) from retry_exc
 
+    log_event(
+        logger,
+        "agent.patch_extraction.retry_completed",
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+        initial_request_id=initial_response.request_id,
+        retry_request_id=retry_response.request_id,
+        duration_ms=_duration_ms(started_at),
+    )
     return PatchExtractionResult(
         patch_text=patch_text,
         response=retry_response,
@@ -1151,13 +1262,45 @@ def _generate_patch_response(
     repo_root: Path,
     permissions: dict[str, Any],
 ) -> AgentPatchResponse:
+    started_at = time.monotonic()
     backend = build_agent_patch_backend(
         config,
         system_prompt=SYSTEM_PROMPT,
         output_label="implementation patch",
     )
-    _ensure_backend_command_allowed(config, permissions)
-    return backend.generate_patch(prompt=prompt, repo_root=repo_root)
+    log_event(
+        logger,
+        "agent.patch_response.started",
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+    )
+    try:
+        _ensure_backend_command_allowed(config, permissions)
+        response = backend.generate_patch(prompt=prompt, repo_root=repo_root)
+    except Exception as exc:
+        log_event(
+            logger,
+            "agent.patch_response.failed",
+            level="warning",
+            backend_type=config.backend.type,
+            model=config.model,
+            effort=config.effort,
+            error_type=type(exc).__name__,
+            error=str(exc),
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "agent.patch_response.completed",
+        backend_type=config.backend.type,
+        model=config.model,
+        effort=config.effort,
+        request_id=response.request_id,
+        duration_ms=_duration_ms(started_at),
+    )
+    return response
 
 
 def _generate_backend_response(

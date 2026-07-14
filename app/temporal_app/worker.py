@@ -1,4 +1,5 @@
 import asyncio
+import time
 from contextlib import suppress
 
 from temporalio.worker import Worker
@@ -11,6 +12,7 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.db.schema import init_db
+from app.observability.logging import configure_logging, get_logger, log_event, log_exception
 from app.services.reconciler import reconcile_once
 from app.temporal_app.activities import (
     complete_pipeline_step,
@@ -41,6 +43,8 @@ from app.temporal_app.project_agent_activities import (
 )
 from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
 
+logger = get_logger(__name__)
+
 
 async def record_worker_heartbeats(
     repository: TaskRepository,
@@ -53,6 +57,13 @@ async def record_worker_heartbeats(
             status=RUNTIME_COMPONENT_OK,
             detail=detail,
         )
+        log_event(
+            logger,
+            "worker.heartbeat.recorded",
+            level="debug",
+            component_name=settings.worker_runtime_component_name,
+            task_queue=settings.temporal_task_queue,
+        )
         await asyncio.sleep(settings.worker_heartbeat_interval_seconds)
 
 
@@ -62,6 +73,13 @@ async def run_reconciler_loop(
     settings: Settings,
 ) -> None:
     while True:
+        started_at = time.monotonic()
+        log_event(
+            logger,
+            "worker.reconciler.iteration.started",
+            level="debug",
+            task_queue=settings.temporal_task_queue,
+        )
         try:
             result = await reconcile_once(
                 repository=repository,
@@ -69,7 +87,25 @@ async def run_reconciler_loop(
                 settings=settings,
                 claimed_by=settings.worker_runtime_component_name,
             )
+            duration_ms = round((time.monotonic() - started_at) * 1000, 3)
+            log_event(
+                logger,
+                "worker.reconciler.iteration.completed",
+                level="debug",
+                task_queue=settings.temporal_task_queue,
+                error_count=len(result.errors),
+                duration_ms=duration_ms,
+            )
             if result.errors:
+                log_event(
+                    logger,
+                    "worker.reconciler.errors",
+                    level="warning",
+                    task_queue=settings.temporal_task_queue,
+                    error_count=len(result.errors),
+                    errors=result.errors,
+                    duration_ms=duration_ms,
+                )
                 repository.record_runtime_component_heartbeat(
                     settings.worker_runtime_component_name,
                     status=RUNTIME_COMPONENT_OK,
@@ -79,6 +115,16 @@ async def run_reconciler_loop(
                     },
                 )
         except Exception as exc:  # noqa: BLE001 - keep worker alive while isolating recovery failures.
+            duration_ms = round((time.monotonic() - started_at) * 1000, 3)
+            log_event(
+                logger,
+                "worker.reconciler.iteration.failed",
+                level="warning",
+                task_queue=settings.temporal_task_queue,
+                error_type=type(exc).__name__,
+                error=str(exc),
+                duration_ms=duration_ms,
+            )
             repository.record_runtime_component_heartbeat(
                 settings.worker_runtime_component_name,
                 status=RUNTIME_COMPONENT_OK,
@@ -92,10 +138,23 @@ async def run_reconciler_loop(
 
 async def main() -> None:
     settings = get_settings()
+    configure_logging(settings, component="temporal-worker")
+    log_event(
+        logger,
+        "worker.startup.started",
+        task_queue=settings.temporal_task_queue,
+        sqlite_path=settings.sqlite_path,
+    )
     init_db(settings.sqlite_path)
     repository = TaskRepository(settings.sqlite_path)
     repository.ensure_builtin_workflow_definitions()
-    client = await get_temporal_client()
+    log_event(logger, "worker.temporal_client.connecting", address=settings.temporal_address)
+    try:
+        client = await get_temporal_client()
+    except Exception:
+        log_exception(logger, "worker.temporal_client.failed", address=settings.temporal_address)
+        raise
+    log_event(logger, "worker.temporal_client.connected", address=settings.temporal_address)
     worker = Worker(
         client,
         task_queue=settings.temporal_task_queue,
@@ -125,6 +184,13 @@ async def main() -> None:
             fail_project_agent_cycle,
         ],
     )
+    log_event(
+        logger,
+        "worker.constructed",
+        task_queue=settings.temporal_task_queue,
+        workflow_count=2,
+        activity_count=22,
+    )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,
         status=RUNTIME_COMPONENT_OK,
@@ -132,9 +198,11 @@ async def main() -> None:
     )
     heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings))
     reconciler_task = asyncio.create_task(run_reconciler_loop(repository, client, settings))
+    log_event(logger, "worker.run.started", task_queue=settings.temporal_task_queue)
     try:
         await worker.run()
     except asyncio.CancelledError:
+        log_event(logger, "worker.run.cancelled", level="warning", task_queue=settings.temporal_task_queue)
         repository.record_runtime_component_heartbeat(
             settings.worker_runtime_component_name,
             status=RUNTIME_COMPONENT_STOPPED,
@@ -142,6 +210,13 @@ async def main() -> None:
         )
         raise
     except Exception as exc:
+        log_exception(
+            logger,
+            "worker.run.failed",
+            task_queue=settings.temporal_task_queue,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
         repository.record_runtime_component_heartbeat(
             settings.worker_runtime_component_name,
             status=RUNTIME_COMPONENT_FAILED,
@@ -149,12 +224,14 @@ async def main() -> None:
         )
         raise
     else:
+        log_event(logger, "worker.run.stopped", task_queue=settings.temporal_task_queue)
         repository.record_runtime_component_heartbeat(
             settings.worker_runtime_component_name,
             status=RUNTIME_COMPONENT_STOPPED,
             detail={"task_queue": settings.temporal_task_queue, "reason": "worker stopped"},
         )
     finally:
+        log_event(logger, "worker.background_tasks.cancelling", task_queue=settings.temporal_task_queue)
         heartbeat_task.cancel()
         reconciler_task.cancel()
         with suppress(asyncio.CancelledError):

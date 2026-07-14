@@ -154,6 +154,33 @@ def test_agent_usage_metadata_includes_token_and_cli_fields():
     }
 
 
+def test_local_cli_logs_sanitized_command_and_bounded_failure_tail(tmp_path, monkeypatch):
+    events = []
+    stderr = "secret-line-" + ("x" * 5000)
+
+    def fake_run(command, **kwargs):
+        assert "PROMPT" in command
+        return subprocess.CompletedProcess(command, 2, stdout="", stderr=stderr)
+
+    monkeypatch.setattr(local_cli, "_run_with_executable_fallback", fake_run)
+    monkeypatch.setattr(local_cli, "log_event", lambda _logger, event, **fields: events.append((event, fields)))
+    backend = local_cli.LocalCliBackend(
+        command=["agent-cli", "--prompt", "{prompt}"],
+        timeout_seconds=30,
+        system_prompt="SYSTEM",
+    )
+
+    with pytest.raises(base.AgentBackendError, match="Agent CLI failed"):
+        backend.generate(prompt="PROMPT", repo_root=tmp_path)
+
+    started = next(fields for event, fields in events if event == "agent.local_cli.started")
+    failed = next(fields for event, fields in events if event == "agent.local_cli.failed")
+    assert started["command"] == ["agent-cli", "--prompt", "{prompt}"]
+    assert "PROMPT" not in repr(events)
+    assert failed["failure_tail"].startswith("... [truncated]")
+    assert len(failed["failure_tail"]) < len(stderr)
+
+
 def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
@@ -280,6 +307,97 @@ def test_agent_implement_retries_non_diff_response_once(tmp_path, monkeypatch):
     assert result_payload["diff_extraction_retry_succeeded"] is True
     assert result_payload["initial_request_id"] == "req_1"
     assert result_payload["retry_request_id"] == "req_2"
+
+
+def test_agent_implement_logs_patch_generation_without_response_body(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    diff = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    stub_patch_sequence(monkeypatch, ["I can do that.", diff])
+    events = []
+    monkeypatch.setattr(agent, "log_event", lambda _logger, event, **fields: events.append((event, fields)))
+
+    result = agent.agent_implement(
+        make_state(tmp_path),
+        agent.AgentImplementConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    event_names = [event for event, _fields in events]
+    assert result["status"] == "SUCCEEDED"
+    assert "agent.patch_generation.started" in event_names
+    assert "agent.patch_extraction.initial_failed" in event_names
+    assert "agent.patch_extraction.retry_completed" in event_names
+    completed = next(fields for event, fields in events if event == "agent.patch_generation.completed")
+    assert completed["retry_attempted"] is True
+    assert completed["retry_succeeded"] is True
+    assert completed["touched_file_count"] == 1
+    logged_text = repr(events)
+    assert diff not in logged_text
+    assert "I can do that." not in logged_text
+    assert "Update greeting" not in logged_text
+
+
+def test_compiled_workflow_logs_node_lifecycle_without_state_payload(tmp_path, monkeypatch):
+    events = []
+    workflow = make_workflow(
+        [
+            {
+                "id": "stub",
+                "uses": "builtin:stub",
+                "with": {},
+            }
+        ],
+        {"llm": {"allow": False}},
+    )
+    registry = NodeRegistry()
+
+    def node_fn(state, config, runtime):
+        return {
+            **state,
+            "artifacts": [
+                *state["artifacts"],
+                {
+                    "schema_version": 1,
+                    "stage": "PLAN",
+                    "stage_status": "COMPLETED",
+                    "sequence": 1,
+                    "type": "IMPLEMENT_PLAN",
+                    "name": "Plan",
+                    "payload": {"secret_payload": "do-not-log"},
+                },
+            ],
+            "status": "SUCCEEDED",
+        }
+
+    registry.register(
+        key="builtin:stub",
+        stage="PLAN",
+        artifact_type="IMPLEMENT_PLAN",
+        node_fn=node_fn,
+    )
+    monkeypatch.setattr(
+        "app.workflows.compiler.log_event",
+        lambda _logger, event, **fields: events.append((event, fields)),
+    )
+
+    graph = compile_workflow(workflow, registry)
+    result = graph.invoke(make_state(tmp_path))
+
+    assert result["status"] == "SUCCEEDED"
+    event_names = [event for event, _fields in events]
+    assert "graph.node.started" in event_names
+    assert "graph.node.completed" in event_names
+    completed = next(fields for event, fields in events if event == "graph.node.completed")
+    assert completed["task_id"] == "task-1"
+    assert completed["node_id"] == "stub"
+    assert completed["new_artifact_count"] == 1
+    assert "do-not-log" not in repr(events)
+    assert "Update greeting" not in repr(events)
 
 
 def test_compiled_workflow_persists_failed_artifact_before_failing(tmp_path, monkeypatch):

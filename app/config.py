@@ -31,10 +31,16 @@ class Settings(BaseSettings):
     claude_max_tokens: int = 64000
     claude_effort: str = "high"
     agent_backend_profiles_path: str = "./agent_backend_profiles.yaml"
+    diagnostics_enabled: bool = True
+    diagnostics_log_dir: str = "./.claude/run-logs"
+    diagnostics_log_level: str = "INFO"
+    diagnostics_log_max_bytes: int = 5_000_000
+    diagnostics_log_backup_count: int = 3
+    diagnostics_failure_tail_chars: int = 4000
 
-    @field_validator("sqlite_path")
+    @field_validator("sqlite_path", "diagnostics_log_dir")
     @classmethod
-    def normalize_sqlite_path(cls, value: str) -> str:
+    def normalize_app_path(cls, value: str) -> str:
         return resolve_app_path(value)
 
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")

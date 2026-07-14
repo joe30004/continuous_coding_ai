@@ -1,3 +1,4 @@
+import time
 from collections import defaultdict
 from typing import Any
 
@@ -10,9 +11,12 @@ from app.graph.task_graph import (
     GraphStepEvent,
     TaskGraphState,
 )
+from app.observability.logging import get_logger, log_event
 from app.platform_nodes.registry import NodeRegistry
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 from app.workflows.validator import resolve_node_config, validate_workflow
+
+logger = get_logger(__name__)
 
 
 class NodeFailedWithState(Exception):
@@ -162,6 +166,34 @@ def _state_from_completed_side_effect(
     return state
 
 
+def _duration_ms(started_at: float) -> float:
+    return round((time.monotonic() - started_at) * 1000, 3)
+
+
+def _node_log_fields(
+    state: TaskGraphState,
+    *,
+    node_id: str,
+    node_type: str,
+    stage: str,
+    artifact_type: str,
+    side_effect_level: str,
+    artifact_count: int,
+) -> dict[str, Any]:
+    project = state.get("project", {})
+    workflow_run_id = project.get("workflow_run_id") if isinstance(project, dict) else None
+    return {
+        "task_id": state["task_id"],
+        "workflow_run_id": workflow_run_id,
+        "node_id": node_id,
+        "node_type": node_type,
+        "stage": stage,
+        "artifact_type": artifact_type,
+        "side_effect_level": side_effect_level,
+        "artifact_count": artifact_count,
+    }
+
+
 def _wrap_registered_node(
     node_fn,
     *,
@@ -175,6 +207,18 @@ def _wrap_registered_node(
     callbacks: GraphCallbacks | None,
 ):
     def wrapped(state: TaskGraphState) -> TaskGraphState:
+        started_at = time.monotonic()
+        artifact_count = len(state["artifacts"])
+        fields = _node_log_fields(
+            state,
+            node_id=node_id,
+            node_type=node_type,
+            stage=stage,
+            artifact_type=artifact_type,
+            side_effect_level=side_effect_level,
+            artifact_count=artifact_count,
+        )
+        log_event(logger, "graph.node.started", **fields)
         started_event = _step_event(
             state,
             stage=stage,
@@ -186,7 +230,6 @@ def _wrap_registered_node(
         if callbacks and callbacks.on_step_started:
             callbacks.on_step_started(started_event)
 
-        artifact_count = len(state["artifacts"])
         side_effect_event = _side_effect_event(
             state,
             node_id=node_id,
@@ -197,15 +240,39 @@ def _wrap_registered_node(
         completed_side_effect = None
         try:
             if side_effect_event and callbacks and callbacks.on_side_effect_started:
+                log_event(
+                    logger,
+                    "graph.side_effect.started",
+                    **fields,
+                    side_effect_type=side_effect_event.side_effect_type,
+                    idempotency_key=side_effect_event.idempotency_key,
+                    attempt=side_effect_event.attempt,
+                )
                 callbacks.on_side_effect_started(side_effect_event)
             if side_effect_event and callbacks and callbacks.get_completed_side_effect:
                 completed_side_effect = callbacks.get_completed_side_effect(side_effect_event)
             if completed_side_effect is not None:
+                log_event(
+                    logger,
+                    "graph.side_effect.reused",
+                    **fields,
+                    side_effect_type=side_effect_event.side_effect_type,
+                    idempotency_key=side_effect_event.idempotency_key,
+                    attempt=side_effect_event.attempt,
+                )
                 next_state = _state_from_completed_side_effect(state, completed_side_effect)
             else:
                 next_state = node_fn(state, config, runtime)
                 if side_effect_event and callbacks and callbacks.on_side_effect_completed:
                     callbacks.on_side_effect_completed(side_effect_event, {"state": next_state})
+                    log_event(
+                        logger,
+                        "graph.side_effect.completed",
+                        **fields,
+                        side_effect_type=side_effect_event.side_effect_type,
+                        idempotency_key=side_effect_event.idempotency_key,
+                        attempt=side_effect_event.attempt,
+                    )
         except BaseException as exc:
             reported_exc = exc
             if isinstance(exc, NodeFailedWithState):
@@ -221,6 +288,18 @@ def _wrap_registered_node(
                         callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
             if side_effect_event and callbacks and callbacks.on_side_effect_failed:
                 callbacks.on_side_effect_failed(side_effect_event, reported_exc)
+                log_event(
+                    logger,
+                    "graph.side_effect.failed",
+                    level="warning",
+                    **fields,
+                    side_effect_type=side_effect_event.side_effect_type,
+                    idempotency_key=side_effect_event.idempotency_key,
+                    attempt=side_effect_event.attempt,
+                    error_type=type(reported_exc).__name__,
+                    error=str(reported_exc),
+                    duration_ms=_duration_ms(started_at),
+                )
             failed_event = GraphStepEvent(
                 task_id=started_event.task_id,
                 stage=started_event.stage,
@@ -232,6 +311,15 @@ def _wrap_registered_node(
             )
             if callbacks and callbacks.on_step_failed:
                 callbacks.on_step_failed(failed_event, reported_exc)
+            log_event(
+                logger,
+                "graph.node.failed",
+                level="warning",
+                **fields,
+                error_type=type(reported_exc).__name__,
+                error=str(reported_exc),
+                duration_ms=_duration_ms(started_at),
+            )
             if isinstance(exc, NodeFailedWithState):
                 raise reported_exc from exc
             raise
@@ -242,6 +330,7 @@ def _wrap_registered_node(
             node_id=node_id,
             node_type=node_type,
         )
+        new_artifact_count = max(0, len(next_state["artifacts"]) - artifact_count)
         if callbacks and callbacks.on_artifact_completed:
             for artifact in next_state["artifacts"][artifact_count:]:
                 callbacks.on_artifact_completed(GraphArtifact.model_validate(artifact))
@@ -258,17 +347,33 @@ def _wrap_registered_node(
             )
             if callbacks and callbacks.on_step_failed:
                 callbacks.on_step_failed(failed_event, failed_exc)
-        elif callbacks and callbacks.on_step_completed:
-            callbacks.on_step_completed(
-                GraphStepEvent(
-                    task_id=started_event.task_id,
-                    stage=started_event.stage,
-                    stage_status="COMPLETED",
-                    sequence=started_event.sequence,
-                    artifact_type=started_event.artifact_type,
-                    node_id=started_event.node_id,
-                    node_type=started_event.node_type,
+            log_event(
+                logger,
+                "graph.node.returned_failed_status",
+                level="warning",
+                **fields,
+                new_artifact_count=new_artifact_count,
+                duration_ms=_duration_ms(started_at),
+            )
+        else:
+            if callbacks and callbacks.on_step_completed:
+                callbacks.on_step_completed(
+                    GraphStepEvent(
+                        task_id=started_event.task_id,
+                        stage=started_event.stage,
+                        stage_status="COMPLETED",
+                        sequence=started_event.sequence,
+                        artifact_type=started_event.artifact_type,
+                        node_id=started_event.node_id,
+                        node_type=started_event.node_type,
+                    )
                 )
+            log_event(
+                logger,
+                "graph.node.completed",
+                **fields,
+                new_artifact_count=new_artifact_count,
+                duration_ms=_duration_ms(started_at),
             )
         return next_state
 
