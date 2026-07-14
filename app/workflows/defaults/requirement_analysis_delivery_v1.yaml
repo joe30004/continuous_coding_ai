@@ -1,0 +1,86 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: requirement_analysis_delivery
+  version: 1
+  name: 需求分析、人工审核与分析结果交付
+  description: 生成需求分析包，经人工审核后交付需求分析结果。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: intake
+
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
+  phases:
+    - id: analyze
+      name: 需求分析
+      order: 1
+    - id: review
+      name: 人工审核
+      order: 2
+    - id: deliver
+      name: 交付分析结果
+      order: 3
+
+  permissions:
+    llm:
+      allow: true
+    commands:
+      allow:
+        - argv: ["claude"]
+
+  nodes:
+    - id: intake
+      uses: builtin:intake
+      phase: analyze
+
+    - id: requirement_breakdown
+      uses: builtin:requirement_breakdown
+      phase: analyze
+      needs: [intake]
+      with:
+        instruction: |
+          Analyze the user's requirement and produce a delivery-ready requirement analysis package.
+          Include normalized requirement, assumptions, acceptance criteria,
+          implementation tasks, risks, open questions, and test plan.
+          Do not implement or modify files.
+
+    - id: review_requirements
+      uses: builtin:human_gate
+      phase: review
+      needs: [requirement_breakdown]
+      with:
+        gate_type: requirement_analysis_review
+        title: 人工审核需求分析结果
+        prompt: 请审核需求分析结果是否准确、完整，是否可以交付。确认后仅交付分析结果，不进入实现阶段。
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: medium
+        display_artifacts:
+          - node: requirement_breakdown
+            artifact_type: REQUIREMENT_PACKAGE
+
+    - id: deliver_analysis_result
+      uses: builtin:delivery_report
+      phase: deliver
+      needs: [review_requirements]
+      with:
+        input_artifacts:
+          - REQUIREMENT_PACKAGE
+        required_artifacts:
+          - REQUIREMENT_PACKAGE

@@ -254,6 +254,15 @@ class DiffReviewPackageConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+_DELIVERY_CORE_ARTIFACTS = (
+    "REQUIREMENT_PACKAGE",
+    "IMPLEMENTATION_PLAN",
+    "DIFF_SUMMARY",
+    "VERIFY_RESULT",
+    "DIFF_REVIEW_PACKAGE",
+)
+
+
 class DeliveryReportConfig(BaseModel):
     input_artifacts: list[str] = Field(
         default_factory=lambda: [
@@ -267,6 +276,7 @@ class DeliveryReportConfig(BaseModel):
             "DEPLOYMENT_RESULT",
         ]
     )
+    required_artifacts: list[str] = Field(default_factory=lambda: list(_DELIVERY_CORE_ARTIFACTS))
     max_changed_files: int = Field(default=200, ge=1, le=1000)
     max_known_issues: int = Field(default=100, ge=0, le=500)
 
@@ -1206,15 +1216,6 @@ def diff_review_package(
     return {**next_state, "status": "SUCCEEDED"}
 
 
-_DELIVERY_CORE_ARTIFACTS = (
-    "REQUIREMENT_PACKAGE",
-    "IMPLEMENTATION_PLAN",
-    "DIFF_SUMMARY",
-    "VERIFY_RESULT",
-    "DIFF_REVIEW_PACKAGE",
-)
-
-
 _ARTIFACT_REF_KEYS = {
     "REQUIREMENT_PACKAGE": "requirement_package",
     "IMPLEMENTATION_PLAN": "implementation_plan",
@@ -1291,7 +1292,7 @@ def delivery_report(
 
     report_generation_warnings = [
         f"Missing required artifact: {artifact_type}"
-        for artifact_type in _DELIVERY_CORE_ARTIFACTS
+        for artifact_type in config.required_artifacts
         if artifacts_by_type.get(artifact_type) is None
     ]
     known_issues = _dedupe_strings(
@@ -1338,7 +1339,23 @@ def delivery_report(
         plan_payload,
         ("summary", "plan", "steps"),
     ) or _summary_from_payload(diff_payload, ("summary", "notable_changes"))
-    task_summary = f"Task completed with {len(changed_files)} changed file(s)."
+    has_implementation_artifacts = any(
+        artifacts_by_type.get(artifact_type)
+        for artifact_type in (
+            "IMPLEMENTATION_PLAN",
+            "DIFF_SUMMARY",
+            "VERIFY_RESULT",
+            "DIFF_REVIEW_PACKAGE",
+            "PR_RESULT",
+            "MERGE_RESULT",
+            "DEPLOYMENT_RESULT",
+        )
+    )
+    task_summary = (
+        f"Task completed with {len(changed_files)} changed file(s)."
+        if has_implementation_artifacts or changed_files
+        else "Task completed with requirement analysis result."
+    )
     summary = "Generated delivery report."
 
     next_state = _append_artifact(

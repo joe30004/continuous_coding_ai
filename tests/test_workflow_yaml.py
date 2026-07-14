@@ -349,6 +349,20 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
             ],
         ),
         (
+            "requirement_analysis_delivery_v1.yaml",
+            "requirement_analysis_delivery",
+            [
+                ("intake", "builtin:intake", []),
+                ("requirement_breakdown", "builtin:requirement_breakdown", ["intake"]),
+                ("review_requirements", "builtin:human_gate", ["requirement_breakdown"]),
+                (
+                    "deliver_analysis_result",
+                    "builtin:delivery_report",
+                    ["review_requirements"],
+                ),
+            ],
+        ),
+        (
             "implementation_planning_v1.yaml",
             "implementation_planning",
             [
@@ -436,6 +450,14 @@ def test_priority_software_workflows_validate_against_builtin_registry(
         nodes_by_id = {node.id: node for node in workflow.spec.nodes}
         assert nodes_by_id["apply_patch"].config["patch"] == "{{ artifacts.implement.diff }}"
         assert nodes_by_id["verify"].needs == ["apply_patch"]
+    if filename == "requirement_analysis_delivery_v1.yaml":
+        nodes_by_id = {node.id: node for node in workflow.spec.nodes}
+        assert nodes_by_id["deliver_analysis_result"].config["input_artifacts"] == [
+            "REQUIREMENT_PACKAGE"
+        ]
+        assert nodes_by_id["deliver_analysis_result"].config["required_artifacts"] == [
+            "REQUIREMENT_PACKAGE"
+        ]
 
 
 def test_builtin_workflow_catalog_paths_exist_and_validate():
@@ -461,6 +483,7 @@ def test_pipeline_workflows_are_engineering_pinned_workflows():
     for filename, phase_ids in [
         ("requirement_breakdown_v1.yaml", ["understand"]),
         ("requirement_analysis_with_human_gate_v1.yaml", ["understand", "gate"]),
+        ("requirement_analysis_delivery_v1.yaml", ["analyze", "review", "deliver"]),
         ("implementation_planning_v1.yaml", ["plan", "gate"]),
         ("agent_implementation_v1.yaml", ["implement", "summarize"]),
         ("development_implementation_v1.yaml", ["implement"]),

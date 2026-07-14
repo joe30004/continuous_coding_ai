@@ -267,6 +267,46 @@ def test_delivery_report_tolerates_missing_optional_artifacts(tmp_path):
 
 
 
+def test_delivery_report_supports_analysis_only_required_artifacts(tmp_path):
+    state = make_state(tmp_path)
+    state["project"]["human_gate_decisions"] = [
+        {
+            "gate_type": "requirement_analysis_review",
+            "decision": "APPROVED",
+            "decided_by": "alice",
+        }
+    ]
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "REQUIREMENT_PACKAGE",
+            "name": "Requirement",
+            "payload": {"package": "Build a simple landing page"},
+        }
+    ]
+
+    result = platform.delivery_report(
+        state,
+        platform.DeliveryReportConfig(
+            input_artifacts=["REQUIREMENT_PACKAGE"],
+            required_artifacts=["REQUIREMENT_PACKAGE"],
+        ),
+        {},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    artifact = result["artifacts"][-1]
+    assert artifact["type"] == "DELIVERY_REPORT"
+    payload = artifact["payload"]
+    assert payload["task_summary"] == "Task completed with requirement analysis result."
+    assert payload["requirement_summary"] == "Build a simple landing page"
+    assert payload["human_gate_decisions"][0]["gate_type"] == "requirement_analysis_review"
+    assert payload["report_generation_warnings"] == []
+    assert payload["known_issues"] == []
+    assert payload["artifact_refs"]["requirement_package"]["sequence"] == 1
+
+
+
 def test_delivery_report_records_known_issues_for_failed_verification(tmp_path):
     state = make_state(tmp_path)
     state["artifacts"] = [
