@@ -123,7 +123,7 @@ def test_repository_acquires_resource_lock_idempotently_for_same_holder(sqlite_p
     assert second.id == first.id
     assert first.status == RESOURCE_LOCK_ACTIVE
     assert first.metadata == {"phase": "implement"}
-    assert repository.list_active_resource_locks_for_task(task.id) == [first]
+    assert repository.list_active_resource_locks_for_task(task.id) == [second]
 
 
 def test_repository_resource_lock_conflicts_for_different_holder(sqlite_path):

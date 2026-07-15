@@ -70,6 +70,37 @@ def _duration_ms(started_at: float) -> float:
     return round((time.monotonic() - started_at) * 1000, 3)
 
 
+def _resource_lock_ttl_seconds(plan: dict) -> int | None:
+    value = plan.get("resource_lock_ttl_seconds")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _resource_lock_payload(lock, *, reason: str | None = None, capability: str | None = None) -> dict:
+    payload = {
+        "lock_id": lock.id,
+        "project_id": lock.project_id,
+        "resource_key": lock.resource_key,
+        "mode": lock.mode,
+        "holder_type": lock.holder_type,
+        "holder_id": lock.holder_id,
+        "task_id": lock.task_id,
+        "workflow_run_id": lock.workflow_run_id,
+        "acquired_at": lock.acquired_at,
+        "released_at": lock.released_at,
+        "heartbeat_at": lock.heartbeat_at,
+        "expires_at": lock.expires_at,
+        "status": lock.status,
+    }
+    if reason is not None:
+        payload["reason"] = reason
+    if capability is not None:
+        payload["capability"] = capability
+    return payload
+
+
 def _workflow_run_fields(workflow_run) -> dict:
     if workflow_run is None:
         return {}
@@ -802,6 +833,15 @@ async def plan_task_execution(task_id: str) -> dict:
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
             }
         lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+        configured_ttl_seconds = int(getattr(lock_config, "resource_lock_ttl_seconds", 1800) or 1800)
+        heartbeat_interval_seconds = int(
+            getattr(lock_config, "resource_lock_heartbeat_interval_seconds", 60) or 60
+        )
+        resource_lock_ttl_seconds = max(
+            configured_ttl_seconds,
+            int(graph_timeout_seconds) + heartbeat_interval_seconds * 2,
+        )
+        human_gate_lock_strategy = str(getattr(lock_config, "human_gate_lock_strategy", "hold") or "hold")
         max_predicted_paths = int(getattr(lock_config, "max_predicted_paths", 20) or 0)
         path_case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
         task_text = "\n".join(
@@ -828,6 +868,9 @@ async def plan_task_execution(task_id: str) -> dict:
                 "task_isolation": task_isolation,
                 "resource_locks": resource_locks,
                 "resource_key": resource_key,
+                "resource_lock_ttl_seconds": resource_lock_ttl_seconds,
+                "resource_lock_heartbeat_interval_seconds": heartbeat_interval_seconds,
+                "human_gate_lock_strategy": human_gate_lock_strategy,
             }
         )
     except Exception as exc:
@@ -877,6 +920,8 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
     if not resource_locks:
         return {"acquired": False, "locks": [], "resource_key": None}
     repository = TaskRepository()
+    ttl_seconds = _resource_lock_ttl_seconds(plan)
+    human_gate_lock_strategy = str(plan.get("human_gate_lock_strategy") or "hold")
     acquired = []
     try:
         context = repository.get_task_execution_context(task_id)
@@ -894,26 +939,23 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
                 holder_id=task_id,
                 task_id=task_id,
                 mode=mode,
+                ttl_seconds=ttl_seconds,
                 metadata={"plan": plan, "requested_lock": requested_lock},
             )
             acquired.append(
-                {
-                    "lock_id": lock.id,
-                    "project_id": lock.project_id,
-                    "resource_key": lock.resource_key,
-                    "mode": lock.mode,
-                    "holder_type": lock.holder_type,
-                    "holder_id": lock.holder_id,
-                    "acquired_at": lock.acquired_at,
-                    "reason": requested_lock.get("reason"),
-                    "capability": requested_lock.get("capability"),
-                }
+                _resource_lock_payload(
+                    lock,
+                    reason=requested_lock.get("reason"),
+                    capability=requested_lock.get("capability"),
+                )
             )
         payload = {
             "project_id": context.project.id,
             "locks": acquired,
             "resource_keys": [lock["resource_key"] for lock in acquired],
             "lock_count": len(acquired),
+            "ttl_seconds": ttl_seconds,
+            "human_gate_lock_strategy": human_gate_lock_strategy,
         }
         repository.append_event(
             task_id,
@@ -935,11 +977,16 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
             "project_id": context.project.id,
             "resource_key": exc.resource_key,
             "requested_resource_key": exc.requested_resource_key,
+            "requested_mode": exc.requested_mode,
             "blocking_resource_key": exc.blocking_resource_key,
+            "blocking_mode": exc.blocking_mode,
             "blocking_lock_id": exc.active_lock.id,
             "blocking_holder_type": exc.active_lock.holder_type,
             "blocking_holder_id": exc.active_lock.holder_id,
             "blocking_task_id": exc.active_lock.task_id,
+            "blocking_lock_heartbeat_at": exc.active_lock.heartbeat_at,
+            "blocking_lock_expires_at": exc.active_lock.expires_at,
+            "conflict_reason": exc.conflict_reason,
             "rolled_back_resource_keys": [lock["resource_key"] for lock in acquired],
             "locks": [],
         }
@@ -955,6 +1002,9 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
             task_id=task_id,
             requested_resource_key=exc.requested_resource_key,
             blocking_resource_key=exc.blocking_resource_key,
+            requested_mode=exc.requested_mode,
+            blocking_mode=exc.blocking_mode,
+            conflict_reason=exc.conflict_reason,
             blocking_holder_id=exc.active_lock.holder_id,
             duration_ms=_duration_ms(started_at),
         )
@@ -985,11 +1035,65 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
 
 
 @activity.defn
+async def heartbeat_code_write_lock(
+    task_id: str,
+    reason: str = "workflow_heartbeat",
+    ttl_seconds: int | None = None,
+) -> dict:
+    started_at = time.monotonic()
+    log_event(logger, "activity.heartbeat_code_write_lock.started", task_id=task_id, reason=reason)
+    try:
+        if ttl_seconds is None:
+            runtime_limits = resolve_runtime_limits()
+            lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+            ttl_seconds = int(getattr(lock_config, "resource_lock_ttl_seconds", 1800) or 1800)
+        repository = TaskRepository()
+        renewed = repository.heartbeat_resource_locks_for_holder(
+            holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+            holder_id=task_id,
+            ttl_seconds=ttl_seconds,
+            metadata={"last_heartbeat_reason": reason},
+        )
+        locks = [_resource_lock_payload(lock) for lock in renewed]
+        payload = {
+            "renewed_count": len(locks),
+            "reason": reason,
+            "ttl_seconds": ttl_seconds,
+            "locks": locks,
+        }
+        repository.append_event(
+            task_id,
+            "RESOURCE_LOCK_RENEWED",
+            "Renewed resource locks",
+            payload,
+        )
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.heartbeat_code_write_lock.failed",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.heartbeat_code_write_lock.completed",
+        task_id=task_id,
+        renewed_count=len(locks),
+        duration_ms=_duration_ms(started_at),
+    )
+    return payload
+
+
+@activity.defn
 async def release_code_write_lock(task_id: str, reason: str = "completed") -> dict:
     started_at = time.monotonic()
     log_event(logger, "activity.release_code_write_lock.started", task_id=task_id, reason=reason)
     try:
         repository = TaskRepository()
+        active_locks = repository.list_active_resource_locks_for_task(task_id)
+        locks = [_resource_lock_payload(lock) for lock in active_locks]
         released_count = repository.release_resource_locks_for_holder(
             holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
             holder_id=task_id,
@@ -999,7 +1103,7 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
             task_id,
             "RESOURCE_LOCK_RELEASED",
             "Released resource locks",
-            {"released_count": released_count, "reason": reason},
+            {"released_count": released_count, "reason": reason, "locks": locks},
         )
     except Exception as exc:
         log_exception(
@@ -1017,7 +1121,7 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
         released_count=released_count,
         duration_ms=_duration_ms(started_at),
     )
-    return {"released_count": released_count, "reason": reason}
+    return {"released_count": released_count, "reason": reason, "locks": locks}
 
 
 def _run_task_graph_for_workflow_run(

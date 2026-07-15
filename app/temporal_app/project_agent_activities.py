@@ -25,6 +25,7 @@ from app.db.repository import (
     PROJECT_AGENT_STATE_DISABLED,
     PROJECT_AGENT_STATE_IDLE,
     PROJECT_AGENT_STATE_RUNNING,
+    RESOURCE_LOCK_EXCLUSIVE,
     TaskRepository,
     current_timestamp,
 )
@@ -148,6 +149,33 @@ def _bucket_count(buckets: list[dict[str, Any]], bucket_type: str) -> int:
     return sum(1 for bucket in buckets if bucket.get("type") == bucket_type)
 
 
+def _lock_mode(value: object) -> str:
+    return str(value or RESOURCE_LOCK_EXCLUSIVE).strip().lower() or RESOURCE_LOCK_EXCLUSIVE
+
+
+def _lock_modes_conflict(requested_mode: str, blocking_mode: str) -> bool:
+    return requested_mode == RESOURCE_LOCK_EXCLUSIVE or blocking_mode == RESOURCE_LOCK_EXCLUSIVE
+
+
+def _lock_conflict_reason(requested_mode: str, blocking_mode: str, *, path_overlap: bool) -> str:
+    prefix = "path_overlap" if path_overlap else "exact_key"
+    if requested_mode == RESOURCE_LOCK_EXCLUSIVE and blocking_mode == RESOURCE_LOCK_EXCLUSIVE:
+        return f"{prefix}_exclusive_conflict"
+    return f"{prefix}_shared_exclusive_conflict"
+
+
+def _lock_record_payload(lock) -> dict[str, Any]:
+    return {
+        "resource_key": lock.resource_key,
+        "mode": lock.mode,
+        "holder_type": lock.holder_type,
+        "holder_id": lock.holder_id,
+        "task_id": lock.task_id,
+        "heartbeat_at": lock.heartbeat_at,
+        "expires_at": lock.expires_at,
+    }
+
+
 def _selection_block_reason(
     *,
     project_id: str,
@@ -155,32 +183,61 @@ def _selection_block_reason(
     active_buckets: list[dict[str, Any]],
     selected_buckets: list[dict[str, Any]],
     isolation_limits,
-    active_capability_locks: set[str],
-    active_path_locks: set[str],
+    active_capability_locks: dict[str, list[dict[str, Any]]],
+    active_path_locks: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     all_buckets = [*active_buckets, *selected_buckets]
     bucket_type = bucket.get("type")
     for path_lock in bucket.get("path_locks") or []:
         requested_key = path_lock.get("resource_key")
+        requested_mode = _lock_mode(path_lock.get("mode"))
         if not requested_key:
             continue
-        for active_key in active_path_locks:
-            if path_resource_keys_overlap(str(requested_key), active_key):
+        for active_lock in active_path_locks:
+            active_key = str(active_lock.get("resource_key") or "")
+            blocking_mode = _lock_mode(active_lock.get("mode"))
+            if (
+                path_resource_keys_overlap(str(requested_key), active_key)
+                and _lock_modes_conflict(requested_mode, blocking_mode)
+            ):
                 return {
                     "kind": "active_resource_lock",
                     "reason": "path_lock_active",
+                    "conflict_reason": _lock_conflict_reason(
+                        requested_mode,
+                        blocking_mode,
+                        path_overlap=True,
+                    ),
                     "requested_resource_key": requested_key,
+                    "requested_mode": requested_mode,
                     "blocking_resource_key": active_key,
+                    "blocking_mode": blocking_mode,
+                    "blocking_holder_id": active_lock.get("holder_id"),
+                    "blocking_task_id": active_lock.get("task_id"),
+                    "blocking_lock_heartbeat_at": active_lock.get("heartbeat_at"),
+                    "blocking_lock_expires_at": active_lock.get("expires_at"),
                 }
         for selected in selected_buckets:
             for selected_lock in selected.get("path_locks") or []:
                 selected_key = selected_lock.get("resource_key")
-                if selected_key and path_resource_keys_overlap(str(requested_key), str(selected_key)):
+                selected_mode = _lock_mode(selected_lock.get("mode"))
+                if (
+                    selected_key
+                    and path_resource_keys_overlap(str(requested_key), str(selected_key))
+                    and _lock_modes_conflict(requested_mode, selected_mode)
+                ):
                     return {
                         "kind": "selected_resource_lock",
                         "reason": "path_selection_full",
+                        "conflict_reason": _lock_conflict_reason(
+                            requested_mode,
+                            selected_mode,
+                            path_overlap=True,
+                        ),
                         "requested_resource_key": requested_key,
+                        "requested_mode": requested_mode,
                         "blocking_resource_key": selected_key,
+                        "blocking_mode": selected_mode,
                     }
     if bucket_type == "docs_tests":
         if _bucket_count(all_buckets, "docs_tests") >= isolation_limits.max_doc_test_tasks_per_project:
@@ -189,19 +246,36 @@ def _selection_block_reason(
     if bucket_type == "capability":
         for capability in bucket.get("capabilities") or []:
             resource_key = f"capability:{project_id}:{capability}"
-            if resource_key in active_capability_locks:
-                return {
-                    "kind": "active_resource_lock",
-                    "reason": f"capability_lock_active:{capability}",
-                    "requested_resource_key": resource_key,
-                    "blocking_resource_key": resource_key,
-                }
+            requested_mode = RESOURCE_LOCK_EXCLUSIVE
+            for active_lock in active_capability_locks.get(resource_key, []):
+                blocking_mode = _lock_mode(active_lock.get("mode"))
+                if _lock_modes_conflict(requested_mode, blocking_mode):
+                    return {
+                        "kind": "active_resource_lock",
+                        "reason": f"capability_lock_active:{capability}",
+                        "conflict_reason": _lock_conflict_reason(
+                            requested_mode,
+                            blocking_mode,
+                            path_overlap=False,
+                        ),
+                        "requested_resource_key": resource_key,
+                        "requested_mode": requested_mode,
+                        "blocking_resource_key": resource_key,
+                        "blocking_mode": blocking_mode,
+                        "blocking_holder_id": active_lock.get("holder_id"),
+                        "blocking_task_id": active_lock.get("task_id"),
+                        "blocking_lock_heartbeat_at": active_lock.get("heartbeat_at"),
+                        "blocking_lock_expires_at": active_lock.get("expires_at"),
+                    }
             if any(capability in (selected.get("capabilities") or []) for selected in selected_buckets):
                 return {
                     "kind": "selected_resource_lock",
                     "reason": f"capability_selection_full:{capability}",
+                    "conflict_reason": "exact_key_exclusive_conflict",
                     "requested_resource_key": resource_key,
+                    "requested_mode": requested_mode,
                     "blocking_resource_key": resource_key,
+                    "blocking_mode": RESOURCE_LOCK_EXCLUSIVE,
                 }
         return None
     if _bucket_count(all_buckets, "code") >= isolation_limits.max_code_tasks_per_project:
@@ -624,20 +698,19 @@ async def select_runnable_project_backlog(
         _backlog_isolation_bucket(item, project_id=agent.project_id, lock_config=lock_config)
         for item in _active_backlog_items(repository, agent.project_id)
     ]
-    active_capability_locks = {
-        lock.resource_key
-        for lock in repository.list_active_resource_locks(
-            project_id=agent.project_id,
-            resource_key_prefix=f"capability:{agent.project_id}:",
-        )
-    }
-    active_path_locks = {
-        lock.resource_key
+    active_capability_locks: dict[str, list[dict[str, Any]]] = {}
+    for lock in repository.list_active_resource_locks(
+        project_id=agent.project_id,
+        resource_key_prefix=f"capability:{agent.project_id}:",
+    ):
+        active_capability_locks.setdefault(lock.resource_key, []).append(_lock_record_payload(lock))
+    active_path_locks = [
+        _lock_record_payload(lock)
         for lock in repository.list_active_resource_locks(
             project_id=agent.project_id,
             resource_key_prefix=f"path:{agent.project_id}:",
         )
-    }
+    ]
     selected_buckets: list[dict[str, Any]] = []
     runnable: list[dict[str, Any]] = []
     allowed_sources = set(settings.get("auto_run_source_types") or ["manual-approved", "low-risk-approved"])

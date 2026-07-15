@@ -23,6 +23,7 @@ from app.db.repository import (
     WorkflowRunRecord,
     WorkflowStartOutboxRecord,
 )
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.temporal_app.workflows import TaskWorkflow
 
 
@@ -32,6 +33,8 @@ class ReconcilerResult:
     acked: int = 0
     failed: int = 0
     backlog_reclaimed: int = 0
+    resource_locks_expired: int = 0
+    resource_lock_backlog_requeued: int = 0
     terminal_reconciled: int = 0
     errors: list[str] = field(default_factory=list)
 
@@ -172,6 +175,45 @@ async def reconcile_once(
     errors: list[str] = []
 
     backlog_reclaimed = repository.reclaim_stale_backlog_claims()
+    resource_locks_expired = 0
+    resource_lock_backlog_requeued = 0
+    try:
+        runtime_limits = resolve_runtime_limits(settings)
+        lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+        reclaim_batch_size = int(getattr(lock_config, "resource_lock_reclaim_batch_size", 200) or 200)
+        expired_locks = repository.expire_stale_resource_locks(limit=reclaim_batch_size)
+        resource_locks_expired = len(expired_locks)
+        affected_projects = {lock.project_id for lock in expired_locks}
+        for lock in expired_locks:
+            if not lock.task_id:
+                continue
+            payload = {
+                "lock_id": lock.id,
+                "project_id": lock.project_id,
+                "resource_key": lock.resource_key,
+                "mode": lock.mode,
+                "holder_type": lock.holder_type,
+                "holder_id": lock.holder_id,
+                "task_id": lock.task_id,
+                "workflow_run_id": lock.workflow_run_id,
+                "acquired_at": lock.acquired_at,
+                "heartbeat_at": lock.heartbeat_at,
+                "expires_at": lock.expires_at,
+                "expired_at": lock.released_at,
+                "expired_by": "reconciler",
+                "reason": "ttl_elapsed",
+            }
+            repository.append_event(
+                lock.task_id,
+                "RESOURCE_LOCK_EXPIRED",
+                "Resource lock expired and was reclaimed",
+                payload,
+                idempotency_key=f"resource-lock-expired:{lock.id}",
+            )
+        for project_id in affected_projects:
+            resource_lock_backlog_requeued += repository.requeue_unblocked_resource_lock_backlog_items(project_id)
+    except Exception as exc:  # noqa: BLE001 - continue with workflow reconciliation after lock repair failure.
+        errors.append(f"Resource lock reconciliation failed: {exc}")
     terminal_reconciled = 0
 
     while True:
@@ -250,6 +292,8 @@ async def reconcile_once(
         acked=acked,
         failed=failed,
         backlog_reclaimed=backlog_reclaimed,
+        resource_locks_expired=resource_locks_expired,
+        resource_lock_backlog_requeued=resource_lock_backlog_requeued,
         terminal_reconciled=terminal_reconciled,
         errors=errors,
     )

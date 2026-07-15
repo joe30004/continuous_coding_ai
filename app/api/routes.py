@@ -7534,7 +7534,13 @@ def update_runtime_limits(
     settings: SettingsDep,
 ) -> RuntimeLimitsResponse:
     try:
-        write_runtime_limits(request.model_dump(), settings)
+        _path, _exists, yaml_text = read_runtime_limits_text(settings)
+        current, _errors = validate_runtime_limits_yaml(yaml_text)
+        merged = (current or default_runtime_limits()).model_dump(mode="json")
+        for field_name in request.model_fields_set:
+            value = getattr(request, field_name)
+            merged[field_name] = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+        write_runtime_limits(merged, settings)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

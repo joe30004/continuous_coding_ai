@@ -127,6 +127,10 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
                 "max_predicted_paths": 10,
                 "module_lock_roots": ["app", "src"],
                 "exact_path_locks": ["pyproject.toml", ".github/workflows/**"],
+                "resource_lock_ttl_seconds": 1800,
+                "resource_lock_heartbeat_interval_seconds": 60,
+                "resource_lock_reclaim_batch_size": 200,
+                "human_gate_lock_strategy": "hold",
             },
         },
     }

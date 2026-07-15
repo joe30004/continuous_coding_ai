@@ -25,6 +25,24 @@ def _graph_activity_timeout_from_plan(plan: dict) -> timedelta:
     return timedelta(seconds=seconds)
 
 
+def _lock_heartbeat_interval_from_plan(plan: dict) -> timedelta:
+    value = plan.get("resource_lock_heartbeat_interval_seconds")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        seconds = 60
+    seconds = max(10, min(seconds, 3600))
+    return timedelta(seconds=seconds)
+
+
+def _lock_ttl_seconds_from_plan(plan: dict) -> int | None:
+    value = plan.get("resource_lock_ttl_seconds")
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @workflow.defn
 class TaskWorkflow:
     def __init__(self) -> None:
@@ -35,6 +53,25 @@ class TaskWorkflow:
         approval_request_id = decision.get("approval_request_id")
         if isinstance(approval_request_id, str) and approval_request_id:
             self._human_gate_decisions[approval_request_id] = decision
+
+    async def _heartbeat_locks(self, task_id: str, plan: dict, reason: str) -> None:
+        await workflow.execute_activity(
+            "heartbeat_code_write_lock",
+            args=[task_id, reason, _lock_ttl_seconds_from_plan(plan)],
+            start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+            retry_policy=SHORT_RETRY,
+        )
+
+    async def _wait_for_human_gate_decision(self, task_id: str, plan: dict, approval_request_id: str) -> dict:
+        interval = _lock_heartbeat_interval_from_plan(plan)
+        while approval_request_id not in self._human_gate_decisions:
+            ready = await workflow.wait_condition(
+                lambda approval_request_id=approval_request_id: approval_request_id in self._human_gate_decisions,
+                timeout=interval,
+            )
+            if not ready:
+                await self._heartbeat_locks(task_id, plan, "human_gate_wait")
+        return self._human_gate_decisions.pop(approval_request_id)
 
     @workflow.run
     async def run(self, task_id: str) -> dict:
@@ -69,6 +106,8 @@ class TaskWorkflow:
                 )
             lock_acquired = bool(lock_result.get("acquired"))
             graph_activity_timeout = _graph_activity_timeout_from_plan(plan)
+            if lock_acquired:
+                await self._heartbeat_locks(task_id, plan, "before_task_graph")
             if plan.get("mode") == "pipeline":
                 results = []
                 for step in plan.get("steps", []):
@@ -90,15 +129,18 @@ class TaskWorkflow:
                         start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                         retry_policy=SHORT_RETRY,
                     )
+                    if lock_acquired:
+                        await self._heartbeat_locks(task_id, plan, "after_task_graph")
                     human_gate = result.get("human_gate")
                     if human_gate:
                         approval_request_id = human_gate["approval_request_id"]
-                        await workflow.wait_condition(
-                            lambda approval_request_id=approval_request_id: (
-                                approval_request_id in self._human_gate_decisions
-                            )
+                        if lock_acquired:
+                            await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
+                        decision = await self._wait_for_human_gate_decision(
+                            task_id,
+                            plan,
+                            approval_request_id,
                         )
-                        decision = self._human_gate_decisions.pop(approval_request_id)
                         decision_result = await workflow.execute_activity(
                             "resolve_human_gate_decision",
                             args=[task_id, human_gate, decision],
@@ -108,6 +150,8 @@ class TaskWorkflow:
                         if not decision_result.get("continue"):
                             release_reason = "human_gate_stopped"
                             return decision_result
+                        if lock_acquired:
+                            await self._heartbeat_locks(task_id, plan, "before_human_gate_resume")
                         result = await workflow.execute_activity(
                             "resume_task_graph_after_human_gate",
                             args=[task_id, human_gate],
@@ -134,6 +178,8 @@ class TaskWorkflow:
                 start_to_close_timeout=graph_activity_timeout,
                 retry_policy=GRAPH_RETRY,
             )
+            if lock_acquired:
+                await self._heartbeat_locks(task_id, plan, "after_task_graph")
             result = await workflow.execute_activity(
                 "finalize_task",
                 result,
@@ -143,12 +189,13 @@ class TaskWorkflow:
             human_gate = result.get("human_gate")
             if human_gate:
                 approval_request_id = human_gate["approval_request_id"]
-                await workflow.wait_condition(
-                    lambda approval_request_id=approval_request_id: (
-                        approval_request_id in self._human_gate_decisions
-                    )
+                if lock_acquired:
+                    await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
+                decision = await self._wait_for_human_gate_decision(
+                    task_id,
+                    plan,
+                    approval_request_id,
                 )
-                decision = self._human_gate_decisions.pop(approval_request_id)
                 decision_result = await workflow.execute_activity(
                     "resolve_human_gate_decision",
                     args=[task_id, human_gate, decision],
@@ -158,6 +205,8 @@ class TaskWorkflow:
                 if not decision_result.get("continue"):
                     release_reason = "human_gate_stopped"
                     return decision_result
+                if lock_acquired:
+                    await self._heartbeat_locks(task_id, plan, "before_human_gate_resume")
                 result = await workflow.execute_activity(
                     "resume_task_graph_after_human_gate",
                     args=[task_id, human_gate],

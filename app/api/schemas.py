@@ -694,6 +694,10 @@ class RuntimeLimitsIsolationLocks(BaseModel):
             "docker-compose.yaml",
         ]
     )
+    resource_lock_ttl_seconds: int = Field(default=1800, ge=60, le=86400)
+    resource_lock_heartbeat_interval_seconds: int = Field(default=60, ge=10, le=3600)
+    resource_lock_reclaim_batch_size: int = Field(default=200, ge=1, le=1000)
+    human_gate_lock_strategy: Literal["hold"] = "hold"
 
 
 class RuntimeLimitsIsolation(BaseModel):

@@ -19,6 +19,7 @@ from app.temporal_app.activities import (
     complete_pipeline_step,
     finalize_pipeline_task,
     finalize_task,
+    heartbeat_code_write_lock,
     mark_task_blocked_by_resource_lock,
     mark_task_failed,
     mark_task_running,
@@ -98,6 +99,8 @@ async def run_reconciler_loop(
                 level="debug",
                 task_queue=settings.temporal_task_queue,
                 error_count=len(result.errors),
+                resource_locks_expired=getattr(result, "resource_locks_expired", 0),
+                resource_lock_backlog_requeued=getattr(result, "resource_lock_backlog_requeued", 0),
                 duration_ms=duration_ms,
             )
             if result.errors:
@@ -167,6 +170,7 @@ async def main() -> None:
             mark_task_running,
             plan_task_execution,
             acquire_code_write_lock,
+            heartbeat_code_write_lock,
             release_code_write_lock,
             run_task_graph,
             run_task_graph_for_workflow_run,
@@ -197,7 +201,7 @@ async def main() -> None:
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
         workflow_count=2,
-        activity_count=26,
+        activity_count=27,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

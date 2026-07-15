@@ -16,6 +16,10 @@ MIN_RUNTIME_LIMIT_SECONDS = 1
 MAX_RUNTIME_LIMIT_SECONDS = 3600
 DEFAULT_MAX_CODE_TASKS_PER_PROJECT = 1
 DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT = 2
+DEFAULT_RESOURCE_LOCK_TTL_SECONDS = 1800
+DEFAULT_RESOURCE_LOCK_HEARTBEAT_INTERVAL_SECONDS = 60
+DEFAULT_RESOURCE_LOCK_RECLAIM_BATCH_SIZE = 200
+DEFAULT_HUMAN_GATE_LOCK_STRATEGY = "hold"
 EXCLUSIVE_CAPABILITY_LOCKS = (
     "dependencies",
     "database_schema",
@@ -69,6 +73,10 @@ code_task_isolation:
 {chr(10).join(f'      - {root}' for root in DEFAULT_MODULE_LOCK_ROOTS)}
     exact_path_locks:
 {chr(10).join(f'      - {path}' for path in DEFAULT_EXACT_PATH_LOCKS)}
+    resource_lock_ttl_seconds: {DEFAULT_RESOURCE_LOCK_TTL_SECONDS}
+    resource_lock_heartbeat_interval_seconds: {DEFAULT_RESOURCE_LOCK_HEARTBEAT_INTERVAL_SECONDS}
+    resource_lock_reclaim_batch_size: {DEFAULT_RESOURCE_LOCK_RECLAIM_BATCH_SIZE}
+    human_gate_lock_strategy: {DEFAULT_HUMAN_GATE_LOCK_STRATEGY}
 """
 
 
@@ -92,6 +100,18 @@ class CodeTaskIsolationLocksConfig(BaseModel):
     max_predicted_paths: int = Field(default=20, ge=0, le=100)
     module_lock_roots: list[str] = Field(default_factory=lambda: list(DEFAULT_MODULE_LOCK_ROOTS))
     exact_path_locks: list[str] = Field(default_factory=lambda: list(DEFAULT_EXACT_PATH_LOCKS))
+    resource_lock_ttl_seconds: int = Field(default=DEFAULT_RESOURCE_LOCK_TTL_SECONDS, ge=60, le=86400)
+    resource_lock_heartbeat_interval_seconds: int = Field(
+        default=DEFAULT_RESOURCE_LOCK_HEARTBEAT_INTERVAL_SECONDS,
+        ge=10,
+        le=3600,
+    )
+    resource_lock_reclaim_batch_size: int = Field(
+        default=DEFAULT_RESOURCE_LOCK_RECLAIM_BATCH_SIZE,
+        ge=1,
+        le=1000,
+    )
+    human_gate_lock_strategy: Literal["hold"] = DEFAULT_HUMAN_GATE_LOCK_STRATEGY
 
     model_config = ConfigDict(extra="forbid")
 

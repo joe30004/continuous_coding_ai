@@ -480,6 +480,10 @@ CREATE INDEX IF NOT EXISTS idx_resource_locks_project_status
   ON resource_locks(project_id, status, acquired_at);
 CREATE INDEX IF NOT EXISTS idx_resource_locks_task_status
   ON resource_locks(task_id, status, acquired_at);
+CREATE INDEX IF NOT EXISTS idx_resource_locks_status_expires
+  ON resource_locks(status, expires_at);
+CREATE INDEX IF NOT EXISTS idx_resource_locks_holder_status
+  ON resource_locks(holder_type, holder_id, status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
   ON runtime_components(last_seen_at);
@@ -897,6 +901,14 @@ def _migrate_resource_locks_table(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_resource_locks_task_status "
         "ON resource_locks(task_id, status, acquired_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_resource_locks_status_expires "
+        "ON resource_locks(status, expires_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_resource_locks_holder_status "
+        "ON resource_locks(holder_type, holder_id, status)"
     )
 
 
