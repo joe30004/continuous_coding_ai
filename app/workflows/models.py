@@ -2,6 +2,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.workflows.isolation import normalize_declared_paths
+
 CapabilityName = Literal[
     "dependencies",
     "database_schema",
@@ -71,12 +73,18 @@ class WorkflowIsolationSpec(BaseModel):
     task_type: WorkflowTaskType | None = None
     code_modification: bool | None = None
     capability_locks: list[CapabilityName] = Field(default_factory=list)
+    affected_paths: list[str] = Field(default_factory=list)
     human_gate_required: bool = False
 
     @field_validator("capability_locks")
     @classmethod
     def dedupe_capability_locks(cls, value: list[CapabilityName]) -> list[CapabilityName]:
         return list(dict.fromkeys(value))
+
+    @field_validator("affected_paths")
+    @classmethod
+    def normalize_affected_paths(cls, value: list[str]) -> list[str]:
+        return normalize_declared_paths(value)
 
     model_config = ConfigDict(extra="forbid")
 

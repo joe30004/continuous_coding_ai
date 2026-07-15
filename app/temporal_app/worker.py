@@ -19,6 +19,7 @@ from app.temporal_app.activities import (
     complete_pipeline_step,
     finalize_pipeline_task,
     finalize_task,
+    mark_task_blocked_by_resource_lock,
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
@@ -173,6 +174,7 @@ async def main() -> None:
             complete_pipeline_step,
             finalize_pipeline_task,
             finalize_task,
+            mark_task_blocked_by_resource_lock,
             mark_task_failed,
             resolve_human_gate_decision,
             resume_task_graph_after_human_gate,
@@ -195,7 +197,7 @@ async def main() -> None:
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
         workflow_count=2,
-        activity_count=25,
+        activity_count=26,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

@@ -671,6 +671,29 @@ class RuntimeLimitsIsolationLocks(BaseModel):
             "deployment",
         ]
     )
+    path_module_locks_enabled: bool = True
+    path_case_sensitive: bool = False
+    max_predicted_paths: int = Field(default=20, ge=0, le=100)
+    module_lock_roots: list[str] = Field(default_factory=lambda: ["app"])
+    exact_path_locks: list[str] = Field(
+        default_factory=lambda: [
+            "pyproject.toml",
+            "poetry.lock",
+            "requirements.txt",
+            "requirements-dev.txt",
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "uv.lock",
+            "alembic.ini",
+            ".github/workflows/**",
+            ".gitlab-ci.yml",
+            "Dockerfile",
+            "docker-compose.yml",
+            "docker-compose.yaml",
+        ]
+    )
 
 
 class RuntimeLimitsIsolation(BaseModel):

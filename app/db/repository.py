@@ -19,6 +19,7 @@ from app.db.schema import (
     DEFAULT_PROJECT_NAME,
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
 from app.workflows.loader import (
     BUILTIN_WORKFLOW_PATHS,
     load_workflow_yaml_text,
@@ -35,6 +36,7 @@ TASK_STATUS_FAILED = "FAILED"
 TASK_STATUS_RETRY_LATER = "RETRY_LATER"
 TASK_STATUS_NEEDS_HUMAN = "NEEDS_HUMAN"
 TASK_STATUS_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK = "BLOCKED_BY_RESOURCE_LOCK"
 TASK_STATUS_DEAD_LETTER = "DEAD_LETTER"
 TASK_STATUS_CANCELLED = "CANCELLED"
 
@@ -45,7 +47,11 @@ TASK_TERMINAL_STATUSES = {
     TASK_STATUS_CANCELLED,
     TASK_STATUS_DEAD_LETTER,
 }
-TASK_BLOCKED_STATUSES = {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL}
+TASK_BLOCKED_STATUSES = {
+    TASK_STATUS_NEEDS_HUMAN,
+    TASK_STATUS_WAITING_FOR_APPROVAL,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+}
 
 WORKFLOW_RUN_CREATED = "CREATED"
 WORKFLOW_RUN_QUEUED = "QUEUED"
@@ -55,6 +61,7 @@ WORKFLOW_RUN_FAILED = "FAILED"
 WORKFLOW_RUN_RETRY_LATER = "RETRY_LATER"
 WORKFLOW_RUN_NEEDS_HUMAN = "NEEDS_HUMAN"
 WORKFLOW_RUN_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK = "BLOCKED_BY_RESOURCE_LOCK"
 WORKFLOW_RUN_DEAD_LETTER = "DEAD_LETTER"
 WORKFLOW_RUN_CANCELLED = "CANCELLED"
 WORKFLOW_RUN_TERMINAL_STATUSES = {
@@ -79,6 +86,7 @@ BACKLOG_STATUS_FAILED = "FAILED"
 BACKLOG_STATUS_RETRY_LATER = "RETRY_LATER"
 BACKLOG_STATUS_NEEDS_HUMAN = "NEEDS_HUMAN"
 BACKLOG_STATUS_WAITING_FOR_APPROVAL = "WAITING_FOR_APPROVAL"
+BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK = "BLOCKED_BY_RESOURCE_LOCK"
 BACKLOG_STATUS_DEAD_LETTER = "DEAD_LETTER"
 BACKLOG_STATUS_CANCELLED = "CANCELLED"
 BACKLOG_TERMINAL_STATUSES = {
@@ -87,7 +95,11 @@ BACKLOG_TERMINAL_STATUSES = {
     BACKLOG_STATUS_CANCELLED,
     BACKLOG_STATUS_DEAD_LETTER,
 }
-BACKLOG_BLOCKED_STATUSES = {BACKLOG_STATUS_NEEDS_HUMAN, BACKLOG_STATUS_WAITING_FOR_APPROVAL}
+BACKLOG_BLOCKED_STATUSES = {
+    BACKLOG_STATUS_NEEDS_HUMAN,
+    BACKLOG_STATUS_WAITING_FOR_APPROVAL,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+}
 
 WORKFLOW_START_OUTBOX_PENDING = "PENDING"
 WORKFLOW_START_OUTBOX_STARTING = "STARTING"
@@ -955,12 +967,22 @@ def _resource_lock_from_row(row: Any) -> ResourceLockRecord:
 
 
 class ResourceLockConflictError(RuntimeError):
-    def __init__(self, resource_key: str, active_lock: ResourceLockRecord) -> None:
+    def __init__(
+        self,
+        resource_key: str,
+        active_lock: ResourceLockRecord,
+        *,
+        requested_resource_key: str | None = None,
+        blocking_resource_key: str | None = None,
+    ) -> None:
         self.resource_key = resource_key
+        self.requested_resource_key = requested_resource_key or resource_key
+        self.blocking_resource_key = blocking_resource_key or active_lock.resource_key
         self.active_lock = active_lock
         super().__init__(
             "Resource lock conflict for "
-            f"{resource_key}: held by {active_lock.holder_type}:{active_lock.holder_id}"
+            f"{self.requested_resource_key}: blocked by {self.blocking_resource_key} "
+            f"held by {active_lock.holder_type}:{active_lock.holder_id}"
         )
 
 
@@ -1415,6 +1437,28 @@ class TaskRepository:
                         return active_lock
                     raise ResourceLockConflictError(resource_key, active_lock)
 
+                path_key = parse_path_resource_key(resource_key)
+                if path_key is not None:
+                    rows = connection.execute(
+                        """
+                        SELECT * FROM resource_locks
+                        WHERE project_id = ? AND status = ? AND resource_key LIKE ?
+                        ORDER BY acquired_at ASC
+                        """,
+                        (project_id, RESOURCE_LOCK_ACTIVE, f"path:{project_id}:%"),
+                    ).fetchall()
+                    for row in rows:
+                        active_lock = _resource_lock_from_row(row)
+                        if active_lock.holder_type == holder_type and active_lock.holder_id == holder_id:
+                            continue
+                        if path_resource_keys_overlap(resource_key, active_lock.resource_key):
+                            raise ResourceLockConflictError(
+                                resource_key,
+                                active_lock,
+                                requested_resource_key=resource_key,
+                                blocking_resource_key=active_lock.resource_key,
+                            )
+
                 lock_id = str(uuid4())
                 connection.execute(
                     """
@@ -1546,6 +1590,86 @@ class TaskRepository:
                 (*parameters, limit),
             ).fetchall()
         return [_resource_lock_from_row(row) for row in rows]
+
+    def _active_resource_conflict_exists(
+        self,
+        connection,
+        *,
+        project_id: str,
+        requested_resource_key: str,
+    ) -> bool:
+        if requested_resource_key.startswith("path:"):
+            rows = connection.execute(
+                """
+                SELECT * FROM resource_locks
+                WHERE project_id = ? AND status = ? AND resource_key LIKE ?
+                ORDER BY acquired_at ASC
+                """,
+                (project_id, RESOURCE_LOCK_ACTIVE, f"path:{project_id}:%"),
+            ).fetchall()
+            return any(
+                path_resource_keys_overlap(requested_resource_key, row["resource_key"])
+                for row in rows
+            )
+        row = connection.execute(
+            """
+            SELECT id FROM resource_locks
+            WHERE project_id = ? AND resource_key = ? AND status = ?
+            LIMIT 1
+            """,
+            (project_id, requested_resource_key, RESOURCE_LOCK_ACTIVE),
+        ).fetchone()
+        return row is not None
+
+    def requeue_unblocked_resource_lock_backlog_items(
+        self,
+        project_id: str,
+        *,
+        limit: int = 200,
+    ) -> int:
+        limit = max(1, min(limit, 500))
+        now = current_timestamp()
+        requeued = 0
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT * FROM backlog_items
+                WHERE project_id = ? AND status = ?
+                ORDER BY priority DESC, created_at ASC
+                LIMIT ?
+                """,
+                (project_id, BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK, limit),
+            ).fetchall()
+            for row in rows:
+                error = _decode_json(row["error_json"]) or {}
+                requested = str(error.get("requested_resource_key") or "").strip()
+                if not requested:
+                    requested = str(error.get("blocking_resource_key") or "").strip()
+                if requested and self._active_resource_conflict_exists(
+                    connection,
+                    project_id=project_id,
+                    requested_resource_key=requested,
+                ):
+                    continue
+                cursor = connection.execute(
+                    """
+                    UPDATE backlog_items
+                    SET status = ?,
+                        claimed_at = NULL,
+                        claimed_by = NULL,
+                        claim_expires_at = NULL,
+                        task_id = NULL,
+                        workflow_id = NULL,
+                        workflow_run_id = NULL,
+                        error_json = NULL,
+                        updated_at = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (BACKLOG_STATUS_PENDING, now, row["id"], BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK),
+                )
+                requeued += max(0, cursor.rowcount)
+        return requeued
 
     def create_task_template(
         self,
@@ -5537,6 +5661,18 @@ class TaskRepository:
         return self._update_workflow_run(
             workflow_run_id,
             status=WORKFLOW_RUN_NEEDS_HUMAN,
+            error=error,
+            completed_at=current_timestamp(),
+        )
+
+    def mark_workflow_run_blocked_by_resource_lock(
+        self,
+        workflow_run_id: str,
+        error: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
             error=error,
             completed_at=current_timestamp(),
         )

@@ -11,6 +11,7 @@ from app.db.repository import (
     AUTOMATION_EXECUTION_SUCCEEDED,
     AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_FAILED,
     BACKLOG_STATUS_PENDING,
@@ -150,6 +151,113 @@ def test_repository_resource_lock_conflicts_for_different_holder(sqlite_path):
         )
 
     assert exc_info.value.active_lock.id == held.id
+
+
+def test_repository_path_locks_detect_exact_and_subtree_conflicts(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    holder = repository.create_task("Holder", "Hold app db", project_id=project.id)
+    waiter = repository.create_task("Waiter", "Update app db file", project_id=project.id)
+
+    held = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/db/**",
+        holder_type="task_workflow",
+        holder_id=holder.id,
+        task_id=holder.id,
+    )
+
+    with pytest.raises(ResourceLockConflictError) as exc_info:
+        repository.acquire_resource_lock(
+            project_id=project.id,
+            resource_key=f"path:{project.id}:app/db/repository.py",
+            holder_type="task_workflow",
+            holder_id=waiter.id,
+            task_id=waiter.id,
+        )
+
+    assert exc_info.value.active_lock.id == held.id
+    assert exc_info.value.requested_resource_key == f"path:{project.id}:app/db/repository.py"
+    assert exc_info.value.blocking_resource_key == f"path:{project.id}:app/db/**"
+
+    repository.release_resource_locks_for_holder(holder_type="task_workflow", holder_id=holder.id)
+    file_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/db/repository.py",
+        holder_type="task_workflow",
+        holder_id=holder.id,
+        task_id=holder.id,
+    )
+    with pytest.raises(ResourceLockConflictError) as reverse_exc:
+        repository.acquire_resource_lock(
+            project_id=project.id,
+            resource_key=f"path:{project.id}:app/db/**",
+            holder_type="task_workflow",
+            holder_id=waiter.id,
+            task_id=waiter.id,
+        )
+    assert reverse_exc.value.active_lock.id == file_lock.id
+
+
+def test_repository_path_locks_allow_unrelated_modules(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    first_task = repository.create_task("DB", "Update db", project_id=project.id)
+    second_task = repository.create_task("API", "Update api", project_id=project.id)
+
+    first = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/db/**",
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+        task_id=first_task.id,
+    )
+    second = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/api/**",
+        holder_type="task_workflow",
+        holder_id=second_task.id,
+        task_id=second_task.id,
+    )
+
+    assert first.id != second.id
+
+
+def test_repository_requeues_backlog_after_path_lock_releases(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    blocker = repository.create_task("Blocker", "Hold db", project_id=project.id)
+    item = repository.create_backlog_item(
+        project_id=project.id,
+        title="DB work",
+        description="Update app/db/repository.py",
+        source_type="manual-approved",
+    )
+    repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/db/**",
+        holder_type="task_workflow",
+        holder_id=blocker.id,
+        task_id=blocker.id,
+    )
+    repository.mark_backlog_item_status(
+        item.id,
+        status=BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+        error={
+            "requested_resource_key": f"path:{project.id}:app/db/repository.py",
+            "blocking_resource_key": f"path:{project.id}:app/db/**",
+        },
+    )
+
+    assert repository.requeue_unblocked_resource_lock_backlog_items(project.id) == 0
+    assert repository.get_backlog_item(item.id).status == BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK
+
+    repository.release_resource_locks_for_holder(holder_type="task_workflow", holder_id=blocker.id)
+
+    assert repository.requeue_unblocked_resource_lock_backlog_items(project.id) == 1
+    requeued = repository.get_backlog_item(item.id)
+    assert requeued.status == BACKLOG_STATUS_PENDING
+    assert requeued.error is None
 
 
 def test_repository_resource_locks_are_scoped_by_project_key(sqlite_path):

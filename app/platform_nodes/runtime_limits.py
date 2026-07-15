@@ -24,6 +24,24 @@ EXCLUSIVE_CAPABILITY_LOCKS = (
     "release",
     "deployment",
 )
+DEFAULT_MODULE_LOCK_ROOTS = ("app",)
+DEFAULT_EXACT_PATH_LOCKS = (
+    "pyproject.toml",
+    "poetry.lock",
+    "requirements.txt",
+    "requirements-dev.txt",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "uv.lock",
+    "alembic.ini",
+    ".github/workflows/**",
+    ".gitlab-ci.yml",
+    "Dockerfile",
+    "docker-compose.yml",
+    "docker-compose.yaml",
+)
 _MAX_RUNTIME_LIMITS_BYTES = 16 * 1024
 CapabilityLockName = Literal[
     "dependencies",
@@ -44,6 +62,13 @@ code_task_isolation:
   locks:
     exclusive_capabilities:
 {chr(10).join(f'      - {capability}' for capability in EXCLUSIVE_CAPABILITY_LOCKS)}
+    path_module_locks_enabled: true
+    path_case_sensitive: false
+    max_predicted_paths: 20
+    module_lock_roots:
+{chr(10).join(f'      - {root}' for root in DEFAULT_MODULE_LOCK_ROOTS)}
+    exact_path_locks:
+{chr(10).join(f'      - {path}' for path in DEFAULT_EXACT_PATH_LOCKS)}
 """
 
 
@@ -62,6 +87,11 @@ class CodeTaskIsolationLocksConfig(BaseModel):
     exclusive_capabilities: list[CapabilityLockName] = Field(
         default_factory=lambda: list(EXCLUSIVE_CAPABILITY_LOCKS)
     )
+    path_module_locks_enabled: bool = True
+    path_case_sensitive: bool = False
+    max_predicted_paths: int = Field(default=20, ge=0, le=100)
+    module_lock_roots: list[str] = Field(default_factory=lambda: list(DEFAULT_MODULE_LOCK_ROOTS))
+    exact_path_locks: list[str] = Field(default_factory=lambda: list(DEFAULT_EXACT_PATH_LOCKS))
 
     model_config = ConfigDict(extra="forbid")
 

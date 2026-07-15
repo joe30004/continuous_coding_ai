@@ -13,6 +13,7 @@ from app.db.repository import (
     AUTOMATION_EXECUTION_SUCCEEDED,
     AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_QUEUED,
@@ -30,6 +31,7 @@ from app.db.repository import (
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.services.project_agent_policy import evaluate_shadow_policy
 from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
+from app.workflows.isolation import extract_path_tokens, path_lock_specs_for_paths, path_resource_keys_overlap
 
 MAX_TODO_CANDIDATES = 20
 MAX_TODO_FILES = 100
@@ -102,23 +104,44 @@ def _active_backlog_items(repository: TaskRepository, project_id: str) -> list:
     return items
 
 
-def _backlog_isolation_bucket(item) -> dict[str, Any]:
-    text = f"{item.title}\n{item.description}".lower()
-    files = [segment.replace("\\", "/").lower() for segment in text.replace(",", " ").split()]
+def _backlog_isolation_bucket(item, *, project_id: str | None = None, lock_config=None) -> dict[str, Any]:
+    text = f"{item.title}\n{item.description}"
+    lower_text = text.lower()
+    case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
+    max_predicted_paths = int(getattr(lock_config, "max_predicted_paths", 20) or 0)
+    predicted_paths = extract_path_tokens(
+        text,
+        max_paths=max_predicted_paths,
+        case_sensitive=case_sensitive,
+    )
+    path_locks = []
+    if project_id and bool(getattr(lock_config, "path_module_locks_enabled", True)):
+        path_locks = path_lock_specs_for_paths(
+            predicted_paths,
+            project_id=project_id,
+            module_lock_roots=getattr(lock_config, "module_lock_roots", ["app"]),
+            exact_path_locks=getattr(lock_config, "exact_path_locks", []),
+            case_sensitive=case_sensitive,
+        )
     capabilities = sorted(
         capability
         for capability, keywords in CAPABILITY_KEYWORDS.items()
-        if any(keyword in text for keyword in keywords)
+        if any(keyword in lower_text for keyword in keywords)
     )
+    bucket_type = "code"
     if capabilities:
-        return {"type": "capability", "capabilities": capabilities}
-    path_like = [token.strip("`'\"()[]{}") for token in files if "/" in token or "." in token]
-    if path_like and all(
+        bucket_type = "capability"
+    elif predicted_paths and all(
         path.startswith(DOC_TEST_FILE_PREFIXES) or path.endswith(DOC_TEST_FILE_SUFFIXES)
-        for path in path_like
+        for path in predicted_paths
     ):
-        return {"type": "docs_tests", "capabilities": []}
-    return {"type": "code", "capabilities": []}
+        bucket_type = "docs_tests"
+    return {
+        "type": bucket_type,
+        "capabilities": capabilities,
+        "predicted_paths": predicted_paths,
+        "path_locks": path_locks,
+    }
 
 
 def _bucket_count(buckets: list[dict[str, Any]], bucket_type: str) -> int:
@@ -133,23 +156,56 @@ def _selection_block_reason(
     selected_buckets: list[dict[str, Any]],
     isolation_limits,
     active_capability_locks: set[str],
-) -> str | None:
+    active_path_locks: set[str],
+) -> dict[str, Any] | None:
     all_buckets = [*active_buckets, *selected_buckets]
     bucket_type = bucket.get("type")
+    for path_lock in bucket.get("path_locks") or []:
+        requested_key = path_lock.get("resource_key")
+        if not requested_key:
+            continue
+        for active_key in active_path_locks:
+            if path_resource_keys_overlap(str(requested_key), active_key):
+                return {
+                    "kind": "active_resource_lock",
+                    "reason": "path_lock_active",
+                    "requested_resource_key": requested_key,
+                    "blocking_resource_key": active_key,
+                }
+        for selected in selected_buckets:
+            for selected_lock in selected.get("path_locks") or []:
+                selected_key = selected_lock.get("resource_key")
+                if selected_key and path_resource_keys_overlap(str(requested_key), str(selected_key)):
+                    return {
+                        "kind": "selected_resource_lock",
+                        "reason": "path_selection_full",
+                        "requested_resource_key": requested_key,
+                        "blocking_resource_key": selected_key,
+                    }
     if bucket_type == "docs_tests":
         if _bucket_count(all_buckets, "docs_tests") >= isolation_limits.max_doc_test_tasks_per_project:
-            return "doc_test_capacity_full"
+            return {"kind": "capacity", "reason": "doc_test_capacity_full"}
         return None
     if bucket_type == "capability":
         for capability in bucket.get("capabilities") or []:
             resource_key = f"capability:{project_id}:{capability}"
             if resource_key in active_capability_locks:
-                return f"capability_lock_active:{capability}"
+                return {
+                    "kind": "active_resource_lock",
+                    "reason": f"capability_lock_active:{capability}",
+                    "requested_resource_key": resource_key,
+                    "blocking_resource_key": resource_key,
+                }
             if any(capability in (selected.get("capabilities") or []) for selected in selected_buckets):
-                return f"capability_selection_full:{capability}"
+                return {
+                    "kind": "selected_resource_lock",
+                    "reason": f"capability_selection_full:{capability}",
+                    "requested_resource_key": resource_key,
+                    "blocking_resource_key": resource_key,
+                }
         return None
     if _bucket_count(all_buckets, "code") >= isolation_limits.max_code_tasks_per_project:
-        return "code_capacity_full"
+        return {"kind": "capacity", "reason": "code_capacity_full"}
     return None
 
 
@@ -551,6 +607,7 @@ async def select_runnable_project_backlog(
         )
         return []
 
+    repository.requeue_unblocked_resource_lock_backlog_items(agent.project_id)
     active_count = _active_backlog_count(repository, agent.project_id)
     capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count))
     runtime_limits = resolve_runtime_limits()
@@ -562,12 +619,23 @@ async def select_runnable_project_backlog(
             (),
             {"max_code_tasks_per_project": 1, "max_doc_test_tasks_per_project": 2},
         )()
-    active_buckets = [_backlog_isolation_bucket(item) for item in _active_backlog_items(repository, agent.project_id)]
+    lock_config = getattr(isolation_config, "locks", None)
+    active_buckets = [
+        _backlog_isolation_bucket(item, project_id=agent.project_id, lock_config=lock_config)
+        for item in _active_backlog_items(repository, agent.project_id)
+    ]
     active_capability_locks = {
         lock.resource_key
         for lock in repository.list_active_resource_locks(
             project_id=agent.project_id,
             resource_key_prefix=f"capability:{agent.project_id}:",
+        )
+    }
+    active_path_locks = {
+        lock.resource_key
+        for lock in repository.list_active_resource_locks(
+            project_id=agent.project_id,
+            resource_key_prefix=f"path:{agent.project_id}:",
         )
     }
     selected_buckets: list[dict[str, Any]] = []
@@ -581,7 +649,7 @@ async def select_runnable_project_backlog(
         if item is None:
             break
         approved = repository.get_approved_approval_for_backlog_item(item.id)
-        bucket = _backlog_isolation_bucket(item)
+        bucket = _backlog_isolation_bucket(item, project_id=agent.project_id, lock_config=lock_config)
         block_reason = _selection_block_reason(
             project_id=agent.project_id,
             bucket=bucket,
@@ -589,14 +657,25 @@ async def select_runnable_project_backlog(
             selected_buckets=selected_buckets,
             isolation_limits=isolation_limits,
             active_capability_locks=active_capability_locks,
+            active_path_locks=active_path_locks,
         )
         if block_reason is not None:
+            if block_reason.get("kind") == "active_resource_lock":
+                repository.mark_backlog_item_status(
+                    item.id,
+                    status=BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+                    reason=f"Blocked by resource lock: {block_reason.get('reason')}",
+                    error={"resource_block_reason": block_reason.get("reason"), "isolation_bucket": bucket, **block_reason},
+                )
+                continue
             repository.mark_backlog_item_status(
                 item.id,
                 status=BACKLOG_STATUS_PENDING,
-                reason=f"Resource-aware scheduler skipped item: {block_reason}",
-                error={"resource_block_reason": block_reason, "isolation_bucket": bucket},
+                reason=f"Resource-aware scheduler skipped item: {block_reason.get('reason')}",
+                error={"resource_block_reason": block_reason.get("reason"), "isolation_bucket": bucket, **block_reason},
             )
+            if block_reason.get("kind") == "selected_resource_lock":
+                continue
             break
         if item.risk_level == "LOW" and item.source_type in allowed_sources:
             decision = repository.list_automation_decisions(

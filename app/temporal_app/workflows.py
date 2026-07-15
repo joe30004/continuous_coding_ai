@@ -59,6 +59,14 @@ class TaskWorkflow:
                 start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                 retry_policy=SHORT_RETRY,
             )
+            if lock_result.get("blocked"):
+                release_reason = "blocked_by_resource_lock"
+                return await workflow.execute_activity(
+                    "mark_task_blocked_by_resource_lock",
+                    args=[task_id, lock_result],
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
             lock_acquired = bool(lock_result.get("acquired"))
             graph_activity_timeout = _graph_activity_timeout_from_plan(plan)
             if plan.get("mode") == "pipeline":

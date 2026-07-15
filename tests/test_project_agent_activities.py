@@ -3,6 +3,7 @@ import pytest
 from app.db.repository import (
     AUTOMATION_EXECUTION_STARTED,
     AUTOMATION_MODE_AUTO_RUN_TO_PR,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     BACKLOG_STATUS_PENDING,
     BACKLOG_STATUS_QUEUED,
     BACKLOG_STATUS_WAITING_FOR_APPROVAL,
@@ -401,7 +402,57 @@ async def test_resource_aware_scheduler_skips_active_capability_lock(sqlite_path
     runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=2)
 
     assert runnable == []
-    assert repository.get_backlog_item(dependency_item.id).status == BACKLOG_STATUS_PENDING
+    assert repository.get_backlog_item(dependency_item.id).status == BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK
+
+
+async def test_resource_aware_scheduler_blocks_path_lock_and_continues(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        max_concurrent_tasks=3,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    blocker = repository.create_task("Blocker", "Hold app db", project_id=project.id)
+    repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"path:{project.id}:app/db/**",
+        holder_type="task_workflow",
+        holder_id=blocker.id,
+        task_id=blocker.id,
+        mode=RESOURCE_LOCK_EXCLUSIVE,
+    )
+    blocked_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="DB update",
+        description="Update app/db/repository.py",
+        source_type="manual-approved",
+        source_id="db-1",
+        risk_level="LOW",
+        priority=20,
+    )
+    runnable_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="API update",
+        description="Update app/api/routes.py",
+        source_type="manual-approved",
+        source_id="api-1",
+        risk_level="LOW",
+        priority=10,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=3)
+
+    assert runnable == [{"backlog_item_id": runnable_item.id, "title": "API update"}]
+    blocked = repository.get_backlog_item(blocked_item.id)
+    assert blocked.status == BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK
+    assert blocked.error["blocking_resource_key"] == f"path:{project.id}:app/db/**"
+
+    repository.release_resource_locks_for_holder(holder_type="task_workflow", holder_id=blocker.id)
+    assert repository.requeue_unblocked_resource_lock_backlog_items(project.id) == 1
+    assert repository.get_backlog_item(blocked_item.id).status == BACKLOG_STATUS_PENDING
 
 
 async def test_budget_exhaustion_blocks_runnable_selection(sqlite_path, monkeypatch):

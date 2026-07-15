@@ -8,13 +8,16 @@ from temporalio import activity
 from app.config import get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     RESOURCE_LOCK_EXCLUSIVE,
     ResourceLockConflictError,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
+    WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
@@ -41,6 +44,7 @@ from app.graph.task_graph import (
 from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.workflows.compiler import next_node_after
+from app.workflows.isolation import extract_path_tokens, path_lock_specs_for_paths
 from app.workflows.loader import load_workflow_yaml_text
 
 logger = get_logger(__name__)
@@ -171,6 +175,7 @@ def _workflow_isolation_plan(workflow) -> dict[str, Any]:
             "task_type": "code" if fallback_code_modification else "analysis",
             "code_modification": fallback_code_modification,
             "capability_locks": [],
+            "affected_paths": [],
             "human_gate_required": False,
         }
     payload = isolation.model_dump(mode="json")
@@ -182,19 +187,23 @@ def _workflow_isolation_plan(workflow) -> dict[str, Any]:
         "task_type": task_type,
         "code_modification": bool(code_modification),
         "capability_locks": list(dict.fromkeys(payload.get("capability_locks") or [])),
+        "affected_paths": list(dict.fromkeys(payload.get("affected_paths") or [])),
         "human_gate_required": bool(payload.get("human_gate_required")),
     }
 
 
 def _merge_isolation_plans(plans: list[dict[str, Any]]) -> dict[str, Any]:
     capability_locks: list[str] = []
+    affected_paths: list[str] = []
     for plan in plans:
         capability_locks.extend(str(capability) for capability in plan.get("capability_locks", []))
+        affected_paths.extend(str(path) for path in plan.get("affected_paths", []))
     code_modification = any(bool(plan.get("code_modification")) for plan in plans)
     return {
         "task_type": "pipeline",
         "code_modification": code_modification,
         "capability_locks": sorted(set(capability_locks)),
+        "affected_paths": list(dict.fromkeys(affected_paths)),
         "human_gate_required": any(bool(plan.get("human_gate_required")) for plan in plans),
     }
 
@@ -203,6 +212,8 @@ def _resource_locks_for_isolation(
     project_id: str,
     isolation: dict[str, Any],
     runtime_limits,
+    *,
+    predicted_paths: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     isolation_config = getattr(runtime_limits, "code_task_isolation", None)
     lock_config = getattr(isolation_config, "locks", None)
@@ -222,7 +233,24 @@ def _resource_locks_for_isolation(
                 "capability": capability,
             }
         )
-    return resource_locks
+    if bool(isolation.get("code_modification")) and bool(
+        getattr(lock_config, "path_module_locks_enabled", True)
+    ):
+        case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
+        declared_paths = list(isolation.get("affected_paths") or [])
+        path_locks = path_lock_specs_for_paths(
+            [*declared_paths, *(predicted_paths or [])],
+            project_id=project_id,
+            module_lock_roots=getattr(lock_config, "module_lock_roots", ["app"]),
+            exact_path_locks=getattr(lock_config, "exact_path_locks", []),
+            case_sensitive=case_sensitive,
+        )
+        resource_locks.extend(path_locks)
+    deduped: dict[str, dict[str, Any]] = {}
+    for lock in resource_locks:
+        deduped.setdefault(str(lock.get("resource_key") or ""), lock)
+    deduped.pop("", None)
+    return [deduped[key] for key in sorted(deduped)]
 
 
 def _workflow_record_isolation_plan(
@@ -773,7 +801,25 @@ async def plan_task_execution(task_id: str) -> dict:
                 "mode": "single",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
             }
-        resource_locks = _resource_locks_for_isolation(context.project.id, task_isolation, runtime_limits)
+        lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+        max_predicted_paths = int(getattr(lock_config, "max_predicted_paths", 20) or 0)
+        path_case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
+        task_text = "\n".join(
+            str(value)
+            for value in (getattr(context.task, "title", ""), getattr(context.task, "description", ""))
+            if value
+        )
+        predicted_paths = extract_path_tokens(
+            task_text,
+            max_paths=max_predicted_paths,
+            case_sensitive=path_case_sensitive,
+        )
+        resource_locks = _resource_locks_for_isolation(
+            context.project.id,
+            task_isolation,
+            runtime_limits,
+            predicted_paths=predicted_paths,
+        )
         resource_key = resource_locks[0]["resource_key"] if len(resource_locks) == 1 else None
         result.update(
             {
@@ -883,28 +929,36 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
                 holder_id=task_id,
                 metadata={"release_reason": "acquire_conflict_rollback"},
             )
+        conflict_payload = {
+            "acquired": False,
+            "blocked": True,
+            "project_id": context.project.id,
+            "resource_key": exc.resource_key,
+            "requested_resource_key": exc.requested_resource_key,
+            "blocking_resource_key": exc.blocking_resource_key,
+            "blocking_lock_id": exc.active_lock.id,
+            "blocking_holder_type": exc.active_lock.holder_type,
+            "blocking_holder_id": exc.active_lock.holder_id,
+            "blocking_task_id": exc.active_lock.task_id,
+            "rolled_back_resource_keys": [lock["resource_key"] for lock in acquired],
+            "locks": [],
+        }
         repository.append_event(
             task_id,
             "RESOURCE_LOCK_CONFLICT",
-            f"Resource lock conflict: {exc.resource_key}",
-            {
-                "resource_key": exc.resource_key,
-                "blocking_lock_id": exc.active_lock.id,
-                "blocking_holder_type": exc.active_lock.holder_type,
-                "blocking_holder_id": exc.active_lock.holder_id,
-                "blocking_task_id": exc.active_lock.task_id,
-                "rolled_back_resource_keys": [lock["resource_key"] for lock in acquired],
-            },
+            f"Resource lock conflict: {exc.requested_resource_key}",
+            conflict_payload,
         )
-        log_exception(
+        log_event(
             logger,
             "activity.acquire_code_write_lock.conflict",
             task_id=task_id,
-            resource_key=exc.resource_key,
+            requested_resource_key=exc.requested_resource_key,
+            blocking_resource_key=exc.blocking_resource_key,
             blocking_holder_id=exc.active_lock.holder_id,
             duration_ms=_duration_ms(started_at),
         )
-        raise
+        result = conflict_payload
     except Exception as exc:
         if acquired:
             repository.release_resource_locks_for_holder(
@@ -1721,6 +1775,57 @@ async def finalize_task(result: dict) -> dict:
         duration_ms=_duration_ms(started_at),
     )
     return finalized_result
+
+
+@activity.defn
+async def mark_task_blocked_by_resource_lock(task_id: str, conflict_payload: dict) -> dict:
+    started_at = time.monotonic()
+    log_event(logger, "activity.mark_task_blocked_by_resource_lock.started", task_id=task_id)
+    try:
+        repository = TaskRepository()
+        _require_task(repository, task_id)
+        conflict = dict(conflict_payload or {})
+        conflict.setdefault("blocked", True)
+        conflict.setdefault("status", TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK)
+        repository.update_task_status(task_id, TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK)
+        workflow_run = repository.get_latest_workflow_run_for_task(task_id)
+        if workflow_run and workflow_run.status != WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK:
+            repository.mark_workflow_run_blocked_by_resource_lock(workflow_run.id, conflict)
+        repository.fail_backlog_item_for_task(
+            task_id,
+            reason="Blocked by resource lock",
+            error=conflict,
+            workflow_run_id=workflow_run.id if workflow_run else None,
+            status=BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+        )
+        repository.append_event(
+            task_id,
+            "TASK_BLOCKED_BY_RESOURCE_LOCK",
+            "Task workflow blocked by resource lock",
+            conflict,
+        )
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.mark_task_blocked_by_resource_lock.failed",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.mark_task_blocked_by_resource_lock.completed",
+        task_id=task_id,
+        workflow_run_id=workflow_run.id if workflow_run else None,
+        duration_ms=_duration_ms(started_at),
+    )
+    return {
+        "task_id": task_id,
+        "status": TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+        "blocked": True,
+        "conflict": conflict,
+    }
 
 
 @activity.defn

@@ -478,6 +478,59 @@ def test_workflow_isolation_metadata_accepts_capability_locks():
     assert workflow.spec.isolation.human_gate_required is True
 
 
+def test_workflow_isolation_affected_paths_parse_normalize_and_dedupe():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: affected-paths
+  version: 1
+  name: Affected Paths
+spec:
+  entrypoint: intake
+  isolation:
+    task_type: code
+    affected_paths:
+      - ./app/workflows/models.py
+      - app//workflows//models.py
+      - tests/test_workflow_yaml.py
+  nodes:
+    - id: intake
+      uses: builtin:intake
+"""
+    )
+
+    assert workflow.spec.isolation.affected_paths == [
+        "app/workflows/models.py",
+        "tests/test_workflow_yaml.py",
+    ]
+
+
+@pytest.mark.parametrize("path", ["/absolute.py", "C:/repo/file.py", "../escape.py", "https://example.com/a.py", "app/*/x.py"])
+def test_workflow_isolation_rejects_unsafe_affected_paths(path):
+    with pytest.raises(ValidationError):
+        load_workflow_yaml_text(
+            f"""
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: bad-affected-path
+  version: 1
+  name: Bad Affected Path
+spec:
+  entrypoint: intake
+  isolation:
+    task_type: code
+    affected_paths:
+      - {path}
+  nodes:
+    - id: intake
+      uses: builtin:intake
+"""
+        )
+
+
 def test_workflow_isolation_rejects_unknown_capability():
     with pytest.raises(ValidationError):
         load_workflow_yaml_text(

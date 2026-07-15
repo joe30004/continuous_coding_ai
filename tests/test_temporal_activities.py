@@ -8,11 +8,14 @@ from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_PENDING,
+    BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
+    WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_NEEDS_HUMAN,
     WORKFLOW_RUN_RUNNING,
@@ -118,7 +121,44 @@ async def test_plan_task_execution_marks_code_modification_pipeline(sqlite_path,
     assert result["resource_key"] is None
     assert result["resource_locks"] == []
     assert result["task_isolation"]["task_type"] == "pipeline"
+    assert result["task_isolation"]["affected_paths"] == []
     assert result["steps"][0]["is_code_modification"] is True
+
+
+async def test_plan_task_execution_emits_path_locks_from_affected_paths_and_task_text(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: path-lock-workflow
+  version: 1
+  name: Path Lock Workflow
+spec:
+  entrypoint: implement
+  isolation:
+    task_type: code
+    code_modification: true
+    affected_paths:
+      - app/temporal_app/activities.py
+  nodes:
+    - id: implement
+      uses: builtin:intake
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Update API route",
+        "Also touch app/api/routes.py",
+        workflow_id="path-lock-workflow",
+        workflow_version="1",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    keys = {lock["resource_key"] for lock in result["resource_locks"]}
+    assert f"path:{task.project_id}:app/temporal_app/**" in keys
+    assert f"path:{task.project_id}:app/api/**" in keys
 
 
 async def test_code_write_lock_activities_acquire_conflict_and_release(sqlite_path, monkeypatch):
@@ -143,8 +183,10 @@ async def test_code_write_lock_activities_acquire_conflict_and_release(sqlite_pa
     assert acquired["acquired"] is True
     assert acquired["resource_keys"] == [f"capability:{first_task.project_id}:dependencies"]
 
-    with pytest.raises(Exception):
-        await activities.acquire_code_write_lock(second_task.id, plan)
+    blocked = await activities.acquire_code_write_lock(second_task.id, plan)
+    assert blocked["blocked"] is True
+    assert blocked["requested_resource_key"] == f"capability:{first_task.project_id}:dependencies"
+    assert blocked["blocking_task_id"] == first_task.id
 
     released = await activities.release_code_write_lock(first_task.id, "completed")
     assert released["released_count"] == 1
@@ -196,9 +238,10 @@ async def test_acquire_code_write_lock_rolls_back_acquired_locks_on_conflict(sql
         ],
     }
 
-    with pytest.raises(Exception):
-        await activities.acquire_code_write_lock(second_task.id, plan)
+    blocked = await activities.acquire_code_write_lock(second_task.id, plan)
 
+    assert blocked["blocked"] is True
+    assert blocked["rolled_back_resource_keys"] == [f"capability:{first_task.project_id}:dependencies"]
     assert repository.list_active_resource_locks_for_task(second_task.id) == []
 
 
@@ -495,6 +538,40 @@ async def test_finalize_task_marks_linked_backlog_item_failed(sqlite_path, monke
     assert updated is not None
     assert updated.status == TASK_STATUS_FAILED
     assert updated.error == result
+
+
+async def test_mark_task_blocked_by_resource_lock_updates_task_backlog_and_workflow(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    backlog = repository.create_backlog_item(
+        project_id="default",
+        title="Blocked",
+        description="Blocked work",
+        source_type="manual-approved",
+    )
+    task = repository.create_task("Blocked", "Blocked work")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.mark_backlog_item_queued(
+        backlog.id,
+        task_id=task.id,
+        workflow_id=task.workflow_id,
+        workflow_run_id=workflow_run.id,
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    conflict = {
+        "requested_resource_key": f"path:{task.project_id}:app/db/repository.py",
+        "blocking_resource_key": f"path:{task.project_id}:app/db/**",
+        "blocking_task_id": "blocker",
+    }
+
+    result = await activities.mark_task_blocked_by_resource_lock(task.id, conflict)
+
+    assert result["blocked"] is True
+    assert repository.get_task(task.id).status == TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK
+    updated_backlog = repository.get_backlog_item(backlog.id)
+    assert updated_backlog.status == BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK
+    assert updated_backlog.error["blocking_task_id"] == "blocker"
+    assert repository.get_task_detail(task.id).events[-1].type == "TASK_BLOCKED_BY_RESOURCE_LOCK"
 
 
 async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypatch):

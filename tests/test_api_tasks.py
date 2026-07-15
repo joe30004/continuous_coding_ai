@@ -110,6 +110,8 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
     }
+    assert body["limits"]["code_task_isolation"]["locks"]["path_module_locks_enabled"] is True
+    assert body["limits"]["code_task_isolation"]["locks"]["max_predicted_paths"] == 20
     payload = {
         "agent_backend_timeout_seconds": 120,
         "task_graph_activity_timeout_seconds": 240,
@@ -118,7 +120,14 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
                 "max_code_tasks_per_project": 2,
                 "max_doc_test_tasks_per_project": 4,
             },
-            "locks": {"exclusive_capabilities": ["dependencies", "release"]},
+            "locks": {
+                "exclusive_capabilities": ["dependencies", "release"],
+                "path_module_locks_enabled": True,
+                "path_case_sensitive": False,
+                "max_predicted_paths": 10,
+                "module_lock_roots": ["app", "src"],
+                "exact_path_locks": ["pyproject.toml", ".github/workflows/**"],
+            },
         },
     }
 
