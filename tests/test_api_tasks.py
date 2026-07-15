@@ -1583,6 +1583,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "backend-profiles-text" in response.text
     assert "runtime-limit-agent-backend-timeout" in response.text
     assert "runtime-limit-task-graph-timeout" in response.text
+    assert "runtime-limit-max-code-tasks-per-project" in response.text
+    assert "runtime-limit-max-doc-test-tasks-per-project" in response.text
+    assert "max_code_tasks_per_project" in response.text
+    assert "max_doc_test_tasks_per_project" in response.text
     assert "loadRuntimeLimits" in response.text
     assert "saveRuntimeLimits" in response.text
     assert "/runtime-limits" in response.text

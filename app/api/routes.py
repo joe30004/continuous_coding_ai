@@ -1744,11 +1744,18 @@ def ui() -> str:
             <label>任务图执行超时（秒）
               <input id="runtime-limit-task-graph-timeout" type="number" min="1" max="3600" step="1">
             </label>
+            <label>每项目代码任务并发数
+              <input id="runtime-limit-max-code-tasks-per-project" type="number" min="1" max="20" step="1">
+            </label>
+            <label>每项目文档/测试任务并发数
+              <input id="runtime-limit-max-doc-test-tasks-per-project" type="number" min="1" max="50" step="1">
+            </label>
           </div>
           <p class="muted">
             节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
             timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
-            通常应大于最长 Claude 执行超时加 graph overhead。
+            通常应大于最长 Claude 执行超时加 graph overhead。代码任务隔离并发数用于限制同一项目中
+            普通代码任务与文档/测试任务可同时执行的数量。
           </p>
           <div class="row">
             <button id="save-runtime-limits-button" type="button">保存运行时长</button>
@@ -5519,11 +5526,14 @@ def ui() -> str:
         `;
       }
       const limits = result.limits || {};
+      const concurrency = limits.code_task_isolation?.concurrency || {};
       return `
         <div class="message ok">Runtime limits 配置有效</div>
         <p class="muted">
           Claude backend: ${escapeHtml(limits.agent_backend_timeout_seconds || '-')}s ·
-          Task graph activity: ${escapeHtml(limits.task_graph_activity_timeout_seconds || '-')}s
+          Task graph activity: ${escapeHtml(limits.task_graph_activity_timeout_seconds || '-')}s ·
+          Code tasks/project: ${escapeHtml(concurrency.max_code_tasks_per_project || '-')} ·
+          Docs/tests tasks/project: ${escapeHtml(concurrency.max_doc_test_tasks_per_project || '-')}
         </p>
       `;
     }
@@ -5536,8 +5546,11 @@ def ui() -> str:
         ? (data.exists ? '已保存' : '使用默认值')
         : '未加载';
       document.querySelector('#runtime-limits-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
+      const concurrency = limits.code_task_isolation?.concurrency || {};
       document.querySelector('#runtime-limit-agent-backend-timeout').value = limits.agent_backend_timeout_seconds || '';
       document.querySelector('#runtime-limit-task-graph-timeout').value = limits.task_graph_activity_timeout_seconds || '';
+      document.querySelector('#runtime-limit-max-code-tasks-per-project').value = concurrency.max_code_tasks_per_project || 1;
+      document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value = concurrency.max_doc_test_tasks_per_project || 2;
       document.querySelector('#runtime-limits-result').innerHTML = runtimeLimitsResultHtml(data);
     }
 
@@ -5550,11 +5563,23 @@ def ui() -> str:
     async function saveRuntimeLimits() {
       const agentBackendTimeout = Number(document.querySelector('#runtime-limit-agent-backend-timeout').value);
       const taskGraphTimeout = Number(document.querySelector('#runtime-limit-task-graph-timeout').value);
+      const maxCodeTasks = Number(document.querySelector('#runtime-limit-max-code-tasks-per-project').value);
+      const maxDocTestTasks = Number(document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value);
+      const currentIsolation = state.runtimeLimits?.limits?.code_task_isolation || {};
+      const currentConcurrency = currentIsolation.concurrency || {};
       state.runtimeLimits = await api('/runtime-limits', {
         method: 'PUT',
         body: JSON.stringify({
           agent_backend_timeout_seconds: agentBackendTimeout,
           task_graph_activity_timeout_seconds: taskGraphTimeout,
+          code_task_isolation: {
+            ...currentIsolation,
+            concurrency: {
+              ...currentConcurrency,
+              max_code_tasks_per_project: maxCodeTasks,
+              max_doc_test_tasks_per_project: maxDocTestTasks,
+            },
+          },
         }),
       });
       renderRuntimeLimits();
