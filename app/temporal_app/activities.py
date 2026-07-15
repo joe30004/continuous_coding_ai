@@ -36,6 +36,7 @@ from app.graph.task_graph import (
     run_task_graph as run_langgraph_task,
 )
 from app.observability.logging import get_logger, log_event, log_exception
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.workflows.compiler import next_node_after
 from app.workflows.loader import load_workflow_yaml_text
 
@@ -625,10 +626,13 @@ async def plan_task_execution(task_id: str) -> dict:
     log_event(logger, "activity.plan_task_execution.started", task_id=task_id)
     try:
         repository = TaskRepository()
+        runtime_limits = resolve_runtime_limits()
+        graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
         steps = repository.list_task_pipeline_steps(task_id)
         if steps:
             result = {
                 "mode": "pipeline",
+                "task_graph_activity_timeout_seconds": graph_timeout_seconds,
                 "steps": [
                     {
                         "step_order": step.step_order,
@@ -642,7 +646,10 @@ async def plan_task_execution(task_id: str) -> dict:
                 ],
             }
         else:
-            result = {"mode": "single"}
+            result = {
+                "mode": "single",
+                "task_graph_activity_timeout_seconds": graph_timeout_seconds,
+            }
     except Exception as exc:
         log_exception(
             logger,
@@ -658,6 +665,7 @@ async def plan_task_execution(task_id: str) -> dict:
         task_id=task_id,
         mode=result["mode"],
         step_count=len(result.get("steps", [])),
+        task_graph_activity_timeout_seconds=result.get("task_graph_activity_timeout_seconds"),
         duration_ms=_duration_ms(started_at),
     )
     return result

@@ -1,0 +1,122 @@
+import logging
+import os
+from pathlib import Path
+from typing import Literal
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from app.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS = 600
+DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS = 720
+MIN_RUNTIME_LIMIT_SECONDS = 1
+MAX_RUNTIME_LIMIT_SECONDS = 3600
+_MAX_RUNTIME_LIMITS_BYTES = 16 * 1024
+
+DEFAULT_RUNTIME_LIMITS_YAML = f"""version: 1
+agent_backend_timeout_seconds: {DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS}
+task_graph_activity_timeout_seconds: {DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS}
+"""
+
+
+class RuntimeLimitsConfig(BaseModel):
+    version: Literal[1] = 1
+    agent_backend_timeout_seconds: int = Field(
+        default=DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS,
+        ge=MIN_RUNTIME_LIMIT_SECONDS,
+        le=MAX_RUNTIME_LIMIT_SECONDS,
+    )
+    task_graph_activity_timeout_seconds: int = Field(
+        default=DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS,
+        ge=MIN_RUNTIME_LIMIT_SECONDS,
+        le=MAX_RUNTIME_LIMIT_SECONDS,
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
+def runtime_limits_path(settings: Settings | None = None) -> Path:
+    active_settings = settings or get_settings()
+    return Path(active_settings.runtime_limits_path)
+
+
+def default_runtime_limits_yaml() -> str:
+    return DEFAULT_RUNTIME_LIMITS_YAML
+
+
+def default_runtime_limits() -> RuntimeLimitsConfig:
+    return RuntimeLimitsConfig()
+
+
+def parse_runtime_limits_yaml(yaml_text: str) -> RuntimeLimitsConfig:
+    if len(yaml_text.encode("utf-8")) > _MAX_RUNTIME_LIMITS_BYTES:
+        raise ValueError("Runtime limits config exceeds 16 KiB")
+    try:
+        raw = yaml.safe_load(yaml_text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid runtime limits YAML: {exc}") from exc
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise ValueError("Runtime limits YAML must contain an object")
+    try:
+        return RuntimeLimitsConfig.model_validate(raw)
+    except ValidationError as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def load_runtime_limits(path: str | Path | None = None) -> RuntimeLimitsConfig:
+    config_path = Path(path) if path is not None else runtime_limits_path()
+    if not config_path.exists():
+        raise FileNotFoundError(f"Runtime limits config file not found: {config_path}")
+    return parse_runtime_limits_yaml(config_path.read_text(encoding="utf-8"))
+
+
+def read_runtime_limits_text(settings: Settings | None = None) -> tuple[Path, bool, str]:
+    config_path = runtime_limits_path(settings)
+    if not config_path.exists():
+        return config_path, False, default_runtime_limits_yaml()
+    return config_path, True, config_path.read_text(encoding="utf-8")
+
+
+def validate_runtime_limits_yaml(
+    yaml_text: str,
+) -> tuple[RuntimeLimitsConfig | None, list[str]]:
+    try:
+        return parse_runtime_limits_yaml(yaml_text), []
+    except Exception as exc:
+        return None, [str(exc)]
+
+
+def runtime_limits_to_yaml(config: RuntimeLimitsConfig) -> str:
+    data = config.model_dump(mode="json")
+    return yaml.safe_dump(data, sort_keys=False)
+
+
+def write_runtime_limits(
+    config: RuntimeLimitsConfig | dict,
+    settings: Settings | None = None,
+) -> RuntimeLimitsConfig:
+    limits = config if isinstance(config, RuntimeLimitsConfig) else RuntimeLimitsConfig.model_validate(config)
+    config_path = runtime_limits_path(settings)
+    parent = config_path.parent
+    if str(parent):
+        parent.mkdir(parents=True, exist_ok=True)
+    temp_path = config_path.with_name(f".{config_path.name}.tmp")
+    temp_path.write_text(runtime_limits_to_yaml(limits), encoding="utf-8")
+    os.replace(temp_path, config_path)
+    return limits
+
+
+def resolve_runtime_limits(settings: Settings | None = None) -> RuntimeLimitsConfig:
+    config_path = runtime_limits_path(settings)
+    try:
+        return load_runtime_limits(config_path)
+    except FileNotFoundError:
+        return default_runtime_limits()
+    except Exception as exc:
+        logger.warning("Invalid runtime limits config at %s; using defaults: %s", config_path, exc)
+        return default_runtime_limits()

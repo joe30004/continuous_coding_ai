@@ -5,6 +5,7 @@ from typing import Any
 from app.platform_nodes.agent_backends.base import (
     AgentBackendEmptyOutputError,
     AgentBackendError,
+    AgentBackendTimeoutError,
     AgentPatchResponse,
     AgentTextResponse,
     AgentUsage,
@@ -47,12 +48,14 @@ class AnthropicSdkBackend:
         max_tokens: int,
         system_prompt: str,
         output_label: str,
+        timeout_seconds: int,
     ) -> None:
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
         self.system_prompt = system_prompt
         self.output_label = output_label
+        self.timeout_seconds = timeout_seconds
 
     def generate(
         self,
@@ -68,17 +71,25 @@ class AnthropicSdkBackend:
                 "The anthropic package is required for Claude agent builtins"
             ) from exc
 
-        client = anthropic.Anthropic()
+        client = anthropic.Anthropic(
+            timeout=float(self.timeout_seconds),
+            max_retries=0,
+        )
         started_at = time.monotonic()
-        with client.messages.stream(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=self.system_prompt,
-            thinking={"type": "adaptive"},
-            output_config={"effort": self.effort},
-            messages=[{"role": "user", "content": prompt}],
-        ) as stream:
-            message = stream.get_final_message()
+        try:
+            with client.messages.stream(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=self.system_prompt,
+                thinking={"type": "adaptive"},
+                output_config={"effort": self.effort},
+                messages=[{"role": "user", "content": prompt}],
+            ) as stream:
+                message = stream.get_final_message()
+        except anthropic.APITimeoutError as exc:
+            raise AgentBackendTimeoutError(
+                f"Anthropic SDK backend timed out after {self.timeout_seconds} seconds"
+            ) from exc
         latency_seconds = time.monotonic() - started_at
 
         request_id = getattr(message, "_request_id", None)
@@ -95,6 +106,7 @@ class AnthropicSdkBackend:
             stop_reason=getattr(message, "stop_reason", None),
             request_id=request_id,
             latency_seconds=latency_seconds,
+            timeout_seconds=self.timeout_seconds,
             raw=_usage_raw(usage),
         )
 

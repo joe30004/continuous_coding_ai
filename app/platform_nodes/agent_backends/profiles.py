@@ -49,7 +49,6 @@ profiles:
       - json
       - --permission-mode
       - plan
-    timeout_seconds: 600
 
   claude_patch:
     type: local_cli
@@ -61,7 +60,6 @@ profiles:
       - text
       - --output-format
       - text
-    timeout_seconds: 600
 
   codex:
     type: local_cli
@@ -77,7 +75,7 @@ class LocalCliProfileConfig(BaseModel):
     type: Literal["local_cli"] = "local_cli"
     description: str | None = None
     command: list[str] = Field(min_length=1)
-    timeout_seconds: int = Field(default=DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS, gt=0, le=3600)
+    timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
 
     model_config = ConfigDict(extra="forbid")
 
@@ -198,6 +196,7 @@ def resolve_local_cli_backend_config(
     config: LocalCliBackendConfig,
     *,
     settings: Settings | None = None,
+    default_timeout_seconds: int | None = None,
 ) -> ResolvedLocalCliBackend:
     command = config.command
     timeout_seconds = config.timeout_seconds
@@ -220,5 +219,9 @@ def resolve_local_cli_backend_config(
     return ResolvedLocalCliBackend(
         profile=profile_name,
         command=list(command or DEFAULT_LOCAL_CLI_COMMAND),
-        timeout_seconds=timeout_seconds or DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS,
+        timeout_seconds=(
+            timeout_seconds
+            or default_timeout_seconds
+            or DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS
+        ),
     )

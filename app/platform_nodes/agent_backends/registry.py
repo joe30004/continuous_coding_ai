@@ -8,7 +8,11 @@ from app.platform_nodes.agent_backends.base import (
     AgentTextBackend,
 )
 from app.platform_nodes.agent_backends.local_cli import LocalCliBackend
-from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
+from app.platform_nodes.agent_backends.profiles import (
+    DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS,
+    resolve_local_cli_backend_config,
+)
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 
 
 @dataclass(frozen=True)
@@ -31,27 +35,38 @@ def list_agent_backend_catalog(
         BackendCatalogEntry(
             type="anthropic_sdk",
             title="Anthropic SDK",
-            description="Call Claude through the Anthropic Python SDK for agent text generation.",
+            description=(
+                "Call Claude through the Anthropic Python SDK for agent text generation. "
+                "Supports timeout_seconds overrides."
+            ),
             capabilities=("llm.call",),
             builtin_node_key="builtin:agent_implement",
             config_schema=config_schemas.get("anthropic_sdk", {}),
-            example_config={"type": "anthropic_sdk"},
-            workflow_example='''- id: implement
-  uses: builtin:agent_implement
-  with:
-    backend:
+            example_config={"type": "anthropic_sdk", "timeout_seconds": 1800},
+            workflow_example='''spec:
+  defaults:
+    agent_backend:
       type: anthropic_sdk
-    instruction: "{{ task.description }}"
-    allowed_paths:
-      - "src/**"
-      - "tests/**"''',
+      timeout_seconds: 1800
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        backend:
+          type: anthropic_sdk
+          timeout_seconds: 2400
+        instruction: "{{ task.description }}"
+        allowed_paths:
+          - "src/**"
+          - "tests/**"''',
         ),
         BackendCatalogEntry(
             type="local_cli",
             title="Local CLI",
             description=(
                 "Run an allowlisted local agent CLI profile or command in non-interactive "
-                "mode and read the generated text from stdout."
+                "mode and read the generated text from stdout. Supports timeout_seconds "
+                "overrides and profile/global timeout defaults."
             ),
             capabilities=("llm.call", "process.exec"),
             builtin_node_key="builtin:agent_implement",
@@ -66,6 +81,7 @@ def list_agent_backend_catalog(
     agent_backend:
       type: local_cli
       profile: claude_patch
+      timeout_seconds: 1800
   permissions:
     commands:
       allow:
@@ -74,6 +90,10 @@ def list_agent_backend_catalog(
     - id: implement
       uses: builtin:agent_implement
       with:
+        backend:
+          type: local_cli
+          profile: claude_patch
+          timeout_seconds: 2400
         instruction: "{{ task.description }}"
         allowed_paths:
           - "src/**"
@@ -90,6 +110,10 @@ def build_agent_text_backend(
 ) -> AgentTextBackend:
     backend_config = config.backend
     backend_type = backend_config.type
+    runtime_limits = resolve_runtime_limits()
+    default_timeout_seconds = (
+        runtime_limits.agent_backend_timeout_seconds or DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS
+    )
     if backend_type == "anthropic_sdk":
         return AnthropicSdkBackend(
             model=config.model,
@@ -97,9 +121,13 @@ def build_agent_text_backend(
             max_tokens=config.max_tokens,
             system_prompt=system_prompt,
             output_label=output_label,
+            timeout_seconds=backend_config.timeout_seconds or default_timeout_seconds,
         )
     if backend_type == "local_cli":
-        resolved = resolve_local_cli_backend_config(backend_config)
+        resolved = resolve_local_cli_backend_config(
+            backend_config,
+            default_timeout_seconds=default_timeout_seconds,
+        )
         return LocalCliBackend(
             command=resolved.command,
             timeout_seconds=resolved.timeout_seconds,

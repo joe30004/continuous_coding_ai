@@ -1531,6 +1531,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/backends" in response.text
     assert "page-backend-profiles" in response.text
     assert "backend-profiles-text" in response.text
+    assert "runtime-limit-agent-backend-timeout" in response.text
+    assert "runtime-limit-task-graph-timeout" in response.text
+    assert "loadRuntimeLimits" in response.text
+    assert "saveRuntimeLimits" in response.text
+    assert "/runtime-limits" in response.text
     assert "loadBackendProfiles" in response.text
     assert "validateBackendProfiles" in response.text
     assert "saveBackendProfiles" in response.text
@@ -1781,6 +1786,65 @@ def test_task_detail_exposes_artifact_workflow_and_node_links(sqlite_path):
     assert artifact["node_run_id"] == "node-run-1"
 
 
+def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
+    limits_path = tmp_path / "runtime_limits.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            runtime_limits_path=str(limits_path),
+        ),
+    )
+
+    response = client.get("/runtime-limits")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["exists"] is False
+    assert payload["path"] == str(limits_path)
+    assert payload["limits"] == {
+        "agent_backend_timeout_seconds": 600,
+        "task_graph_activity_timeout_seconds": 720,
+    }
+    assert payload["errors"] == []
+
+    save_response = client.put(
+        "/runtime-limits",
+        json={
+            "agent_backend_timeout_seconds": 1800,
+            "task_graph_activity_timeout_seconds": 2400,
+        },
+    )
+
+    assert save_response.status_code == 200
+    assert save_response.json()["exists"] is True
+    assert save_response.json()["limits"] == {
+        "agent_backend_timeout_seconds": 1800,
+        "task_graph_activity_timeout_seconds": 2400,
+    }
+    assert client.get("/runtime-limits").json()["limits"] == save_response.json()["limits"]
+    assert limits_path.exists()
+
+    limits_path.write_text("version: 1\nagent_backend_timeout_seconds: 0\n", encoding="utf-8")
+    invalid_file_response = client.get("/runtime-limits")
+    assert invalid_file_response.status_code == 200
+    assert invalid_file_response.json()["limits"] == {
+        "agent_backend_timeout_seconds": 600,
+        "task_graph_activity_timeout_seconds": 720,
+    }
+    assert invalid_file_response.json()["errors"]
+
+    invalid_response = client.put(
+        "/runtime-limits",
+        json={
+            "agent_backend_timeout_seconds": 0,
+            "task_graph_activity_timeout_seconds": 2400,
+        },
+    )
+    assert invalid_response.status_code == 422
+
+
+
 def test_backend_profiles_api_reads_template_validates_and_saves(sqlite_path, tmp_path):
     profiles_path = tmp_path / "agent_backend_profiles.yaml"
     client = build_client(
@@ -1834,6 +1898,8 @@ profiles:
     assert reject_response.status_code == 400
 
 
+
+def test_agent_backends_api_lists_catalog(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/backends")
@@ -1846,8 +1912,11 @@ profiles:
     assert anthropic["title"] == "Anthropic SDK"
     assert anthropic["capabilities"] == ["llm.call"]
     assert anthropic["builtin_node_key"] == "builtin:agent_implement"
-    assert anthropic["example_config"] == {"type": "anthropic_sdk"}
+    assert anthropic["example_config"] == {"type": "anthropic_sdk", "timeout_seconds": 1800}
     assert anthropic["config_schema"]["properties"]["type"]
+    anthropic_timeout_schema = anthropic["config_schema"]["properties"]["timeout_seconds"]
+    assert "timeout_seconds" in anthropic["config_schema"]["properties"]
+    assert any(option.get("maximum") == 3600 for option in anthropic_timeout_schema["anyOf"])
     assert "builtin:agent_implement" in anthropic["workflow_example"]
     local_cli = by_type["local_cli"]
     assert local_cli["capabilities"] == ["llm.call", "process.exec"]

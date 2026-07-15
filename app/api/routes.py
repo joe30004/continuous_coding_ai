@@ -39,6 +39,8 @@ from app.api.schemas import (
     ProjectStateResponse,
     RunSchedulerRequest,
     RunSchedulerResponse,
+    RuntimeLimitsResponse,
+    RuntimeLimitsValues,
     SchedulerFiringResponse,
     SignalProjectAgentRequest,
     SignalProjectAgentResponse,
@@ -53,6 +55,7 @@ from app.api.schemas import (
     TaskTemplateResponse,
     TemplateTaskStartResponse,
     UpdateBackendProfilesRequest,
+    UpdateRuntimeLimitsRequest,
     UpdateTaskTemplateRequest,
     UpdateProjectAgentRequest,
     UpdateWorkflowDisplayRequest,
@@ -97,6 +100,12 @@ from app.platform_nodes.agent_backends.registry import (
     list_agent_backend_catalog,
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.platform_nodes.runtime_limits import (
+    default_runtime_limits,
+    read_runtime_limits_text,
+    validate_runtime_limits_yaml,
+    write_runtime_limits,
+)
 from app.platform_nodes.registry import NodeRegistration
 from app.services.backlog_scheduler import run_backlog_scheduler_once
 from app.services.project_agent_starter import (
@@ -306,6 +315,22 @@ def backend_profiles_response(settings: Settings) -> BackendProfilesResponse:
         exists=exists,
         yaml_text=yaml_text,
         profiles=profiles,
+        errors=errors,
+    )
+
+
+def runtime_limits_response(settings: Settings) -> RuntimeLimitsResponse:
+    path, exists, yaml_text = read_runtime_limits_text(settings)
+    config, errors = validate_runtime_limits_yaml(yaml_text)
+    limits = config or default_runtime_limits()
+    return RuntimeLimitsResponse(
+        path=str(path),
+        exists=exists,
+        limits=RuntimeLimitsValues(
+            agent_backend_timeout_seconds=limits.agent_backend_timeout_seconds,
+            task_graph_activity_timeout_seconds=limits.task_graph_activity_timeout_seconds,
+        ),
+        yaml_text=yaml_text,
         errors=errors,
     )
 
@@ -1698,6 +1723,45 @@ def ui() -> str:
         <section class="panel stack">
           <div class="row">
             <div>
+              <h3>Runtime Limits</h3>
+              <p class="muted">
+                配置 Claude / Agent backend 默认执行时长与 Temporal task graph activity 单次尝试超时。
+              </p>
+            </div>
+            <span id="runtime-limits-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="runtime-limits-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">覆盖优先级</small>
+              <code>node &gt; workflow defaults &gt; profile &gt; global</code>
+            </div>
+          </div>
+          <div class="form-grid two-columns">
+            <label>默认 Claude 执行超时（秒）
+              <input id="runtime-limit-agent-backend-timeout" type="number" min="1" max="3600" step="1">
+            </label>
+            <label>任务图执行超时（秒）
+              <input id="runtime-limit-task-graph-timeout" type="number" min="1" max="3600" step="1">
+            </label>
+          </div>
+          <p class="muted">
+            节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
+            timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
+            通常应大于最长 Claude 执行超时加 graph overhead。
+          </p>
+          <div class="row">
+            <button id="save-runtime-limits-button" type="button">保存运行时长</button>
+            <button id="reload-runtime-limits-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="runtime-limits-result" class="validation-result"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <div>
               <h3>Local CLI Backend Profiles</h3>
               <p class="muted">
                 此配置文件属于本机信任边界；修改 profile 会影响所有通过该 profile 授权的 workflow 实际执行命令。
@@ -2049,6 +2113,7 @@ def ui() -> str:
       builtinPage: 1,
       backends: [],
       backendProfiles: null,
+      runtimeLimits: null,
       editableWorkflow: null,
       draftValidation: null,
       selectedWorkflowNodeId: null,
@@ -4262,10 +4327,25 @@ def ui() -> str:
 
       if (normalized.type === 'integer' || normalized.type === 'number') {
         const step = normalized.type === 'integer' ? '1' : 'any';
+        const numberAttrs = [];
+        if (normalized.minimum !== undefined) numberAttrs.push(`min="${escapeHtml(normalized.minimum)}"`);
+        if (normalized.maximum !== undefined) numberAttrs.push(`max="${escapeHtml(normalized.maximum)}"`);
+        if (normalized.exclusiveMinimum !== undefined && normalized.minimum === undefined) {
+          const minValue = normalized.type === 'integer'
+            ? Number(normalized.exclusiveMinimum) + 1
+            : normalized.exclusiveMinimum;
+          numberAttrs.push(`min="${escapeHtml(minValue)}"`);
+        }
+        if (normalized.exclusiveMaximum !== undefined && normalized.maximum === undefined) {
+          const maxValue = normalized.type === 'integer'
+            ? Number(normalized.exclusiveMaximum) - 1
+            : normalized.exclusiveMaximum;
+          numberAttrs.push(`max="${escapeHtml(maxValue)}"`);
+        }
         return `
           <label class="node-config-field" for="${domId}">
             <span>${escapeHtml(label)} ${requiredMark}</span>
-            <input id="${domId}" type="number" step="${step}" value="${escapeHtml(currentValue)}"
+            <input id="${domId}" type="number" step="${step}" ${numberAttrs.join(' ')} value="${escapeHtml(currentValue)}"
               ${common} data-config-kind="${escapeHtml(normalized.type)}">
             ${help}
           </label>
@@ -5430,6 +5510,58 @@ def ui() -> str:
       ].join('');
       state.backends = await api('/backends');
       renderBackends();
+    }
+
+    function runtimeLimitsResultHtml(result) {
+      if (!result) return '<p class="muted">加载后可保存运行时长配置。</p>';
+      const errors = result.errors || [];
+      if (errors.length) {
+        return `
+          <div class="message bad">Runtime limits 配置无效，运行时将使用默认值。</div>
+          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
+        `;
+      }
+      const limits = result.limits || {};
+      return `
+        <div class="message ok">Runtime limits 配置有效</div>
+        <p class="muted">
+          Claude backend: ${escapeHtml(limits.agent_backend_timeout_seconds || '-')}s ·
+          Task graph activity: ${escapeHtml(limits.task_graph_activity_timeout_seconds || '-')}s
+        </p>
+      `;
+    }
+
+    function renderRuntimeLimits() {
+      const data = state.runtimeLimits;
+      const limits = data?.limits || {};
+      document.querySelector('#runtime-limits-path').textContent = data?.path || '-';
+      document.querySelector('#runtime-limits-status').textContent = data
+        ? (data.exists ? '已保存' : '使用默认值')
+        : '未加载';
+      document.querySelector('#runtime-limits-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
+      document.querySelector('#runtime-limit-agent-backend-timeout').value = limits.agent_backend_timeout_seconds || '';
+      document.querySelector('#runtime-limit-task-graph-timeout').value = limits.task_graph_activity_timeout_seconds || '';
+      document.querySelector('#runtime-limits-result').innerHTML = runtimeLimitsResultHtml(data);
+    }
+
+    async function loadRuntimeLimits() {
+      document.querySelector('#runtime-limits-result').innerHTML = '<p class="muted">正在加载 runtime limits...</p>';
+      state.runtimeLimits = await api('/runtime-limits');
+      renderRuntimeLimits();
+    }
+
+    async function saveRuntimeLimits() {
+      const agentBackendTimeout = Number(document.querySelector('#runtime-limit-agent-backend-timeout').value);
+      const taskGraphTimeout = Number(document.querySelector('#runtime-limit-task-graph-timeout').value);
+      state.runtimeLimits = await api('/runtime-limits', {
+        method: 'PUT',
+        body: JSON.stringify({
+          agent_backend_timeout_seconds: agentBackendTimeout,
+          task_graph_activity_timeout_seconds: taskGraphTimeout,
+        }),
+      });
+      renderRuntimeLimits();
+      showMessage('Runtime limits 已保存。', 'ok');
     }
 
     function backendProfilesResultHtml(result) {
@@ -7148,6 +7280,7 @@ def ui() -> str:
         } else if (state.route === 'backends') {
           await loadBackends();
         } else if (state.route === 'backend-profiles') {
+          await loadRuntimeLimits();
           await loadBackendProfiles();
         } else if (state.route === 'tasks') {
           await loadProjects();
@@ -7327,6 +7460,8 @@ def ui() -> str:
       bindRequired('#validate-backend-profiles-button', 'click', validateBackendProfiles);
       bindRequired('#save-backend-profiles-button', 'click', saveBackendProfiles);
       bindRequired('#reload-backend-profiles-button', 'click', loadBackendProfiles);
+      bindRequired('#save-runtime-limits-button', 'click', saveRuntimeLimits);
+      bindRequired('#reload-runtime-limits-button', 'click', loadRuntimeLimits);
       bindRequired('#human-participation-refresh-button', 'click', () => loadHumanParticipation());
       bindRequired('#human-participation-filter', 'change', (event) => {
         state.humanParticipationFilter = event.target.value || 'ALL';
@@ -7389,6 +7524,26 @@ def list_agent_backends() -> list[AgentBackendResponse]:
         }
     )
     return [to_agent_backend_response(entry) for entry in catalog]
+
+
+@router.get("/runtime-limits", response_model=RuntimeLimitsResponse)
+def get_runtime_limits(settings: SettingsDep) -> RuntimeLimitsResponse:
+    return runtime_limits_response(settings)
+
+
+@router.put("/runtime-limits", response_model=RuntimeLimitsResponse)
+def update_runtime_limits(
+    request: UpdateRuntimeLimitsRequest,
+    settings: SettingsDep,
+) -> RuntimeLimitsResponse:
+    try:
+        write_runtime_limits(request.model_dump(), settings)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return runtime_limits_response(settings)
 
 
 @router.get("/backend-profiles", response_model=BackendProfilesResponse)

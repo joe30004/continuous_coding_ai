@@ -1,4 +1,5 @@
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
@@ -69,6 +70,33 @@ def patch_activity_repository(monkeypatch, sqlite_path: str) -> None:
         return TaskRepository(sqlite_path)
 
     monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+
+
+async def test_plan_task_execution_includes_default_runtime_limit(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Plan workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["mode"] == "single"
+    assert result["task_graph_activity_timeout_seconds"] == 720
+
+
+async def test_plan_task_execution_uses_runtime_limit(monkeypatch):
+    monkeypatch.setattr(activities, "TaskRepository", lambda: SimpleNamespace(list_task_pipeline_steps=lambda _task_id: []))
+    monkeypatch.setattr(
+        activities,
+        "resolve_runtime_limits",
+        lambda: SimpleNamespace(task_graph_activity_timeout_seconds=1800),
+    )
+
+    result = await activities.plan_task_execution("task-1")
+
+    assert result == {
+        "mode": "single",
+        "task_graph_activity_timeout_seconds": 1800,
+    }
 
 
 async def test_mark_task_running_updates_status_and_appends_event(sqlite_path, monkeypatch):

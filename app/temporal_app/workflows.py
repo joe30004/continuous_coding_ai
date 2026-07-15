@@ -14,6 +14,17 @@ SHORT_RETRY = RetryPolicy(maximum_attempts=5)
 GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
 
 
+def _graph_activity_timeout_from_plan(plan: dict) -> timedelta:
+    value = plan.get("task_graph_activity_timeout_seconds")
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return GRAPH_ACTIVITY_TIMEOUT
+    if seconds < 1 or seconds > 3600:
+        return GRAPH_ACTIVITY_TIMEOUT
+    return timedelta(seconds=seconds)
+
+
 @workflow.defn
 class TaskWorkflow:
     def __init__(self) -> None:
@@ -40,6 +51,7 @@ class TaskWorkflow:
                 start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                 retry_policy=SHORT_RETRY,
             )
+            graph_activity_timeout = _graph_activity_timeout_from_plan(plan)
             if plan.get("mode") == "pipeline":
                 results = []
                 for step in plan.get("steps", []):
@@ -52,7 +64,7 @@ class TaskWorkflow:
                     result = await workflow.execute_activity(
                         "run_task_graph_for_workflow_run",
                         args=[task_id, started["workflow_run_id"]],
-                        start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                        start_to_close_timeout=graph_activity_timeout,
                         retry_policy=GRAPH_RETRY,
                     )
                     result = await workflow.execute_activity(
@@ -81,7 +93,7 @@ class TaskWorkflow:
                         result = await workflow.execute_activity(
                             "resume_task_graph_after_human_gate",
                             args=[task_id, human_gate],
-                            start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                            start_to_close_timeout=graph_activity_timeout,
                             retry_policy=GRAPH_RETRY,
                         )
                         result = await workflow.execute_activity(
@@ -101,7 +113,7 @@ class TaskWorkflow:
             result = await workflow.execute_activity(
                 "run_task_graph",
                 task_id,
-                start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                start_to_close_timeout=graph_activity_timeout,
                 retry_policy=GRAPH_RETRY,
             )
             result = await workflow.execute_activity(
@@ -130,7 +142,7 @@ class TaskWorkflow:
                 result = await workflow.execute_activity(
                     "resume_task_graph_after_human_gate",
                     args=[task_id, human_gate],
-                    start_to_close_timeout=GRAPH_ACTIVITY_TIMEOUT,
+                    start_to_close_timeout=graph_activity_timeout,
                     retry_policy=GRAPH_RETRY,
                 )
                 result = await workflow.execute_activity(

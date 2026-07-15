@@ -1,12 +1,16 @@
 import subprocess
+import sys
+from types import SimpleNamespace
 
 import pytest
+from pydantic import ValidationError
 
 from app.config import Settings
 from app.graph.task_graph import GraphCallbacks
-from app.platform_nodes.agent_backends import base, local_cli
+from app.platform_nodes.agent_backends import base, local_cli, registry as backend_registry
 from app.platform_nodes.agent_backends import profiles as backend_profiles
-from app.platform_nodes.agent_backends.config import LocalCliBackendConfig
+from app.platform_nodes.agent_backends.anthropic_sdk import AnthropicSdkBackend
+from app.platform_nodes.agent_backends.config import AnthropicSdkBackendConfig, LocalCliBackendConfig
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
 from app.platform_nodes.registry import EmptyNodeConfig, NodeRegistry
@@ -706,6 +710,52 @@ def test_local_cli_patch_profile_resolves_without_profile_file(tmp_path):
     assert resolved.timeout_seconds == backend_profiles.DEFAULT_LOCAL_CLI_TIMEOUT_SECONDS
 
 
+def test_local_cli_profile_timeout_can_inherit_global_default(tmp_path):
+    settings = Settings(agent_backend_profiles_path=str(tmp_path / "missing-profiles.yaml"))
+
+    resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+        settings=settings,
+        default_timeout_seconds=1800,
+    )
+
+    assert resolved.command == backend_profiles.DEFAULT_PATCH_LOCAL_CLI_COMMAND
+    assert resolved.timeout_seconds == 1800
+
+
+def test_local_cli_profile_timeout_precedence_uses_node_then_profile_then_global(tmp_path):
+    profiles_path = tmp_path / "profiles.yaml"
+    profiles_path.write_text(
+        """version: 1
+profiles:
+  claude_patch:
+    type: local_cli
+    command:
+      - custom-agent
+    timeout_seconds: 222
+""",
+        encoding="utf-8",
+    )
+    settings = Settings(agent_backend_profiles_path=str(profiles_path))
+
+    profile_resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE),
+        settings=settings,
+        default_timeout_seconds=1800,
+    )
+    node_resolved = resolve_local_cli_backend_config(
+        LocalCliBackendConfig(
+            profile=backend_profiles.DEFAULT_PATCH_LOCAL_CLI_PROFILE,
+            timeout_seconds=333,
+        ),
+        settings=settings,
+        default_timeout_seconds=1800,
+    )
+
+    assert profile_resolved.timeout_seconds == 222
+    assert node_resolved.timeout_seconds == 333
+
+
 def test_local_cli_patch_profile_can_be_overridden_by_profile_file(tmp_path):
     profiles_path = tmp_path / "profiles.yaml"
     profiles_path.write_text(
@@ -778,6 +828,135 @@ def test_agent_implement_config_accepts_explicit_anthropic_sdk_backend():
     )
 
     assert config.backend.type == "anthropic_sdk"
+
+
+@pytest.mark.parametrize("config_cls", [AnthropicSdkBackendConfig, LocalCliBackendConfig])
+def test_agent_backend_timeout_bounds(config_cls):
+    assert config_cls(timeout_seconds=3600).timeout_seconds == 3600
+    with pytest.raises(ValidationError):
+        config_cls(timeout_seconds=0)
+    with pytest.raises(ValidationError):
+        config_cls(timeout_seconds=3601)
+
+
+def test_local_cli_profile_timeout_is_optional_and_bounded():
+    profile = backend_profiles.LocalCliProfileConfig(command=["claude", "-p"])
+    assert profile.timeout_seconds is None
+    assert backend_profiles.LocalCliProfileConfig(
+        command=["claude", "-p"],
+        timeout_seconds=3600,
+    ).timeout_seconds == 3600
+    with pytest.raises(ValidationError):
+        backend_profiles.LocalCliProfileConfig(command=["claude", "-p"], timeout_seconds=3601)
+
+
+def test_build_agent_text_backend_uses_global_runtime_limit_for_local_cli(monkeypatch):
+    captured = {}
+
+    class StubLocalCliBackend:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(backend_registry, "LocalCliBackend", StubLocalCliBackend)
+    monkeypatch.setattr(
+        backend_registry,
+        "resolve_runtime_limits",
+        lambda: SimpleNamespace(agent_backend_timeout_seconds=1444),
+    )
+    config = SimpleNamespace(
+        backend=LocalCliBackendConfig(command=["agent-cli"]),
+        model="claude-opus-4-8",
+        effort="high",
+        max_tokens=1000,
+    )
+
+    backend_registry.build_agent_text_backend(
+        config,
+        system_prompt="SYSTEM",
+        output_label="patch",
+    )
+
+    assert captured["command"] == ["agent-cli"]
+    assert captured["timeout_seconds"] == 1444
+
+
+
+def test_anthropic_sdk_backend_passes_timeout_and_disables_retries(tmp_path, monkeypatch):
+    captured = {}
+
+    class FakeStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, traceback):
+            return False
+
+        def get_final_message(self):
+            return SimpleNamespace(
+                _request_id="req-sdk",
+                usage={"input_tokens": 3, "output_tokens": 5},
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text="done")],
+            )
+
+    class FakeMessages:
+        def stream(self, **kwargs):
+            captured["stream"] = kwargs
+            return FakeStream()
+
+    class FakeAnthropicClient:
+        def __init__(self, **kwargs):
+            captured["client"] = kwargs
+            self.messages = FakeMessages()
+
+    fake_anthropic = SimpleNamespace(
+        Anthropic=FakeAnthropicClient,
+        APITimeoutError=TimeoutError,
+    )
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic)
+
+    response = AnthropicSdkBackend(
+        model="claude-opus-4-8",
+        effort="high",
+        max_tokens=1000,
+        system_prompt="SYSTEM",
+        output_label="patch",
+        timeout_seconds=77,
+    ).generate(prompt="PROMPT", repo_root=tmp_path)
+
+    assert captured["client"] == {"timeout": 77.0, "max_retries": 0}
+    assert captured["stream"]["model"] == "claude-opus-4-8"
+    assert response.text == "done"
+    assert response.usage.timeout_seconds == 77
+
+
+def test_anthropic_sdk_backend_converts_timeout(tmp_path, monkeypatch):
+    class FakeMessages:
+        def stream(self, **kwargs):
+            raise TimeoutError("timeout")
+
+    class FakeAnthropicClient:
+        def __init__(self, **kwargs):
+            self.messages = FakeMessages()
+
+    fake_anthropic = SimpleNamespace(
+        Anthropic=FakeAnthropicClient,
+        APITimeoutError=TimeoutError,
+    )
+    monkeypatch.setitem(sys.modules, "anthropic", fake_anthropic)
+
+    backend = AnthropicSdkBackend(
+        model="claude-opus-4-8",
+        effort="high",
+        max_tokens=1000,
+        system_prompt="SYSTEM",
+        output_label="patch",
+        timeout_seconds=77,
+    )
+
+    with pytest.raises(base.AgentBackendTimeoutError, match="timed out after 77 seconds"):
+        backend.generate(prompt="PROMPT", repo_root=tmp_path)
+
 
 
 def test_agent_implement_cli_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):

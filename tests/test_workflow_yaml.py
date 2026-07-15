@@ -666,6 +666,79 @@ def test_workflow_validation_requires_command_permission_for_local_cli_agent_nod
         validate_workflow(workflow, build_default_registry())
 
 
+def test_workflow_validation_accepts_backend_timeout_overrides():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: timeout-overrides
+  version: 1
+  name: Timeout Overrides
+spec:
+  entrypoint: implement
+  defaults:
+    agent_backend:
+      type: anthropic_sdk
+      timeout_seconds: 1800
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: anthropic_sdk
+          timeout_seconds: 2400
+"""
+    )
+
+    validate_workflow(workflow, build_default_registry())
+    resolved = resolve_node_config(workflow, workflow.spec.nodes[0])
+    assert resolved["backend"] == {"type": "anthropic_sdk", "timeout_seconds": 2400}
+
+
+@pytest.mark.parametrize("timeout_seconds", [0, 3601])
+def test_workflow_validation_rejects_invalid_backend_timeout(timeout_seconds):
+    workflow = load_workflow_yaml_text(
+        f"""
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: invalid-timeout
+  version: 1
+  name: Invalid Timeout
+spec:
+  entrypoint: implement
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      write:
+        - "src/**"
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement
+      with:
+        allowed_paths:
+          - "src/**"
+        backend:
+          type: anthropic_sdk
+          timeout_seconds: {timeout_seconds}
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="timeout_seconds"):
+        validate_workflow(workflow, build_default_registry())
+
+
+
 def test_workflow_validation_rejects_invalid_agent_node_config():
     workflow = load_workflow_yaml(
         DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml")

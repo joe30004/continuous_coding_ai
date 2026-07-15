@@ -39,7 +39,31 @@ from app.temporal_app.project_agent_activities import (
     select_runnable_project_backlog,
 )
 from app.temporal_app.worker import record_worker_heartbeats, run_reconciler_loop
-from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
+from app.temporal_app.workflows import (
+    GRAPH_ACTIVITY_TIMEOUT,
+    ProjectAgentWorkflow,
+    TaskWorkflow,
+    _graph_activity_timeout_from_plan,
+)
+
+
+def test_graph_activity_timeout_from_plan_uses_valid_limit():
+    assert _graph_activity_timeout_from_plan(
+        {"task_graph_activity_timeout_seconds": 1800}
+    ).total_seconds() == 1800
+
+
+@pytest.mark.parametrize(
+    "plan",
+    [
+        {},
+        {"task_graph_activity_timeout_seconds": 0},
+        {"task_graph_activity_timeout_seconds": 3601},
+        {"task_graph_activity_timeout_seconds": "not-a-number"},
+    ],
+)
+def test_graph_activity_timeout_from_plan_falls_back(plan):
+    assert _graph_activity_timeout_from_plan(plan) == GRAPH_ACTIVITY_TIMEOUT
 
 
 @pytest.mark.asyncio

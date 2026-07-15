@@ -645,6 +645,23 @@ class BackendProfilesResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class RuntimeLimitsValues(BaseModel):
+    agent_backend_timeout_seconds: int = Field(ge=1, le=3600)
+    task_graph_activity_timeout_seconds: int = Field(ge=1, le=3600)
+
+
+class UpdateRuntimeLimitsRequest(RuntimeLimitsValues):
+    pass
+
+
+class RuntimeLimitsResponse(BaseModel):
+    path: str
+    exists: bool
+    limits: RuntimeLimitsValues
+    yaml_text: str
+    errors: list[str] = Field(default_factory=list)
+
+
 class ValidateBackendProfilesResponse(BaseModel):
     valid: bool
     profiles: dict[str, Any] = Field(default_factory=dict)
