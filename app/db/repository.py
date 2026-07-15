@@ -248,6 +248,35 @@ class TaskPipelineStepRecord:
 
 
 @dataclass(frozen=True)
+class TaskTemplateRecord:
+    id: str
+    project_id: str
+    name: str
+    description: str | None
+    enabled: bool
+    execution_mode: str
+    workflow_id: str | None
+    workflow_version: str | None
+    title_template: str
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class TaskTemplatePipelineStepRecord:
+    id: str
+    template_id: str
+    step_order: int
+    step_key: str
+    step_name: str
+    workflow_id: str
+    workflow_version: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
 class TaskDetail:
     task: TaskRecord
     events: list[EventRecord]
@@ -578,6 +607,18 @@ class WorkflowDefinitionNotFoundError(ValueError):
     pass
 
 
+class TaskTemplateConflictError(ValueError):
+    pass
+
+
+class TaskTemplateDisabledError(ValueError):
+    pass
+
+
+class TaskTemplateNotFoundError(ValueError):
+    pass
+
+
 def current_timestamp() -> str:
     return datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
 
@@ -699,6 +740,16 @@ def _stable_json_sha256(value: dict[str, Any] | None) -> str | None:
 
 def _add_seconds(timestamp: str, seconds: int) -> str:
     return (_parse_timestamp(timestamp) + timedelta(seconds=seconds)).isoformat(timespec="seconds")
+
+
+def _render_task_template_title(title_template: str, description: str) -> str:
+    first_line = next((line.strip() for line in description.splitlines() if line.strip()), "")
+    summary = " ".join(description.split()).strip()[:120]
+    rendered = title_template.replace("{description}", description.strip())
+    rendered = rendered.replace("{description_first_line}", first_line)
+    rendered = rendered.replace("{description_summary}", summary)
+    title = " ".join(rendered.split()).strip() or summary or first_line or "Untitled task"
+    return title[:200]
 
 
 def _default_backlog_idempotency_key(
@@ -894,6 +945,37 @@ def _task_pipeline_step_from_row(row: Any) -> TaskPipelineStepRecord:
         workflow_id=row["workflow_id"],
         workflow_version=row["workflow_version"],
         workflow_sha256=row["workflow_sha256"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _task_template_from_row(row: Any) -> TaskTemplateRecord:
+    return TaskTemplateRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        name=row["name"],
+        description=row["description"],
+        enabled=bool(row["enabled"]),
+        execution_mode=row["execution_mode"],
+        workflow_id=row["workflow_id"],
+        workflow_version=row["workflow_version"],
+        title_template=row["title_template"],
+        metadata=_decode_json(row["metadata_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _task_template_pipeline_step_from_row(row: Any) -> TaskTemplatePipelineStepRecord:
+    return TaskTemplatePipelineStepRecord(
+        id=row["id"],
+        template_id=row["template_id"],
+        step_order=row["step_order"],
+        step_key=row["step_key"],
+        step_name=row["step_name"],
+        workflow_id=row["workflow_id"],
+        workflow_version=row["workflow_version"],
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -1246,6 +1328,368 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
         return [_project_from_row(row) for row in rows]
+
+    def create_task_template(
+        self,
+        *,
+        project_id: str,
+        name: str,
+        description: str | None = None,
+        workflow_id: str | None = None,
+        workflow_version: str | int | None = None,
+        pipeline_steps: list[dict[str, Any]] | None = None,
+        title_template: str | None = None,
+        enabled: bool = True,
+        metadata: dict[str, Any] | None = None,
+    ) -> TaskTemplateRecord:
+        if self.get_project(project_id) is None:
+            raise ValueError(f"Project not found: {project_id}")
+        resolved_steps = self._validate_task_template_workflow_selection(
+            workflow_id=workflow_id,
+            workflow_version=workflow_version,
+            pipeline_steps=pipeline_steps,
+        )
+        execution_mode = "pipeline" if resolved_steps else "workflow"
+        template_id = str(uuid4())
+        now = current_timestamp()
+        title_template = (title_template or "{description_first_line}").strip()
+        if not title_template:
+            raise ValueError("title_template cannot be empty")
+        with open_connection(self.sqlite_path) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    """
+                    INSERT INTO task_templates (
+                      id,
+                      project_id,
+                      name,
+                      description,
+                      enabled,
+                      execution_mode,
+                      workflow_id,
+                      workflow_version,
+                      title_template,
+                      metadata_json,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        template_id,
+                        project_id,
+                        name,
+                        description,
+                        1 if enabled else 0,
+                        execution_mode,
+                        workflow_id if execution_mode == "workflow" else None,
+                        str(workflow_version) if workflow_version is not None and execution_mode == "workflow" else None,
+                        title_template,
+                        _json_dumps(metadata),
+                        now,
+                        now,
+                    ),
+                )
+                for step_order, step_key, step_name, step_workflow_id, step_workflow_version in resolved_steps:
+                    connection.execute(
+                        """
+                        INSERT INTO task_template_pipeline_steps (
+                          id,
+                          template_id,
+                          step_order,
+                          step_key,
+                          step_name,
+                          workflow_id,
+                          workflow_version,
+                          created_at,
+                          updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            template_id,
+                            step_order,
+                            step_key,
+                            step_name,
+                            step_workflow_id,
+                            str(step_workflow_version) if step_workflow_version is not None else None,
+                            now,
+                            now,
+                        ),
+                    )
+            except Exception as exc:
+                if "idx_task_templates_project_name" in str(exc) or "UNIQUE constraint failed: task_templates.project_id, task_templates.name" in str(exc):
+                    raise TaskTemplateConflictError(
+                        f"Task template already exists: {project_id}/{name}"
+                    ) from exc
+                raise
+            row = connection.execute(
+                "SELECT * FROM task_templates WHERE id = ?",
+                (template_id,),
+            ).fetchone()
+        return _task_template_from_row(row)
+
+    def get_task_template(self, template_id: str) -> TaskTemplateRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM task_templates WHERE id = ?",
+                (template_id,),
+            ).fetchone()
+        return _task_template_from_row(row) if row else None
+
+    def list_task_templates(
+        self,
+        *,
+        project_id: str | None = None,
+        enabled: bool | None = None,
+        limit: int = 100,
+    ) -> list[TaskTemplateRecord]:
+        limit = max(1, min(limit, 200))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if enabled is not None:
+            clauses.append("enabled = ?")
+            parameters.append(1 if enabled else 0)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM task_templates
+                {where_clause}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_task_template_from_row(row) for row in rows]
+
+    def list_task_template_pipeline_steps(
+        self,
+        template_id: str,
+    ) -> list[TaskTemplatePipelineStepRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM task_template_pipeline_steps
+                WHERE template_id = ?
+                ORDER BY step_order ASC
+                """,
+                (template_id,),
+            ).fetchall()
+        return [_task_template_pipeline_step_from_row(row) for row in rows]
+
+    def update_task_template(
+        self,
+        template_id: str,
+        *,
+        name: str | None = None,
+        description: str | None = None,
+        enabled: bool | None = None,
+        workflow_id: str | None = None,
+        workflow_version: str | int | None = None,
+        pipeline_steps: list[dict[str, Any]] | None = None,
+        title_template: str | None = None,
+        metadata: dict[str, Any] | None = None,
+        replace_workflow: bool = False,
+        replace_pipeline: bool = False,
+        replace_description: bool = False,
+        replace_metadata: bool = False,
+    ) -> TaskTemplateRecord | None:
+        current = self.get_task_template(template_id)
+        if current is None:
+            return None
+        if replace_workflow and replace_pipeline:
+            raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
+        resolved_steps: list[tuple[int, str, str, str, str | int | None]] = []
+        execution_mode = current.execution_mode
+        next_workflow_id = current.workflow_id
+        next_workflow_version: str | int | None = current.workflow_version
+        if replace_pipeline:
+            resolved_steps = self._validate_task_template_workflow_selection(
+                workflow_id=None,
+                workflow_version=None,
+                pipeline_steps=pipeline_steps,
+            )
+            execution_mode = "pipeline"
+            next_workflow_id = None
+            next_workflow_version = None
+        elif replace_workflow:
+            self._validate_task_template_workflow_selection(
+                workflow_id=workflow_id,
+                workflow_version=workflow_version,
+                pipeline_steps=None,
+            )
+            execution_mode = "workflow"
+            next_workflow_id = workflow_id
+            next_workflow_version = workflow_version
+
+        updates: list[str] = []
+        parameters: list[Any] = []
+        if name is not None:
+            updates.append("name = ?")
+            parameters.append(name)
+        if replace_description:
+            updates.append("description = ?")
+            parameters.append(description)
+        if enabled is not None:
+            updates.append("enabled = ?")
+            parameters.append(1 if enabled else 0)
+        if title_template is not None:
+            next_title_template = title_template.strip()
+            if not next_title_template:
+                raise ValueError("title_template cannot be empty")
+            updates.append("title_template = ?")
+            parameters.append(next_title_template)
+        if replace_metadata:
+            updates.append("metadata_json = ?")
+            parameters.append(_json_dumps(metadata))
+        if replace_workflow or replace_pipeline:
+            updates.extend(["execution_mode = ?", "workflow_id = ?", "workflow_version = ?"])
+            parameters.extend(
+                [
+                    execution_mode,
+                    next_workflow_id,
+                    str(next_workflow_version) if next_workflow_version is not None else None,
+                ]
+            )
+        if not updates and not replace_pipeline:
+            return current
+        now = current_timestamp()
+        updates.append("updated_at = ?")
+        parameters.append(now)
+        parameters.append(template_id)
+        with open_connection(self.sqlite_path) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute(
+                    f"""
+                    UPDATE task_templates
+                    SET {', '.join(updates)}
+                    WHERE id = ?
+                    """,
+                    parameters,
+                )
+                if replace_workflow or replace_pipeline:
+                    connection.execute(
+                        "DELETE FROM task_template_pipeline_steps WHERE template_id = ?",
+                        (template_id,),
+                    )
+                if replace_pipeline:
+                    for step_order, step_key, step_name, step_workflow_id, step_workflow_version in resolved_steps:
+                        connection.execute(
+                            """
+                            INSERT INTO task_template_pipeline_steps (
+                              id,
+                              template_id,
+                              step_order,
+                              step_key,
+                              step_name,
+                              workflow_id,
+                              workflow_version,
+                              created_at,
+                              updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                str(uuid4()),
+                                template_id,
+                                step_order,
+                                step_key,
+                                step_name,
+                                step_workflow_id,
+                                str(step_workflow_version) if step_workflow_version is not None else None,
+                                now,
+                                now,
+                            ),
+                        )
+            except Exception as exc:
+                if "idx_task_templates_project_name" in str(exc) or "UNIQUE constraint failed: task_templates.project_id, task_templates.name" in str(exc):
+                    raise TaskTemplateConflictError(
+                        f"Task template already exists: {current.project_id}/{name}"
+                    ) from exc
+                raise
+            row = connection.execute(
+                "SELECT * FROM task_templates WHERE id = ?",
+                (template_id,),
+            ).fetchone()
+        return _task_template_from_row(row) if row else None
+
+    def delete_task_template(self, template_id: str) -> bool:
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute("DELETE FROM task_templates WHERE id = ?", (template_id,))
+        return cursor.rowcount > 0
+
+    def create_task_from_template(
+        self,
+        *,
+        template_id: str,
+        description: str,
+    ) -> tuple[TaskRecord, TaskTemplateRecord]:
+        template = self.get_task_template(template_id)
+        if template is None:
+            raise TaskTemplateNotFoundError("Task template not found")
+        if not template.enabled:
+            raise TaskTemplateDisabledError("Task template is disabled")
+        title = _render_task_template_title(template.title_template, description)
+        if template.execution_mode == "pipeline":
+            pipeline_steps = [
+                {
+                    "step_key": step.step_key,
+                    "step_name": step.step_name,
+                    "workflow_id": step.workflow_id,
+                    "workflow_version": step.workflow_version,
+                }
+                for step in self.list_task_template_pipeline_steps(template.id)
+            ]
+            task = self.create_task(
+                title,
+                description,
+                project_id=template.project_id,
+                pipeline_steps=pipeline_steps,
+            )
+        else:
+            task = self.create_task(
+                title,
+                description,
+                project_id=template.project_id,
+                workflow_id=template.workflow_id,
+                workflow_version=template.workflow_version,
+            )
+        return task, template
+
+    def _validate_task_template_workflow_selection(
+        self,
+        *,
+        workflow_id: str | None,
+        workflow_version: str | int | None,
+        pipeline_steps: list[dict[str, Any]] | None,
+    ) -> list[tuple[int, str, str, str, str | int | None]]:
+        if pipeline_steps is not None and (workflow_id is not None or workflow_version is not None):
+            raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
+        if pipeline_steps is None:
+            if not workflow_id:
+                raise ValueError("Task template requires workflow_id or pipeline")
+            self._resolve_workflow_definition(workflow_id, workflow_version)
+            return []
+        if not 1 <= len(pipeline_steps) <= 8:
+            raise ValueError("Pipeline templates require between 1 and 8 workflow steps")
+        resolved_steps: list[tuple[int, str, str, str, str | int | None]] = []
+        for index, step in enumerate(pipeline_steps, start=1):
+            step_workflow_id = str(step.get("workflow_id") or "").strip()
+            if not step_workflow_id:
+                raise ValueError(f"Pipeline step {index} requires workflow_id")
+            step_key = str(step.get("step_key") or f"workflow_{index}").strip()
+            step_name = str(step.get("step_name") or f"Workflow {index}").strip()
+            step_workflow_version = step.get("workflow_version")
+            self._resolve_workflow_definition(step_workflow_id, step_workflow_version)
+            resolved_steps.append((index, step_key, step_name, step_workflow_id, step_workflow_version))
+        return resolved_steps
 
     def create_project_agent(
         self,

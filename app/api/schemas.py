@@ -45,6 +45,46 @@ class CreateTaskRequest(BaseModel):
         return self
 
 
+class CreateTaskTemplateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    enabled: bool = True
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=200)
+    workflow_version: str | int | None = None
+    pipeline: CreateTaskPipelineRequest | None = None
+    title_template: str | None = Field(default=None, max_length=500)
+    metadata: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def ensure_workflow_or_pipeline(self) -> "CreateTaskTemplateRequest":
+        if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
+            raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
+        if self.pipeline is None and self.workflow_id is None:
+            raise ValueError("Task template requires workflow_id or pipeline")
+        return self
+
+
+class UpdateTaskTemplateRequest(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    description: str | None = None
+    enabled: bool | None = None
+    workflow_id: str | None = Field(default=None, min_length=1, max_length=200)
+    workflow_version: str | int | None = None
+    pipeline: CreateTaskPipelineRequest | None = None
+    title_template: str | None = Field(default=None, max_length=500)
+    metadata: dict[str, Any] | None = None
+
+    @model_validator(mode="after")
+    def ensure_workflow_or_pipeline(self) -> "UpdateTaskTemplateRequest":
+        if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
+            raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
+        return self
+
+
+class CreateTaskFromTemplateRequest(BaseModel):
+    description: str = Field(min_length=1)
+
+
 class TaskResponse(BaseModel):
     id: str
     project_id: str | None
@@ -69,6 +109,34 @@ class TaskSummary(BaseModel):
     workflow_definition_id: str | None
     workflow_definition_version: str | None
     workflow_definition_sha256: str | None
+    created_at: str
+    updated_at: str
+
+
+class TaskTemplatePipelineStepResponse(BaseModel):
+    id: str
+    template_id: str
+    step_order: int
+    step_key: str
+    step_name: str
+    workflow_id: str
+    workflow_version: str | None
+    created_at: str
+    updated_at: str
+
+
+class TaskTemplateResponse(BaseModel):
+    id: str
+    project_id: str
+    name: str
+    description: str | None
+    enabled: bool
+    execution_mode: str
+    workflow_id: str | None
+    workflow_version: str | None
+    title_template: str
+    metadata: dict[str, Any] | None
+    pipeline_steps: list[TaskTemplatePipelineStepResponse] = Field(default_factory=list)
     created_at: str
     updated_at: str
 
@@ -172,6 +240,20 @@ class StartTaskResponse(BaseModel):
     task_id: str
     workflow_id: str
     status: str
+
+
+class TemplateTaskStartResponse(BaseModel):
+    task_id: str
+    workflow_id: str | None
+    workflow_run_id: str | None = None
+    status: str
+    error: str | None = None
+
+
+class CreateTaskFromTemplateResponse(BaseModel):
+    template_id: str
+    task: TaskResponse
+    start: TemplateTaskStartResponse
 
 
 class CreateBacklogItemRequest(BaseModel):

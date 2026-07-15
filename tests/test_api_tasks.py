@@ -148,6 +148,152 @@ def test_project_task_api_accepts_pipeline_selection(sqlite_path):
     assert detail["workflow_runs"] == []
 
 
+def test_task_template_api_creates_lists_updates_and_deletes(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Template Project", "repo_path": "/repo/template"},
+    ).json()
+
+    create_response = client.post(
+        f"/projects/{project['id']}/task-templates",
+        json={
+            "name": "Default template",
+            "description": "Use default workflow",
+            "workflow_id": "default_builtin",
+            "title_template": "Task: {description_first_line}",
+        },
+    )
+
+    assert create_response.status_code == 201
+    template = create_response.json()
+    assert template["project_id"] == project["id"]
+    assert template["execution_mode"] == "workflow"
+    assert template["pipeline_steps"] == []
+
+    list_response = client.get(f"/projects/{project['id']}/task-templates")
+    assert list_response.status_code == 200
+    assert [item["id"] for item in list_response.json()] == [template["id"]]
+
+    update_response = client.patch(
+        f"/task-templates/{template['id']}",
+        json={"name": "Updated template", "enabled": False},
+    )
+    assert update_response.status_code == 200
+    assert update_response.json()["name"] == "Updated template"
+    assert update_response.json()["enabled"] is False
+
+    delete_response = client.delete(f"/task-templates/{template['id']}")
+    assert delete_response.status_code == 204
+    assert client.get(f"/task-templates/{template['id']}").status_code == 404
+
+
+def test_task_template_api_creates_and_starts_task_from_description(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post(
+        "/projects",
+        json={"name": "Template Start Project", "repo_path": "/repo/template-start"},
+    ).json()
+    template = client.post(
+        f"/projects/{project['id']}/task-templates",
+        json={
+            "name": "Starter",
+            "workflow_id": "default_builtin",
+            "title_template": "Generated: {description_first_line}",
+        },
+    ).json()
+
+    response = client.post(
+        f"/task-templates/{template['id']}/tasks",
+        json={"description": "Implement template start\nwith details"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    task = body["task"]
+    assert body["template_id"] == template["id"]
+    assert task["project_id"] == project["id"]
+    assert task["title"] == "Generated: Implement template start"
+    assert task["status"] == TASK_STATUS_QUEUED
+    assert task["workflow_id"] == f"task-{task['id']}"
+    assert body["start"]["workflow_id"] == f"task-{task['id']}"
+    assert body["start"]["workflow_run_id"] == "fake-run-id"
+    assert temporal.calls
+
+
+def test_task_template_api_rejects_disabled_template_create(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Disabled Template Project", "repo_path": "/repo/disabled-template"},
+    ).json()
+    template = client.post(
+        f"/projects/{project['id']}/task-templates",
+        json={"name": "Disabled", "workflow_id": "default_builtin", "enabled": False},
+    ).json()
+
+    response = client.post(
+        f"/task-templates/{template['id']}/tasks",
+        json={"description": "Should not create"},
+    )
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Task template is disabled"
+    assert TaskRepository(sqlite_path).list_tasks(limit=10) == []
+
+
+def test_task_template_api_returns_accepted_when_start_fails_after_creation(sqlite_path):
+    temporal = RecordingTemporalClient(exc=RuntimeError("temporal down"))
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post(
+        "/projects",
+        json={"name": "Retry Template Project", "repo_path": "/repo/retry-template"},
+    ).json()
+    template = client.post(
+        f"/projects/{project['id']}/task-templates",
+        json={"name": "Retry", "workflow_id": "default_builtin"},
+    ).json()
+
+    response = client.post(
+        f"/task-templates/{template['id']}/tasks",
+        json={"description": "Create but retry start"},
+    )
+
+    assert response.status_code == 202
+    body = response.json()
+    assert body["task"]["project_id"] == project["id"]
+    assert body["start"]["status"] == "START_RETRY_LATER"
+    assert body["start"]["error"]
+    assert len(TaskRepository(sqlite_path).list_tasks(limit=10)) == 1
+
+
+def test_task_template_api_accepts_pipeline_template(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Pipeline Template Project", "repo_path": "/repo/pipeline-template"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/task-templates",
+        json={
+            "name": "Pipeline template",
+            "pipeline": {
+                "steps": [
+                    {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+                    {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+                ]
+            },
+        },
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["execution_mode"] == "pipeline"
+    assert [step["step_key"] for step in body["pipeline_steps"]] == ["workflow_a", "workflow_b"]
+
+
 def test_task_delivery_report_api_returns_latest_report(sqlite_path):
     client = build_client(sqlite_path)
     _project, task = create_project_task(client)

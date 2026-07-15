@@ -120,6 +120,38 @@ CREATE TABLE IF NOT EXISTS task_pipeline_steps (
   UNIQUE(task_id, step_order)
 );
 
+CREATE TABLE IF NOT EXISTS task_templates (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  description TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  execution_mode TEXT NOT NULL DEFAULT 'workflow',
+  workflow_id TEXT,
+  workflow_version TEXT,
+  title_template TEXT NOT NULL DEFAULT '{description_first_line}',
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  CHECK(execution_mode IN ('workflow', 'pipeline'))
+);
+
+CREATE TABLE IF NOT EXISTS task_template_pipeline_steps (
+  id TEXT PRIMARY KEY,
+  template_id TEXT NOT NULL,
+  step_order INTEGER NOT NULL,
+  step_key TEXT NOT NULL,
+  step_name TEXT NOT NULL,
+  workflow_id TEXT NOT NULL,
+  workflow_version TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(template_id) REFERENCES task_templates(id) ON DELETE CASCADE,
+  UNIQUE(template_id, step_order),
+  UNIQUE(template_id, step_key)
+);
+
 CREATE TABLE IF NOT EXISTS workflow_node_runs (
   id TEXT PRIMARY KEY,
   workflow_run_id TEXT NOT NULL,
@@ -641,6 +673,59 @@ def _migrate_task_pipeline_steps_table(connection) -> None:
     )
 
 
+def _migrate_task_templates_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_templates (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          description TEXT,
+          enabled INTEGER NOT NULL DEFAULT 1,
+          execution_mode TEXT NOT NULL DEFAULT 'workflow',
+          workflow_id TEXT,
+          workflow_version TEXT,
+          title_template TEXT NOT NULL DEFAULT '{description_first_line}',
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          CHECK(execution_mode IN ('workflow', 'pipeline'))
+        )
+        """
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_templates_project_name "
+        "ON task_templates(project_id, name)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_templates_project_enabled "
+        "ON task_templates(project_id, enabled, created_at)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_template_pipeline_steps (
+          id TEXT PRIMARY KEY,
+          template_id TEXT NOT NULL,
+          step_order INTEGER NOT NULL,
+          step_key TEXT NOT NULL,
+          step_name TEXT NOT NULL,
+          workflow_id TEXT NOT NULL,
+          workflow_version TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(template_id) REFERENCES task_templates(id) ON DELETE CASCADE,
+          UNIQUE(template_id, step_order),
+          UNIQUE(template_id, step_key)
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_template_pipeline_steps_template_order "
+        "ON task_template_pipeline_steps(template_id, step_order)"
+    )
+
+
 def _migrate_backlog_lease_columns(connection) -> None:
     if not _table_has_column(connection, "backlog_items", "claim_expires_at"):
         connection.execute("ALTER TABLE backlog_items ADD COLUMN claim_expires_at TEXT")
@@ -1133,6 +1218,7 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_workflow_definition_display_columns(connection)
         _migrate_workflow_runs_pipeline_columns(connection)
         _migrate_task_pipeline_steps_table(connection)
+        _migrate_task_templates_table(connection)
         _migrate_backlog_lease_columns(connection)
         _migrate_workflow_start_outbox_table(connection)
         _migrate_side_effects_table(connection)

@@ -598,6 +598,106 @@ def test_repository_creates_real_four_stage_pipeline_task(sqlite_path):
     assert all(step.workflow_sha256.startswith("sha256:") for step in detail.pipeline_steps)
 
 
+def test_repository_creates_workflow_task_template_and_task_from_description(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Templates", "/repo/templates")
+
+    template = repository.create_task_template(
+        project_id=project.id,
+        name="Bugfix",
+        description="Fix bugs with the default workflow",
+        workflow_id="default_builtin",
+        title_template="Task: {description_first_line}",
+    )
+
+    assert template.project_id == project.id
+    assert template.execution_mode == "workflow"
+    assert template.enabled is True
+    assert repository.get_task_template(template.id) == template
+    assert [item.id for item in repository.list_task_templates(project_id=project.id)] == [template.id]
+
+    task, used_template = repository.create_task_from_template(
+        template_id=template.id,
+        description="Fix login failure\nDetails follow",
+    )
+
+    assert used_template.id == template.id
+    assert task.project_id == project.id
+    assert task.title == "Task: Fix login failure"
+    assert task.description == "Fix login failure\nDetails follow"
+    assert task.workflow_definition_id == "default_builtin"
+    assert task.workflow_definition_version == "1"
+
+
+def test_repository_creates_pipeline_task_from_template(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Pipeline Templates", "/repo/pipeline-templates")
+
+    template = repository.create_task_template(
+        project_id=project.id,
+        name="Delivery Pipeline",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+        ],
+    )
+
+    assert template.execution_mode == "pipeline"
+    assert [step.step_key for step in repository.list_task_template_pipeline_steps(template.id)] == [
+        "workflow_a",
+        "workflow_b",
+    ]
+
+    task, _ = repository.create_task_from_template(
+        template_id=template.id,
+        description="Run template pipeline",
+    )
+    detail = repository.get_task_detail(task.id)
+
+    assert detail is not None
+    assert detail.task.project_id == project.id
+    assert detail.task.workflow_definition_id is None
+    assert [step.step_key for step in detail.pipeline_steps] == ["workflow_a", "workflow_b"]
+
+
+def test_repository_rejects_disabled_task_template(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Disabled Templates", "/repo/disabled-templates")
+    template = repository.create_task_template(
+        project_id=project.id,
+        name="Disabled",
+        workflow_id="default_builtin",
+        enabled=False,
+    )
+
+    with pytest.raises(ValueError, match="Task template is disabled"):
+        repository.create_task_from_template(template_id=template.id, description="Should not run")
+
+
+def test_repository_updates_task_template(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Update Templates", "/repo/update-templates")
+    template = repository.create_task_template(
+        project_id=project.id,
+        name="Original",
+        workflow_id="default_builtin",
+    )
+
+    updated = repository.update_task_template(
+        template.id,
+        name="Updated",
+        enabled=False,
+        title_template="{description_summary}",
+    )
+
+    assert updated is not None
+    assert updated.name == "Updated"
+    assert updated.enabled is False
+    assert updated.title_template == "{description_summary}"
+    assert repository.delete_task_template(template.id) is True
+    assert repository.get_task_template(template.id) is None
+
+
 def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(

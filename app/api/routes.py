@@ -22,7 +22,10 @@ from app.api.schemas import (
     CreateBacklogItemRequest,
     CreateProjectAgentRequest,
     CreateProjectRequest,
+    CreateTaskFromTemplateRequest,
+    CreateTaskFromTemplateResponse,
     CreateTaskRequest,
+    CreateTaskTemplateRequest,
     CreateWorkflowRequest,
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
@@ -46,7 +49,11 @@ from app.api.schemas import (
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
+    TaskTemplatePipelineStepResponse,
+    TaskTemplateResponse,
+    TemplateTaskStartResponse,
     UpdateBackendProfilesRequest,
+    UpdateTaskTemplateRequest,
     UpdateProjectAgentRequest,
     UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
@@ -71,6 +78,9 @@ from app.db.repository import (
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
+    TaskTemplateConflictError,
+    TaskTemplateDisabledError,
+    TaskTemplateNotFoundError,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
@@ -100,6 +110,10 @@ from app.services.task_starter import (
     TaskStartNotFoundError,
     TaskStartTemporalError,
     start_existing_task_workflow,
+)
+from app.services.task_template_runner import (
+    TEMPLATE_TASK_START_RETRY_LATER,
+    create_and_start_task_from_template,
 )
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
@@ -146,6 +160,20 @@ def to_task_summary(task) -> TaskSummary:
 
 def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
     return TaskPipelineStepResponse(**step.__dict__)
+
+
+def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepResponse:
+    return TaskTemplatePipelineStepResponse(**step.__dict__)
+
+
+def to_task_template_response(template, repository: TaskRepository) -> TaskTemplateResponse:
+    return TaskTemplateResponse(
+        **template.__dict__,
+        pipeline_steps=[
+            to_task_template_pipeline_step_response(step)
+            for step in repository.list_task_template_pipeline_steps(template.id)
+        ],
+    )
 
 
 def to_workflow_run_response(workflow_run) -> WorkflowRunResponse:
@@ -1250,6 +1278,9 @@ def ui() -> str:
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
+        <a class="nav-link" data-route="task-templates" href="#/task-templates">
+          <span class="nav-icon">▤</span><span class="nav-label">任务模板</span>
+        </a>
         <a class="nav-link" data-route="human-participation" href="#/human-participation">
           <span class="nav-icon">人</span><span class="nav-label">人工参与</span>
         </a>
@@ -1711,6 +1742,28 @@ def ui() -> str:
           </div>
         </div>
         <div class="task-page-layout">
+          <section class="panel stack">
+            <div class="row">
+              <div>
+                <h3>模板快速创建</h3>
+                <p class="muted">选择预配置的项目 + Workflow 模板，只填写任务说明即可创建并启动流程。</p>
+              </div>
+              <a class="nav-link" data-route="task-templates" href="#/task-templates">管理模板</a>
+            </div>
+            <form id="task-template-quick-form" class="stack">
+              <label>任务模板
+                <select id="task-template-quick-select"></select>
+              </label>
+              <label>任务说明
+                <textarea id="task-template-quick-description" required
+                  placeholder="描述这次任务需要完成什么；系统会从说明生成任务标题"></textarea>
+              </label>
+              <div class="row">
+                <span id="task-template-quick-hint" class="muted">未加载模板</span>
+                <button type="submit">按模板创建并启动</button>
+              </div>
+            </form>
+          </section>
           <section class="panel">
             <div class="row">
               <div>
@@ -1723,6 +1776,82 @@ def ui() -> str:
             <div id="task-board" class="task-board"></div>
           </section>
         </div>
+      </section>
+
+      <section id="page-task-templates" class="page" data-page="task-templates" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务模板</h2>
+            <p class="muted">配置任务所属项目和 Workflow，供用户或外部系统只传任务说明创建任务。</p>
+          </div>
+          <div class="stack">
+            <label>当前项目
+              <select id="task-template-project-select"></select>
+            </label>
+            <span id="task-template-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <section class="grid">
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3>模板列表</h3>
+                <p class="muted">禁用模板不会被快速创建使用。</p>
+              </div>
+              <button id="refresh-task-templates-button" type="button" class="secondary">刷新模板</button>
+            </div>
+            <div id="task-template-list" class="artifact-list"></div>
+          </div>
+          <form id="task-template-form" class="panel stack">
+            <div class="row">
+              <div>
+                <h3 id="task-template-form-title">创建模板</h3>
+                <p class="muted">模板保存时会校验引用的 Workflow。</p>
+              </div>
+              <button id="reset-task-template-form" type="button" class="secondary">新建</button>
+            </div>
+            <label>模板名称
+              <input id="task-template-name" maxlength="200" required placeholder="例如：需求交付流程">
+            </label>
+            <label>模板描述
+              <input id="task-template-description" placeholder="模板用途（可选）">
+            </label>
+            <label>标题模板
+              <input id="task-template-title-template" maxlength="500" value="{description_first_line}">
+            </label>
+            <label class="auto-refresh">
+              <input id="task-template-enabled" type="checkbox" checked>
+              启用模板
+            </label>
+            <label>执行模式
+              <select id="task-template-execution-mode">
+                <option value="single">单 Workflow</option>
+                <option value="pipeline">Human Gate Pipeline</option>
+              </select>
+            </label>
+            <div id="task-template-single-workflow-fields">
+              <label>Workflow
+                <select id="task-template-workflow-select"></select>
+              </label>
+            </div>
+            <div id="task-template-pipeline-workflow-fields" class="stack" hidden>
+              <p class="muted">三段式模板会按 Stage 1 → Stage 2 → Stage 3 顺序串联执行。</p>
+              <label>Stage 1 Workflow
+                <select id="task-template-pipeline-workflow-a-select" data-task-template-pipeline-stage="1"></select>
+              </label>
+              <label>Stage 2 Workflow
+                <select id="task-template-pipeline-workflow-b-select" data-task-template-pipeline-stage="2"></select>
+              </label>
+              <label>Stage 3 Workflow
+                <select id="task-template-pipeline-workflow-c-select" data-task-template-pipeline-stage="3"></select>
+              </label>
+            </div>
+            <div class="row">
+              <button id="delete-task-template-button" type="button" class="secondary" disabled>删除模板</button>
+              <button type="submit">保存模板</button>
+            </div>
+          </form>
+        </section>
       </section>
 
       <section id="page-human-participation" class="page" data-page="human-participation" hidden>
@@ -1906,6 +2035,8 @@ def ui() -> str:
       projects: [],
       selectedProjectId: null,
       workflows: [],
+      taskTemplates: [],
+      selectedTaskTemplateId: null,
       selectedWorkflowKey: null,
       workflowSearch: '',
       workflowCategoryFilter: '',
@@ -2057,8 +2188,8 @@ def ui() -> str:
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
-        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-detail',
-        'task-delivery-report', 'human-participation', 'logs',
+        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-templates',
+        'task-detail', 'task-delivery-report', 'human-participation', 'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
       if (['workflow-view', 'workflow-edit'].includes(route)) {
@@ -3268,7 +3399,7 @@ def ui() -> str:
           </option>
         `).join('')
         : '<option value="">暂无项目</option>';
-      document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
+      document.querySelectorAll('#project-select, #task-project-select, #task-template-project-select').forEach((select) => {
         select.innerHTML = options;
         select.disabled = !state.projects.length;
       });
@@ -3569,6 +3700,134 @@ def ui() -> str:
       });
     }
 
+    function selectedTaskTemplate() {
+      return state.taskTemplates.find((template) => template.id === state.selectedTaskTemplateId) || null;
+    }
+
+    function renderTaskTemplateWorkflowSelectors() {
+      const singleSelect = document.querySelector('#task-template-workflow-select');
+      if (singleSelect) {
+        singleSelect.innerHTML = renderWorkflowSelectOptions(
+          taskWorkflowOptionsForMode('single'),
+          '暂无单 Workflow',
+        );
+      }
+      const pipelineOptions = renderWorkflowSelectOptions(
+        taskWorkflowOptionsForMode('pipeline'),
+        '暂无多 Workflow',
+      );
+      document.querySelectorAll('[data-task-template-pipeline-stage]').forEach((select) => {
+        select.innerHTML = pipelineOptions;
+      });
+      const pipelineDefaults = pipelineStageWorkflows();
+      document.querySelectorAll('[data-task-template-pipeline-stage]').forEach((select, index) => {
+        const defaultWorkflow = pipelineDefaults[index];
+        if (defaultWorkflow) select.value = workflowKey(defaultWorkflow.id, defaultWorkflow.version);
+      });
+    }
+
+    function renderTaskTemplateQuickCreate() {
+      const select = document.querySelector('#task-template-quick-select');
+      const hint = document.querySelector('#task-template-quick-hint');
+      if (!select || !hint) return;
+      const enabledTemplates = state.taskTemplates.filter((template) => template.enabled);
+      select.innerHTML = enabledTemplates.length
+        ? enabledTemplates.map((template) => `
+          <option value="${escapeHtml(template.id)}">
+            ${escapeHtml(template.name)} · ${escapeHtml(template.execution_mode)}
+          </option>
+        `).join('')
+        : '<option value="">暂无可用模板</option>';
+      select.disabled = !enabledTemplates.length;
+      hint.textContent = enabledTemplates.length
+        ? `已加载 ${enabledTemplates.length} 个启用模板`
+        : '当前项目暂无启用模板';
+      const submitButton = document.querySelector('#task-template-quick-form button[type="submit"]');
+      if (submitButton) submitButton.disabled = !enabledTemplates.length;
+    }
+
+    function renderTaskTemplateProjectScope() {
+      const target = document.querySelector('#task-template-project-scope');
+      if (!target) return;
+      const project = selectedProject();
+      target.textContent = project ? `${project.name} · ${project.repo_path}` : '未选择项目';
+    }
+
+    function renderTaskTemplateList() {
+      renderTaskTemplateProjectScope();
+      renderTaskTemplateQuickCreate();
+      const target = document.querySelector('#task-template-list');
+      if (!target) return;
+      target.innerHTML = state.taskTemplates.length
+        ? state.taskTemplates.map((template) => `
+          <article class="artifact-card ${template.id === state.selectedTaskTemplateId ? 'selected' : ''}">
+            <div class="row">
+              <strong>${escapeHtml(template.name)}</strong>
+              <span class="badge ${template.enabled ? 'ok' : 'neutral'}">${template.enabled ? 'ENABLED' : 'DISABLED'}</span>
+            </div>
+            <small class="muted">${escapeHtml(template.execution_mode)} · ${escapeHtml(template.workflow_id || `${template.pipeline_steps?.length || 0} steps`)}</small>
+            ${template.description ? `<p>${escapeHtml(template.description)}</p>` : ''}
+            <button type="button" class="secondary" data-task-template-select="${escapeHtml(template.id)}">编辑</button>
+          </article>
+        `).join('')
+        : '<p class="muted">当前项目暂无任务模板。</p>';
+      target.querySelectorAll('[data-task-template-select]').forEach((button) => {
+        button.addEventListener('click', () => selectTaskTemplate(button.dataset.taskTemplateSelect));
+      });
+    }
+
+    function resetTaskTemplateForm() {
+      state.selectedTaskTemplateId = null;
+      const form = document.querySelector('#task-template-form');
+      if (form) form.reset();
+      const title = document.querySelector('#task-template-form-title');
+      if (title) title.textContent = '创建模板';
+      const titleTemplate = document.querySelector('#task-template-title-template');
+      if (titleTemplate) titleTemplate.value = '{description_first_line}';
+      const enabled = document.querySelector('#task-template-enabled');
+      if (enabled) enabled.checked = true;
+      const deleteButton = document.querySelector('#delete-task-template-button');
+      if (deleteButton) deleteButton.disabled = true;
+      renderTaskTemplateExecutionMode();
+      renderTaskTemplateList();
+    }
+
+    function selectTaskTemplate(templateId) {
+      const template = state.taskTemplates.find((item) => item.id === templateId);
+      if (!template) return;
+      state.selectedTaskTemplateId = template.id;
+      document.querySelector('#task-template-form-title').textContent = `编辑模板：${template.name}`;
+      document.querySelector('#task-template-name').value = template.name || '';
+      document.querySelector('#task-template-description').value = template.description || '';
+      document.querySelector('#task-template-title-template').value = template.title_template || '{description_first_line}';
+      document.querySelector('#task-template-enabled').checked = Boolean(template.enabled);
+      const mode = template.execution_mode === 'pipeline' ? 'pipeline' : 'single';
+      document.querySelector('#task-template-execution-mode').value = mode;
+      renderTaskTemplateExecutionMode();
+      if (mode === 'single' && template.workflow_id) {
+        const version = template.workflow_version || (state.workflows.find((workflow) => workflow.id === template.workflow_id)?.version);
+        document.querySelector('#task-template-workflow-select').value = workflowKey(template.workflow_id, version);
+      }
+      if (mode === 'pipeline') {
+        const steps = template.pipeline_steps || [];
+        document.querySelectorAll('[data-task-template-pipeline-stage]').forEach((select, index) => {
+          const step = steps[index];
+          if (step) select.value = workflowKey(step.workflow_id, step.workflow_version);
+        });
+      }
+      const deleteButton = document.querySelector('#delete-task-template-button');
+      if (deleteButton) deleteButton.disabled = false;
+      renderTaskTemplateList();
+    }
+
+    function renderTaskTemplateExecutionMode() {
+      const mode = document.querySelector('#task-template-execution-mode')?.value || 'single';
+      const singleFields = document.querySelector('#task-template-single-workflow-fields');
+      const pipelineFields = document.querySelector('#task-template-pipeline-workflow-fields');
+      if (singleFields) singleFields.hidden = mode !== 'single';
+      if (pipelineFields) pipelineFields.hidden = mode !== 'pipeline';
+    }
+
     function renderWorkflowSelectors() {
       const workflows = sortedWorkflows();
       const options = renderWorkflowSelectOptions(
@@ -3578,6 +3837,7 @@ def ui() -> str:
       );
       document.querySelector('#workflow-select').innerHTML = options;
       renderTaskWorkflowSelectors();
+      renderTaskTemplateWorkflowSelectors();
     }
 
     function workflowVersionSummary(workflow) {
@@ -6418,6 +6678,115 @@ def ui() -> str:
       renderTaskWorkflowSelectors();
     }
 
+    async function loadTaskTemplates() {
+      if (!state.selectedProjectId) {
+        state.taskTemplates = [];
+        state.selectedTaskTemplateId = null;
+        renderTaskTemplateList();
+        return;
+      }
+      state.taskTemplates = await api(`/projects/${state.selectedProjectId}/task-templates?limit=200`);
+      if (!state.taskTemplates.some((template) => template.id === state.selectedTaskTemplateId)) {
+        state.selectedTaskTemplateId = null;
+      }
+      renderTaskTemplateList();
+    }
+
+    function taskTemplatePayloadFromForm() {
+      const payload = {
+        name: document.querySelector('#task-template-name').value.trim(),
+        description: document.querySelector('#task-template-description').value.trim() || null,
+        title_template: document.querySelector('#task-template-title-template').value.trim() || '{description_first_line}',
+        enabled: document.querySelector('#task-template-enabled').checked,
+      };
+      const mode = document.querySelector('#task-template-execution-mode').value;
+      if (mode === 'pipeline') {
+        const stageSelectors = Array.from(document.querySelectorAll('[data-task-template-pipeline-stage]'));
+        const steps = stageSelectors.map((select, index) => {
+          const workflow = parseWorkflowKey(select.value);
+          return {
+            step_key: `workflow_${index + 1}`,
+            step_name: `Workflow ${index + 1}`,
+            workflow_id: workflow.id,
+            workflow_version: workflow.version,
+          };
+        });
+        if (steps.some((step) => !step.workflow_id)) {
+          throw new Error('请选择三个模板 Pipeline Stage Workflow。');
+        }
+        payload.pipeline = { steps };
+      } else {
+        const selectedWorkflowKey = document.querySelector('#task-template-workflow-select').value;
+        const workflow = parseWorkflowKey(selectedWorkflowKey);
+        if (!workflow.id) throw new Error('请选择模板 Workflow。');
+        payload.workflow_id = workflow.id;
+        payload.workflow_version = workflow.version;
+      }
+      return payload;
+    }
+
+    async function saveTaskTemplate(event) {
+      event.preventDefault();
+      clearMessage();
+      if (!state.selectedProjectId) return showMessage('请先选择项目。', 'warn');
+      try {
+        const payload = taskTemplatePayloadFromForm();
+        if (state.selectedTaskTemplateId) {
+          await api(`/task-templates/${state.selectedTaskTemplateId}`, {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+          showMessage('任务模板已更新。', 'ok');
+        } else {
+          await api(`/projects/${state.selectedProjectId}/task-templates`, {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          showMessage('任务模板已创建。', 'ok');
+        }
+        resetTaskTemplateForm();
+        await loadTaskTemplates();
+      } catch (error) {
+        showMessage(`模板保存失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function deleteSelectedTaskTemplate() {
+      if (!state.selectedTaskTemplateId) return;
+      const template = selectedTaskTemplate();
+      if (!window.confirm(`删除任务模板「${template?.name || state.selectedTaskTemplateId}」？`)) return;
+      try {
+        await api(`/task-templates/${state.selectedTaskTemplateId}`, { method: 'DELETE' });
+        showMessage('任务模板已删除。', 'ok');
+        resetTaskTemplateForm();
+        await loadTaskTemplates();
+      } catch (error) {
+        showMessage(`模板删除失败：${error.message}`, 'bad');
+      }
+    }
+
+    async function createTaskFromTemplate(event) {
+      event.preventDefault();
+      clearMessage();
+      const templateId = document.querySelector('#task-template-quick-select').value;
+      const description = document.querySelector('#task-template-quick-description').value.trim();
+      if (!templateId) return showMessage('请选择任务模板。', 'warn');
+      if (!description) return showMessage('请填写任务说明。', 'warn');
+      try {
+        const result = await api(`/task-templates/${templateId}/tasks`, {
+          method: 'POST',
+          body: JSON.stringify({ description }),
+        });
+        document.querySelector('#task-template-quick-description').value = '';
+        const startStatus = result.start?.status || result.task.status;
+        showMessage(`已按模板创建任务并进入流程：${result.task.title}（${startStatus}）`, startStatus === 'START_RETRY_LATER' ? 'warn' : 'ok');
+        await loadBoard();
+        await selectTask(result.task.id);
+      } catch (error) {
+        showMessage(`按模板创建失败：${error.message}`, 'bad');
+      }
+    }
+
     async function createTask(event) {
       event.preventDefault();
       clearMessage();
@@ -6783,7 +7152,12 @@ def ui() -> str:
         } else if (state.route === 'tasks') {
           await loadProjects();
           await loadWorkflows({ mode: 'list' });
+          await loadTaskTemplates();
           await loadBoard();
+        } else if (state.route === 'task-templates') {
+          await loadProjects();
+          await loadWorkflows({ mode: 'list' });
+          await loadTaskTemplates();
         } else if (state.route === 'human-participation') {
           await loadProjects();
           await loadHumanParticipation();
@@ -6833,9 +7207,11 @@ def ui() -> str:
       renderProjectConfig();
       renderTaskProjectScope();
       renderHumanParticipationProjectScope();
+      renderTaskTemplateProjectScope();
       renderProjectAgentPanel();
       if (state.route === 'project-agent') await loadProjectAgent();
       if (state.route === 'human-participation') await loadHumanParticipation();
+      if (state.route === 'task-templates' || state.route === 'tasks') await loadTaskTemplates();
       await loadBoard();
       renderEmptyTaskDetail();
     }
@@ -6859,7 +7235,7 @@ def ui() -> str:
       bindRequired('#project-agent-wakeup-form', 'submit', updateProjectAgentWakeupSeconds);
       bindRequired('#project-agent-enable-button', 'click', () => setProjectAgentEnabled(true));
       bindRequired('#project-agent-disable-button', 'click', () => setProjectAgentEnabled(false));
-      document.querySelectorAll('#project-select, #task-project-select').forEach((select) => {
+      document.querySelectorAll('#project-select, #task-project-select, #task-template-project-select').forEach((select) => {
         select.addEventListener('change', async (event) => {
           await changeSelectedProject(event.target.value);
         });
@@ -6871,6 +7247,12 @@ def ui() -> str:
         if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#task-template-quick-form', 'submit', createTaskFromTemplate);
+      bindRequired('#task-template-form', 'submit', saveTaskTemplate);
+      bindRequired('#reset-task-template-form', 'click', resetTaskTemplateForm);
+      bindRequired('#delete-task-template-button', 'click', deleteSelectedTaskTemplate);
+      bindRequired('#refresh-task-templates-button', 'click', () => loadTaskTemplates());
+      bindRequired('#task-template-execution-mode', 'change', renderTaskTemplateExecutionMode);
       bindRequired('#close-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
       bindRequired('#cancel-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
       bindRequired('#workflow-group-dialog', 'click', (event) => {
@@ -7263,6 +7645,157 @@ def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return to_project_response(project)
+
+
+@router.post(
+    "/projects/{project_id}/task-templates",
+    response_model=TaskTemplateResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_task_template(
+    project_id: str,
+    request: CreateTaskTemplateRequest,
+    repository: RepositoryDep,
+) -> TaskTemplateResponse:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    try:
+        pipeline_steps = (
+            [step.model_dump() for step in request.pipeline.steps]
+            if request.pipeline is not None
+            else None
+        )
+        template = repository.create_task_template(
+            project_id=project_id,
+            name=request.name,
+            description=request.description,
+            workflow_id=request.workflow_id,
+            workflow_version=request.workflow_version,
+            pipeline_steps=pipeline_steps,
+            title_template=request.title_template,
+            enabled=request.enabled,
+            metadata=request.metadata,
+        )
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskTemplateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_task_template_response(template, repository)
+
+
+@router.get("/projects/{project_id}/task-templates", response_model=list[TaskTemplateResponse])
+def list_project_task_templates(
+    project_id: str,
+    repository: RepositoryDep,
+    enabled: bool | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+) -> list[TaskTemplateResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_task_template_response(template, repository)
+        for template in repository.list_task_templates(
+            project_id=project_id,
+            enabled=enabled,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/task-templates/{template_id}", response_model=TaskTemplateResponse)
+def get_task_template(template_id: str, repository: RepositoryDep) -> TaskTemplateResponse:
+    template = repository.get_task_template(template_id)
+    if template is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task template not found")
+    return to_task_template_response(template, repository)
+
+
+@router.patch("/task-templates/{template_id}", response_model=TaskTemplateResponse)
+def update_task_template(
+    template_id: str,
+    request: UpdateTaskTemplateRequest,
+    repository: RepositoryDep,
+) -> TaskTemplateResponse:
+    try:
+        pipeline_steps = (
+            [step.model_dump() for step in request.pipeline.steps]
+            if request.pipeline is not None
+            else None
+        )
+        template = repository.update_task_template(
+            template_id,
+            name=request.name,
+            description=request.description,
+            enabled=request.enabled,
+            workflow_id=request.workflow_id,
+            workflow_version=request.workflow_version,
+            pipeline_steps=pipeline_steps,
+            title_template=request.title_template,
+            metadata=request.metadata,
+            replace_workflow=request.workflow_id is not None or request.workflow_version is not None,
+            replace_pipeline=request.pipeline is not None,
+            replace_description="description" in request.model_fields_set,
+            replace_metadata="metadata" in request.model_fields_set,
+        )
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskTemplateConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if template is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task template not found")
+    return to_task_template_response(template, repository)
+
+
+@router.delete("/task-templates/{template_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_task_template(template_id: str, repository: RepositoryDep) -> Response:
+    if not repository.delete_task_template(template_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task template not found")
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/task-templates/{template_id}/tasks", response_model=CreateTaskFromTemplateResponse)
+async def create_task_from_template(
+    template_id: str,
+    request: CreateTaskFromTemplateRequest,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    response: Response,
+) -> CreateTaskFromTemplateResponse:
+    try:
+        result = await create_and_start_task_from_template(
+            template_id=template_id,
+            description=request.description,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+        )
+    except TaskTemplateNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskTemplateDisabledError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if result.start_error is not None:
+        response.status_code = status.HTTP_202_ACCEPTED
+    return CreateTaskFromTemplateResponse(
+        template_id=result.template.id,
+        task=to_task_response(result.task),
+        start=TemplateTaskStartResponse(
+            task_id=result.task.id,
+            workflow_id=result.start_workflow_id,
+            workflow_run_id=result.start_workflow_run_id,
+            status=result.start_status if result.start is not None else TEMPLATE_TASK_START_RETRY_LATER,
+            error=result.start_error,
+        ),
+    )
 
 
 @router.get("/project-agents/observability", response_model=ProjectAgentObservabilityResponse)
