@@ -38,6 +38,8 @@ class TaskWorkflow:
 
     @workflow.run
     async def run(self, task_id: str) -> dict:
+        lock_acquired = False
+        release_reason = "completed"
         try:
             await workflow.execute_activity(
                 "mark_task_running",
@@ -51,6 +53,13 @@ class TaskWorkflow:
                 start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                 retry_policy=SHORT_RETRY,
             )
+            lock_result = await workflow.execute_activity(
+                "acquire_code_write_lock",
+                args=[task_id, plan],
+                start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                retry_policy=SHORT_RETRY,
+            )
+            lock_acquired = bool(lock_result.get("acquired"))
             graph_activity_timeout = _graph_activity_timeout_from_plan(plan)
             if plan.get("mode") == "pipeline":
                 results = []
@@ -89,6 +98,7 @@ class TaskWorkflow:
                             retry_policy=SHORT_RETRY,
                         )
                         if not decision_result.get("continue"):
+                            release_reason = "human_gate_stopped"
                             return decision_result
                         result = await workflow.execute_activity(
                             "resume_task_graph_after_human_gate",
@@ -138,6 +148,7 @@ class TaskWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
                 if not decision_result.get("continue"):
+                    release_reason = "human_gate_stopped"
                     return decision_result
                 result = await workflow.execute_activity(
                     "resume_task_graph_after_human_gate",
@@ -153,6 +164,7 @@ class TaskWorkflow:
                 )
             return result
         except Exception as exc:
+            release_reason = "failed"
             await workflow.execute_activity(
                 "mark_task_failed",
                 args=[task_id, str(exc)],
@@ -160,6 +172,14 @@ class TaskWorkflow:
                 retry_policy=SHORT_RETRY,
             )
             raise
+        finally:
+            if lock_acquired:
+                await workflow.execute_activity(
+                    "release_code_write_lock",
+                    args=[task_id, release_reason],
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
 
 
 @workflow.defn

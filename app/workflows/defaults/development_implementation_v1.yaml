@@ -54,8 +54,8 @@ spec:
       uses: builtin:git_worktree_create
       phase: implement
       with:
-        branch_prefix: feature
-        base_branch: "{{ project.default_branch }}"
+        branch_prefix: "agent/{{ project.id }}"
+        base_branch: "origin/{{ project.default_branch }}"
         worktree_dir: ".task-manager/worktrees"
         timeout_seconds: 300
 

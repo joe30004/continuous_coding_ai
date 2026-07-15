@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -155,6 +156,10 @@ APPROVAL_TERMINAL_STATUSES = {
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_EXPIRED,
 }
+
+RESOURCE_LOCK_ACTIVE = "ACTIVE"
+RESOURCE_LOCK_RELEASED = "RELEASED"
+RESOURCE_LOCK_EXCLUSIVE = "exclusive"
 
 DEFAULT_WORKFLOW_DEFINITION_ID = "default_builtin"
 
@@ -315,6 +320,24 @@ class WorkflowDraftRecord:
     yaml_text: str
     created_at: str
     updated_at: str
+
+
+@dataclass(frozen=True)
+class ResourceLockRecord:
+    id: str
+    project_id: str
+    resource_key: str
+    mode: str
+    holder_type: str
+    holder_id: str
+    task_id: str | None
+    workflow_run_id: str | None
+    acquired_at: str
+    released_at: str | None
+    expires_at: str | None
+    heartbeat_at: str | None
+    status: str
+    metadata: dict[str, Any] | None
 
 
 @dataclass(frozen=True)
@@ -912,6 +935,35 @@ def _workflow_draft_from_row(row: Any) -> WorkflowDraftRecord:
     )
 
 
+def _resource_lock_from_row(row: Any) -> ResourceLockRecord:
+    return ResourceLockRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        resource_key=row["resource_key"],
+        mode=row["mode"],
+        holder_type=row["holder_type"],
+        holder_id=row["holder_id"],
+        task_id=row["task_id"],
+        workflow_run_id=row["workflow_run_id"],
+        acquired_at=_format_timestamp(row["acquired_at"]),
+        released_at=_format_optional_timestamp(row["released_at"]),
+        expires_at=_format_optional_timestamp(row["expires_at"]),
+        heartbeat_at=_format_optional_timestamp(row["heartbeat_at"]),
+        status=row["status"],
+        metadata=_decode_json(row["metadata_json"]),
+    )
+
+
+class ResourceLockConflictError(RuntimeError):
+    def __init__(self, resource_key: str, active_lock: ResourceLockRecord) -> None:
+        self.resource_key = resource_key
+        self.active_lock = active_lock
+        super().__init__(
+            "Resource lock conflict for "
+            f"{resource_key}: held by {active_lock.holder_type}:{active_lock.holder_id}"
+        )
+
+
 def _workflow_run_from_row(row: Any) -> WorkflowRunRecord:
     return WorkflowRunRecord(
         id=row["id"],
@@ -1328,6 +1380,144 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
         return [_project_from_row(row) for row in rows]
+
+    def acquire_resource_lock(
+        self,
+        *,
+        project_id: str,
+        resource_key: str,
+        holder_type: str,
+        holder_id: str,
+        task_id: str | None = None,
+        workflow_run_id: str | None = None,
+        mode: str = RESOURCE_LOCK_EXCLUSIVE,
+        metadata: dict[str, Any] | None = None,
+    ) -> ResourceLockRecord:
+        now = current_timestamp()
+        mode = mode.strip().lower() or RESOURCE_LOCK_EXCLUSIVE
+        if mode != RESOURCE_LOCK_EXCLUSIVE:
+            raise ValueError(f"Unsupported resource lock mode: {mode}")
+        with open_connection(self.sqlite_path) as connection:
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                active_row = connection.execute(
+                    """
+                    SELECT * FROM resource_locks
+                    WHERE resource_key = ? AND status = ?
+                    ORDER BY acquired_at ASC
+                    LIMIT 1
+                    """,
+                    (resource_key, RESOURCE_LOCK_ACTIVE),
+                ).fetchone()
+                if active_row is not None:
+                    active_lock = _resource_lock_from_row(active_row)
+                    if active_lock.holder_type == holder_type and active_lock.holder_id == holder_id:
+                        return active_lock
+                    raise ResourceLockConflictError(resource_key, active_lock)
+
+                lock_id = str(uuid4())
+                connection.execute(
+                    """
+                    INSERT INTO resource_locks (
+                      id,
+                      project_id,
+                      resource_key,
+                      mode,
+                      holder_type,
+                      holder_id,
+                      task_id,
+                      workflow_run_id,
+                      acquired_at,
+                      heartbeat_at,
+                      status,
+                      metadata_json
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        lock_id,
+                        project_id,
+                        resource_key,
+                        mode,
+                        holder_type,
+                        holder_id,
+                        task_id,
+                        workflow_run_id,
+                        now,
+                        now,
+                        RESOURCE_LOCK_ACTIVE,
+                        _bounded_json_dumps(metadata),
+                    ),
+                )
+                row = connection.execute(
+                    "SELECT * FROM resource_locks WHERE id = ?",
+                    (lock_id,),
+                ).fetchone()
+            except sqlite3.IntegrityError:
+                active_row = connection.execute(
+                    """
+                    SELECT * FROM resource_locks
+                    WHERE resource_key = ? AND status = ?
+                    ORDER BY acquired_at ASC
+                    LIMIT 1
+                    """,
+                    (resource_key, RESOURCE_LOCK_ACTIVE),
+                ).fetchone()
+                if active_row is not None:
+                    raise ResourceLockConflictError(resource_key, _resource_lock_from_row(active_row)) from None
+                raise
+        return _resource_lock_from_row(row)
+
+    def release_resource_locks_for_holder(
+        self,
+        *,
+        holder_type: str,
+        holder_id: str,
+        status: str = RESOURCE_LOCK_RELEASED,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM resource_locks
+                WHERE holder_type = ? AND holder_id = ? AND status = ?
+                """,
+                (holder_type, holder_id, RESOURCE_LOCK_ACTIVE),
+            ).fetchall()
+            released_count = 0
+            for row in rows:
+                existing_metadata = _decode_json(row["metadata_json"]) or {}
+                if metadata:
+                    existing_metadata.update(metadata)
+                cursor = connection.execute(
+                    """
+                    UPDATE resource_locks
+                    SET status = ?, released_at = ?, metadata_json = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        status,
+                        now,
+                        _bounded_json_dumps(existing_metadata) if existing_metadata else None,
+                        row["id"],
+                        RESOURCE_LOCK_ACTIVE,
+                    ),
+                )
+                released_count += max(0, cursor.rowcount)
+        return released_count
+
+    def list_active_resource_locks_for_task(self, task_id: str) -> list[ResourceLockRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM resource_locks
+                WHERE task_id = ? AND status = ?
+                ORDER BY acquired_at ASC
+                """,
+                (task_id, RESOURCE_LOCK_ACTIVE),
+            ).fetchall()
+        return [_resource_lock_from_row(row) for row in rows]
 
     def create_task_template(
         self,

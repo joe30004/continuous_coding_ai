@@ -83,20 +83,76 @@ async def test_plan_task_execution_includes_default_runtime_limit(sqlite_path, m
     assert result["task_graph_activity_timeout_seconds"] == 720
 
 
-async def test_plan_task_execution_uses_runtime_limit(monkeypatch):
-    monkeypatch.setattr(activities, "TaskRepository", lambda: SimpleNamespace(list_task_pipeline_steps=lambda _task_id: []))
+async def test_plan_task_execution_uses_runtime_limit(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Plan workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(
         activities,
         "resolve_runtime_limits",
         lambda: SimpleNamespace(task_graph_activity_timeout_seconds=1800),
     )
 
-    result = await activities.plan_task_execution("task-1")
+    result = await activities.plan_task_execution(task.id)
 
-    assert result == {
-        "mode": "single",
-        "task_graph_activity_timeout_seconds": 1800,
+    assert result["mode"] == "single"
+    assert result["task_graph_activity_timeout_seconds"] == 1800
+
+
+async def test_plan_task_execution_marks_code_modification_pipeline(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Code task",
+        "Implement change",
+        pipeline_steps=[
+            {"step_order": 1, "step_key": "implementation", "step_name": "Implement", "workflow_id": "development_implementation", "workflow_version": "1"},
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["mode"] == "pipeline"
+    assert result["is_code_modification"] is True
+    assert result["resource_key"] == f"project:{task.project_id}:code-write"
+    assert result["steps"][0]["is_code_modification"] is True
+
+
+async def test_code_write_lock_activities_acquire_conflict_and_release(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    first_task = repository.create_task("First", "Implement first")
+    second_task = repository.create_task("Second", "Implement second")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    plan = {
+        "is_code_modification": True,
+        "project_id": first_task.project_id,
+        "resource_key": f"project:{first_task.project_id}:code-write",
     }
+
+    acquired = await activities.acquire_code_write_lock(first_task.id, plan)
+    assert acquired["acquired"] is True
+
+    with pytest.raises(Exception):
+        await activities.acquire_code_write_lock(second_task.id, plan)
+
+    released = await activities.release_code_write_lock(first_task.id, "completed")
+    assert released["released_count"] == 1
+    assert repository.list_active_resource_locks_for_task(first_task.id) == []
+    event_types = [event.type for event in repository.get_task_detail(first_task.id).events]
+    assert "RESOURCE_LOCK_ACQUIRED" in event_types
+    assert "RESOURCE_LOCK_RELEASED" in event_types
+
+
+async def test_acquire_code_write_lock_noops_for_non_code_task(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Docs", "Summarize")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.acquire_code_write_lock(task.id, {"is_code_modification": False})
+
+    assert result == {"acquired": False, "resource_key": None}
+    assert repository.list_active_resource_locks_for_task(task.id) == []
 
 
 async def test_mark_task_running_updates_status_and_appends_event(sqlite_path, monkeypatch):

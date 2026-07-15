@@ -15,12 +15,14 @@ from app.db.schema import init_db
 from app.observability.logging import configure_logging, get_logger, log_event, log_exception
 from app.services.reconciler import reconcile_once
 from app.temporal_app.activities import (
+    acquire_code_write_lock,
     complete_pipeline_step,
     finalize_pipeline_task,
     finalize_task,
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
+    release_code_write_lock,
     resolve_human_gate_decision,
     resume_task_graph_after_human_gate,
     run_task_graph,
@@ -163,6 +165,8 @@ async def main() -> None:
         activities=[
             mark_task_running,
             plan_task_execution,
+            acquire_code_write_lock,
+            release_code_write_lock,
             run_task_graph,
             run_task_graph_for_workflow_run,
             start_pipeline_step,
@@ -191,7 +195,7 @@ async def main() -> None:
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
         workflow_count=2,
-        activity_count=23,
+        activity_count=25,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

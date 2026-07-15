@@ -134,7 +134,7 @@ class GitCheckoutConfig(BaseModel):
 
 
 class GitWorktreeCreateConfig(BaseModel):
-    branch_prefix: str = "feature"
+    branch_prefix: str = "agent/{{ project.id }}"
     base_branch: str | None = None
     worktree_dir: str = ".task-manager/worktrees"
     timeout_seconds: float = Field(default=300, gt=0, le=600)
@@ -269,8 +269,11 @@ class DeliveryReportConfig(BaseModel):
             "REQUIREMENT_PACKAGE",
             "IMPLEMENTATION_PLAN",
             "DIFF_SUMMARY",
+            "DIFF_PREVIEW",
             "VERIFY_RESULT",
             "DIFF_REVIEW_PACKAGE",
+            "WORKTREE_CREATED",
+            "GIT_COMMIT_CREATED",
             "PR_RESULT",
             "MERGE_RESULT",
             "DEPLOYMENT_RESULT",
@@ -615,8 +618,10 @@ def git_worktree_create(
 ) -> TaskGraphState:
     repo_root = generic._project_root(state)
     permissions = runtime.get("permissions", {})
-    base_branch = generic._render_template(config.base_branch, state) if config.base_branch else None
-    branch_prefix = _sanitize_branch_segment(generic._render_template(config.branch_prefix, state))
+    rendered_base = generic._render_template(config.base_branch, state) if config.base_branch else ""
+    default_base = f"origin/{state['project'].get('default_branch') or 'main'}"
+    base_ref = (rendered_base or default_base).strip()
+    branch_prefix = _sanitize_branch_name(generic._render_template(config.branch_prefix, state))
     slug = _slugify_branch_segment(state["title"] or state["task_id"])
     branch_name = f"{branch_prefix}/{state['task_id']}-{slug}"[:100].rstrip("-/")
     worktree_root = _resolve_worktree_dir(repo_root, config.worktree_dir)
@@ -624,32 +629,51 @@ def git_worktree_create(
 
     _ensure_command_allowed_by_name("git", permissions)
     _ensure_clean_git_worktree(repo_root, config.timeout_seconds)
+    base_commit_result = _run_subprocess(
+        ["git", "rev-parse", base_ref], cwd=repo_root, timeout_seconds=config.timeout_seconds
+    )
+    if base_commit_result["exit_code"] != 0 or base_commit_result["timed_out"]:
+        raise RuntimeError(base_commit_result["stderr"] or f"git rev-parse failed for {base_ref}")
+    base_commit = base_commit_result["stdout"].strip()
     worktree_root.mkdir(parents=True, exist_ok=True)
 
-    argv = ["git", "worktree", "add", "-b", branch_name, str(worktree_path)]
-    if base_branch:
-        argv.append(base_branch)
+    argv = ["git", "worktree", "add", "-b", branch_name, str(worktree_path), base_ref]
     result = _run_subprocess(argv, cwd=repo_root, timeout_seconds=config.timeout_seconds)
     passed = result["exit_code"] == 0 and not result["timed_out"]
     if not passed:
         raise RuntimeError(result["stderr"] or result["stdout"] or "git worktree add failed")
 
+    head_result = _run_subprocess(
+        ["git", "rev-parse", "HEAD"], cwd=worktree_path, timeout_seconds=config.timeout_seconds
+    )
+    branch_result = _run_subprocess(
+        ["git", "branch", "--show-current"], cwd=worktree_path, timeout_seconds=config.timeout_seconds
+    )
+    head_commit = head_result["stdout"].strip() if head_result["exit_code"] == 0 else None
+    actual_branch_name = branch_result["stdout"].strip() if branch_result["exit_code"] == 0 else branch_name
+
     payload = _artifact_payload(
         stage="IMPLEMENT",
         stage_status=STAGE_STATUS_COMPLETED,
-        summary=f"Created worktree branch {branch_name}.",
+        summary=f"Created worktree branch {actual_branch_name}.",
         ui_title="Git worktree created",
         values={
             "type": "WORKTREE_CREATED",
+            "project_id": state["project"].get("id"),
             "repo_path": str(repo_root),
             "worktree_path": str(worktree_path.resolve()),
-            "branch_name": branch_name,
-            "base_branch": base_branch,
-            "command": " ".join(argv),
+            "branch_name": actual_branch_name,
+            "base_branch": base_ref,
+            "base_ref": base_ref,
+            "base_commit": base_commit,
+            "head_commit": head_commit,
+            "status": "READY",
+            "command": " ".join(shlex.quote(part) for part in argv),
             **result,
         },
         preview_fields=[
-            preview_field("Branch", branch_name),
+            preview_field("Branch", actual_branch_name),
+            preview_field("Base", base_ref),
             preview_field("Worktree", str(worktree_path)),
         ],
     )
@@ -1220,8 +1244,11 @@ _ARTIFACT_REF_KEYS = {
     "REQUIREMENT_PACKAGE": "requirement_package",
     "IMPLEMENTATION_PLAN": "implementation_plan",
     "DIFF_SUMMARY": "diff_summary",
+    "DIFF_PREVIEW": "diff_preview",
     "VERIFY_RESULT": "verify_result",
     "DIFF_REVIEW_PACKAGE": "diff_review_package",
+    "WORKTREE_CREATED": "worktree",
+    "GIT_COMMIT_CREATED": "git_commit",
     "PR_RESULT": "pr_result",
     "MERGE_RESULT": "merge_result",
     "DEPLOYMENT_RESULT": "deployment_result",
@@ -1266,7 +1293,10 @@ def delivery_report(
     requirement_payload = _artifact_payload_dict(artifacts_by_type.get("REQUIREMENT_PACKAGE"))
     plan_payload = _artifact_payload_dict(artifacts_by_type.get("IMPLEMENTATION_PLAN"))
     diff_payload = _artifact_payload_dict(artifacts_by_type.get("DIFF_SUMMARY"))
+    diff_preview_payload = _artifact_payload_dict(artifacts_by_type.get("DIFF_PREVIEW"))
     review_payload = _artifact_payload_dict(artifacts_by_type.get("DIFF_REVIEW_PACKAGE"))
+    worktree_payload = _artifact_payload_dict(artifacts_by_type.get("WORKTREE_CREATED"))
+    commit_payload = _artifact_payload_dict(artifacts_by_type.get("GIT_COMMIT_CREATED"))
     pr_payload = _artifact_payload_dict(artifacts_by_type.get("PR_RESULT"))
 
     changed_files = _dedupe_strings(
@@ -1274,6 +1304,9 @@ def delivery_report(
             *_string_list(diff_payload.get("changed_files")),
             *_string_list(diff_payload.get("files_changed")),
             *_string_list(review_payload.get("changed_files")),
+            *_string_list(commit_payload.get("changed_files")),
+            *_string_list(diff_preview_payload.get("changed_files")),
+            *_string_list(diff_preview_payload.get("files_touched")),
         ]
     )[: config.max_changed_files]
     test_results = _diff_review_test_results(
@@ -1295,6 +1328,13 @@ def delivery_report(
         for artifact_type in config.required_artifacts
         if artifacts_by_type.get(artifact_type) is None
     ]
+    if artifacts_by_type.get("DIFF_SUMMARY") is None and (
+        artifacts_by_type.get("GIT_COMMIT_CREATED") is not None
+        or artifacts_by_type.get("DIFF_PREVIEW") is not None
+    ):
+        report_generation_warnings.append(
+            "Missing DIFF_SUMMARY artifact; using commit or diff preview changed-files fallback."
+        )
     known_issues = _dedupe_strings(
         [
             *_string_list(review_payload.get("unresolved_issues")),
@@ -1331,6 +1371,32 @@ def delivery_report(
         if artifact_type in config.input_artifacts
     }
     pr_link = pr_payload.get("pr_link") or pr_payload.get("pr_url")
+    head_commit = commit_payload.get("commit_sha") or worktree_payload.get("head_commit")
+    worktree = {
+        key: worktree_payload.get(key)
+        for key in (
+            "repo_path",
+            "worktree_path",
+            "branch_name",
+            "base_ref",
+            "base_branch",
+            "base_commit",
+            "head_commit",
+            "status",
+        )
+        if key in worktree_payload
+    }
+    branch = {
+        "base_ref": worktree_payload.get("base_ref") or worktree_payload.get("base_branch"),
+        "base_commit": worktree_payload.get("base_commit"),
+        "head_branch": commit_payload.get("branch_name") or worktree_payload.get("branch_name"),
+        "head_commit": head_commit,
+    }
+    git_commit = {
+        key: commit_payload.get(key)
+        for key in ("cwd", "branch_name", "commit_sha", "message", "changed_files")
+        if key in commit_payload
+    }
     requirement_summary = _summary_from_payload(
         requirement_payload,
         ("summary", "package", "normalized_requirement", "requirement"),
@@ -1344,8 +1410,11 @@ def delivery_report(
         for artifact_type in (
             "IMPLEMENTATION_PLAN",
             "DIFF_SUMMARY",
+            "DIFF_PREVIEW",
             "VERIFY_RESULT",
             "DIFF_REVIEW_PACKAGE",
+            "WORKTREE_CREATED",
+            "GIT_COMMIT_CREATED",
             "PR_RESULT",
             "MERGE_RESULT",
             "DEPLOYMENT_RESULT",
@@ -1377,6 +1446,9 @@ def delivery_report(
                 "changed_files": changed_files,
                 "test_results": test_results,
                 "human_gate_decisions": human_gate_decisions,
+                "worktree": worktree,
+                "branch": {key: value for key, value in branch.items() if value is not None},
+                "git_commit": git_commit,
                 "pr_link": pr_link,
                 "pr_result": _compact_delivery_result(
                     artifacts_by_type.get("PR_RESULT"),
@@ -1786,8 +1858,14 @@ def _ensure_command_allowed_by_name(command: str, permissions: dict[str, Any]) -
 def _resolve_worktree_dir(repo_root: Path, raw_path: str) -> Path:
     if not raw_path:
         raise generic.PermissionError("worktree_dir is required")
-    if Path(raw_path).is_absolute():
-        raise generic.PermissionError(f"worktree_dir must be relative: {raw_path}")
+    candidate = Path(raw_path).expanduser()
+    if candidate.is_absolute():
+        target_path = candidate.resolve()
+        if target_path == repo_root.resolve():
+            raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
+        if ".git" in target_path.parts:
+            raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
+        return target_path
     relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
     if relative_path == "." or ".git" in relative_path.split("/"):
         raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
@@ -1795,6 +1873,14 @@ def _resolve_worktree_dir(repo_root: Path, raw_path: str) -> Path:
 
 
 def _resolve_git_cwd(repo_root: Path, raw_cwd: str) -> Path:
+    candidate = Path(raw_cwd).expanduser()
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        if generic._is_relative_to(resolved, repo_root.resolve()):
+            return generic._resolve_cwd(repo_root, raw_cwd)
+        if ".git" in resolved.parts:
+            raise generic.PermissionError(f"Invalid git cwd: {raw_cwd}")
+        return resolved
     return generic._resolve_cwd(repo_root, raw_cwd)
 
 

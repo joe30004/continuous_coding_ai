@@ -26,8 +26,11 @@ spec:
           - REQUIREMENT_PACKAGE
           - IMPLEMENTATION_PLAN
           - DIFF_SUMMARY
+          - DIFF_PREVIEW
           - VERIFY_RESULT
           - DIFF_REVIEW_PACKAGE
+          - WORKTREE_CREATED
+          - GIT_COMMIT_CREATED
           - PR_RESULT
           - MERGE_RESULT
           - DEPLOYMENT_RESULT

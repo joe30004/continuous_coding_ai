@@ -31,8 +31,9 @@ spec:
       uses: builtin:create_pr
       phase: pr
       with:
-        cwd: "{{ project.repo_path }}"
+        cwd: "{{ artifacts.WORKTREE_CREATED.worktree_path }}"
         base_branch: "{{ project.default_branch }}"
+        head_branch: "{{ artifacts.WORKTREE_CREATED.branch_name }}"
         title: "{{ task.title }}"
 
     - id: deliver

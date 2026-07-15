@@ -7,6 +7,8 @@ from temporalio import activity
 from app.config import get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
+    RESOURCE_LOCK_EXCLUSIVE,
+    ResourceLockConflictError,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_RUNNING,
@@ -41,6 +43,14 @@ from app.workflows.compiler import next_node_after
 from app.workflows.loader import load_workflow_yaml_text
 
 logger = get_logger(__name__)
+
+_CODE_MODIFICATION_NODE_TYPES = {
+    "builtin:git_worktree_create",
+    "builtin:agent_implement_in_worktree",
+    "builtin:git_commit",
+    "builtin:create_pr",
+}
+_CODE_WRITE_LOCK_HOLDER_TYPE = "task_workflow"
 
 
 def _duration_ms(started_at: float) -> float:
@@ -138,6 +148,17 @@ def _load_resume_initial_artifacts(
     if gate_index is None:
         raise RuntimeError(f"Human gate artifact not found for workflow run: {workflow_run.id}")
     return _artifact_records_to_graph_artifacts(previous_records + current_records[: gate_index + 1])
+
+
+def _workflow_is_code_modification(workflow) -> bool:
+    return any(node.uses in _CODE_MODIFICATION_NODE_TYPES for node in workflow.spec.nodes)
+
+
+def _workflow_record_is_code_modification(repository: TaskRepository, workflow_id: str, workflow_version: str) -> bool:
+    workflow_definition = repository.get_workflow_definition(workflow_id, workflow_version)
+    if workflow_definition is None:
+        raise ValueError(f"Workflow definition not found: {workflow_id}@{workflow_version}")
+    return _workflow_is_code_modification(load_workflow_yaml_text(workflow_definition.yaml_text))
 
 
 def _load_task_human_gate_decisions(repository: TaskRepository, task_id: str) -> list[dict]:
@@ -626,30 +647,56 @@ async def plan_task_execution(task_id: str) -> dict:
     log_event(logger, "activity.plan_task_execution.started", task_id=task_id)
     try:
         repository = TaskRepository()
+        context = repository.get_task_execution_context(task_id)
+        if context is None:
+            raise ValueError(f"Task not found: {task_id}")
         runtime_limits = resolve_runtime_limits()
         graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
         steps = repository.list_task_pipeline_steps(task_id)
         if steps:
+            step_plans = [
+                {
+                    "step_order": step.step_order,
+                    "step_key": step.step_key,
+                    "step_name": step.step_name,
+                    "workflow_id": step.workflow_id,
+                    "workflow_version": step.workflow_version,
+                    "workflow_sha256": step.workflow_sha256,
+                    "is_code_modification": _workflow_record_is_code_modification(
+                        repository,
+                        step.workflow_id,
+                        step.workflow_version,
+                    ),
+                }
+                for step in steps
+            ]
+            is_code_modification = any(step["is_code_modification"] for step in step_plans)
             result = {
                 "mode": "pipeline",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
-                "steps": [
-                    {
-                        "step_order": step.step_order,
-                        "step_key": step.step_key,
-                        "step_name": step.step_name,
-                        "workflow_id": step.workflow_id,
-                        "workflow_version": step.workflow_version,
-                        "workflow_sha256": step.workflow_sha256,
-                    }
-                    for step in steps
-                ],
+                "steps": step_plans,
             }
         else:
+            task = repository.ensure_task_workflow_definition(task_id)
+            if not task.workflow_definition_id or not task.workflow_definition_version:
+                raise ValueError(f"Task has no workflow definition: {task_id}")
+            is_code_modification = _workflow_record_is_code_modification(
+                repository,
+                task.workflow_definition_id,
+                task.workflow_definition_version,
+            )
             result = {
                 "mode": "single",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
             }
+        resource_key = f"project:{context.project.id}:code-write" if is_code_modification else None
+        result.update(
+            {
+                "project_id": context.project.id,
+                "is_code_modification": is_code_modification,
+                "resource_key": resource_key,
+            }
+        )
     except Exception as exc:
         log_exception(
             logger,
@@ -666,9 +713,136 @@ async def plan_task_execution(task_id: str) -> dict:
         mode=result["mode"],
         step_count=len(result.get("steps", [])),
         task_graph_activity_timeout_seconds=result.get("task_graph_activity_timeout_seconds"),
+        is_code_modification=result.get("is_code_modification"),
+        resource_key=result.get("resource_key"),
         duration_ms=_duration_ms(started_at),
     )
     return result
+
+
+@activity.defn
+async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
+    started_at = time.monotonic()
+    resource_key = plan.get("resource_key")
+    is_code_modification = bool(plan.get("is_code_modification"))
+    log_event(
+        logger,
+        "activity.acquire_code_write_lock.started",
+        task_id=task_id,
+        is_code_modification=is_code_modification,
+        resource_key=resource_key,
+    )
+    if not is_code_modification:
+        return {"acquired": False, "resource_key": None}
+    try:
+        repository = TaskRepository()
+        context = repository.get_task_execution_context(task_id)
+        if context is None:
+            raise ValueError(f"Task not found: {task_id}")
+        resource_key = str(resource_key or f"project:{context.project.id}:code-write")
+        lock = repository.acquire_resource_lock(
+            project_id=context.project.id,
+            resource_key=resource_key,
+            holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+            holder_id=task_id,
+            task_id=task_id,
+            mode=RESOURCE_LOCK_EXCLUSIVE,
+            metadata={"plan": plan},
+        )
+        payload = {
+            "lock_id": lock.id,
+            "project_id": lock.project_id,
+            "resource_key": lock.resource_key,
+            "mode": lock.mode,
+            "holder_type": lock.holder_type,
+            "holder_id": lock.holder_id,
+            "acquired_at": lock.acquired_at,
+        }
+        repository.append_event(
+            task_id,
+            "RESOURCE_LOCK_ACQUIRED",
+            f"Acquired resource lock: {lock.resource_key}",
+            payload,
+            idempotency_key=f"resource-lock-acquired:{lock.id}",
+        )
+        result = {"acquired": True, **payload}
+    except ResourceLockConflictError as exc:
+        repository = TaskRepository()
+        repository.append_event(
+            task_id,
+            "RESOURCE_LOCK_CONFLICT",
+            f"Resource lock conflict: {exc.resource_key}",
+            {
+                "resource_key": exc.resource_key,
+                "blocking_lock_id": exc.active_lock.id,
+                "blocking_holder_type": exc.active_lock.holder_type,
+                "blocking_holder_id": exc.active_lock.holder_id,
+                "blocking_task_id": exc.active_lock.task_id,
+            },
+        )
+        log_exception(
+            logger,
+            "activity.acquire_code_write_lock.conflict",
+            task_id=task_id,
+            resource_key=exc.resource_key,
+            blocking_holder_id=exc.active_lock.holder_id,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.acquire_code_write_lock.failed",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.acquire_code_write_lock.completed",
+        task_id=task_id,
+        resource_key=result.get("resource_key"),
+        lock_id=result.get("lock_id"),
+        duration_ms=_duration_ms(started_at),
+    )
+    return result
+
+
+@activity.defn
+async def release_code_write_lock(task_id: str, reason: str = "completed") -> dict:
+    started_at = time.monotonic()
+    log_event(logger, "activity.release_code_write_lock.started", task_id=task_id, reason=reason)
+    try:
+        repository = TaskRepository()
+        released_count = repository.release_resource_locks_for_holder(
+            holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+            holder_id=task_id,
+            metadata={"release_reason": reason},
+        )
+        repository.append_event(
+            task_id,
+            "RESOURCE_LOCK_RELEASED",
+            "Released code-write resource lock",
+            {"released_count": released_count, "reason": reason},
+        )
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.release_code_write_lock.failed",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.release_code_write_lock.completed",
+        task_id=task_id,
+        released_count=released_count,
+        duration_ms=_duration_ms(started_at),
+    )
+    return {"released_count": released_count, "reason": reason}
 
 
 def _run_task_graph_for_workflow_run(

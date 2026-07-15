@@ -12,12 +12,14 @@ from app.db.repository import (
 )
 from app.temporal_app import worker as worker_module
 from app.temporal_app.activities import (
+    acquire_code_write_lock,
     complete_pipeline_step,
     finalize_pipeline_task,
     finalize_task,
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
+    release_code_write_lock,
     resolve_human_gate_decision,
     resume_task_graph_after_human_gate,
     run_task_graph,
@@ -164,6 +166,8 @@ async def test_worker_main_registers_workflow_and_activities_and_records_stopped
         "activities": [
             mark_task_running,
             plan_task_execution,
+            acquire_code_write_lock,
+            release_code_write_lock,
             run_task_graph,
             run_task_graph_for_workflow_run,
             start_pipeline_step,

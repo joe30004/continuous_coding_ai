@@ -21,6 +21,9 @@ from app.db.repository import (
     PROJECT_AGENT_RUN_RUNNING,
     PROJECT_AGENT_RUN_SUCCEEDED,
     PROJECT_AGENT_STATE_IDLE,
+    RESOURCE_LOCK_ACTIVE,
+    RESOURCE_LOCK_RELEASED,
+    ResourceLockConflictError,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
@@ -93,6 +96,116 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     second_project_tasks = repository.list_tasks(project_id=second_project.id)
     assert [task.id for task in first_project_tasks] == [first_task.id]
     assert [task.id for task in second_project_tasks] == [second_task.id]
+
+
+def test_repository_acquires_resource_lock_idempotently_for_same_holder(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    task = repository.create_task("Code task", "Implement change", project_id=project.id)
+
+    first = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"project:{project.id}:code-write",
+        holder_type="task_workflow",
+        holder_id=task.id,
+        task_id=task.id,
+        metadata={"phase": "implement"},
+    )
+    second = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"project:{project.id}:code-write",
+        holder_type="task_workflow",
+        holder_id=task.id,
+        task_id=task.id,
+    )
+
+    assert second.id == first.id
+    assert first.status == RESOURCE_LOCK_ACTIVE
+    assert first.metadata == {"phase": "implement"}
+    assert repository.list_active_resource_locks_for_task(task.id) == [first]
+
+
+def test_repository_resource_lock_conflicts_for_different_holder(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    first_task = repository.create_task("First task", "Implement first", project_id=project.id)
+    second_task = repository.create_task("Second task", "Implement second", project_id=project.id)
+    resource_key = f"project:{project.id}:code-write"
+
+    held = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=resource_key,
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+        task_id=first_task.id,
+    )
+
+    with pytest.raises(ResourceLockConflictError) as exc_info:
+        repository.acquire_resource_lock(
+            project_id=project.id,
+            resource_key=resource_key,
+            holder_type="task_workflow",
+            holder_id=second_task.id,
+            task_id=second_task.id,
+        )
+
+    assert exc_info.value.active_lock.id == held.id
+
+
+def test_repository_resource_locks_are_scoped_by_project_key(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    first_project = repository.create_project("First", "/repo/first")
+    second_project = repository.create_project("Second", "/repo/second")
+    first_task = repository.create_task("First task", "Implement first", project_id=first_project.id)
+    second_task = repository.create_task("Second task", "Implement second", project_id=second_project.id)
+
+    first = repository.acquire_resource_lock(
+        project_id=first_project.id,
+        resource_key=f"project:{first_project.id}:code-write",
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+        task_id=first_task.id,
+    )
+    second = repository.acquire_resource_lock(
+        project_id=second_project.id,
+        resource_key=f"project:{second_project.id}:code-write",
+        holder_type="task_workflow",
+        holder_id=second_task.id,
+        task_id=second_task.id,
+    )
+
+    assert first.id != second.id
+    assert first.project_id == first_project.id
+    assert second.project_id == second_project.id
+
+
+def test_repository_releases_resource_locks_idempotently(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    task = repository.create_task("Code task", "Implement change", project_id=project.id)
+    lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"project:{project.id}:code-write",
+        holder_type="task_workflow",
+        holder_id=task.id,
+        task_id=task.id,
+    )
+
+    assert repository.release_resource_locks_for_holder(
+        holder_type="task_workflow",
+        holder_id=task.id,
+        metadata={"reason": "completed"},
+    ) == 1
+    assert repository.release_resource_locks_for_holder(
+        holder_type="task_workflow",
+        holder_id=task.id,
+    ) == 0
+    assert repository.list_active_resource_locks_for_task(task.id) == []
+
+    with open_connection(sqlite_path) as connection:
+        row = connection.execute("SELECT * FROM resource_locks WHERE id = ?", (lock.id,)).fetchone()
+    assert row["status"] == RESOURCE_LOCK_RELEASED
+    assert row["released_at"] is not None
 
 
 def test_repository_creates_and_updates_project_agent_idempotently(sqlite_path):

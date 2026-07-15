@@ -207,6 +207,26 @@ CREATE TABLE IF NOT EXISTS side_effects (
   FOREIGN KEY(node_run_id) REFERENCES workflow_node_runs(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS resource_locks (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  resource_key TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  holder_type TEXT NOT NULL,
+  holder_id TEXT NOT NULL,
+  task_id TEXT,
+  workflow_run_id TEXT,
+  acquired_at TEXT NOT NULL,
+  released_at TEXT,
+  expires_at TEXT,
+  heartbeat_at TEXT,
+  status TEXT NOT NULL,
+  metadata_json TEXT,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+  FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE SET NULL
+);
+
 CREATE TABLE IF NOT EXISTS runtime_components (
   name TEXT PRIMARY KEY,
   status TEXT NOT NULL,
@@ -453,6 +473,13 @@ CREATE INDEX IF NOT EXISTS idx_side_effects_workflow_node
   ON side_effects(workflow_run_id, node_id, attempt, side_effect_type);
 CREATE INDEX IF NOT EXISTS idx_side_effects_status_updated
   ON side_effects(status, updated_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_locks_active_exclusive
+  ON resource_locks(resource_key)
+  WHERE status = 'ACTIVE' AND mode = 'exclusive';
+CREATE INDEX IF NOT EXISTS idx_resource_locks_project_status
+  ON resource_locks(project_id, status, acquired_at);
+CREATE INDEX IF NOT EXISTS idx_resource_locks_task_status
+  ON resource_locks(task_id, status, acquired_at);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_status ON runtime_components(status);
 CREATE INDEX IF NOT EXISTS idx_runtime_components_last_seen_at
   ON runtime_components(last_seen_at);
@@ -830,6 +857,46 @@ def _migrate_side_effects_table(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_side_effects_status_updated "
         "ON side_effects(status, updated_at)"
+    )
+
+
+
+def _migrate_resource_locks_table(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS resource_locks (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          resource_key TEXT NOT NULL,
+          mode TEXT NOT NULL,
+          holder_type TEXT NOT NULL,
+          holder_id TEXT NOT NULL,
+          task_id TEXT,
+          workflow_run_id TEXT,
+          acquired_at TEXT NOT NULL,
+          released_at TEXT,
+          expires_at TEXT,
+          heartbeat_at TEXT,
+          status TEXT NOT NULL,
+          metadata_json TEXT,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+          FOREIGN KEY(workflow_run_id) REFERENCES workflow_runs(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_resource_locks_active_exclusive "
+        "ON resource_locks(resource_key) "
+        "WHERE status = 'ACTIVE' AND mode = 'exclusive'"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_resource_locks_project_status "
+        "ON resource_locks(project_id, status, acquired_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_resource_locks_task_status "
+        "ON resource_locks(task_id, status, acquired_at)"
     )
 
 
@@ -1222,6 +1289,7 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_backlog_lease_columns(connection)
         _migrate_workflow_start_outbox_table(connection)
         _migrate_side_effects_table(connection)
+        _migrate_resource_locks_table(connection)
         _migrate_project_agent_tables(connection)
         _migrate_automation_rule_policy_columns(connection)
         _migrate_approval_requests_table(connection)

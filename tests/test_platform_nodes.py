@@ -228,7 +228,9 @@ def test_delivery_report_aggregates_required_artifacts(tmp_path):
         {"sequence": 3, "type": "DIFF_SUMMARY", "name": "Diff", "payload": {"changed_files": ["app/foo.py"], "notable_changes": ["Added report"]}},
         {"sequence": 4, "type": "VERIFY_RESULT", "name": "Verify", "stage_status": "COMPLETED", "payload": {"command": "pytest", "passed": True, "accepted": True, "stage_status": "COMPLETED"}},
         {"sequence": 5, "type": "DIFF_REVIEW_PACKAGE", "name": "Review", "payload": {"changed_files": ["app/foo.py"], "test_results": {"status": "SUCCEEDED", "commands": []}, "recommendation": "approve_for_pr"}},
-        {"sequence": 6, "type": "PR_RESULT", "name": "PR", "payload": {"created": True, "pr_url": "https://github.com/example/repo/pull/1", "base_branch": "main", "head_branch": "feature"}},
+        {"sequence": 6, "type": "WORKTREE_CREATED", "name": "Worktree", "payload": {"repo_path": str(tmp_path), "worktree_path": str(tmp_path / "wt"), "branch_name": "agent/project-1/task-1-demo", "base_ref": "origin/main", "base_commit": "base123", "head_commit": "base123", "status": "READY"}},
+        {"sequence": 7, "type": "GIT_COMMIT_CREATED", "name": "Commit", "payload": {"cwd": str(tmp_path / "wt"), "branch_name": "agent/project-1/task-1-demo", "commit_sha": "head456", "changed_files": ["app/foo.py"]}},
+        {"sequence": 8, "type": "PR_RESULT", "name": "PR", "payload": {"created": True, "pr_url": "https://github.com/example/repo/pull/1", "base_branch": "main", "head_branch": "agent/project-1/task-1-demo"}},
     ]
 
     result = platform.delivery_report(state, platform.DeliveryReportConfig(), {})
@@ -241,9 +243,39 @@ def test_delivery_report_aggregates_required_artifacts(tmp_path):
     assert payload["changed_files"] == ["app/foo.py"]
     assert payload["test_results"]["status"] == "SUCCEEDED"
     assert payload["human_gate_decisions"][0]["gate_type"] == "diff_review"
+    assert payload["worktree"]["worktree_path"] == str(tmp_path / "wt")
+    assert payload["branch"] == {
+        "base_ref": "origin/main",
+        "base_commit": "base123",
+        "head_branch": "agent/project-1/task-1-demo",
+        "head_commit": "head456",
+    }
+    assert payload["git_commit"]["commit_sha"] == "head456"
     assert payload["pr_link"] == "https://github.com/example/repo/pull/1"
     assert payload["artifact_refs"]["requirement_package"]["sequence"] == 1
-    assert payload["artifact_refs"]["pr_result"]["sequence"] == 6
+    assert payload["artifact_refs"]["worktree"]["sequence"] == 6
+    assert payload["artifact_refs"]["git_commit"]["sequence"] == 7
+    assert payload["artifact_refs"]["pr_result"]["sequence"] == 8
+
+
+
+def test_delivery_report_uses_commit_changed_files_without_diff_summary(tmp_path):
+    state = make_state(tmp_path)
+    state["artifacts"] = [
+        {"sequence": 1, "type": "REQUIREMENT_PACKAGE", "name": "Requirement", "payload": {"summary": "Need report"}},
+        {"sequence": 2, "type": "IMPLEMENTATION_PLAN", "name": "Plan", "payload": {"summary": "Build report"}},
+        {"sequence": 3, "type": "VERIFY_RESULT", "name": "Verify", "stage_status": "COMPLETED", "payload": {"passed": True, "accepted": True, "stage_status": "COMPLETED"}},
+        {"sequence": 4, "type": "DIFF_REVIEW_PACKAGE", "name": "Review", "payload": {"test_results": {"status": "SUCCEEDED", "commands": []}}},
+        {"sequence": 5, "type": "GIT_COMMIT_CREATED", "name": "Commit", "payload": {"commit_sha": "head456", "branch_name": "agent/project-1/task-1-demo", "changed_files": ["app/foo.py"]}},
+    ]
+
+    payload = platform.delivery_report(state, platform.DeliveryReportConfig(), {})["artifacts"][-1]["payload"]
+
+    assert payload["changed_files"] == ["app/foo.py"]
+    assert payload["branch"]["head_commit"] == "head456"
+    assert "Missing DIFF_SUMMARY artifact; using commit or diff preview changed-files fallback." in payload[
+        "report_generation_warnings"
+    ]
 
 
 
@@ -671,6 +703,12 @@ def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
         calls.append((argv, kwargs))
         if argv[:3] == ["git", "status", "--porcelain"]:
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="agent/project-1/task-1-demo\n", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
 
     monkeypatch.setattr(platform.subprocess, "run", fake_run)
@@ -679,17 +717,21 @@ def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
 
     result = platform.git_worktree_create(
         state,
-        platform.GitWorktreeCreateConfig(base_branch="{{ project.default_branch }}"),
+        platform.GitWorktreeCreateConfig(base_branch="origin/{{ project.default_branch }}"),
         {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
     )
 
     payload = result["artifacts"][0]["payload"]
     assert result["status"] == "SUCCEEDED"
     assert result["artifacts"][0]["type"] == "WORKTREE_CREATED"
-    assert payload["branch_name"].startswith("feature/task-1-demo")
-    assert payload["base_branch"] == "main"
+    assert payload["branch_name"].startswith("agent/project-1/task-1-demo")
+    assert payload["base_branch"] == "origin/main"
+    assert payload["base_ref"] == "origin/main"
+    assert payload["base_commit"] == "base123"
+    assert payload["head_commit"] == "base123"
+    assert payload["status"] == "READY"
     assert Path(payload["worktree_path"]).name == "task-1-demo"
-    assert calls[1][0][:4] == ["git", "worktree", "add", "-b"]
+    assert calls[2][0][:4] == ["git", "worktree", "add", "-b"]
 
 
 def test_git_worktree_create_rejects_dirty_repository(tmp_path, monkeypatch):

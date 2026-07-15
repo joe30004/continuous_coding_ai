@@ -629,13 +629,16 @@ def _resolve_artifact_template(key: str, state: TaskGraphState) -> Any:
     parts = key.split(".")
     if len(parts) < 3:
         raise ValueError(f"Unsupported template variable: {key}")
-    _prefix, node_id, *path = parts
+    _prefix, node_id_or_type, *path = parts
     for artifact in reversed(state["artifacts"]):
         payload = artifact.get("payload", {})
-        if isinstance(payload, dict) and payload.get("node_id") == node_id:
-            if path and path[0] == "payload":
-                path = path[1:]
-            return _resolve_mapping_path(payload, path, key)
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("node_id") != node_id_or_type and artifact.get("type") != node_id_or_type:
+            continue
+        if path and path[0] == "payload":
+            path = path[1:]
+        return _resolve_mapping_path(payload, path, key)
     raise ValueError(f"Artifact not found for template variable: {key}")
 
 
