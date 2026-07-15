@@ -115,7 +115,9 @@ async def test_plan_task_execution_marks_code_modification_pipeline(sqlite_path,
 
     assert result["mode"] == "pipeline"
     assert result["is_code_modification"] is True
-    assert result["resource_key"] == f"project:{task.project_id}:code-write"
+    assert result["resource_key"] is None
+    assert result["resource_locks"] == []
+    assert result["task_isolation"]["task_type"] == "pipeline"
     assert result["steps"][0]["is_code_modification"] is True
 
 
@@ -127,11 +129,19 @@ async def test_code_write_lock_activities_acquire_conflict_and_release(sqlite_pa
     plan = {
         "is_code_modification": True,
         "project_id": first_task.project_id,
-        "resource_key": f"project:{first_task.project_id}:code-write",
+        "resource_locks": [
+            {
+                "resource_key": f"capability:{first_task.project_id}:dependencies",
+                "mode": "exclusive",
+                "reason": "capability:dependencies",
+                "capability": "dependencies",
+            }
+        ],
     }
 
     acquired = await activities.acquire_code_write_lock(first_task.id, plan)
     assert acquired["acquired"] is True
+    assert acquired["resource_keys"] == [f"capability:{first_task.project_id}:dependencies"]
 
     with pytest.raises(Exception):
         await activities.acquire_code_write_lock(second_task.id, plan)
@@ -144,6 +154,54 @@ async def test_code_write_lock_activities_acquire_conflict_and_release(sqlite_pa
     assert "RESOURCE_LOCK_RELEASED" in event_types
 
 
+async def test_plan_task_execution_returns_capability_lock_for_dependency_workflow(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task("Dependencies", "Update dependencies", workflow_id="dependency_update")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["is_code_modification"] is True
+    assert result["task_isolation"]["capability_locks"] == ["dependencies"]
+    assert result["resource_locks"] == [
+        {
+            "resource_key": f"capability:{task.project_id}:dependencies",
+            "mode": "exclusive",
+            "reason": "capability:dependencies",
+            "capability": "dependencies",
+        }
+    ]
+
+
+async def test_acquire_code_write_lock_rolls_back_acquired_locks_on_conflict(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    first_task = repository.create_task("First", "Implement first")
+    second_task = repository.create_task("Second", "Implement second")
+    blocker = repository.create_task("Blocker", "Hold release")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    repository.acquire_resource_lock(
+        project_id=first_task.project_id,
+        resource_key=f"capability:{first_task.project_id}:release",
+        holder_type="task_workflow",
+        holder_id=blocker.id,
+        task_id=blocker.id,
+    )
+    plan = {
+        "is_code_modification": True,
+        "project_id": first_task.project_id,
+        "resource_locks": [
+            {"resource_key": f"capability:{first_task.project_id}:dependencies", "mode": "exclusive"},
+            {"resource_key": f"capability:{first_task.project_id}:release", "mode": "exclusive"},
+        ],
+    }
+
+    with pytest.raises(Exception):
+        await activities.acquire_code_write_lock(second_task.id, plan)
+
+    assert repository.list_active_resource_locks_for_task(second_task.id) == []
+
+
 async def test_acquire_code_write_lock_noops_for_non_code_task(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Docs", "Summarize")
@@ -151,7 +209,7 @@ async def test_acquire_code_write_lock_noops_for_non_code_task(sqlite_path, monk
 
     result = await activities.acquire_code_write_lock(task.id, {"is_code_modification": False})
 
-    assert result == {"acquired": False, "resource_key": None}
+    assert result == {"acquired": False, "locks": [], "resource_key": None}
     assert repository.list_active_resource_locks_for_task(task.id) == []
 
 

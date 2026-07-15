@@ -92,6 +92,43 @@ def workflow_started_events(sqlite_path: str, task_id: str):
     return [event for event in detail.events if event.type == "WORKFLOW_STARTED"]
 
 
+def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_path):
+    runtime_limits_path = tmp_path / "runtime_limits.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            runtime_limits_path=str(runtime_limits_path),
+        ),
+    )
+
+    response = client.get("/runtime-limits")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["limits"]["code_task_isolation"]["concurrency"] == {
+        "max_code_tasks_per_project": 1,
+        "max_doc_test_tasks_per_project": 2,
+    }
+    payload = {
+        "agent_backend_timeout_seconds": 120,
+        "task_graph_activity_timeout_seconds": 240,
+        "code_task_isolation": {
+            "concurrency": {
+                "max_code_tasks_per_project": 2,
+                "max_doc_test_tasks_per_project": 4,
+            },
+            "locks": {"exclusive_capabilities": ["dependencies", "release"]},
+        },
+    }
+
+    update = client.put("/runtime-limits", json=payload)
+
+    assert update.status_code == 200
+    assert update.json()["limits"] == payload
+    assert "code_task_isolation" in runtime_limits_path.read_text(encoding="utf-8")
+
+
 def create_project_task(
     client: TestClient,
     title: str = "Demo",
@@ -1802,9 +1839,11 @@ def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
     payload = response.json()
     assert payload["exists"] is False
     assert payload["path"] == str(limits_path)
-    assert payload["limits"] == {
-        "agent_backend_timeout_seconds": 600,
-        "task_graph_activity_timeout_seconds": 720,
+    assert payload["limits"]["agent_backend_timeout_seconds"] == 600
+    assert payload["limits"]["task_graph_activity_timeout_seconds"] == 720
+    assert payload["limits"]["code_task_isolation"]["concurrency"] == {
+        "max_code_tasks_per_project": 1,
+        "max_doc_test_tasks_per_project": 2,
     }
     assert payload["errors"] == []
 
@@ -1818,20 +1857,16 @@ def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
 
     assert save_response.status_code == 200
     assert save_response.json()["exists"] is True
-    assert save_response.json()["limits"] == {
-        "agent_backend_timeout_seconds": 1800,
-        "task_graph_activity_timeout_seconds": 2400,
-    }
+    assert save_response.json()["limits"]["agent_backend_timeout_seconds"] == 1800
+    assert save_response.json()["limits"]["task_graph_activity_timeout_seconds"] == 2400
     assert client.get("/runtime-limits").json()["limits"] == save_response.json()["limits"]
     assert limits_path.exists()
 
     limits_path.write_text("version: 1\nagent_backend_timeout_seconds: 0\n", encoding="utf-8")
     invalid_file_response = client.get("/runtime-limits")
     assert invalid_file_response.status_code == 200
-    assert invalid_file_response.json()["limits"] == {
-        "agent_backend_timeout_seconds": 600,
-        "task_graph_activity_timeout_seconds": 720,
-    }
+    assert invalid_file_response.json()["limits"]["agent_backend_timeout_seconds"] == 600
+    assert invalid_file_response.json()["limits"]["task_graph_activity_timeout_seconds"] == 720
     assert invalid_file_response.json()["errors"]
 
     invalid_response = client.put(

@@ -326,10 +326,7 @@ def runtime_limits_response(settings: Settings) -> RuntimeLimitsResponse:
     return RuntimeLimitsResponse(
         path=str(path),
         exists=exists,
-        limits=RuntimeLimitsValues(
-            agent_backend_timeout_seconds=limits.agent_backend_timeout_seconds,
-            task_graph_activity_timeout_seconds=limits.task_graph_activity_timeout_seconds,
-        ),
+        limits=RuntimeLimitsValues.model_validate(limits.model_dump(mode="json")),
         yaml_text=yaml_text,
         errors=errors,
     )

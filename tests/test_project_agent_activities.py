@@ -10,6 +10,7 @@ from app.db.repository import (
     PROJECT_AGENT_RUN_SUCCEEDED,
     PROJECT_AGENT_STATE_DISABLED,
     PROJECT_AGENT_STATE_IDLE,
+    RESOURCE_LOCK_EXCLUSIVE,
     TaskRepository,
 )
 from app.temporal_app import project_agent_activities as activities
@@ -297,6 +298,110 @@ async def test_concurrency_capacity_counts_claimed_queued_and_running(sqlite_pat
 
     assert runnable == []
     assert repository.get_backlog_item(runnable_item.id).status == BACKLOG_STATUS_PENDING
+
+
+async def test_resource_aware_scheduler_allows_doc_test_capacity(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        max_concurrent_tasks=3,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    first = repository.create_backlog_item(
+        project_id=project.id,
+        title="Docs one",
+        description="Update docs/one.md",
+        source_type="manual-approved",
+        source_id="docs-1",
+        risk_level="LOW",
+        priority=20,
+    )
+    second = repository.create_backlog_item(
+        project_id=project.id,
+        title="Tests two",
+        description="Update tests/test_two.py",
+        source_type="manual-approved",
+        source_id="tests-2",
+        risk_level="LOW",
+        priority=10,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=3)
+
+    assert [item["backlog_item_id"] for item in runnable] == [first.id, second.id]
+
+
+async def test_resource_aware_scheduler_caps_code_items(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        max_concurrent_tasks=3,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    first = repository.create_backlog_item(
+        project_id=project.id,
+        title="Code one",
+        description="Update app/service.py",
+        source_type="manual-approved",
+        source_id="code-1",
+        risk_level="LOW",
+        priority=20,
+    )
+    second = repository.create_backlog_item(
+        project_id=project.id,
+        title="Code two",
+        description="Update src/other.py",
+        source_type="manual-approved",
+        source_id="code-2",
+        risk_level="LOW",
+        priority=10,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=3)
+
+    assert runnable == [{"backlog_item_id": first.id, "title": "Code one"}]
+    assert repository.get_backlog_item(second.id).status == BACKLOG_STATUS_PENDING
+
+
+async def test_resource_aware_scheduler_skips_active_capability_lock(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Agent", "/repo/agent")
+    agent = repository.create_project_agent(
+        project_id=project.id,
+        max_concurrent_tasks=2,
+        settings={"auto_run_low_risk": True, "auto_run_source_types": ["manual-approved"]},
+    )
+    blocker = repository.create_task("Blocker", "Hold dependencies", project_id=project.id)
+    repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:dependencies",
+        holder_type="task_workflow",
+        holder_id=blocker.id,
+        task_id=blocker.id,
+        mode=RESOURCE_LOCK_EXCLUSIVE,
+    )
+    dependency_item = repository.create_backlog_item(
+        project_id=project.id,
+        title="Dependency update",
+        description="Update dependencies in pyproject.toml",
+        source_type="manual-approved",
+        source_id="deps-1",
+        risk_level="LOW",
+        priority=20,
+    )
+    run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=2)
+
+    assert runnable == []
+    assert repository.get_backlog_item(dependency_item.id).status == BACKLOG_STATUS_PENDING
 
 
 async def test_budget_exhaustion_blocks_runnable_selection(sqlite_path, monkeypatch):

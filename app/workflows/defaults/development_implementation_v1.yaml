@@ -12,6 +12,12 @@ metadata:
 spec:
   entrypoint: create_worktree
 
+  isolation:
+    task_type: code
+    code_modification: true
+    capability_locks: []
+    human_gate_required: false
+
   defaults:
     agent_backend:
       type: local_cli

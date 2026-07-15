@@ -1519,6 +1519,34 @@ class TaskRepository:
             ).fetchall()
         return [_resource_lock_from_row(row) for row in rows]
 
+    def list_active_resource_locks(
+        self,
+        *,
+        project_id: str | None = None,
+        resource_key_prefix: str | None = None,
+        limit: int = 200,
+    ) -> list[ResourceLockRecord]:
+        limit = max(1, min(limit, 500))
+        clauses = ["status = ?"]
+        parameters: list[Any] = [RESOURCE_LOCK_ACTIVE]
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if resource_key_prefix is not None:
+            clauses.append("resource_key LIKE ?")
+            parameters.append(f"{resource_key_prefix}%")
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM resource_locks
+                WHERE {' AND '.join(clauses)}
+                ORDER BY acquired_at ASC
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_resource_lock_from_row(row) for row in rows]
+
     def create_task_template(
         self,
         *,

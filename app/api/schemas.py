@@ -645,9 +645,45 @@ class BackendProfilesResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+RuntimeLimitCapabilityName = Literal[
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+]
+
+
+class RuntimeLimitsIsolationConcurrency(BaseModel):
+    max_code_tasks_per_project: int = Field(default=1, ge=1, le=20)
+    max_doc_test_tasks_per_project: int = Field(default=2, ge=1, le=50)
+
+
+class RuntimeLimitsIsolationLocks(BaseModel):
+    exclusive_capabilities: list[RuntimeLimitCapabilityName] = Field(
+        default_factory=lambda: [
+            "dependencies",
+            "database_schema",
+            "auth",
+            "ci_config",
+            "release",
+            "deployment",
+        ]
+    )
+
+
+class RuntimeLimitsIsolation(BaseModel):
+    concurrency: RuntimeLimitsIsolationConcurrency = Field(
+        default_factory=RuntimeLimitsIsolationConcurrency
+    )
+    locks: RuntimeLimitsIsolationLocks = Field(default_factory=RuntimeLimitsIsolationLocks)
+
+
 class RuntimeLimitsValues(BaseModel):
     agent_backend_timeout_seconds: int = Field(ge=1, le=3600)
     task_graph_activity_timeout_seconds: int = Field(ge=1, le=3600)
+    code_task_isolation: RuntimeLimitsIsolation = Field(default_factory=RuntimeLimitsIsolation)
 
 
 class UpdateRuntimeLimitsRequest(RuntimeLimitsValues):

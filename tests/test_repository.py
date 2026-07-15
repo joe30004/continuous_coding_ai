@@ -208,6 +208,48 @@ def test_repository_releases_resource_locks_idempotently(sqlite_path):
     assert row["released_at"] is not None
 
 
+def test_repository_lists_and_releases_multiple_capability_locks(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    first_task = repository.create_task("Dependencies", "Update deps", project_id=project.id)
+    second_task = repository.create_task("Auth", "Update auth", project_id=project.id)
+
+    dependency_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:dependencies",
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+        task_id=first_task.id,
+    )
+    auth_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:auth",
+        holder_type="task_workflow",
+        holder_id=second_task.id,
+        task_id=second_task.id,
+    )
+
+    active = repository.list_active_resource_locks(
+        project_id=project.id,
+        resource_key_prefix=f"capability:{project.id}:",
+    )
+    assert {lock.id for lock in active} == {dependency_lock.id, auth_lock.id}
+    with pytest.raises(ResourceLockConflictError):
+        repository.acquire_resource_lock(
+            project_id=project.id,
+            resource_key=f"capability:{project.id}:dependencies",
+            holder_type="task_workflow",
+            holder_id=second_task.id,
+            task_id=second_task.id,
+        )
+
+    assert repository.release_resource_locks_for_holder(
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+    ) == 1
+    assert repository.list_active_resource_locks_for_task(first_task.id) == []
+
+
 def test_repository_creates_and_updates_project_agent_idempotently(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Agent", "/repo/agent")

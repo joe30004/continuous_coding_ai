@@ -1,6 +1,7 @@
 import time
 from dataclasses import asdict, dataclass
 from inspect import signature
+from typing import Any
 
 from temporalio import activity
 
@@ -51,6 +52,14 @@ _CODE_MODIFICATION_NODE_TYPES = {
     "builtin:create_pr",
 }
 _CODE_WRITE_LOCK_HOLDER_TYPE = "task_workflow"
+_DEFAULT_EXCLUSIVE_CAPABILITIES = {
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+}
 
 
 def _duration_ms(started_at: float) -> float:
@@ -154,11 +163,81 @@ def _workflow_is_code_modification(workflow) -> bool:
     return any(node.uses in _CODE_MODIFICATION_NODE_TYPES for node in workflow.spec.nodes)
 
 
-def _workflow_record_is_code_modification(repository: TaskRepository, workflow_id: str, workflow_version: str) -> bool:
+def _workflow_isolation_plan(workflow) -> dict[str, Any]:
+    isolation = workflow.spec.isolation
+    fallback_code_modification = _workflow_is_code_modification(workflow)
+    if isolation is None:
+        return {
+            "task_type": "code" if fallback_code_modification else "analysis",
+            "code_modification": fallback_code_modification,
+            "capability_locks": [],
+            "human_gate_required": False,
+        }
+    payload = isolation.model_dump(mode="json")
+    code_modification = payload.get("code_modification")
+    if code_modification is None:
+        code_modification = fallback_code_modification
+    task_type = payload.get("task_type") or ("code" if code_modification else "analysis")
+    return {
+        "task_type": task_type,
+        "code_modification": bool(code_modification),
+        "capability_locks": list(dict.fromkeys(payload.get("capability_locks") or [])),
+        "human_gate_required": bool(payload.get("human_gate_required")),
+    }
+
+
+def _merge_isolation_plans(plans: list[dict[str, Any]]) -> dict[str, Any]:
+    capability_locks: list[str] = []
+    for plan in plans:
+        capability_locks.extend(str(capability) for capability in plan.get("capability_locks", []))
+    code_modification = any(bool(plan.get("code_modification")) for plan in plans)
+    return {
+        "task_type": "pipeline",
+        "code_modification": code_modification,
+        "capability_locks": sorted(set(capability_locks)),
+        "human_gate_required": any(bool(plan.get("human_gate_required")) for plan in plans),
+    }
+
+
+def _resource_locks_for_isolation(
+    project_id: str,
+    isolation: dict[str, Any],
+    runtime_limits,
+) -> list[dict[str, Any]]:
+    isolation_config = getattr(runtime_limits, "code_task_isolation", None)
+    lock_config = getattr(isolation_config, "locks", None)
+    configured = set(
+        getattr(lock_config, "exclusive_capabilities", [])
+        or _DEFAULT_EXCLUSIVE_CAPABILITIES
+    )
+    resource_locks = []
+    for capability in sorted(set(isolation.get("capability_locks") or [])):
+        if capability not in configured:
+            continue
+        resource_locks.append(
+            {
+                "resource_key": f"capability:{project_id}:{capability}",
+                "mode": RESOURCE_LOCK_EXCLUSIVE,
+                "reason": f"capability:{capability}",
+                "capability": capability,
+            }
+        )
+    return resource_locks
+
+
+def _workflow_record_isolation_plan(
+    repository: TaskRepository,
+    workflow_id: str,
+    workflow_version: str,
+) -> dict[str, Any]:
     workflow_definition = repository.get_workflow_definition(workflow_id, workflow_version)
     if workflow_definition is None:
         raise ValueError(f"Workflow definition not found: {workflow_id}@{workflow_version}")
-    return _workflow_is_code_modification(load_workflow_yaml_text(workflow_definition.yaml_text))
+    return _workflow_isolation_plan(load_workflow_yaml_text(workflow_definition.yaml_text))
+
+
+def _workflow_record_is_code_modification(repository: TaskRepository, workflow_id: str, workflow_version: str) -> bool:
+    return bool(_workflow_record_isolation_plan(repository, workflow_id, workflow_version)["code_modification"])
 
 
 def _load_task_human_gate_decisions(repository: TaskRepository, task_id: str) -> list[dict]:
@@ -654,23 +733,27 @@ async def plan_task_execution(task_id: str) -> dict:
         graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
         steps = repository.list_task_pipeline_steps(task_id)
         if steps:
-            step_plans = [
-                {
-                    "step_order": step.step_order,
-                    "step_key": step.step_key,
-                    "step_name": step.step_name,
-                    "workflow_id": step.workflow_id,
-                    "workflow_version": step.workflow_version,
-                    "workflow_sha256": step.workflow_sha256,
-                    "is_code_modification": _workflow_record_is_code_modification(
-                        repository,
-                        step.workflow_id,
-                        step.workflow_version,
-                    ),
-                }
-                for step in steps
-            ]
-            is_code_modification = any(step["is_code_modification"] for step in step_plans)
+            step_plans = []
+            for step in steps:
+                isolation = _workflow_record_isolation_plan(
+                    repository,
+                    step.workflow_id,
+                    step.workflow_version,
+                )
+                step_plans.append(
+                    {
+                        "step_order": step.step_order,
+                        "step_key": step.step_key,
+                        "step_name": step.step_name,
+                        "workflow_id": step.workflow_id,
+                        "workflow_version": step.workflow_version,
+                        "workflow_sha256": step.workflow_sha256,
+                        "is_code_modification": bool(isolation["code_modification"]),
+                        "task_isolation": isolation,
+                    }
+                )
+            task_isolation = _merge_isolation_plans([step["task_isolation"] for step in step_plans])
+            is_code_modification = bool(task_isolation["code_modification"])
             result = {
                 "mode": "pipeline",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
@@ -680,20 +763,24 @@ async def plan_task_execution(task_id: str) -> dict:
             task = repository.ensure_task_workflow_definition(task_id)
             if not task.workflow_definition_id or not task.workflow_definition_version:
                 raise ValueError(f"Task has no workflow definition: {task_id}")
-            is_code_modification = _workflow_record_is_code_modification(
+            task_isolation = _workflow_record_isolation_plan(
                 repository,
                 task.workflow_definition_id,
                 task.workflow_definition_version,
             )
+            is_code_modification = bool(task_isolation["code_modification"])
             result = {
                 "mode": "single",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
             }
-        resource_key = f"project:{context.project.id}:code-write" if is_code_modification else None
+        resource_locks = _resource_locks_for_isolation(context.project.id, task_isolation, runtime_limits)
+        resource_key = resource_locks[0]["resource_key"] if len(resource_locks) == 1 else None
         result.update(
             {
                 "project_id": context.project.id,
                 "is_code_modification": is_code_modification,
+                "task_isolation": task_isolation,
+                "resource_locks": resource_locks,
                 "resource_key": resource_key,
             }
         )
@@ -715,6 +802,7 @@ async def plan_task_execution(task_id: str) -> dict:
         task_graph_activity_timeout_seconds=result.get("task_graph_activity_timeout_seconds"),
         is_code_modification=result.get("is_code_modification"),
         resource_key=result.get("resource_key"),
+        resource_lock_count=len(result.get("resource_locks", [])),
         duration_ms=_duration_ms(started_at),
     )
     return result
@@ -723,51 +811,78 @@ async def plan_task_execution(task_id: str) -> dict:
 @activity.defn
 async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
     started_at = time.monotonic()
-    resource_key = plan.get("resource_key")
-    is_code_modification = bool(plan.get("is_code_modification"))
+    resource_locks = list(plan.get("resource_locks") or [])
+    if not resource_locks and plan.get("resource_key"):
+        resource_locks = [
+            {
+                "resource_key": str(plan["resource_key"]),
+                "mode": RESOURCE_LOCK_EXCLUSIVE,
+                "reason": "legacy:code-write",
+            }
+        ]
+    resource_locks = sorted(resource_locks, key=lambda lock: str(lock.get("resource_key") or ""))
     log_event(
         logger,
         "activity.acquire_code_write_lock.started",
         task_id=task_id,
-        is_code_modification=is_code_modification,
-        resource_key=resource_key,
+        is_code_modification=bool(plan.get("is_code_modification")),
+        resource_lock_count=len(resource_locks),
     )
-    if not is_code_modification:
-        return {"acquired": False, "resource_key": None}
+    if not resource_locks:
+        return {"acquired": False, "locks": [], "resource_key": None}
+    repository = TaskRepository()
+    acquired = []
     try:
-        repository = TaskRepository()
         context = repository.get_task_execution_context(task_id)
         if context is None:
             raise ValueError(f"Task not found: {task_id}")
-        resource_key = str(resource_key or f"project:{context.project.id}:code-write")
-        lock = repository.acquire_resource_lock(
-            project_id=context.project.id,
-            resource_key=resource_key,
-            holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
-            holder_id=task_id,
-            task_id=task_id,
-            mode=RESOURCE_LOCK_EXCLUSIVE,
-            metadata={"plan": plan},
-        )
+        for requested_lock in resource_locks:
+            resource_key = str(requested_lock.get("resource_key") or "").strip()
+            if not resource_key:
+                raise ValueError("Resource lock plan contains an empty resource_key")
+            mode = str(requested_lock.get("mode") or RESOURCE_LOCK_EXCLUSIVE).lower()
+            lock = repository.acquire_resource_lock(
+                project_id=context.project.id,
+                resource_key=resource_key,
+                holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+                holder_id=task_id,
+                task_id=task_id,
+                mode=mode,
+                metadata={"plan": plan, "requested_lock": requested_lock},
+            )
+            acquired.append(
+                {
+                    "lock_id": lock.id,
+                    "project_id": lock.project_id,
+                    "resource_key": lock.resource_key,
+                    "mode": lock.mode,
+                    "holder_type": lock.holder_type,
+                    "holder_id": lock.holder_id,
+                    "acquired_at": lock.acquired_at,
+                    "reason": requested_lock.get("reason"),
+                    "capability": requested_lock.get("capability"),
+                }
+            )
         payload = {
-            "lock_id": lock.id,
-            "project_id": lock.project_id,
-            "resource_key": lock.resource_key,
-            "mode": lock.mode,
-            "holder_type": lock.holder_type,
-            "holder_id": lock.holder_id,
-            "acquired_at": lock.acquired_at,
+            "project_id": context.project.id,
+            "locks": acquired,
+            "resource_keys": [lock["resource_key"] for lock in acquired],
+            "lock_count": len(acquired),
         }
         repository.append_event(
             task_id,
             "RESOURCE_LOCK_ACQUIRED",
-            f"Acquired resource lock: {lock.resource_key}",
+            f"Acquired resource locks: {len(acquired)}",
             payload,
-            idempotency_key=f"resource-lock-acquired:{lock.id}",
         )
-        result = {"acquired": True, **payload}
+        result = {"acquired": bool(acquired), **payload}
     except ResourceLockConflictError as exc:
-        repository = TaskRepository()
+        if acquired:
+            repository.release_resource_locks_for_holder(
+                holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+                holder_id=task_id,
+                metadata={"release_reason": "acquire_conflict_rollback"},
+            )
         repository.append_event(
             task_id,
             "RESOURCE_LOCK_CONFLICT",
@@ -778,6 +893,7 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
                 "blocking_holder_type": exc.active_lock.holder_type,
                 "blocking_holder_id": exc.active_lock.holder_id,
                 "blocking_task_id": exc.active_lock.task_id,
+                "rolled_back_resource_keys": [lock["resource_key"] for lock in acquired],
             },
         )
         log_exception(
@@ -790,6 +906,12 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
         )
         raise
     except Exception as exc:
+        if acquired:
+            repository.release_resource_locks_for_holder(
+                holder_type=_CODE_WRITE_LOCK_HOLDER_TYPE,
+                holder_id=task_id,
+                metadata={"release_reason": "acquire_error_rollback"},
+            )
         log_exception(
             logger,
             "activity.acquire_code_write_lock.failed",
@@ -802,8 +924,7 @@ async def acquire_code_write_lock(task_id: str, plan: dict) -> dict:
         logger,
         "activity.acquire_code_write_lock.completed",
         task_id=task_id,
-        resource_key=result.get("resource_key"),
-        lock_id=result.get("lock_id"),
+        resource_lock_count=len(result.get("locks", [])),
         duration_ms=_duration_ms(started_at),
     )
     return result
@@ -823,7 +944,7 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
         repository.append_event(
             task_id,
             "RESOURCE_LOCK_RELEASED",
-            "Released code-write resource lock",
+            "Released resource locks",
             {"released_count": released_count, "reason": reason},
         )
     except Exception as exc:

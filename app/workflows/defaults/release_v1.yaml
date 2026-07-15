@@ -10,6 +10,13 @@ metadata:
 spec:
   entrypoint: intake
 
+  isolation:
+    task_type: release
+    code_modification: false
+    capability_locks:
+      - release
+    human_gate_required: true
+
   permissions:
     commands:
       allow:
@@ -64,12 +71,21 @@ spec:
         timeout_seconds: 600
 
     - id: approval
-      uses: builtin:manual_approval
+      uses: builtin:human_gate
       needs: [build]
       with:
-        prompt: "Release preparation checks passed. Review artifacts before running any publish/tag/deploy step outside this workflow."
-        approver: "release-owner"
-        approved: true
+        gate_type: release
+        title: 确认 Release 准备结果
+        prompt: Release preparation checks passed. Review artifacts before running any publish/tag/deploy step outside this workflow.
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: high
 
     - id: deliver
       uses: builtin:deliver

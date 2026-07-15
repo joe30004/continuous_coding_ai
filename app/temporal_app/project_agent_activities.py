@@ -27,6 +27,7 @@ from app.db.repository import (
     TaskRepository,
     current_timestamp,
 )
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.services.project_agent_policy import evaluate_shadow_policy
 from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
 
@@ -42,6 +43,16 @@ AUTO_RUN_TO_PR_PIPELINE = [
     {"step_key": "pr_delivery", "step_name": "创建 PR 并交付链接", "workflow_id": "pr_delivery"},
     {"step_key": "delivery_report", "step_name": "交付总结", "workflow_id": "delivery_report"},
 ]
+DOC_TEST_FILE_PREFIXES = ("docs/", "doc/", "tests/", "test/")
+DOC_TEST_FILE_SUFFIXES = (".md", ".mdx", ".rst", ".txt")
+CAPABILITY_KEYWORDS = {
+    "dependencies": ("dependency", "dependencies", "package", "lockfile", "requirements", "pyproject", "npm", "pip"),
+    "database_schema": ("schema", "migration", "database", "migrations", "alembic"),
+    "auth": ("auth", "permission", "login", "oauth", "token"),
+    "ci_config": ("ci", "github actions", "workflow", ".github", "pipeline"),
+    "release": ("release", "version", "changelog", "publish", "tag"),
+    "deployment": ("deploy", "deployment", "staging", "production", "environment"),
+}
 
 
 def _next_wakeup_timestamp(seconds: object = DEFAULT_WAKEUP_SECONDS) -> str:
@@ -82,6 +93,64 @@ def _active_backlog_count(repository: TaskRepository, project_id: str) -> int:
         len(repository.list_backlog_items(project_id=project_id, status=status, limit=200))
         for status in (BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_QUEUED, BACKLOG_STATUS_RUNNING)
     )
+
+
+def _active_backlog_items(repository: TaskRepository, project_id: str) -> list:
+    items = []
+    for status in (BACKLOG_STATUS_CLAIMED, BACKLOG_STATUS_QUEUED, BACKLOG_STATUS_RUNNING):
+        items.extend(repository.list_backlog_items(project_id=project_id, status=status, limit=200))
+    return items
+
+
+def _backlog_isolation_bucket(item) -> dict[str, Any]:
+    text = f"{item.title}\n{item.description}".lower()
+    files = [segment.replace("\\", "/").lower() for segment in text.replace(",", " ").split()]
+    capabilities = sorted(
+        capability
+        for capability, keywords in CAPABILITY_KEYWORDS.items()
+        if any(keyword in text for keyword in keywords)
+    )
+    if capabilities:
+        return {"type": "capability", "capabilities": capabilities}
+    path_like = [token.strip("`'\"()[]{}") for token in files if "/" in token or "." in token]
+    if path_like and all(
+        path.startswith(DOC_TEST_FILE_PREFIXES) or path.endswith(DOC_TEST_FILE_SUFFIXES)
+        for path in path_like
+    ):
+        return {"type": "docs_tests", "capabilities": []}
+    return {"type": "code", "capabilities": []}
+
+
+def _bucket_count(buckets: list[dict[str, Any]], bucket_type: str) -> int:
+    return sum(1 for bucket in buckets if bucket.get("type") == bucket_type)
+
+
+def _selection_block_reason(
+    *,
+    project_id: str,
+    bucket: dict[str, Any],
+    active_buckets: list[dict[str, Any]],
+    selected_buckets: list[dict[str, Any]],
+    isolation_limits,
+    active_capability_locks: set[str],
+) -> str | None:
+    all_buckets = [*active_buckets, *selected_buckets]
+    bucket_type = bucket.get("type")
+    if bucket_type == "docs_tests":
+        if _bucket_count(all_buckets, "docs_tests") >= isolation_limits.max_doc_test_tasks_per_project:
+            return "doc_test_capacity_full"
+        return None
+    if bucket_type == "capability":
+        for capability in bucket.get("capabilities") or []:
+            resource_key = f"capability:{project_id}:{capability}"
+            if resource_key in active_capability_locks:
+                return f"capability_lock_active:{capability}"
+            if any(capability in (selected.get("capabilities") or []) for selected in selected_buckets):
+                return f"capability_selection_full:{capability}"
+        return None
+    if _bucket_count(all_buckets, "code") >= isolation_limits.max_code_tasks_per_project:
+        return "code_capacity_full"
+    return None
 
 
 def _budget_exhausted(repository: TaskRepository, project_id: str, daily_budget: float | None) -> bool:
@@ -484,6 +553,24 @@ async def select_runnable_project_backlog(
 
     active_count = _active_backlog_count(repository, agent.project_id)
     capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count))
+    runtime_limits = resolve_runtime_limits()
+    isolation_config = getattr(runtime_limits, "code_task_isolation", None)
+    isolation_limits = getattr(isolation_config, "concurrency", None)
+    if isolation_limits is None:
+        isolation_limits = type(
+            "DefaultIsolationLimits",
+            (),
+            {"max_code_tasks_per_project": 1, "max_doc_test_tasks_per_project": 2},
+        )()
+    active_buckets = [_backlog_isolation_bucket(item) for item in _active_backlog_items(repository, agent.project_id)]
+    active_capability_locks = {
+        lock.resource_key
+        for lock in repository.list_active_resource_locks(
+            project_id=agent.project_id,
+            resource_key_prefix=f"capability:{agent.project_id}:",
+        )
+    }
+    selected_buckets: list[dict[str, Any]] = []
     runnable: list[dict[str, Any]] = []
     allowed_sources = set(settings.get("auto_run_source_types") or ["manual-approved", "low-risk-approved"])
     while len(runnable) < capacity:
@@ -494,6 +581,23 @@ async def select_runnable_project_backlog(
         if item is None:
             break
         approved = repository.get_approved_approval_for_backlog_item(item.id)
+        bucket = _backlog_isolation_bucket(item)
+        block_reason = _selection_block_reason(
+            project_id=agent.project_id,
+            bucket=bucket,
+            active_buckets=active_buckets,
+            selected_buckets=selected_buckets,
+            isolation_limits=isolation_limits,
+            active_capability_locks=active_capability_locks,
+        )
+        if block_reason is not None:
+            repository.mark_backlog_item_status(
+                item.id,
+                status=BACKLOG_STATUS_PENDING,
+                reason=f"Resource-aware scheduler skipped item: {block_reason}",
+                error={"resource_block_reason": block_reason, "isolation_bucket": bucket},
+            )
+            break
         if item.risk_level == "LOW" and item.source_type in allowed_sources:
             decision = repository.list_automation_decisions(
                 project_id=agent.project_id,
@@ -512,11 +616,14 @@ async def select_runnable_project_backlog(
                         "execution_mode": AUTOMATION_MODE_AUTO_RUN_TO_PR,
                     }
                 )
+                selected_buckets.append(bucket)
                 continue
             runnable.append({"backlog_item_id": item.id, "title": item.title})
+            selected_buckets.append(bucket)
             continue
         if approved is not None:
             runnable.append({"backlog_item_id": item.id, "title": item.title})
+            selected_buckets.append(bucket)
             continue
         risk_reason = "Assisted project agent requires approval before running this backlog item."
         approval = repository.create_approval_request(

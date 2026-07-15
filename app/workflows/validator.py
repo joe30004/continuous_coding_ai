@@ -14,6 +14,13 @@ BACKEND_AWARE_NODE_KEYS = {
     "builtin:agent_plan",
     "builtin:requirement_breakdown",
 }
+HUMAN_GATE_REQUIRED_CAPABILITIES = {
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+}
 
 
 class WorkflowValidationError(ValueError):
@@ -57,6 +64,7 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
             parsed_config=parsed_config,
         )
 
+    _ensure_isolation_policy(workflow)
     _ensure_phase_references(workflow)
     _ensure_acyclic(nodes)
     _ensure_serial(nodes)
@@ -110,6 +118,25 @@ def _ensure_phase_references(workflow: WorkflowDefinition) -> None:
     if missing:
         raise WorkflowValidationError(
             "Workflow node phases reference missing phases: " + ", ".join(missing)
+        )
+
+
+def _ensure_isolation_policy(workflow: WorkflowDefinition) -> None:
+    isolation = workflow.spec.isolation
+    if isolation is None:
+        return
+    capabilities = set(isolation.capability_locks)
+    gated_capabilities = sorted(capabilities & HUMAN_GATE_REQUIRED_CAPABILITIES)
+    if gated_capabilities and not isolation.human_gate_required:
+        raise WorkflowValidationError(
+            "Workflow isolation capability locks require human_gate_required=true: "
+            + ", ".join(gated_capabilities)
+        )
+    if isolation.human_gate_required and not any(node.uses == "builtin:human_gate" for node in workflow.spec.nodes):
+        reason = ", ".join(gated_capabilities) if gated_capabilities else "human_gate_required"
+        raise WorkflowValidationError(
+            "Workflow isolation human gate policy requires a builtin:human_gate node for: "
+            + reason
         )
 
 

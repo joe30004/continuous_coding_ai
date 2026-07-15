@@ -2,6 +2,24 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+CapabilityName = Literal[
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+]
+WorkflowTaskType = Literal[
+    "analysis",
+    "docs_tests",
+    "code",
+    "dependency",
+    "release",
+    "deployment",
+    "pipeline",
+]
+
 from app.platform_nodes.agent_backends import AgentBackendConfig
 
 
@@ -49,6 +67,20 @@ class WorkflowDefaultsSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class WorkflowIsolationSpec(BaseModel):
+    task_type: WorkflowTaskType | None = None
+    code_modification: bool | None = None
+    capability_locks: list[CapabilityName] = Field(default_factory=list)
+    human_gate_required: bool = False
+
+    @field_validator("capability_locks")
+    @classmethod
+    def dedupe_capability_locks(cls, value: list[CapabilityName]) -> list[CapabilityName]:
+        return list(dict.fromkeys(value))
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class WorkflowSpec(BaseModel):
     entrypoint: str
     nodes: list[WorkflowNodeSpec]
@@ -56,6 +88,7 @@ class WorkflowSpec(BaseModel):
     permissions: dict[str, Any] = Field(default_factory=dict)
     defaults: WorkflowDefaultsSpec = Field(default_factory=WorkflowDefaultsSpec)
     phases: list[WorkflowPhaseSpec] = Field(default_factory=list)
+    isolation: WorkflowIsolationSpec | None = None
 
     model_config = ConfigDict(extra="forbid")
 

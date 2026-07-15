@@ -10,6 +10,13 @@ metadata:
 spec:
   entrypoint: scheduled_intake
 
+  isolation:
+    task_type: dependency
+    code_modification: true
+    capability_locks:
+      - dependencies
+    human_gate_required: true
+
   permissions:
     commands:
       allow:
@@ -40,9 +47,26 @@ spec:
       uses: builtin:run_tests
       needs: [update_deps]
 
+    - id: approval
+      uses: builtin:human_gate
+      needs: [test]
+      with:
+        gate_type: dependency_update
+        title: 确认依赖升级计划
+        prompt: 依赖检查与测试已完成。请确认是否允许继续依赖升级交付检查点。
+        required_decision: single
+        allowed_actions:
+          - approve
+          - request_changes
+          - reject
+        on_approve: continue
+        on_request_changes: needs_human
+        on_reject: needs_human
+        risk_level: medium
+
     - id: open_pr
       uses: builtin:noop
-      needs: [test]
+      needs: [approval]
       with:
         message: "PR creation checkpoint recorded. Configure a provider-specific node before opening pull requests automatically."
 

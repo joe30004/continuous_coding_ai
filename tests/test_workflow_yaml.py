@@ -220,7 +220,7 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("changelog", "builtin:run_command", ["version_check"]),
                 ("full_test", "builtin:run_tests", ["changelog"]),
                 ("build", "builtin:run_command", ["full_test"]),
-                ("approval", "builtin:manual_approval", ["build"]),
+                ("approval", "builtin:human_gate", ["build"]),
                 ("deliver", "builtin:deliver", ["approval"]),
             ],
         ),
@@ -245,7 +245,8 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("check_outdated", "builtin:run_command", ["scheduled_intake"]),
                 ("update_deps", "builtin:noop", ["check_outdated"]),
                 ("test", "builtin:run_tests", ["update_deps"]),
-                ("open_pr", "builtin:noop", ["test"]),
+                ("approval", "builtin:human_gate", ["test"]),
+                ("open_pr", "builtin:noop", ["approval"]),
                 ("deliver", "builtin:deliver", ["open_pr"]),
             ],
         ),
@@ -258,7 +259,7 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ("verify", "builtin:run_tests", ["build"]),
                 ("deploy_staging", "builtin:noop", ["verify"]),
                 ("smoke_test", "builtin:run_command", ["deploy_staging"]),
-                ("approval", "builtin:manual_approval", ["smoke_test"]),
+                ("approval", "builtin:human_gate", ["smoke_test"]),
                 ("deploy_prod", "builtin:noop", ["approval"]),
                 ("deliver", "builtin:deliver", ["deploy_prod"]),
             ],
@@ -465,6 +466,65 @@ def test_builtin_workflow_catalog_paths_exist_and_validate():
     for workflow_path in BUILTIN_WORKFLOW_PATHS:
         assert workflow_path.exists()
         validate_workflow(load_workflow_yaml(workflow_path), registry)
+
+
+def test_workflow_isolation_metadata_accepts_capability_locks():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("dependency_update_v1.yaml"))
+
+    assert workflow.spec.isolation is not None
+    assert workflow.spec.isolation.task_type == "dependency"
+    assert workflow.spec.isolation.code_modification is True
+    assert workflow.spec.isolation.capability_locks == ["dependencies"]
+    assert workflow.spec.isolation.human_gate_required is True
+
+
+def test_workflow_isolation_rejects_unknown_capability():
+    with pytest.raises(ValidationError):
+        load_workflow_yaml_text(
+            """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: bad-capability
+  version: 1
+  name: Bad Capability
+spec:
+  entrypoint: intake
+  isolation:
+    task_type: code
+    capability_locks:
+      - unknown_domain
+  nodes:
+    - id: intake
+      uses: builtin:intake
+"""
+        )
+
+
+def test_workflow_isolation_requires_human_gate_for_gated_capabilities():
+    workflow = load_workflow_yaml_text(
+        """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: release-no-gate
+  version: 1
+  name: Release No Gate
+spec:
+  entrypoint: intake
+  isolation:
+    task_type: release
+    capability_locks:
+      - release
+    human_gate_required: true
+  nodes:
+    - id: intake
+      uses: builtin:intake
+"""
+    )
+
+    with pytest.raises(WorkflowValidationError, match="builtin:human_gate"):
+        validate_workflow(workflow, build_default_registry())
 
 
 def test_one_sentence_to_product_workflow_declares_three_phases():

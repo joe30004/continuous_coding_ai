@@ -14,12 +14,65 @@ DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS = 600
 DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS = 720
 MIN_RUNTIME_LIMIT_SECONDS = 1
 MAX_RUNTIME_LIMIT_SECONDS = 3600
+DEFAULT_MAX_CODE_TASKS_PER_PROJECT = 1
+DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT = 2
+EXCLUSIVE_CAPABILITY_LOCKS = (
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+)
 _MAX_RUNTIME_LIMITS_BYTES = 16 * 1024
+CapabilityLockName = Literal[
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+]
 
 DEFAULT_RUNTIME_LIMITS_YAML = f"""version: 1
 agent_backend_timeout_seconds: {DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS}
 task_graph_activity_timeout_seconds: {DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS}
+code_task_isolation:
+  concurrency:
+    max_code_tasks_per_project: {DEFAULT_MAX_CODE_TASKS_PER_PROJECT}
+    max_doc_test_tasks_per_project: {DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT}
+  locks:
+    exclusive_capabilities:
+{chr(10).join(f'      - {capability}' for capability in EXCLUSIVE_CAPABILITY_LOCKS)}
 """
+
+
+class CodeTaskIsolationConcurrencyConfig(BaseModel):
+    max_code_tasks_per_project: int = Field(default=DEFAULT_MAX_CODE_TASKS_PER_PROJECT, ge=1, le=20)
+    max_doc_test_tasks_per_project: int = Field(
+        default=DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT,
+        ge=1,
+        le=50,
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CodeTaskIsolationLocksConfig(BaseModel):
+    exclusive_capabilities: list[CapabilityLockName] = Field(
+        default_factory=lambda: list(EXCLUSIVE_CAPABILITY_LOCKS)
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CodeTaskIsolationConfig(BaseModel):
+    concurrency: CodeTaskIsolationConcurrencyConfig = Field(
+        default_factory=CodeTaskIsolationConcurrencyConfig
+    )
+    locks: CodeTaskIsolationLocksConfig = Field(default_factory=CodeTaskIsolationLocksConfig)
+
+    model_config = ConfigDict(extra="forbid")
 
 
 class RuntimeLimitsConfig(BaseModel):
@@ -34,6 +87,7 @@ class RuntimeLimitsConfig(BaseModel):
         ge=MIN_RUNTIME_LIMIT_SECONDS,
         le=MAX_RUNTIME_LIMIT_SECONDS,
     )
+    code_task_isolation: CodeTaskIsolationConfig = Field(default_factory=CodeTaskIsolationConfig)
 
     model_config = ConfigDict(extra="forbid")
 
