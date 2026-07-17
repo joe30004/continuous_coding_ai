@@ -4,7 +4,7 @@ from inspect import isawaitable
 from pathlib import Path, PurePath
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse
 
 from app.api.schemas import (
@@ -34,8 +34,10 @@ from app.api.schemas import (
     FireAutomationRuleRequest,
     HumanParticipationItemResponse,
     HumanParticipationResponse,
+    MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
     PlanningApprovalRecordResponse,
+    PreviewWorkItemPlanMaterializationResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -91,6 +93,7 @@ from app.db.repository import (
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
+    TaskNotFoundError,
     TaskRepository,
     TaskTemplateConflictError,
     TaskTemplateDisabledError,
@@ -254,7 +257,7 @@ def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanRes
         ),
         work_item_id=result.work_item_id,
         plan_id=result.plan_id,
-        task_ids=[result.task_id],
+        task_ids=result.task_ids,
         pipeline_step_ids=result.pipeline_step_ids,
         created=result.created,
         links=[to_work_item_task_link_response(link) for link in result.links],
@@ -8120,6 +8123,52 @@ def approve_project_work_item_plan_gate(
 
 
 @router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/preview-materialization",
+    response_model=PreviewWorkItemPlanMaterializationResponse,
+)
+def preview_project_work_item_plan_materialization(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    request: MaterializeWorkItemPlanRequest | None = Body(default=None),
+) -> PreviewWorkItemPlanMaterializationResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or MaterializeWorkItemPlanRequest()
+    try:
+        plan = repository.preview_work_item_plan_materialization(
+            work_item_id,
+            plan_id,
+            mode=request.mode,
+            source="api",
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return PreviewWorkItemPlanMaterializationResponse(
+        task_specs=[
+            {
+                "idempotencyKey": spec.materialization_key,
+                "sourcePlanStepIds": spec.source_plan_step_ids,
+                "title": spec.title,
+                "description": spec.description,
+                "taskType": "pipeline",
+                "linkType": spec.link_type,
+                "planStepId": spec.plan_step_id,
+            }
+            for spec in plan.task_specs
+        ],
+        dependencies=[dependency.__dict__ for dependency in plan.task_dependencies],
+        warnings=plan.warnings,
+    )
+
+
+@router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/materialize",
     response_model=MaterializeWorkItemPlanResponse,
 )
@@ -8128,10 +8177,17 @@ def materialize_project_work_item_plan(
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
+    request: MaterializeWorkItemPlanRequest | None = Body(default=None),
 ) -> MaterializeWorkItemPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or MaterializeWorkItemPlanRequest()
     try:
-        result = repository.materialize_work_item_plan(work_item_id, plan_id, source="api")
+        result = repository.materialize_work_item_plan(
+            work_item_id,
+            plan_id,
+            source="api",
+            mode=request.mode,
+        )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
@@ -8141,6 +8197,44 @@ def materialize_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_materialize_work_item_plan_response(result)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/tasks/{task_id}/retry",
+    response_model=StartTaskResponse,
+)
+async def retry_project_work_item_task(
+    project_id: str,
+    work_item_id: str,
+    task_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+) -> StartTaskResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        repository.reset_materialized_work_item_task_for_retry(work_item_id, task_id, actor="api")
+        result = await start_existing_task_workflow(
+            task_id=task_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+        )
+    except TaskNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TaskStartNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskStartConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return StartTaskResponse(
+        task_id=result.task_id,
+        workflow_id=result.workflow_id,
+        status=result.status,
+    )
 
 
 @router.post(

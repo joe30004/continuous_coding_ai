@@ -31,7 +31,10 @@ from app.db.repository import (
     SCHEDULER_FIRING_RUNNING,
     SIDE_EFFECT_COMPLETED,
     SIDE_EFFECT_RUNNING,
+    TASK_STATUS_CREATED,
+    TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
@@ -39,7 +42,9 @@ from app.db.repository import (
     WORK_ITEM_STATUS_APPROVED,
     WORK_ITEM_STATUS_AWAITING_APPROVAL,
     WORK_ITEM_STATUS_DRAFT,
+    WORK_ITEM_STATUS_PARTIALLY_FAILED,
     WORK_ITEM_STATUS_RUNNING,
+    WORK_ITEM_STATUS_WAITING,
     WORKFLOW_RUN_SUCCEEDED,
     ResourceLockConflictError,
     TaskRepository,
@@ -221,6 +226,100 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     assert rejected.work_item.current_plan_id is None
     rejected_approvals = repository.list_planning_approval_records(work_item.id, third.plan.id)
     assert any(record.approval_status == "REJECTED" and record.comment == "Needs changes" for record in rejected_approvals)
+
+
+def test_repository_multi_task_materialization_dependencies_status_and_retry(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Split approved plan across persistence API and verification",
+        description=(
+            "Implement a multi-step change touching API persistence, task materialization, "
+            "dependency handling, status aggregation, retry behavior, and verification."
+        ),
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    repository.approve_work_item_plan_gate(
+        work_item.id,
+        detail.plan.id,
+        "before_materialization",
+        approver="tester",
+    )
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE work_item_plan_steps
+            SET dependencies_json = ?
+            WHERE id = ?
+            """,
+            ('["step-1"]', downstream_step.id),
+        )
+
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="multi_task")
+
+    assert result.created is True
+    assert len(result.task_ids) == len(approved.steps)
+    assert len(set(result.task_ids)) == len(approved.steps)
+    step_links = [link for link in result.links if link.link_type == "step_task"]
+    assert len(step_links) == len(approved.steps)
+    assert all(link.materialization_key for link in step_links)
+    assert all(link.source_plan_step_ids == [link.plan_step_id] for link in step_links)
+    first_step_link = next(link for link in step_links if link.plan_step_id == approved.steps[0].id)
+    downstream_link = next(link for link in step_links if link.plan_step_id == downstream_step.id)
+    dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
+    matching_dependency = next(
+        dependency
+        for dependency in dependencies
+        if dependency.upstream_task_id == first_step_link.task_id
+        and dependency.downstream_task_id == downstream_link.task_id
+    )
+    assert matching_dependency.dependency_type == "finish_to_start"
+    assert repository.list_unsatisfied_task_dependencies(downstream_link.task_id)
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_WAITING
+
+    repeat = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="multi_task")
+    assert repeat.created is False
+    assert repeat.task_ids == result.task_ids
+    assert {task.id for task in repository.list_tasks(project_id=project.id)} == set(result.task_ids)
+
+    for dependency in repository.list_unsatisfied_task_dependencies(downstream_link.task_id):
+        repository.update_task_status(dependency.upstream_task_id, TASK_STATUS_SUCCEEDED)
+    assert repository.list_unsatisfied_task_dependencies(downstream_link.task_id) == []
+    repository.update_task_status(downstream_link.task_id, TASK_STATUS_FAILED)
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_PARTIALLY_FAILED
+
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE tasks
+            SET workflow_id = ?, workflow_run_id = ?
+            WHERE id = ?
+            """,
+            ("task-old", "run-old", downstream_link.task_id),
+        )
+        connection.execute(
+            """
+            INSERT INTO workflow_start_outbox (
+              id, task_id, workflow_id, task_queue, status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("retry-outbox", downstream_link.task_id, "task-old", "default", "ACKED", current_timestamp(), current_timestamp()),
+        )
+    reset = repository.reset_materialized_work_item_task_for_retry(work_item.id, downstream_link.task_id, actor="tester")
+    assert reset.status == TASK_STATUS_CREATED
+    assert reset.workflow_id is None
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM workflow_start_outbox WHERE task_id = ?",
+            (downstream_link.task_id,),
+        ).fetchone()[0] == 0
 
 
 def test_repository_validates_plan_step_dependencies():

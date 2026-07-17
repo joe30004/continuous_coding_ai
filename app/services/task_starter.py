@@ -76,6 +76,8 @@ async def start_existing_task_workflow(
         raise TaskStartNotFoundError("Task not found")
     if task.status not in STARTABLE_STATUSES or task.workflow_id:
         raise TaskStartConflictError("Task is already started")
+    if repository.list_unsatisfied_task_dependencies(task_id):
+        raise TaskStartConflictError("Task dependencies are not satisfied")
 
     workflow_id = f"task-{task_id}"
     prepared = repository.prepare_task_start(

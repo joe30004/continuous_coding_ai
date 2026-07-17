@@ -530,12 +530,34 @@ CREATE TABLE IF NOT EXISTS work_item_task_links (
   task_id TEXT NOT NULL,
   pipeline_step_id TEXT,
   link_type TEXT NOT NULL,
+  source_plan_step_ids_json TEXT,
+  materialization_key TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
   FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
   FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
   FOREIGN KEY(pipeline_step_id) REFERENCES task_pipeline_steps(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  upstream_task_id TEXT NOT NULL,
+  downstream_task_id TEXT NOT NULL,
+  dependency_type TEXT NOT NULL DEFAULT 'finish_to_start',
+  source_upstream_plan_step_id TEXT,
+  source_downstream_plan_step_id TEXT,
+  source_plan_step_dependency TEXT,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  FOREIGN KEY(upstream_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY(downstream_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY(source_upstream_plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
+  FOREIGN KEY(source_downstream_plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL
 );
 
 CREATE TABLE IF NOT EXISTS planning_agent_run_traces (
@@ -1505,6 +1527,10 @@ def _migrate_work_item_tables(connection) -> None:
     )
     if not _table_has_column(connection, "work_item_task_links", "pipeline_step_id"):
         connection.execute("ALTER TABLE work_item_task_links ADD COLUMN pipeline_step_id TEXT")
+    if not _table_has_column(connection, "work_item_task_links", "source_plan_step_ids_json"):
+        connection.execute("ALTER TABLE work_item_task_links ADD COLUMN source_plan_step_ids_json TEXT")
+    if not _table_has_column(connection, "work_item_task_links", "materialization_key"):
+        connection.execute("ALTER TABLE work_item_task_links ADD COLUMN materialization_key TEXT")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item "
         "ON work_item_task_links(work_item_id)"
@@ -1520,6 +1546,49 @@ def _migrate_work_item_tables(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_pipeline_step "
         "ON work_item_task_links(pipeline_step_id)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_task_links_materialization_key "
+        "ON work_item_task_links(materialization_key) WHERE materialization_key IS NOT NULL"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_dependencies (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          upstream_task_id TEXT NOT NULL,
+          downstream_task_id TEXT NOT NULL,
+          dependency_type TEXT NOT NULL DEFAULT 'finish_to_start',
+          source_upstream_plan_step_id TEXT,
+          source_downstream_plan_step_id TEXT,
+          source_plan_step_dependency TEXT,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(upstream_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(downstream_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(source_upstream_plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
+          FOREIGN KEY(source_downstream_plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_task_dependencies_unique "
+        "ON task_dependencies(plan_id, upstream_task_id, downstream_task_id, dependency_type)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_dependencies_downstream_task "
+        "ON task_dependencies(downstream_task_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_dependencies_upstream_task "
+        "ON task_dependencies(upstream_task_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_dependencies_work_item_plan "
+        "ON task_dependencies(work_item_id, plan_id)"
     )
     connection.execute(
         """
@@ -1613,10 +1682,12 @@ def _migrate_work_item_tables(connection) -> None:
         "ON work_item_task_links(plan_id, link_type) "
         "WHERE plan_step_id IS NULL AND link_type = 'single_pipeline_task'"
     )
+    connection.execute("DROP INDEX IF EXISTS idx_work_item_task_links_plan_step")
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_task_links_plan_step "
         "ON work_item_task_links(plan_id, plan_step_id, link_type) "
-        "WHERE plan_step_id IS NOT NULL"
+        "WHERE plan_step_id IS NOT NULL "
+        "AND link_type IN ('plan_step_pipeline_step', 'step_task')"
     )
 
 

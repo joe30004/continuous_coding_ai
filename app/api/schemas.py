@@ -144,7 +144,20 @@ class WorkItemTaskLinkResponse(BaseModel):
     task_id: str
     pipeline_step_id: str | None
     link_type: str
+    source_plan_step_ids: list[str] | None = None
+    materialization_key: str | None = None
     created_at: str
+
+
+class MaterializeWorkItemPlanRequest(BaseModel):
+    mode: Literal["single_pipeline_task", "multi_task"] = "single_pipeline_task"
+    require_preview_accepted: bool = False
+
+
+class PreviewWorkItemPlanMaterializationResponse(BaseModel):
+    task_specs: list[dict[str, Any]]
+    dependencies: list[dict[str, Any]]
+    warnings: list[str]
 
 
 class MaterializeWorkItemPlanResponse(BaseModel):

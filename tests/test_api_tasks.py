@@ -257,6 +257,61 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     assert [task.id for task in tasks] == materialized["task_ids"]
 
 
+def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Planning Project", "repo_path": "/repo/planning"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement multi-task materialization"},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/before_materialization/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+
+    preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization",
+        json={"mode": "multi_task"},
+    )
+    assert preview_response.status_code == 200
+    preview = preview_response.json()
+    assert len(preview["task_specs"]) == len(detail["steps"])
+    assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
+
+    materialize_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"mode": "multi_task"},
+    )
+    assert materialize_response.status_code == 200
+    materialized = materialize_response.json()
+    assert materialized["status"] == "materialized"
+    assert len(materialized["task_ids"]) == len(detail["steps"])
+    step_links = [link for link in materialized["links"] if link["link_type"] == "step_task"]
+    assert len(step_links) == len(detail["steps"])
+    assert all(link["materialization_key"] for link in step_links)
+    assert all(link["source_plan_step_ids"] == [link["plan_step_id"]] for link in step_links)
+
+    repeat_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"mode": "multi_task"},
+    )
+    assert repeat_response.status_code == 200
+    repeat = repeat_response.json()
+    assert repeat["status"] == "already_materialized"
+    assert repeat["task_ids"] == materialized["task_ids"]
+
+
 def test_project_work_item_plan_api_rejects_unapproved_materialize(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(
