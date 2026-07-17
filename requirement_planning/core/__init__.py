@@ -1,9 +1,77 @@
-"""Pure requirement-planning core namespace.
+"""Pure requirement-planning core contracts and rule-only planning flow."""
 
-Future Phase 01 code here may define pure planning contracts, rules, scoring,
-validation, and normalization. It must not import task-manager execution
-systems such as app.db, app.services, app.temporal_app, app.workflows, or
-app.platform_nodes.
-"""
+from .complexity_reconciler import reconcile_complexity
+from .complexity_scorer import score_complexity, size_for_score
+from .plan_normalizer import normalize_plan
+from .plan_requirement import plan_requirement_rule_only, try_plan_requirement_rule_only
+from .plan_validator import PlanValidationError, raise_for_invalid, validate_plan
+from .planning_policy import default_planning_policy, strategy_for_size
+from .requirement_normalizer import RequirementNormalizationError, normalize_requirement
+from .rule_analyzer import analyze_requirement
+from .rule_plan_generator import generate_rule_plan
+from .strategy_selector import select_strategy
+from .types import (
+    AgentPlanMetadata,
+    ComplexityAssessment,
+    ComplexityDimension,
+    ComplexityPolicy,
+    DecompositionStrategy,
+    DeliveryPhaseDraft,
+    FinalPlan,
+    HumanGateDraft,
+    HumanGateStage,
+    PlanDecomposition,
+    PlanDraft,
+    PlanningContext,
+    PlanningPolicy,
+    PlanStepDraft,
+    ProcessPhaseDraft,
+    RequirementAnalysis,
+    RequirementInput,
+    RequirementSize,
+    RequirementSource,
+    RiskLevel,
+    ValidationIssue,
+    ValidationResult,
+)
 
-__all__: list[str] = []
+__all__ = [
+    "AgentPlanMetadata",
+    "ComplexityAssessment",
+    "ComplexityDimension",
+    "ComplexityPolicy",
+    "DecompositionStrategy",
+    "DeliveryPhaseDraft",
+    "FinalPlan",
+    "HumanGateDraft",
+    "HumanGateStage",
+    "PlanDecomposition",
+    "PlanDraft",
+    "PlanValidationError",
+    "PlanningContext",
+    "PlanningPolicy",
+    "PlanStepDraft",
+    "ProcessPhaseDraft",
+    "RequirementAnalysis",
+    "RequirementInput",
+    "RequirementNormalizationError",
+    "RequirementSize",
+    "RequirementSource",
+    "RiskLevel",
+    "ValidationIssue",
+    "ValidationResult",
+    "analyze_requirement",
+    "default_planning_policy",
+    "generate_rule_plan",
+    "normalize_plan",
+    "normalize_requirement",
+    "plan_requirement_rule_only",
+    "raise_for_invalid",
+    "reconcile_complexity",
+    "score_complexity",
+    "select_strategy",
+    "size_for_score",
+    "strategy_for_size",
+    "try_plan_requirement_rule_only",
+    "validate_plan",
+]

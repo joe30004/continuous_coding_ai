@@ -1,0 +1,209 @@
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+RequirementSource = Literal["manual", "scheduler", "api", "agent"]
+RequirementSize = Literal["XS", "S", "M", "L", "XL"]
+ComplexityDimension = Literal[
+    "clarity",
+    "moduleImpact",
+    "scopeSize",
+    "stateRisk",
+    "dependency",
+    "verification",
+    "deliverySpan",
+]
+DecompositionStrategy = Literal[
+    "direct_task",
+    "steps_only",
+    "process_phase",
+    "delivery_then_process_phase",
+    "multi_delivery_phase",
+    "clarification_first",
+]
+RiskLevel = Literal["low", "medium", "high"]
+HumanGateStage = Literal[
+    "before_plan_acceptance",
+    "before_materialization",
+    "before_execution",
+    "before_external_side_effect",
+]
+
+REQUIREMENT_SIZES: tuple[RequirementSize, ...] = ("XS", "S", "M", "L", "XL")
+COMPLEXITY_DIMENSIONS: tuple[ComplexityDimension, ...] = (
+    "clarity",
+    "moduleImpact",
+    "scopeSize",
+    "stateRisk",
+    "dependency",
+    "verification",
+    "deliverySpan",
+)
+DECOMPOSITION_STRATEGIES: tuple[DecompositionStrategy, ...] = (
+    "direct_task",
+    "steps_only",
+    "process_phase",
+    "delivery_then_process_phase",
+    "multi_delivery_phase",
+    "clarification_first",
+)
+PROCESS_PHASE_NAMES = ("Analysis", "Design", "Implementation", "Verification")
+
+
+@dataclass(frozen=True)
+class RequirementInput:
+    title: str
+    id: str | None = None
+    description: str = ""
+    requester: str | None = None
+    source: RequirementSource = "manual"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PlanningContext:
+    available_context: list[str] = field(default_factory=list)
+    affected_areas: list[str] = field(default_factory=list)
+    constraints: list[str] = field(default_factory=list)
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ComplexityPolicy:
+    prefer_conservative_sizing: bool = True
+    small_difference_threshold: int = 2
+    large_difference_threshold: int = 5
+    rule_weight: float = 0.5
+    agent_weight: float = 0.5
+
+
+@dataclass(frozen=True)
+class PlanningPolicy:
+    score_size_ranges: tuple[tuple[int, int | None, RequirementSize], ...]
+    size_strategy_map: dict[RequirementSize, DecompositionStrategy]
+    default_verification_strategy: tuple[str, ...] = ("Run targeted tests or manual verification.",)
+    allow_normalizer_auto_fix: bool = True
+    compress_small_task_threshold: int = 3
+    requires_agent_sizes: tuple[RequirementSize, ...] = ("M", "L", "XL")
+    human_review_sizes: tuple[RequirementSize, ...] = ("L", "XL")
+    complexity_policy: ComplexityPolicy = field(default_factory=ComplexityPolicy)
+
+
+@dataclass(frozen=True)
+class RequirementAnalysis:
+    normalized_goal: str
+    in_scope: list[str] = field(default_factory=list)
+    out_of_scope: list[str] = field(default_factory=list)
+    assumptions: list[str] = field(default_factory=list)
+    unclear_points: list[str] = field(default_factory=list)
+    acceptance_criteria: list[str] = field(default_factory=list)
+    risk_signals: list[str] = field(default_factory=list)
+    suggested_context_needs: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ComplexityAssessment:
+    size: RequirementSize
+    score: int
+    dimension_scores: dict[ComplexityDimension, int]
+    reasons: list[str] = field(default_factory=list)
+    requires_agent: bool = False
+    requires_human_review: bool = False
+    confidence: float = 1.0
+
+
+@dataclass(frozen=True)
+class DeliveryPhaseDraft:
+    id: str
+    name: str
+    order: int
+    goal: str
+    acceptance_criteria: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class ProcessPhaseDraft:
+    id: str
+    name: str
+    order: int
+    goal: str
+    delivery_phase_id: str | None = None
+
+
+@dataclass(frozen=True)
+class PlanStepDraft:
+    id: str
+    title: str
+    description: str
+    order: int
+    expected_output: str
+    acceptance_criteria: list[str] = field(default_factory=list)
+    dependencies: list[str] = field(default_factory=list)
+    delivery_phase_id: str | None = None
+    process_phase_id: str | None = None
+    suggested_task_type: str | None = None
+    affected_areas: list[str] = field(default_factory=list)
+    verification_strategy: list[str] = field(default_factory=list)
+    risk_level: RiskLevel = "low"
+    human_gate_required: bool = False
+
+
+@dataclass(frozen=True)
+class HumanGateDraft:
+    required: bool
+    reason: str
+    stage: HumanGateStage
+    related_step_ids: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class AgentPlanMetadata:
+    provider: str
+    model: str | None = None
+    raw_output_reference: str | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class PlanDecomposition:
+    strategy: DecompositionStrategy
+    delivery_phases: list[DeliveryPhaseDraft] = field(default_factory=list)
+    process_phases: list[ProcessPhaseDraft] = field(default_factory=list)
+    steps: list[PlanStepDraft] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class PlanDraft:
+    requirement_summary: str
+    complexity: ComplexityAssessment
+    decomposition: PlanDecomposition
+    open_questions: list[str] = field(default_factory=list)
+    risks: list[str] = field(default_factory=list)
+    human_gates: list[HumanGateDraft] = field(default_factory=list)
+    agent: AgentPlanMetadata | None = None
+
+
+@dataclass(frozen=True)
+class ValidationIssue:
+    code: str
+    message: str
+    path: str = ""
+    severity: Literal["error", "warning"] = "error"
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    ok: bool
+    errors: list[ValidationIssue] = field(default_factory=list)
+    warnings: list[ValidationIssue] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class FinalPlan:
+    requirement_summary: str
+    complexity: ComplexityAssessment
+    decomposition: PlanDecomposition
+    open_questions: list[str] = field(default_factory=list)
+    risks: list[str] = field(default_factory=list)
+    human_gates: list[HumanGateDraft] = field(default_factory=list)
+    agent: AgentPlanMetadata | None = None
+    validation: ValidationResult | None = None
