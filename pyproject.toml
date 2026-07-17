@@ -28,7 +28,7 @@ dev = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["app*"]
+include = ["app*", "requirement_planning*"]
 
 [tool.setuptools.package-data]
 "app.workflows" = ["defaults/*.yaml"]
