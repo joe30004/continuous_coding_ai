@@ -97,6 +97,9 @@ def test_runtime_error_falls_back_to_rule_only():
 
     assert result.used_agent is True
     assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_execution_failed"
+    assert result.final_plan.agent is not None
+    assert result.final_plan.agent.metadata["fallback_used"] == "rule_only"
     assert result.final_plan.decomposition.strategy == rule_plan.decomposition.strategy
 
 
@@ -106,6 +109,7 @@ def test_invalid_agent_plan_falls_back_to_rule_only():
     result = plan_requirement_with_runtime(_m_requirement(), runtime=runtime)
 
     assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "plan_validation_failed"
     assert result.final_plan.validation is not None
     assert result.final_plan.validation.ok is True
     assert result.final_plan.decomposition.steps

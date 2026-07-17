@@ -40,6 +40,21 @@ def reconcile_complexity(
 
     resolved_policy = policy or default_planning_policy()
     complexity_policy = resolved_policy.complexity_policy
+    score_delta = abs(rule_result.score - agent_result.score)
+    if score_delta >= complexity_policy.large_difference_threshold:
+        chosen = higher_complexity(rule_result, agent_result)
+        return replace(
+            chosen,
+            reasons=_dedupe(
+                rule_result.reasons
+                + agent_result.reasons
+                + [f"Rule and agent assessments diverged by {score_delta}; selected higher complexity and requires human review."]
+            ),
+            requires_human_review=True,
+            requires_agent=rule_result.requires_agent or agent_result.requires_agent,
+            confidence=min(rule_result.confidence, agent_result.confidence),
+        )
+
     if complexity_policy.prefer_conservative_sizing:
         chosen = higher_complexity(rule_result, agent_result)
         return replace(
@@ -50,7 +65,6 @@ def reconcile_complexity(
             confidence=min(rule_result.confidence, agent_result.confidence),
         )
 
-    score_delta = abs(rule_result.score - agent_result.score)
     if score_delta <= complexity_policy.small_difference_threshold:
         dimensions = _merge_dimension_scores(
             rule_result,

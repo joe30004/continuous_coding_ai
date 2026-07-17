@@ -2,6 +2,7 @@
 
 from .complexity_reconciler import reconcile_complexity
 from .complexity_scorer import score_complexity, size_for_score
+from .human_gate_policy import apply_human_gate_policy, merge_human_gates
 from .plan_normalizer import normalize_plan
 from .plan_requirement import plan_requirement_rule_only, try_plan_requirement_rule_only
 from .plan_validator import PlanValidationError, raise_for_invalid, validate_plan
@@ -15,6 +16,7 @@ from .types import (
     ComplexityAssessment,
     ComplexityDimension,
     ComplexityPolicy,
+    HUMAN_GATE_STAGES,
     DecompositionStrategy,
     DeliveryPhaseDraft,
     FinalPlan,
@@ -43,6 +45,7 @@ __all__ = [
     "DecompositionStrategy",
     "DeliveryPhaseDraft",
     "FinalPlan",
+    "HUMAN_GATE_STAGES",
     "HumanGateDraft",
     "HumanGateStage",
     "PlanDecomposition",
@@ -61,8 +64,10 @@ __all__ = [
     "ValidationIssue",
     "ValidationResult",
     "analyze_requirement",
+    "apply_human_gate_policy",
     "default_planning_policy",
     "generate_rule_plan",
+    "merge_human_gates",
     "normalize_plan",
     "normalize_requirement",
     "plan_requirement_rule_only",

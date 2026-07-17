@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -28,11 +28,13 @@ from app.workflows.loader import (
     workflow_sha256,
 )
 from app.workflows.validator import validate_workflow
+from requirement_planning.agents import AgentRunTrace
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
     PlanStepDraft,
     RequirementInput,
+    apply_human_gate_policy,
     plan_requirement_rule_only,
     validate_plan,
 )
@@ -448,6 +450,56 @@ class MaterializedWorkItemPlanResult:
     pipeline_step_ids: list[str]
     links: list[WorkItemTaskLinkRecord]
     created: bool
+
+
+@dataclass(frozen=True)
+class PlanningApprovalRecord:
+    id: str
+    approval_request_id: str | None
+    work_item_id: str
+    plan_id: str
+    gate_stage: str
+    required_reason: str
+    related_step_ids: list[Any]
+    approval_status: str
+    approver: str | None
+    comment: str | None
+    requested_at: str
+    decided_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class PlanningAgentRunTraceRecord:
+    id: str
+    work_item_id: str | None
+    plan_id: str | None
+    run_id: str
+    agent_provider: str
+    agent_role: str
+    prompt_template_version: str | None
+    input_hash: str
+    input_summary: str | None
+    context_hash: str | None
+    context_summary: str | None
+    output_hash: str | None
+    output_summary: str | None
+    command: str | None
+    working_directory: str | None
+    permission_mode: str | None
+    started_at: str
+    finished_at: str
+    duration_ms: int
+    exit_code: int | None
+    parse_status: str
+    schema_validation_status: str
+    rule_score: dict[str, Any] | None
+    agent_score: dict[str, Any] | None
+    final_score: dict[str, Any] | None
+    fallback_used: str | None
+    error_summary: str | None
+    created_at: str
 
 
 @dataclass(frozen=True)
@@ -1285,6 +1337,58 @@ def _work_item_task_link_from_row(row: Any) -> WorkItemTaskLinkRecord:
     )
 
 
+def _planning_approval_record_from_row(row: Any) -> PlanningApprovalRecord:
+    return PlanningApprovalRecord(
+        id=row["id"],
+        approval_request_id=row["approval_request_id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        gate_stage=row["gate_stage"],
+        required_reason=row["required_reason"],
+        related_step_ids=_decode_json_any(row["related_step_ids_json"]) or [],
+        approval_status=row["approval_status"],
+        approver=row["approver"],
+        comment=row["comment"],
+        requested_at=_format_timestamp(row["requested_at"]),
+        decided_at=_format_optional_timestamp(row["decided_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _planning_agent_run_trace_from_row(row: Any) -> PlanningAgentRunTraceRecord:
+    return PlanningAgentRunTraceRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        run_id=row["run_id"],
+        agent_provider=row["agent_provider"],
+        agent_role=row["agent_role"],
+        prompt_template_version=row["prompt_template_version"],
+        input_hash=row["input_hash"],
+        input_summary=row["input_summary"],
+        context_hash=row["context_hash"],
+        context_summary=row["context_summary"],
+        output_hash=row["output_hash"],
+        output_summary=row["output_summary"],
+        command=row["command"],
+        working_directory=row["working_directory"],
+        permission_mode=row["permission_mode"],
+        started_at=_format_timestamp(row["started_at"]),
+        finished_at=_format_timestamp(row["finished_at"]),
+        duration_ms=int(row["duration_ms"]),
+        exit_code=row["exit_code"],
+        parse_status=row["parse_status"],
+        schema_validation_status=row["schema_validation_status"],
+        rule_score=_decode_json(row["rule_score_json"]),
+        agent_score=_decode_json(row["agent_score_json"]),
+        final_score=_decode_json(row["final_score_json"]),
+        fallback_used=row["fallback_used"],
+        error_summary=row["error_summary"],
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
 def _work_item_plan_step_from_row(row: Any) -> WorkItemPlanStepRecord:
     return WorkItemPlanStepRecord(
         id=row["id"],
@@ -1962,6 +2066,9 @@ class TaskRepository:
                 metadata=work_item.metadata or {},
             )
             final_plan = plan_requirement_rule_only(requirement)
+            draft_for_gates = replace(final_plan, validation=None)
+            draft_for_gates = apply_human_gate_policy(draft_for_gates, materialization_requested=True)
+            final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
             validation = validate_plan(final_plan)
             if not validation.ok:
                 errors = "; ".join(issue.message for issue in validation.errors)
@@ -1985,6 +2092,13 @@ class TaskRepository:
             )
             self._insert_work_item_plan_steps_in_connection(
                 connection,
+                plan_id=plan_id,
+                final_plan=final_plan,
+                now=now,
+            )
+            self._create_planning_approval_records_for_plan_in_connection(
+                connection,
+                work_item_id=work_item_id,
                 plan_id=plan_id,
                 final_plan=final_plan,
                 now=now,
@@ -2132,6 +2246,215 @@ class TaskRepository:
                 ),
             )
 
+    def _create_planning_approval_records_for_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        final_plan: FinalPlan,
+        now: str,
+    ) -> None:
+        for gate in final_plan.human_gates:
+            if not gate.required:
+                continue
+            connection.execute(
+                """
+                INSERT INTO planning_approval_records (
+                  id,
+                  approval_request_id,
+                  work_item_id,
+                  plan_id,
+                  gate_stage,
+                  required_reason,
+                  related_step_ids_json,
+                  approval_status,
+                  approver,
+                  comment,
+                  requested_at,
+                  decided_at,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    work_item_id,
+                    plan_id,
+                    gate.stage,
+                    gate.reason,
+                    _json_dumps_any(to_json_safe(gate.related_step_ids)),
+                    APPROVAL_STATUS_PENDING,
+                    now,
+                    now,
+                    now,
+                ),
+            )
+
+    def list_planning_approval_records(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> list[PlanningApprovalRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM planning_approval_records
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY requested_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_planning_approval_record_from_row(row) for row in rows]
+
+    def decide_planning_approval_record(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        approval_record_id: str,
+        *,
+        approval_status: str,
+        approver: str | None = None,
+        comment: str | None = None,
+    ) -> PlanningApprovalRecord:
+        if approval_status not in APPROVAL_TERMINAL_STATUSES:
+            raise ValueError(f"Unsupported approval status: {approval_status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE planning_approval_records
+                SET approval_status = ?, approver = ?, comment = ?, decided_at = ?, updated_at = ?
+                WHERE id = ? AND work_item_id = ? AND plan_id = ?
+                """,
+                (approval_status, approver, comment, now, now, approval_record_id, work_item_id, plan_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Planning approval record not found: {approval_record_id}")
+            row = connection.execute(
+                "SELECT * FROM planning_approval_records WHERE id = ?",
+                (approval_record_id,),
+            ).fetchone()
+        return _planning_approval_record_from_row(row)
+
+    def approve_work_item_plan_gate(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        gate_stage: str,
+        *,
+        approver: str | None = None,
+        comment: str | None = None,
+    ) -> PlanningApprovalRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM planning_approval_records
+                WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ?
+                ORDER BY requested_at ASC, id ASC
+                LIMIT 1
+                """,
+                (work_item_id, plan_id, gate_stage),
+            ).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"Planning approval gate not found: {gate_stage}")
+            connection.execute(
+                """
+                UPDATE planning_approval_records
+                SET approval_status = ?, approver = ?, comment = ?, decided_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (APPROVAL_STATUS_APPROVED, approver, comment, now, now, row["id"]),
+            )
+            updated = connection.execute(
+                "SELECT * FROM planning_approval_records WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        return _planning_approval_record_from_row(updated)
+
+    def insert_planning_agent_run_trace(
+        self,
+        trace: AgentRunTrace,
+        *,
+        work_item_id: str | None = None,
+        plan_id: str | None = None,
+    ) -> PlanningAgentRunTraceRecord:
+        now = current_timestamp()
+        trace_id = str(uuid4())
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO planning_agent_run_traces (
+                  id, work_item_id, plan_id, run_id, agent_provider, agent_role,
+                  prompt_template_version, input_hash, input_summary, context_hash,
+                  context_summary, output_hash, output_summary, command, working_directory,
+                  permission_mode, started_at, finished_at, duration_ms, exit_code,
+                  parse_status, schema_validation_status, rule_score_json, agent_score_json,
+                  final_score_json, fallback_used, error_summary, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trace_id,
+                    work_item_id,
+                    plan_id,
+                    trace.run_id,
+                    trace.agent_provider,
+                    trace.agent_role,
+                    trace.prompt_template_version,
+                    trace.input_hash,
+                    trace.input_summary,
+                    trace.context_hash,
+                    trace.context_summary,
+                    trace.output_hash,
+                    trace.output_summary,
+                    trace.command,
+                    trace.working_directory,
+                    trace.permission_mode,
+                    trace.started_at,
+                    trace.finished_at,
+                    trace.duration_ms,
+                    trace.exit_code,
+                    trace.parse_status,
+                    trace.schema_validation_status,
+                    _json_dumps_any(to_json_safe(trace.rule_score)) if trace.rule_score is not None else None,
+                    _json_dumps_any(to_json_safe(trace.agent_score)) if trace.agent_score is not None else None,
+                    _json_dumps_any(to_json_safe(trace.final_score)) if trace.final_score is not None else None,
+                    trace.fallback_used,
+                    trace.error_summary,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM planning_agent_run_traces WHERE id = ?",
+                (trace_id,),
+            ).fetchone()
+        return _planning_agent_run_trace_from_row(row)
+
+    def list_planning_agent_run_traces(
+        self,
+        *,
+        work_item_id: str | None = None,
+        plan_id: str | None = None,
+    ) -> list[PlanningAgentRunTraceRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if work_item_id is not None:
+            clauses.append("work_item_id = ?")
+            params.append(work_item_id)
+        if plan_id is not None:
+            clauses.append("plan_id = ?")
+            params.append(plan_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                "SELECT * FROM planning_agent_run_traces" + where + " ORDER BY created_at DESC",
+                params,
+            ).fetchall()
+        return [_planning_agent_run_trace_from_row(row) for row in rows]
+
     def get_work_item_plan(self, plan_id: str) -> WorkItemPlanRecord | None:
         with open_connection(self.sqlite_path) as connection:
             row = connection.execute(
@@ -2195,7 +2518,14 @@ class TaskRepository:
             steps=[_work_item_plan_step_from_row(row) for row in step_rows],
         )
 
-    def approve_work_item_plan(self, work_item_id: str, plan_id: str) -> WorkItemPlanDetail:
+    def approve_work_item_plan(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        approver: str | None = None,
+        comment: str | None = None,
+    ) -> WorkItemPlanDetail:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2208,6 +2538,50 @@ class TaskRepository:
             plan = _work_item_plan_from_row(plan_row)
             if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
                 raise WorkItemPlanConflictError("Only proposed work item plans can be approved")
+            approval_cursor = connection.execute(
+                """
+                UPDATE planning_approval_records
+                SET approval_status = ?, approver = COALESCE(?, approver), comment = COALESCE(?, comment), decided_at = ?, updated_at = ?
+                WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ? AND approval_status = ?
+                """,
+                (
+                    APPROVAL_STATUS_APPROVED,
+                    approver,
+                    comment,
+                    now,
+                    now,
+                    work_item_id,
+                    plan_id,
+                    "before_plan_acceptance",
+                    APPROVAL_STATUS_PENDING,
+                ),
+            )
+            if approval_cursor.rowcount == 0:
+                connection.execute(
+                    """
+                    INSERT INTO planning_approval_records (
+                      id, approval_request_id, work_item_id, plan_id, gate_stage,
+                      required_reason, related_step_ids_json, approval_status, approver,
+                      comment, requested_at, decided_at, created_at, updated_at
+                    )
+                    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        work_item_id,
+                        plan_id,
+                        "before_plan_acceptance",
+                        "Plan approval decision.",
+                        "[]",
+                        APPROVAL_STATUS_APPROVED,
+                        approver,
+                        comment,
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
             connection.execute(
                 """
                 UPDATE work_item_plans
@@ -2253,8 +2627,8 @@ class TaskRepository:
         plan_id: str,
         *,
         reason: str | None = None,
+        approver: str | None = None,
     ) -> WorkItemPlanDetail:
-        del reason
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2267,6 +2641,50 @@ class TaskRepository:
             plan = _work_item_plan_from_row(plan_row)
             if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
                 raise WorkItemPlanConflictError("Only proposed work item plans can be rejected")
+            approval_cursor = connection.execute(
+                """
+                UPDATE planning_approval_records
+                SET approval_status = ?, approver = COALESCE(?, approver), comment = COALESCE(?, comment), decided_at = ?, updated_at = ?
+                WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ? AND approval_status = ?
+                """,
+                (
+                    APPROVAL_STATUS_REJECTED,
+                    approver,
+                    reason,
+                    now,
+                    now,
+                    work_item_id,
+                    plan_id,
+                    "before_plan_acceptance",
+                    APPROVAL_STATUS_PENDING,
+                ),
+            )
+            if approval_cursor.rowcount == 0:
+                connection.execute(
+                    """
+                    INSERT INTO planning_approval_records (
+                      id, approval_request_id, work_item_id, plan_id, gate_stage,
+                      required_reason, related_step_ids_json, approval_status, approver,
+                      comment, requested_at, decided_at, created_at, updated_at
+                    )
+                    VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        work_item_id,
+                        plan_id,
+                        "before_plan_acceptance",
+                        "Plan rejection decision.",
+                        "[]",
+                        APPROVAL_STATUS_REJECTED,
+                        approver,
+                        reason,
+                        now,
+                        now,
+                        now,
+                        now,
+                    ),
+                )
             connection.execute(
                 """
                 UPDATE work_item_plans
@@ -2481,6 +2899,39 @@ class TaskRepository:
         ).fetchone()
         return _work_item_task_link_from_row(row)
 
+    def _precheck_work_item_plan_materialization(
+        self,
+        connection: sqlite3.Connection,
+        detail: WorkItemPlanDetail,
+    ) -> None:
+        if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
+            raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
+        if detail.plan.validation_status not in {"ok", "success"}:
+            raise WorkItemPlanConflictError("Only valid work item plans can be materialized")
+        if detail.plan.validation_errors:
+            raise WorkItemPlanConflictError("Work item plan has blocking validation errors")
+        if detail.plan.open_questions:
+            raise WorkItemPlanConflictError("Work item plan has unresolved open questions")
+        _validate_persisted_work_item_plan_steps(detail.steps)
+        required_gates = [gate for gate in detail.plan.human_gates if isinstance(gate, dict) and gate.get("required")]
+        approval_rows = connection.execute(
+            """
+            SELECT * FROM planning_approval_records
+            WHERE work_item_id = ? AND plan_id = ?
+            """,
+            (detail.work_item.id, detail.plan.id),
+        ).fetchall()
+        approval_records = [_planning_approval_record_from_row(row) for row in approval_rows]
+        for gate in required_gates:
+            stage = str(gate.get("stage") or "")
+            approved = any(
+                record.approval_status == APPROVAL_STATUS_APPROVED
+                for record in approval_records
+                if record.gate_stage == stage
+            )
+            if not approved:
+                raise WorkItemPlanConflictError(f"Required human gate is not approved: {stage}")
+
     def _materialization_result_from_existing_link(
         self,
         connection: sqlite3.Connection,
@@ -2535,10 +2986,7 @@ class TaskRepository:
             detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
             if detail is None:
                 raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
-            if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
-                raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
-            if detail.plan.validation_status != "ok":
-                raise WorkItemPlanConflictError("Only valid work item plans can be materialized")
+            self._precheck_work_item_plan_materialization(connection, detail)
 
             pipeline_step_specs = self._build_materialized_pipeline_steps(
                 detail,

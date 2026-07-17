@@ -111,6 +111,29 @@ class WorkItemPlanDetailResponse(BaseModel):
 
 class RejectWorkItemPlanRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
+    decided_by: str | None = Field(default=None, max_length=200)
+
+
+class ApproveWorkItemPlanRequest(BaseModel):
+    decided_by: str | None = Field(default=None, max_length=200)
+    comment: str | None = Field(default=None, max_length=1000)
+
+
+class PlanningApprovalRecordResponse(BaseModel):
+    id: str
+    approval_request_id: str | None
+    work_item_id: str
+    plan_id: str
+    gate_stage: str
+    required_reason: str
+    related_step_ids: list[Any]
+    approval_status: str
+    approver: str | None
+    comment: str | None
+    requested_at: str
+    decided_at: str | None
+    created_at: str
+    updated_at: str
 
 
 class WorkItemTaskLinkResponse(BaseModel):

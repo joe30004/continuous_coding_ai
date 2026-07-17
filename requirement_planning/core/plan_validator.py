@@ -4,6 +4,7 @@ from .planning_policy import default_planning_policy
 from .types import (
     COMPLEXITY_DIMENSIONS,
     DECOMPOSITION_STRATEGIES,
+    HUMAN_GATE_STAGES,
     REQUIREMENT_SIZES,
     HumanGateDraft,
     PlanDraft,
@@ -33,7 +34,7 @@ def validate_plan(plan: PlanDraft, policy: PlanningPolicy | None = None) -> Vali
     _ensure_phase_references(plan, errors)
     _ensure_phase_orders_unique(plan, errors)
     _ensure_policy_by_size(plan, resolved_policy, errors)
-    _ensure_human_gate_policy(plan.human_gates, errors)
+    _ensure_human_gate_policy(plan.human_gates, plan.decomposition.steps, errors)
     return ValidationResult(ok=not errors, errors=errors, warnings=[])
 
 
@@ -218,6 +219,8 @@ def _ensure_policy_by_size(
                 "decomposition",
             )
         )
+    if size == "L" and not required_human_gates:
+        errors.append(_error("human_gate_required", "L plans must define at least one required human gate", "human_gates"))
     if size == "XL":
         if delivery_count < 2:
             errors.append(_error("multiple_delivery_required", "XL plans must define multiple delivery phases", "decomposition.delivery_phases"))
@@ -235,7 +238,24 @@ def _ensure_policy_by_size(
         )
 
 
-def _ensure_human_gate_policy(human_gates: list[HumanGateDraft], errors: list[ValidationIssue]) -> None:
+def _ensure_human_gate_policy(
+    human_gates: list[HumanGateDraft],
+    steps: list[PlanStepDraft],
+    errors: list[ValidationIssue],
+) -> None:
+    step_ids = {step.id for step in steps}
     for index, gate in enumerate(human_gates):
+        path = f"human_gates[{index}]"
+        if gate.stage not in HUMAN_GATE_STAGES:
+            errors.append(_error("invalid_human_gate_stage", f"Invalid human gate stage: {gate.stage}", f"{path}.stage"))
         if gate.required and not gate.reason.strip():
-            errors.append(_error("missing_human_gate_reason", "Required human gate must include a reason", f"human_gates[{index}].reason"))
+            errors.append(_error("missing_human_gate_reason", "Required human gate must include a reason", f"{path}.reason"))
+        missing_steps = [step_id for step_id in gate.related_step_ids if step_id not in step_ids]
+        if missing_steps:
+            errors.append(
+                _error(
+                    "missing_human_gate_step",
+                    "Human gate references missing steps: " + ", ".join(missing_steps),
+                    f"{path}.related_step_ids",
+                )
+            )

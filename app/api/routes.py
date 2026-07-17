@@ -10,6 +10,7 @@ from fastapi.responses import HTMLResponse
 from app.api.schemas import (
     AgentBackendResponse,
     ApprovalDecisionRequest,
+    ApproveWorkItemPlanRequest,
     ApprovalDecisionResponse,
     ApprovalRequestResponse,
     ArtifactResponse,
@@ -34,6 +35,7 @@ from app.api.schemas import (
     HumanParticipationItemResponse,
     HumanParticipationResponse,
     MaterializeWorkItemPlanResponse,
+    PlanningApprovalRecordResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -170,6 +172,10 @@ def to_work_item_plan_summary_response(plan) -> WorkItemPlanSummaryResponse:
 
 def to_work_item_plan_step_response(step) -> WorkItemPlanStepResponse:
     return WorkItemPlanStepResponse(**step.__dict__)
+
+
+def to_planning_approval_record_response(record) -> PlanningApprovalRecordResponse:
+    return PlanningApprovalRecordResponse(**record.__dict__)
 
 
 def to_work_item_plan_detail_response(detail) -> WorkItemPlanDetailResponse:
@@ -8025,10 +8031,16 @@ def approve_project_work_item_plan(
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
+    request: ApproveWorkItemPlanRequest | None = None,
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
-        detail = repository.approve_work_item_plan(work_item_id, plan_id)
+        detail = repository.approve_work_item_plan(
+            work_item_id,
+            plan_id,
+            approver=request.decided_by if request else None,
+            comment=request.comment if request else None,
+        )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
@@ -8049,12 +8061,62 @@ def reject_project_work_item_plan(
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
-        detail = repository.reject_work_item_plan(work_item_id, plan_id, reason=request.reason)
+        detail = repository.reject_work_item_plan(
+            work_item_id,
+            plan_id,
+            reason=request.reason,
+            approver=request.decided_by,
+        )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return to_work_item_plan_detail_response(detail)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/approvals",
+    response_model=list[PlanningApprovalRecordResponse],
+)
+def list_project_work_item_plan_approvals(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> list[PlanningApprovalRecordResponse]:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    if repository.get_work_item_plan_detail(work_item_id, plan_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return [
+        to_planning_approval_record_response(record)
+        for record in repository.list_planning_approval_records(work_item_id, plan_id)
+    ]
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/human-gates/{gate_stage}/approve",
+    response_model=PlanningApprovalRecordResponse,
+)
+def approve_project_work_item_plan_gate(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    gate_stage: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+) -> PlanningApprovalRecordResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        record = repository.approve_work_item_plan_gate(
+            work_item_id,
+            plan_id,
+            gate_stage,
+            approver=request.decided_by,
+            comment=request.reason,
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    return to_planning_approval_record_response(record)
 
 
 @router.post(

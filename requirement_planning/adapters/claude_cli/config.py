@@ -18,3 +18,4 @@ class ClaudeCliAgentConfig:
     timeout_seconds: int = 300
     max_retries: int = 1
     run_root: Path | None = None
+    trace_retention: str = "redacted"

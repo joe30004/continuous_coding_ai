@@ -28,6 +28,12 @@ HumanGateStage = Literal[
     "before_external_side_effect",
 ]
 
+HUMAN_GATE_STAGES: tuple[HumanGateStage, ...] = (
+    "before_plan_acceptance",
+    "before_materialization",
+    "before_execution",
+    "before_external_side_effect",
+)
 REQUIREMENT_SIZES: tuple[RequirementSize, ...] = ("XS", "S", "M", "L", "XL")
 COMPLEXITY_DIMENSIONS: tuple[ComplexityDimension, ...] = (
     "clarity",
@@ -71,7 +77,7 @@ class PlanningContext:
 class ComplexityPolicy:
     prefer_conservative_sizing: bool = True
     small_difference_threshold: int = 2
-    large_difference_threshold: int = 5
+    large_difference_threshold: int = 3
     rule_weight: float = 0.5
     agent_weight: float = 0.5
 

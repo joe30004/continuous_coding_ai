@@ -204,11 +204,30 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     assert get_response.status_code == 200
     assert get_response.json()["plan"]["id"] == plan_id
 
+    approvals_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
+    )
+    assert approvals_response.status_code == 200
+    assert any(record["gate_stage"] == "before_materialization" for record in approvals_response.json())
+
     approve_response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve"
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test", "comment": "approved"},
     )
     assert approve_response.status_code == 200
     assert approve_response.json()["work_item"]["status"] == "approved"
+
+    blocked_materialize_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    )
+    assert blocked_materialize_response.status_code == 409
+
+    gate_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/before_materialization/approve",
+        json={"decided_by": "api-test", "reason": "ready"},
+    )
+    assert gate_response.status_code == 200
+    assert gate_response.json()["approval_status"] == "APPROVED"
 
     materialize_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"

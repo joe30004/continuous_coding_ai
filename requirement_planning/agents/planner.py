@@ -7,6 +7,7 @@ from requirement_planning.core import (
     PlanningPolicy,
     RequirementInput,
     analyze_requirement,
+    apply_human_gate_policy,
     default_planning_policy,
     normalize_plan,
     normalize_requirement,
@@ -18,10 +19,16 @@ from requirement_planning.core.plan_validator import PlanValidationError
 
 from .routing import AgentRoutingPolicy, route_for_size
 from .runtime import (
+    AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
     PlanningAgentError,
+    PlanningAgentInvalidOutputError,
+    PlanningAgentParseError,
     PlanningAgentRuntime,
+    PlanningAgentSchemaValidationError,
+    PlanningAgentTimeoutError,
+    PlanningAgentUnavailableError,
     ProposePlanInput,
     ReviewPlanInput,
     ReviewPlanOutput,
@@ -33,7 +40,62 @@ class AgentPlanningResult:
     final_plan: FinalPlan
     used_agent: bool
     fallback_reason: str | None = None
+    fallback_reason_code: str | None = None
     review: ReviewPlanOutput | None = None
+    traces: list[AgentRunTrace] | None = None
+
+
+def _drain_traces(runtime: PlanningAgentRuntime | None) -> list[AgentRunTrace]:
+    drain = getattr(runtime, "drain_traces", None)
+    if callable(drain):
+        return list(drain())
+    return []
+
+
+def fallback_code_for_exception(exc: Exception) -> str:
+    if isinstance(exc, PlanningAgentTimeoutError):
+        return "agent_timeout"
+    if isinstance(exc, PlanningAgentUnavailableError):
+        return "agent_unavailable"
+    if isinstance(exc, PlanningAgentParseError):
+        return "json_parse_failed"
+    if isinstance(exc, PlanningAgentSchemaValidationError):
+        return "schema_validation_failed"
+    if isinstance(exc, PlanningAgentInvalidOutputError):
+        return "agent_invalid_output"
+    if isinstance(exc, PlanValidationError):
+        return "plan_validation_failed"
+    if isinstance(exc, PlanningAgentError):
+        return "agent_execution_failed"
+    return "agent_conversion_failed"
+
+
+def _with_fallback_metadata(
+    final_plan: FinalPlan,
+    *,
+    reason: str,
+    reason_code: str,
+    original_provider: str,
+    policy: PlanningPolicy,
+) -> FinalPlan:
+    agent = AgentPlanMetadata(
+        provider="rule_only",
+        metadata={
+            "fallback_used": "rule_only",
+            "fallback_reason_code": reason_code,
+            "fallback_reason_summary": reason,
+            "original_agent_provider": original_provider,
+            "original_agent_status": "failed",
+        },
+    )
+    draft = replace(final_plan, agent=agent, validation=None)
+    draft = apply_human_gate_policy(
+        draft,
+        policy,
+        fallback_used="rule_only",
+        fallback_reason_code=reason_code,
+    )
+    return replace(final_plan, human_gates=draft.human_gates, agent=agent)
 
 
 def _fallback(
@@ -41,11 +103,25 @@ def _fallback(
     context: PlanningContext,
     policy: PlanningPolicy,
     reason: str,
+    *,
+    reason_code: str,
+    runtime: PlanningAgentRuntime | None,
 ) -> AgentPlanningResult:
+    original_provider = runtime.__class__.__name__ if runtime is not None else "unknown"
+    final_plan = plan_requirement_rule_only(requirement, context, policy)
+    final_plan = _with_fallback_metadata(
+        final_plan,
+        reason=reason,
+        reason_code=reason_code,
+        original_provider=original_provider,
+        policy=policy,
+    )
     return AgentPlanningResult(
-        final_plan=plan_requirement_rule_only(requirement, context, policy),
+        final_plan=final_plan,
         used_agent=True,
         fallback_reason=reason,
+        fallback_reason_code=reason_code,
+        traces=_drain_traces(runtime),
     )
 
 
@@ -68,6 +144,7 @@ def plan_requirement_with_runtime(
         return AgentPlanningResult(
             final_plan=plan_requirement_rule_only(normalized, resolved_context, resolved_policy),
             used_agent=False,
+            traces=[],
         )
 
     try:
@@ -93,6 +170,7 @@ def plan_requirement_with_runtime(
                 agent=AgentPlanMetadata(provider=runtime.__class__.__name__),
             )
         draft = replace(draft, complexity=complexity)
+        draft = apply_human_gate_policy(draft, resolved_policy)
 
         review: ReviewPlanOutput | None = None
         if route.plan_reviewer:
@@ -105,9 +183,18 @@ def plan_requirement_with_runtime(
                     resolved_context,
                     resolved_policy,
                     "plan review rejected agent plan: " + "; ".join(review.issues),
+                    reason_code="plan_review_rejected",
+                    runtime=runtime,
                 )
 
         final_plan = normalize_plan(draft, resolved_policy)
-        return AgentPlanningResult(final_plan=final_plan, used_agent=True, review=review)
+        return AgentPlanningResult(final_plan=final_plan, used_agent=True, review=review, traces=_drain_traces(runtime))
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
-        return _fallback(normalized, resolved_context, resolved_policy, str(exc))
+        return _fallback(
+            normalized,
+            resolved_context,
+            resolved_policy,
+            str(exc),
+            reason_code=fallback_code_for_exception(exc),
+            runtime=runtime,
+        )

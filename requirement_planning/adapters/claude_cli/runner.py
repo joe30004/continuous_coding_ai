@@ -1,5 +1,7 @@
 import subprocess
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 
@@ -17,6 +19,13 @@ class ClaudeCliRunResult:
     stdout: str
     stderr: str
     returncode: int
+    started_at: str
+    finished_at: str
+    duration_ms: int
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 def _candidate_commands(command: tuple[str, ...]) -> list[tuple[str, ...]]:
@@ -33,6 +42,8 @@ def run_claude_cli(
 ) -> ClaudeCliRunResult:
     last_error: OSError | None = None
     for candidate in _candidate_commands(command):
+        started_at = _utc_now()
+        started_monotonic = time.monotonic()
         try:
             completed: CompletedProcess[str] = subprocess.run(
                 list(candidate),
@@ -56,6 +67,8 @@ def run_claude_cli(
         except OSError as exc:
             raise PlanningAgentUnavailableError(f"Claude CLI failed to start: {exc}") from exc
 
+        finished_at = _utc_now()
+        duration_ms = int((time.monotonic() - started_monotonic) * 1000)
         if completed.returncode != 0:
             detail = (completed.stderr or completed.stdout or f"exit {completed.returncode}").strip()
             raise PlanningAgentError(f"Claude CLI failed: {detail}")
@@ -67,6 +80,9 @@ def run_claude_cli(
             stdout=stdout,
             stderr=completed.stderr or "",
             returncode=completed.returncode,
+            started_at=started_at,
+            finished_at=finished_at,
+            duration_ms=duration_ms,
         )
 
     raise PlanningAgentUnavailableError(f"Claude CLI executable not found: {last_error}")

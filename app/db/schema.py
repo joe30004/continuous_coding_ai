@@ -538,6 +538,59 @@ CREATE TABLE IF NOT EXISTS work_item_task_links (
   FOREIGN KEY(pipeline_step_id) REFERENCES task_pipeline_steps(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS planning_agent_run_traces (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT,
+  plan_id TEXT,
+  run_id TEXT NOT NULL,
+  agent_provider TEXT NOT NULL,
+  agent_role TEXT NOT NULL,
+  prompt_template_version TEXT,
+  input_hash TEXT NOT NULL,
+  input_summary TEXT,
+  context_hash TEXT,
+  context_summary TEXT,
+  output_hash TEXT,
+  output_summary TEXT,
+  command TEXT,
+  working_directory TEXT,
+  permission_mode TEXT,
+  started_at TEXT NOT NULL,
+  finished_at TEXT NOT NULL,
+  duration_ms INTEGER NOT NULL,
+  exit_code INTEGER,
+  parse_status TEXT NOT NULL,
+  schema_validation_status TEXT NOT NULL,
+  rule_score_json TEXT,
+  agent_score_json TEXT,
+  final_score_json TEXT,
+  fallback_used TEXT,
+  error_summary TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE SET NULL,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS planning_approval_records (
+  id TEXT PRIMARY KEY,
+  approval_request_id TEXT,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  gate_stage TEXT NOT NULL,
+  required_reason TEXT NOT NULL,
+  related_step_ids_json TEXT NOT NULL DEFAULT '[]',
+  approval_status TEXT NOT NULL,
+  approver TEXT,
+  comment TEXT,
+  requested_at TEXT NOT NULL,
+  decided_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  FOREIGN KEY(approval_request_id) REFERENCES approval_requests(id) ON DELETE SET NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -635,6 +688,20 @@ CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item
   ON work_item_task_links(work_item_id);
 CREATE INDEX IF NOT EXISTS idx_work_item_task_links_task
   ON work_item_task_links(task_id);
+CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_work_item
+  ON planning_agent_run_traces(work_item_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_plan
+  ON planning_agent_run_traces(plan_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_run_id
+  ON planning_agent_run_traces(run_id);
+CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_role_created
+  ON planning_agent_run_traces(agent_role, created_at);
+CREATE INDEX IF NOT EXISTS idx_planning_approval_records_work_item_plan
+  ON planning_approval_records(work_item_id, plan_id);
+CREATE INDEX IF NOT EXISTS idx_planning_approval_records_plan_stage
+  ON planning_approval_records(plan_id, gate_stage);
+CREATE INDEX IF NOT EXISTS idx_planning_approval_records_status
+  ON planning_approval_records(approval_status, requested_at);
 """
 
 
@@ -1453,6 +1520,93 @@ def _migrate_work_item_tables(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_pipeline_step "
         "ON work_item_task_links(pipeline_step_id)"
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS planning_agent_run_traces (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT,
+          plan_id TEXT,
+          run_id TEXT NOT NULL,
+          agent_provider TEXT NOT NULL,
+          agent_role TEXT NOT NULL,
+          prompt_template_version TEXT,
+          input_hash TEXT NOT NULL,
+          input_summary TEXT,
+          context_hash TEXT,
+          context_summary TEXT,
+          output_hash TEXT,
+          output_summary TEXT,
+          command TEXT,
+          working_directory TEXT,
+          permission_mode TEXT,
+          started_at TEXT NOT NULL,
+          finished_at TEXT NOT NULL,
+          duration_ms INTEGER NOT NULL,
+          exit_code INTEGER,
+          parse_status TEXT NOT NULL,
+          schema_validation_status TEXT NOT NULL,
+          rule_score_json TEXT,
+          agent_score_json TEXT,
+          final_score_json TEXT,
+          fallback_used TEXT,
+          error_summary TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE SET NULL,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS planning_approval_records (
+          id TEXT PRIMARY KEY,
+          approval_request_id TEXT,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          gate_stage TEXT NOT NULL,
+          required_reason TEXT NOT NULL,
+          related_step_ids_json TEXT NOT NULL DEFAULT '[]',
+          approval_status TEXT NOT NULL,
+          approver TEXT,
+          comment TEXT,
+          requested_at TEXT NOT NULL,
+          decided_at TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(approval_request_id) REFERENCES approval_requests(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_work_item "
+        "ON planning_agent_run_traces(work_item_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_plan "
+        "ON planning_agent_run_traces(plan_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_run_id "
+        "ON planning_agent_run_traces(run_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_role_created "
+        "ON planning_agent_run_traces(agent_role, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_approval_records_work_item_plan "
+        "ON planning_approval_records(work_item_id, plan_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_approval_records_plan_stage "
+        "ON planning_approval_records(plan_id, gate_stage)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_planning_approval_records_status "
+        "ON planning_approval_records(approval_status, requested_at)"
     )
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_task_links_single_pipeline_task "

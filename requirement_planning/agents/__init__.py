@@ -5,20 +5,25 @@ from .planner import AgentPlanningResult, plan_requirement_with_runtime
 from .routing import AgentRoute, AgentRoutingPolicy, default_agent_routing_policy, route_for_size
 from .rule_only import RuleOnlyAgentRuntime
 from .runtime import (
+    AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
     PlanningAgentError,
     PlanningAgentInvalidOutputError,
+    PlanningAgentParseError,
     PlanningAgentRuntime,
+    PlanningAgentSchemaValidationError,
     PlanningAgentTimeoutError,
     PlanningAgentUnavailableError,
     ProposePlanInput,
+    TraceablePlanningAgentRuntime,
     ReviewPlanInput,
     ReviewPlanOutput,
 )
 
 __all__ = [
     "AgentPlanningResult",
+    "AgentRunTrace",
     "AgentRoute",
     "AgentRoutingPolicy",
     "AnalyzeRequirementInput",
@@ -26,13 +31,16 @@ __all__ = [
     "MockAgentRuntime",
     "PlanningAgentError",
     "PlanningAgentInvalidOutputError",
+    "PlanningAgentParseError",
     "PlanningAgentRuntime",
+    "PlanningAgentSchemaValidationError",
     "PlanningAgentTimeoutError",
     "PlanningAgentUnavailableError",
     "ProposePlanInput",
     "ReviewPlanInput",
     "ReviewPlanOutput",
     "RuleOnlyAgentRuntime",
+    "TraceablePlanningAgentRuntime",
     "default_agent_routing_policy",
     "plan_requirement_with_runtime",
     "route_for_size",

@@ -71,6 +71,46 @@ class PlanningAgentInvalidOutputError(PlanningAgentError):
     """Raised when an agent runtime returns unparsable or invalid output."""
 
 
+class PlanningAgentParseError(PlanningAgentInvalidOutputError):
+    """Raised when an agent runtime output cannot be parsed as JSON."""
+
+
+class PlanningAgentSchemaValidationError(PlanningAgentInvalidOutputError):
+    """Raised when an agent runtime output fails schema validation."""
+
+
+@dataclass(frozen=True)
+class AgentRunTrace:
+    run_id: str
+    agent_provider: str
+    agent_role: str
+    prompt_template_version: str | None
+    input_hash: str
+    context_hash: str | None
+    output_hash: str | None
+    command: str | None
+    working_directory: str | None
+    permission_mode: str | None
+    started_at: str
+    finished_at: str
+    duration_ms: int
+    exit_code: int | None
+    parse_status: str
+    schema_validation_status: str
+    rule_score: ComplexityAssessment | None = None
+    agent_score: ComplexityAssessment | None = None
+    final_score: ComplexityAssessment | None = None
+    fallback_used: str | None = None
+    error_summary: str | None = None
+    input_summary: str | None = None
+    context_summary: str | None = None
+    output_summary: str | None = None
+
+
+class TraceablePlanningAgentRuntime(Protocol):
+    def drain_traces(self) -> list[AgentRunTrace]: ...
+
+
 class PlanningAgentRuntime(Protocol):
     def analyze_requirement(self, input: AnalyzeRequirementInput) -> RequirementAnalysis: ...
 

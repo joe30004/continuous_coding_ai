@@ -1,7 +1,11 @@
 import json
 from typing import Any
 
-from requirement_planning.agents import PlanningAgentInvalidOutputError
+from requirement_planning.agents import (
+    PlanningAgentInvalidOutputError,
+    PlanningAgentParseError,
+    PlanningAgentSchemaValidationError,
+)
 from requirement_planning.agents.conversion import canonicalize_payload
 from requirement_planning.agents.schema_validation import (
     SchemaValidationError,
@@ -55,7 +59,7 @@ def _json_loads_lenient(text: str) -> Any:
             return json.loads(candidate)
         except json.JSONDecodeError as exc:
             last_error = exc
-    raise PlanningAgentInvalidOutputError(f"Invalid JSON output: {last_error}") from last_error
+    raise PlanningAgentParseError(f"Invalid JSON output: {last_error}") from last_error
 
 
 def parse_claude_cli_output(stdout: str, schema: dict[str, Any]) -> dict[str, Any]:
@@ -70,5 +74,5 @@ def parse_claude_cli_output(stdout: str, schema: dict[str, Any]) -> dict[str, An
     try:
         validate_json_schema_instance(canonical, schema)
     except SchemaValidationError as exc:
-        raise PlanningAgentInvalidOutputError(str(exc)) from exc
+        raise PlanningAgentSchemaValidationError(str(exc)) from exc
     return canonical

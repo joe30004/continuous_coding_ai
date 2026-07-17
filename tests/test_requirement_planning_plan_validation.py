@@ -63,13 +63,48 @@ def test_xs_and_s_plans_reject_phases():
         assert [error.code for error in result.errors].count("phase_not_allowed") == 2
 
 
-def test_l_plan_requires_delivery_and_process_phases():
+def test_l_plan_requires_delivery_process_phases_and_human_gate():
     result = validate_plan(
         _plan("L", PlanDecomposition(strategy="delivery_then_process_phase", steps=[_step()]))
     )
 
     assert result.ok is False
     assert any(error.code == "phase_required" for error in result.errors)
+    assert any(error.code == "human_gate_required" for error in result.errors)
+
+
+def test_l_plan_with_delivery_process_and_human_gate_passes_policy():
+    delivery = [DeliveryPhaseDraft("delivery-1", "MVP", 1, "Goal", ["Done"])]
+    process = [ProcessPhaseDraft("process-1", "Implementation", 1, "Goal", delivery_phase_id="delivery-1")]
+    step = replace(_step(), delivery_phase_id="delivery-1", process_phase_id="process-1")
+
+    result = validate_plan(
+        _plan(
+            "L",
+            PlanDecomposition(
+                strategy="delivery_then_process_phase",
+                delivery_phases=delivery,
+                process_phases=process,
+                steps=[step],
+            ),
+            human_gates=[HumanGateDraft(True, "Review L plan.", "before_plan_acceptance")],
+        )
+    )
+
+    assert result.ok is True
+
+
+def test_human_gate_related_step_ids_must_exist():
+    result = validate_plan(
+        _plan(
+            "XS",
+            PlanDecomposition(strategy="direct_task", steps=[_step()]),
+            human_gates=[HumanGateDraft(True, "Review step.", "before_execution", ["missing-step"])],
+        )
+    )
+
+    assert result.ok is False
+    assert any(error.code == "missing_human_gate_step" for error in result.errors)
 
 
 def test_xl_plan_requires_multiple_delivery_phases_and_human_gate():

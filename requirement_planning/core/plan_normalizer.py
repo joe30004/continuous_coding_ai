@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+from .human_gate_policy import apply_human_gate_policy, merge_human_gates
 from .plan_validator import raise_for_invalid, validate_plan
 from .planning_policy import default_planning_policy
 from .types import (
@@ -165,10 +166,12 @@ def normalize_plan(plan: PlanDraft, policy: PlanningPolicy | None = None) -> Fin
         plan,
         open_questions=_dedupe(plan.open_questions),
         risks=_dedupe(plan.risks),
-        human_gates=[
-            replace(gate, related_step_ids=_dedupe(gate.related_step_ids))
-            for gate in plan.human_gates or []
-        ],
+        human_gates=merge_human_gates(
+            [
+                replace(gate, related_step_ids=_dedupe(gate.related_step_ids))
+                for gate in plan.human_gates or []
+            ]
+        ),
         decomposition=PlanDecomposition(
             strategy=plan.decomposition.strategy,
             delivery_phases=delivery_phases,
@@ -176,6 +179,7 @@ def normalize_plan(plan: PlanDraft, policy: PlanningPolicy | None = None) -> Fin
             steps=steps,
         ),
     )
+    draft = apply_human_gate_policy(draft, resolved_policy)
     validation = validate_plan(draft, resolved_policy)
     raise_for_invalid(validation)
     return FinalPlan(

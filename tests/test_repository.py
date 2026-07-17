@@ -132,6 +132,8 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
     assert detail.plan.validation_status == "ok"
     assert detail.steps
     assert all(step.plan_id == detail.plan.id for step in detail.steps)
+    approvals = repository.list_planning_approval_records(work_item.id, detail.plan.id)
+    assert any(record.gate_stage == "before_materialization" for record in approvals)
 
     with open_connection(sqlite_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
@@ -150,17 +152,31 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
 
     assert first.plan.version == 1
     assert second.plan.version == 2
-    approved = repository.approve_work_item_plan(work_item.id, second.plan.id)
+    approved = repository.approve_work_item_plan(work_item.id, second.plan.id, approver="tester", comment="ok")
     assert approved.plan.status == WORK_ITEM_PLAN_STATUS_APPROVED
     assert approved.work_item.status == WORK_ITEM_STATUS_APPROVED
     assert approved.work_item.current_plan_id == second.plan.id
     superseded_first = repository.get_work_item_plan(first.plan.id)
     assert superseded_first is not None
     assert superseded_first.status == WORK_ITEM_PLAN_STATUS_SUPERSEDED
+    acceptance_approvals = repository.list_planning_approval_records(work_item.id, second.plan.id)
+    assert any(
+        record.gate_stage == "before_plan_acceptance" and record.approval_status == "APPROVED"
+        for record in acceptance_approvals
+    )
 
     with pytest.raises(WorkItemPlanConflictError):
         repository.reject_work_item_plan(work_item.id, second.plan.id)
 
+    with pytest.raises(WorkItemPlanConflictError, match="Required human gate"):
+        repository.materialize_work_item_plan(work_item.id, second.plan.id)
+
+    repository.approve_work_item_plan_gate(
+        work_item.id,
+        second.plan.id,
+        "before_materialization",
+        approver="tester",
+    )
     result = repository.materialize_work_item_plan(work_item.id, second.plan.id)
     assert result.created is True
     assert result.work_item_id == work_item.id
@@ -199,10 +215,12 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     assert [task.id for task in repository.list_tasks(project_id=project.id)] == [result.task_id]
 
     third = repository.generate_rule_only_work_item_plan(work_item.id)
-    rejected = repository.reject_work_item_plan(work_item.id, third.plan.id)
+    rejected = repository.reject_work_item_plan(work_item.id, third.plan.id, reason="Needs changes", approver="tester")
     assert rejected.plan.status == WORK_ITEM_PLAN_STATUS_REJECTED
     assert rejected.work_item.status == WORK_ITEM_STATUS_DRAFT
     assert rejected.work_item.current_plan_id is None
+    rejected_approvals = repository.list_planning_approval_records(work_item.id, third.plan.id)
+    assert any(record.approval_status == "REJECTED" and record.comment == "Needs changes" for record in rejected_approvals)
 
 
 def test_repository_validates_plan_step_dependencies():
@@ -954,6 +972,12 @@ def test_repository_materialization_preserves_dependencies_and_human_gate(sqlite
     )
     detail = repository.generate_rule_only_work_item_plan(work_item.id)
     approved = repository.approve_work_item_plan(work_item.id, detail.plan.id)
+    repository.approve_work_item_plan_gate(
+        work_item.id,
+        detail.plan.id,
+        "before_materialization",
+        approver="tester",
+    )
     gated_step = approved.steps[1]
 
     with open_connection(sqlite_path) as connection:

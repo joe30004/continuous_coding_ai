@@ -1,12 +1,17 @@
 from collections.abc import Callable
 from dataclasses import replace
+from datetime import datetime, timezone
+import time
 from typing import Any, TypeVar
 
 from requirement_planning.agents import (
+    AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
     PlanningAgentInvalidOutputError,
+    PlanningAgentParseError,
     PlanningAgentRuntime,
+    PlanningAgentSchemaValidationError,
     ProposePlanInput,
     ReviewPlanInput,
     ReviewPlanOutput,
@@ -31,6 +36,7 @@ from requirement_planning.agents.schemas import (
     PLAN_REVIEW_SCHEMA,
     REQUIREMENT_ANALYSIS_SCHEMA,
 )
+from requirement_planning.agents.sensitive import canonical_json, redacted_summary, sha256_json, sha256_text
 from requirement_planning.core import (
     AgentPlanMetadata,
     ComplexityAssessment,
@@ -44,11 +50,39 @@ from .run_directory import COMPLEXITY_MODEL_TEXT, PLANNING_POLICY_TEXT, create_r
 from .runner import run_claude_cli
 
 T = TypeVar("T")
+PROMPT_TEMPLATE_VERSION = "phase05.v1"
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _permission_mode(command: tuple[str, ...]) -> str | None:
+    for index, value in enumerate(command):
+        if value == "--permission-mode" and index + 1 < len(command):
+            return command[index + 1]
+    return None
+
+
+def _status_for_exception(exc: Exception) -> tuple[str, str]:
+    if isinstance(exc, PlanningAgentParseError):
+        return "failed", "failed"
+    if isinstance(exc, PlanningAgentSchemaValidationError):
+        return "success", "failed"
+    if isinstance(exc, PlanningAgentInvalidOutputError):
+        return "failed", "failed"
+    return "success", "failed"
 
 
 class ClaudeCliAgentRuntime(PlanningAgentRuntime):
     def __init__(self, config: ClaudeCliAgentConfig | None = None):
         self.config = config or ClaudeCliAgentConfig()
+        self._traces: list[AgentRunTrace] = []
+
+    def drain_traces(self) -> list[AgentRunTrace]:
+        traces = list(self._traces)
+        self._traces.clear()
+        return traces
 
     def analyze_requirement(self, input: AnalyzeRequirementInput) -> RequirementAnalysis:
         return self._invoke_role(
@@ -114,6 +148,48 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             converter=review_plan_output_from_payload,
         )
 
+    def _append_trace(
+        self,
+        *,
+        run_id: str,
+        role: str,
+        input_payload: dict[str, Any],
+        context_payload: dict[str, Any],
+        output_text: str | None,
+        started_at: str,
+        finished_at: str,
+        duration_ms: int,
+        exit_code: int | None,
+        parse_status: str,
+        schema_validation_status: str,
+        working_directory: str | None,
+        error: Exception | None = None,
+    ) -> None:
+        self._traces.append(
+            AgentRunTrace(
+                run_id=run_id,
+                agent_provider="claude_cli",
+                agent_role=role,
+                prompt_template_version=PROMPT_TEMPLATE_VERSION,
+                input_hash=sha256_json(input_payload),
+                context_hash=sha256_json(context_payload),
+                output_hash=sha256_text(output_text) if output_text is not None else None,
+                command=" ".join(self.config.command),
+                working_directory=working_directory,
+                permission_mode=_permission_mode(self.config.command),
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=duration_ms,
+                exit_code=exit_code,
+                parse_status=parse_status,
+                schema_validation_status=schema_validation_status,
+                error_summary=redacted_summary(str(error)) if error is not None else None,
+                input_summary=redacted_summary(canonical_json(input_payload)),
+                context_summary=redacted_summary(canonical_json(context_payload)),
+                output_summary=redacted_summary(output_text) if output_text is not None else None,
+            )
+        )
+
     def _invoke_role(
         self,
         *,
@@ -139,12 +215,33 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         while True:
             attempts += 1
             run_directory.append_trace(f"attempt={attempts} status=started")
-            result = run_claude_cli(
-                self.config.command,
-                current_prompt,
-                run_directory.path,
-                self.config.timeout_seconds,
-            )
+            started_at = _utc_now()
+            started_monotonic = time.monotonic()
+            try:
+                result = run_claude_cli(
+                    self.config.command,
+                    current_prompt,
+                    run_directory.path,
+                    self.config.timeout_seconds,
+                )
+            except Exception as exc:
+                finished_at = _utc_now()
+                self._append_trace(
+                    run_id=run_directory.run_id,
+                    role=role,
+                    input_payload=input_payload,
+                    context_payload=context_payload,
+                    output_text=None,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                    exit_code=None,
+                    parse_status="failed",
+                    schema_validation_status="failed",
+                    working_directory=str(run_directory.path),
+                    error=exc,
+                )
+                raise
             run_directory.write_text("result.json", result.stdout)
             run_directory.append_trace(
                 f"attempt={attempts} exit_code={result.returncode} stdout_bytes={len(result.stdout.encode('utf-8'))} stderr_bytes={len(result.stderr.encode('utf-8'))}"
@@ -153,10 +250,40 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 parsed = parse_claude_cli_output(result.stdout, schema)
                 converted = converter(parsed)
                 run_directory.append_trace(f"attempt={attempts} status=success")
+                self._append_trace(
+                    run_id=run_directory.run_id,
+                    role=role,
+                    input_payload=input_payload,
+                    context_payload=context_payload,
+                    output_text=result.stdout,
+                    started_at=result.started_at,
+                    finished_at=result.finished_at,
+                    duration_ms=result.duration_ms,
+                    exit_code=result.returncode,
+                    parse_status="success",
+                    schema_validation_status="success",
+                    working_directory=str(run_directory.path),
+                )
                 return converted
             except (PlanningAgentInvalidOutputError, ValueError, TypeError, KeyError) as exc:
                 run_directory.append_trace(f"attempt={attempts} status=invalid_output error={exc}")
                 if attempts > self.config.max_retries:
+                    parse_status, schema_status = _status_for_exception(exc)
+                    self._append_trace(
+                        run_id=run_directory.run_id,
+                        role=role,
+                        input_payload=input_payload,
+                        context_payload=context_payload,
+                        output_text=result.stdout,
+                        started_at=result.started_at,
+                        finished_at=result.finished_at,
+                        duration_ms=result.duration_ms,
+                        exit_code=result.returncode,
+                        parse_status=parse_status,
+                        schema_validation_status=schema_status,
+                        working_directory=str(run_directory.path),
+                        error=exc,
+                    )
                     raise PlanningAgentInvalidOutputError(str(exc)) from exc
                 current_prompt = build_repair_prompt(prompt, exc, schema)
                 run_directory.write_text("prompt.md", current_prompt)

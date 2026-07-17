@@ -65,5 +65,5 @@ def test_reconciler_conservative_policy_selects_higher_complexity():
 
     assert reconciled.size == "L"
     assert reconciled.score == 12
-    assert reconciled.requires_human_review is False
-    assert any("Conservative sizing" in reason for reason in reconciled.reasons)
+    assert reconciled.requires_human_review is True
+    assert any("diverged by" in reason for reason in reconciled.reasons)
