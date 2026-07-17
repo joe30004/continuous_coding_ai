@@ -22,17 +22,18 @@ from app.api.schemas import (
     CreateBacklogItemRequest,
     CreateProjectAgentRequest,
     CreateProjectRequest,
-    CreateWorkItemRequest,
     CreateTaskFromTemplateRequest,
     CreateTaskFromTemplateResponse,
     CreateTaskRequest,
     CreateTaskTemplateRequest,
     CreateWorkflowRequest,
+    CreateWorkItemRequest,
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
     FireAutomationRuleRequest,
     HumanParticipationItemResponse,
     HumanParticipationResponse,
+    MaterializeWorkItemPlanResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -57,9 +58,9 @@ from app.api.schemas import (
     TaskTemplateResponse,
     TemplateTaskStartResponse,
     UpdateBackendProfilesRequest,
+    UpdateProjectAgentRequest,
     UpdateRuntimeLimitsRequest,
     UpdateTaskTemplateRequest,
-    UpdateProjectAgentRequest,
     UpdateWorkflowDisplayRequest,
     UpdateWorkflowDraftRequest,
     ValidateBackendProfilesResponse,
@@ -76,7 +77,7 @@ from app.api.schemas import (
     WorkItemPlanStepResponse,
     WorkItemPlanSummaryResponse,
     WorkItemResponse,
-    MaterializeWorkItemPlanResponse,
+    WorkItemTaskLinkResponse,
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
@@ -89,16 +90,15 @@ from app.db.repository import (
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
-    WorkItemMaterializationNotImplementedError,
-    WorkItemNotFoundError,
-    WorkItemPlanConflictError,
-    WorkItemPlanNotFoundError,
     TaskTemplateConflictError,
     TaskTemplateDisabledError,
     TaskTemplateNotFoundError,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
+    WorkItemNotFoundError,
+    WorkItemPlanConflictError,
+    WorkItemPlanNotFoundError,
 )
 from app.platform_nodes.agent_backends import AnthropicSdkBackendConfig, LocalCliBackendConfig
 from app.platform_nodes.agent_backends.profiles import (
@@ -112,13 +112,13 @@ from app.platform_nodes.agent_backends.registry import (
     list_agent_backend_catalog,
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.platform_nodes.registry import NodeRegistration
 from app.platform_nodes.runtime_limits import (
     default_runtime_limits,
     read_runtime_limits_text,
     validate_runtime_limits_yaml,
     write_runtime_limits,
 )
-from app.platform_nodes.registry import NodeRegistration
 from app.services.backlog_scheduler import run_backlog_scheduler_once
 from app.services.project_agent_starter import (
     ProjectAgentStartNotFoundError,
@@ -232,6 +232,27 @@ def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
 
 def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepResponse:
     return TaskTemplatePipelineStepResponse(**step.__dict__)
+
+
+def to_work_item_task_link_response(link) -> WorkItemTaskLinkResponse:
+    return WorkItemTaskLinkResponse(**link.__dict__)
+
+
+def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanResponse:
+    return MaterializeWorkItemPlanResponse(
+        status="materialized" if result.created else "already_materialized",
+        message=(
+            "Work item plan materialized."
+            if result.created
+            else "Work item plan was already materialized."
+        ),
+        work_item_id=result.work_item_id,
+        plan_id=result.plan_id,
+        task_ids=[result.task_id],
+        pipeline_step_ids=result.pipeline_step_ids,
+        created=result.created,
+        links=[to_work_item_task_link_response(link) for link in result.links],
+    )
 
 
 def to_task_template_response(template, repository: TaskRepository) -> TaskTemplateResponse:
@@ -8048,17 +8069,16 @@ def materialize_project_work_item_plan(
 ) -> MaterializeWorkItemPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
-        repository.materialize_work_item_plan_placeholder(work_item_id, plan_id)
+        result = repository.materialize_work_item_plan(work_item_id, plan_id, source="api")
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except WorkItemMaterializationNotImplementedError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_501_NOT_IMPLEMENTED,
-            detail={"status": "not_implemented", "message": str(exc)},
-        ) from exc
-    return MaterializeWorkItemPlanResponse(status="not_implemented", message="Plan materialization is deferred to Phase 04; no tasks were created.")
+    except WorkflowDefinitionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_materialize_work_item_plan_response(result)
 
 
 @router.post(

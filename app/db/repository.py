@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -20,6 +21,13 @@ from app.db.schema import (
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
+from app.workflows.loader import (
+    BUILTIN_WORKFLOW_PATHS,
+    load_workflow_yaml_text,
+    workflow_normalized_json,
+    workflow_sha256,
+)
+from app.workflows.validator import validate_workflow
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
@@ -28,13 +36,6 @@ from requirement_planning.core import (
     plan_requirement_rule_only,
     validate_plan,
 )
-from app.workflows.loader import (
-    BUILTIN_WORKFLOW_PATHS,
-    load_workflow_yaml_text,
-    workflow_normalized_json,
-    workflow_sha256,
-)
-from app.workflows.validator import validate_workflow
 
 TASK_STATUS_CREATED = "CREATED"
 TASK_STATUS_QUEUED = "QUEUED"
@@ -305,6 +306,11 @@ class TaskPipelineStepRecord:
     workflow_id: str
     workflow_version: str
     workflow_sha256: str
+    plan_step_id: str | None
+    instructions: str | None
+    expected_output: str | None
+    needs: list[str]
+    metadata: dict[str, Any] | None
     created_at: str
     updated_at: str
 
@@ -420,6 +426,28 @@ class WorkItemPlanDetail:
     work_item: WorkItemRecord
     plan: WorkItemPlanRecord
     steps: list[WorkItemPlanStepRecord]
+
+
+@dataclass(frozen=True)
+class WorkItemTaskLinkRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    plan_step_id: str | None
+    task_id: str
+    pipeline_step_id: str | None
+    link_type: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class MaterializedWorkItemPlanResult:
+    work_item_id: str
+    plan_id: str
+    task_id: str
+    pipeline_step_ids: list[str]
+    links: list[WorkItemTaskLinkRecord]
+    created: bool
 
 
 @dataclass(frozen=True)
@@ -1188,6 +1216,15 @@ def _task_pipeline_step_from_row(row: Any) -> TaskPipelineStepRecord:
         workflow_id=row["workflow_id"],
         workflow_version=row["workflow_version"],
         workflow_sha256=row["workflow_sha256"],
+        plan_step_id=row["plan_step_id"] if _row_has_column(row, "plan_step_id") else None,
+        instructions=row["instructions"] if _row_has_column(row, "instructions") else None,
+        expected_output=row["expected_output"] if _row_has_column(row, "expected_output") else None,
+        needs=_decode_json_any(row["needs_json"]) if _row_has_column(row, "needs_json") else [],
+        metadata=(
+            _decode_json(row["metadata_json"])
+            if _row_has_column(row, "metadata_json")
+            else None
+        ),
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
@@ -1235,6 +1272,19 @@ def _work_item_plan_from_row(row: Any) -> WorkItemPlanRecord:
     )
 
 
+def _work_item_task_link_from_row(row: Any) -> WorkItemTaskLinkRecord:
+    return WorkItemTaskLinkRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        plan_step_id=row["plan_step_id"],
+        task_id=row["task_id"],
+        pipeline_step_id=row["pipeline_step_id"] if _row_has_column(row, "pipeline_step_id") else None,
+        link_type=row["link_type"],
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
 def _work_item_plan_step_from_row(row: Any) -> WorkItemPlanStepRecord:
     return WorkItemPlanStepRecord(
         id=row["id"],
@@ -1261,6 +1311,69 @@ def _work_item_plan_step_from_row(row: Any) -> WorkItemPlanStepRecord:
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
+
+
+def _normalize_pipeline_step_key(value: str) -> str:
+    normalized = re.sub(r"[^a-zA-Z0-9_-]+", "_", value.strip()).strip("_").lower()
+    return normalized or "step"
+
+
+def _validate_persisted_work_item_plan_steps(steps: list[WorkItemPlanStepRecord]) -> None:
+    if not steps:
+        raise ValueError("Plan must define at least one step")
+    step_keys: set[str] = set()
+    for step in steps:
+        step_key = step.step_key.strip()
+        if not step_key:
+            raise ValueError("Plan step key is required")
+        if step_key in step_keys:
+            raise ValueError(f"Duplicate plan step key: {step_key}")
+        step_keys.add(step_key)
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    dependencies_by_key = {step.step_key: step.dependencies for step in steps}
+
+    def visit(step_key: str) -> None:
+        if step_key in visited:
+            return
+        if step_key in visiting:
+            raise ValueError("Plan step dependencies contain a cycle")
+        visiting.add(step_key)
+        for dependency in dependencies_by_key[step_key]:
+            if dependency not in dependencies_by_key:
+                raise ValueError(f"Plan step {step_key} depends on missing step {dependency}")
+            if dependency == step_key:
+                raise ValueError(f"Plan step {step_key} cannot depend on itself")
+            visit(dependency)
+        visiting.remove(step_key)
+        visited.add(step_key)
+
+    for step_key in dependencies_by_key:
+        visit(step_key)
+
+
+def _topologically_order_plan_steps(
+    steps: list[WorkItemPlanStepRecord],
+) -> list[WorkItemPlanStepRecord]:
+    steps_by_key = {step.step_key: step for step in steps}
+    emitted: set[str] = set()
+    ordered: list[WorkItemPlanStepRecord] = []
+
+    def emit(step: WorkItemPlanStepRecord) -> None:
+        if step.step_key in emitted:
+            return
+        for dependency in sorted(
+            step.dependencies,
+            key=lambda key: steps_by_key[key].step_order,
+        ):
+            emit(steps_by_key[dependency])
+        emitted.add(step.step_key)
+        ordered.append(step)
+
+    for step in sorted(steps, key=lambda item: item.step_order):
+        emit(step)
+    return ordered
 
 
 def _validate_work_item_plan_steps(steps: list[PlanStepDraft]) -> None:
@@ -2177,19 +2290,359 @@ class TaskRepository:
                 raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
             return detail
 
+    def _workflow_id_for_materialized_step(self, step: WorkItemPlanStepRecord) -> str:
+        suggested = (step.suggested_task_type or "").strip()
+        if suggested and self.get_active_workflow_definition(suggested) is not None:
+            return suggested
+        phase = f"{step.process_phase_id or ''} {step.process_phase_name or ''}".lower()
+        if "verification" in phase or "verify" in phase or "test" in phase:
+            return "verification_autofix"
+        if "delivery" in phase or "deliver" in phase or "report" in phase:
+            return "delivery_report"
+        if "planning" in phase or "plan" in phase or "design" in phase:
+            return "implementation_planning"
+        return "development_implementation"
+
+    def _materialized_step_metadata(
+        self,
+        detail: WorkItemPlanDetail,
+        step: WorkItemPlanStepRecord,
+        *,
+        node_type: str,
+        source: str,
+        actor: str | None,
+        created_at: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "workItemId": detail.work_item.id,
+            "planId": detail.plan.id,
+            "planVersion": detail.plan.version,
+            "planStepId": step.id,
+            "planStepKey": step.step_key,
+            "acceptanceCriteria": step.acceptance_criteria,
+            "dependencies": step.dependencies,
+            "suggestedTaskType": step.suggested_task_type,
+            "affectedAreas": step.affected_areas,
+            "verificationStrategy": step.verification_strategy,
+            "riskLevel": step.risk_level,
+            "humanGateRequired": step.human_gate_required,
+            "deliveryPhase": {
+                "id": step.delivery_phase_id,
+                "name": step.delivery_phase_name,
+                "order": step.delivery_phase_order,
+            },
+            "processPhase": {
+                "id": step.process_phase_id,
+                "name": step.process_phase_name,
+                "order": step.process_phase_order,
+            },
+            "nodeType": node_type,
+            "materialization": {
+                "source": source,
+                "actor": actor,
+                "createdAt": created_at,
+            },
+        }
+        if step.metadata is not None:
+            metadata["planStepMetadata"] = step.metadata
+        if extra:
+            metadata.update(extra)
+        return metadata
+
+    def _build_materialized_pipeline_steps(
+        self,
+        detail: WorkItemPlanDetail,
+        *,
+        source: str,
+        actor: str | None,
+        created_at: str,
+    ) -> list[dict[str, Any]]:
+        _validate_persisted_work_item_plan_steps(detail.steps)
+        normalized_by_key = {
+            step.step_key: _normalize_pipeline_step_key(step.step_key) for step in detail.steps
+        }
+        ordered_steps = _topologically_order_plan_steps(detail.steps)
+        pipeline_steps: list[dict[str, Any]] = []
+        for step in ordered_steps:
+            dependency_needs = [normalized_by_key[dependency] for dependency in step.dependencies]
+            workflow_id = self._workflow_id_for_materialized_step(step)
+            phase_text = f"{step.process_phase_id or ''} {step.process_phase_name or ''}".lower()
+            if "verification" in phase_text or "verify" in phase_text or "test" in phase_text:
+                node_type = "verification_step"
+            elif "delivery" in phase_text or "deliver" in phase_text or "report" in phase_text:
+                node_type = "deliver"
+            else:
+                node_type = "agent_step"
+            step_key = normalized_by_key[step.step_key]
+            if step.human_gate_required:
+                gate_key = f"gate_before_{step_key}"
+                pipeline_steps.append(
+                    {
+                        "step_key": gate_key,
+                        "step_name": f"Human gate: {step.title}",
+                        "workflow_id": "diff_review_with_human_gate",
+                        "plan_step_id": None,
+                        "instructions": f"Review and approve before continuing: {step.title}",
+                        "expected_output": "Human approval to continue.",
+                        "needs": dependency_needs,
+                        "metadata": self._materialized_step_metadata(
+                            detail,
+                            step,
+                            node_type="human_gate",
+                            source=source,
+                            actor=actor,
+                            created_at=created_at,
+                            extra={
+                                "gatedPlanStepId": step.id,
+                                "gatedPlanStepKey": step.step_key,
+                            },
+                        ),
+                    }
+                )
+                dependency_needs = [gate_key]
+            pipeline_steps.append(
+                {
+                    "step_key": step_key,
+                    "step_name": step.title,
+                    "workflow_id": workflow_id,
+                    "plan_step_id": step.id,
+                    "instructions": step.description,
+                    "expected_output": step.expected_output,
+                    "needs": dependency_needs,
+                    "metadata": self._materialized_step_metadata(
+                        detail,
+                        step,
+                        node_type=node_type,
+                        source=source,
+                        actor=actor,
+                        created_at=created_at,
+                    ),
+                }
+            )
+        return pipeline_steps
+
+    def _work_item_task_links_for_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        plan_id: str,
+    ) -> list[WorkItemTaskLinkRecord]:
+        rows = connection.execute(
+            """
+            SELECT * FROM work_item_task_links
+            WHERE plan_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (plan_id,),
+        ).fetchall()
+        return [_work_item_task_link_from_row(row) for row in rows]
+
+    def _insert_work_item_task_link_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        plan_step_id: str | None,
+        task_id: str,
+        pipeline_step_id: str | None,
+        link_type: str,
+        now: str,
+    ) -> WorkItemTaskLinkRecord:
+        link_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO work_item_task_links (
+              id,
+              work_item_id,
+              plan_id,
+              plan_step_id,
+              task_id,
+              pipeline_step_id,
+              link_type,
+              created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                link_id,
+                work_item_id,
+                plan_id,
+                plan_step_id,
+                task_id,
+                pipeline_step_id,
+                link_type,
+                now,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM work_item_task_links WHERE id = ?",
+            (link_id,),
+        ).fetchone()
+        return _work_item_task_link_from_row(row)
+
+    def _materialization_result_from_existing_link(
+        self,
+        connection: sqlite3.Connection,
+        link: WorkItemTaskLinkRecord,
+    ) -> MaterializedWorkItemPlanResult:
+        step_rows = connection.execute(
+            """
+            SELECT id FROM task_pipeline_steps
+            WHERE task_id = ?
+            ORDER BY step_order ASC
+            """,
+            (link.task_id,),
+        ).fetchall()
+        links = self._work_item_task_links_for_plan_in_connection(connection, link.plan_id)
+        return MaterializedWorkItemPlanResult(
+            work_item_id=link.work_item_id,
+            plan_id=link.plan_id,
+            task_id=link.task_id,
+            pipeline_step_ids=[row["id"] for row in step_rows],
+            links=links,
+            created=False,
+        )
+
+    def materialize_work_item_plan(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        source: str = "api",
+        actor: str | None = None,
+    ) -> MaterializedWorkItemPlanResult:
+        self.ensure_builtin_workflow_definitions()
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing_row = connection.execute(
+                """
+                SELECT * FROM work_item_task_links
+                WHERE plan_id = ?
+                  AND link_type = 'single_pipeline_task'
+                  AND plan_step_id IS NULL
+                LIMIT 1
+                """,
+                (plan_id,),
+            ).fetchone()
+            if existing_row is not None:
+                existing = _work_item_task_link_from_row(existing_row)
+                if existing.work_item_id != work_item_id:
+                    raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+                return self._materialization_result_from_existing_link(connection, existing)
+
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
+                raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
+            if detail.plan.validation_status != "ok":
+                raise WorkItemPlanConflictError("Only valid work item plans can be materialized")
+
+            pipeline_step_specs = self._build_materialized_pipeline_steps(
+                detail,
+                source=source,
+                actor=actor,
+                created_at=now,
+            )
+            connection.execute(
+                """
+                UPDATE work_items
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_STATUS_MATERIALIZING, now, work_item_id),
+            )
+            task_description = "\n\n".join(
+                part
+                for part in (
+                    detail.work_item.description,
+                    f"Approved plan {detail.plan.id} v{detail.plan.version}: {detail.plan.requirement_summary}",
+                    "\n".join(
+                        f"{step.step_order}. {step.title}: {step.description}"
+                        for step in detail.steps
+                    ),
+                )
+                if part
+            )
+            task = self._create_task_in_connection(
+                connection,
+                title=detail.work_item.title,
+                description=task_description,
+                project_id=detail.work_item.project_id,
+                pipeline_steps=pipeline_step_specs,
+                max_pipeline_steps=32,
+            )
+            created_steps = connection.execute(
+                """
+                SELECT * FROM task_pipeline_steps
+                WHERE task_id = ?
+                ORDER BY step_order ASC
+                """,
+                (task.id,),
+            ).fetchall()
+            steps_by_plan_step_id = {
+                row["plan_step_id"]: row["id"]
+                for row in created_steps
+                if row["plan_step_id"] is not None
+            }
+            links = [
+                self._insert_work_item_task_link_in_connection(
+                    connection,
+                    work_item_id=work_item_id,
+                    plan_id=plan_id,
+                    plan_step_id=None,
+                    task_id=task.id,
+                    pipeline_step_id=None,
+                    link_type="single_pipeline_task",
+                    now=now,
+                )
+            ]
+            for step in detail.steps:
+                links.append(
+                    self._insert_work_item_task_link_in_connection(
+                        connection,
+                        work_item_id=work_item_id,
+                        plan_id=plan_id,
+                        plan_step_id=step.id,
+                        task_id=task.id,
+                        pipeline_step_id=steps_by_plan_step_id.get(step.id),
+                        link_type="plan_step_pipeline_step",
+                        now=now,
+                    )
+                )
+            connection.execute(
+                """
+                UPDATE work_item_plans
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_PLAN_STATUS_MATERIALIZED, now, plan_id),
+            )
+            connection.execute(
+                """
+                UPDATE work_items
+                SET status = ?, current_plan_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_STATUS_RUNNING, plan_id, now, work_item_id),
+            )
+            return MaterializedWorkItemPlanResult(
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                task_id=task.id,
+                pipeline_step_ids=[row["id"] for row in created_steps],
+                links=links,
+                created=True,
+            )
+
     def materialize_work_item_plan_placeholder(
         self,
         work_item_id: str,
         plan_id: str,
-    ) -> WorkItemPlanDetail:
-        detail = self.get_work_item_plan_detail(work_item_id, plan_id)
-        if detail is None:
-            raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
-        if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
-            raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
-        raise WorkItemMaterializationNotImplementedError(
-            "Plan materialization is deferred to Phase 04; no tasks were created."
-        )
+    ) -> MaterializedWorkItemPlanResult:
+        return self.materialize_work_item_plan(work_item_id, plan_id)
 
     def acquire_resource_lock(
         self,
@@ -4607,6 +5060,206 @@ class TaskRepository:
             ).fetchone()
         return _workflow_definition_from_row(row)
 
+    def _resolve_workflow_definition_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        workflow_id: str | None,
+        workflow_version: str | int | None,
+    ) -> WorkflowDefinitionRecord:
+        resolved_workflow_id = workflow_id or DEFAULT_WORKFLOW_DEFINITION_ID
+        if workflow_version is None:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_definitions
+                WHERE id = ? AND is_active = 1
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (resolved_workflow_id,),
+            ).fetchone()
+        else:
+            row = connection.execute(
+                """
+                SELECT * FROM workflow_definitions
+                WHERE id = ? AND version = ?
+                """,
+                (resolved_workflow_id, str(workflow_version)),
+            ).fetchone()
+        if row is None:
+            if workflow_version is None:
+                raise WorkflowDefinitionNotFoundError(
+                    f"Active workflow definition not found: {resolved_workflow_id}"
+                )
+            raise WorkflowDefinitionNotFoundError(
+                f"Workflow definition not found: {resolved_workflow_id}@{workflow_version}"
+            )
+        return _workflow_definition_from_row(row)
+
+    def _create_task_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        title: str,
+        description: str,
+        project_id: str,
+        workflow_id: str | None = None,
+        workflow_version: str | int | None = None,
+        pipeline_steps: list[dict[str, Any]] | None = None,
+        max_pipeline_steps: int = 8,
+    ) -> TaskRecord:
+        if pipeline_steps is not None and (workflow_id is not None or workflow_version is not None):
+            raise ValueError("Task cannot specify both workflow and pipeline")
+
+        resolved_pipeline_steps: list[tuple[int, str, str, WorkflowDefinitionRecord, dict[str, Any]]] = []
+        workflow_definition: WorkflowDefinitionRecord | None = None
+        if pipeline_steps is not None:
+            if not 1 <= len(pipeline_steps) <= max_pipeline_steps:
+                raise ValueError(
+                    f"Pipeline tasks require between 1 and {max_pipeline_steps} workflow steps"
+                )
+            for index, step in enumerate(pipeline_steps, start=1):
+                step_workflow_id = str(step.get("workflow_id") or "").strip()
+                if not step_workflow_id and step.get("workflow_definition") is None:
+                    raise ValueError(f"Pipeline step {index} requires workflow_id")
+                step_key = str(step.get("step_key") or f"workflow_{index}").strip()
+                step_name = str(step.get("step_name") or f"Workflow {index}").strip()
+                definition = step.get("workflow_definition")
+                if definition is None:
+                    definition = self._resolve_workflow_definition_in_connection(
+                        connection,
+                        step_workflow_id,
+                        step.get("workflow_version"),
+                    )
+                resolved_pipeline_steps.append((index, step_key, step_name, definition, step))
+        else:
+            workflow_definition = self._resolve_workflow_definition_in_connection(
+                connection,
+                workflow_id,
+                workflow_version,
+            )
+
+        task_id = str(uuid4())
+        now = current_timestamp()
+        event_payload: dict[str, Any] = {"title": title, "project_id": project_id}
+        if resolved_pipeline_steps:
+            connection.execute(
+                """
+                INSERT INTO tasks (
+                  id,
+                  project_id,
+                  title,
+                  description,
+                  status,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    project_id,
+                    title,
+                    description,
+                    TASK_STATUS_CREATED,
+                    now,
+                    now,
+                ),
+            )
+            event_payload["execution_mode"] = "pipeline"
+            event_payload["pipeline_steps"] = [
+                {
+                    "step_order": step_order,
+                    "step_key": step_key,
+                    "step_name": step_name,
+                    "workflow_id": definition.id,
+                    "workflow_version": definition.version,
+                    "workflow_sha256": definition.sha256,
+                    "plan_step_id": step.get("plan_step_id"),
+                    "needs": step.get("needs") or [],
+                }
+                for step_order, step_key, step_name, definition, step in resolved_pipeline_steps
+            ]
+            for step_order, step_key, step_name, definition, step in resolved_pipeline_steps:
+                connection.execute(
+                    """
+                    INSERT INTO task_pipeline_steps (
+                      id,
+                      task_id,
+                      step_order,
+                      step_key,
+                      step_name,
+                      workflow_id,
+                      workflow_version,
+                      workflow_sha256,
+                      plan_step_id,
+                      instructions,
+                      expected_output,
+                      needs_json,
+                      metadata_json,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid4()),
+                        task_id,
+                        step_order,
+                        step_key,
+                        step_name,
+                        definition.id,
+                        definition.version,
+                        definition.sha256,
+                        step.get("plan_step_id"),
+                        step.get("instructions"),
+                        step.get("expected_output"),
+                        _json_dumps_any(step.get("needs") or []),
+                        _json_dumps(step.get("metadata")),
+                        now,
+                        now,
+                    ),
+                )
+        else:
+            assert workflow_definition is not None
+            connection.execute(
+                """
+                INSERT INTO tasks (
+                  id,
+                  project_id,
+                  title,
+                  description,
+                  status,
+                  workflow_definition_id,
+                  workflow_definition_version,
+                  workflow_definition_sha256,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task_id,
+                    project_id,
+                    title,
+                    description,
+                    TASK_STATUS_CREATED,
+                    workflow_definition.id,
+                    workflow_definition.version,
+                    workflow_definition.sha256,
+                    now,
+                    now,
+                ),
+            )
+        self._append_event_in_connection(
+            connection,
+            task_id,
+            "TASK_CREATED",
+            "Task created",
+            event_payload,
+        )
+        row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row)
+
     def create_task(
         self,
         title: str,
@@ -4620,139 +5273,18 @@ class TaskRepository:
             project_id = self.ensure_default_project().id
         elif self.get_project(project_id) is None:
             raise ValueError(f"Project not found: {project_id}")
-
-        if pipeline_steps is not None and (workflow_id is not None or workflow_version is not None):
-            raise ValueError("Task cannot specify both workflow and pipeline")
-
-        resolved_pipeline_steps: list[tuple[int, str, str, WorkflowDefinitionRecord]] = []
-        workflow_definition: WorkflowDefinitionRecord | None = None
-        if pipeline_steps is not None:
-            if not 1 <= len(pipeline_steps) <= 8:
-                raise ValueError("Pipeline tasks require between 1 and 8 workflow steps")
-            for index, step in enumerate(pipeline_steps, start=1):
-                step_workflow_id = str(step.get("workflow_id") or "").strip()
-                if not step_workflow_id:
-                    raise ValueError(f"Pipeline step {index} requires workflow_id")
-                step_key = str(step.get("step_key") or f"workflow_{index}").strip()
-                step_name = str(step.get("step_name") or f"Workflow {index}").strip()
-                definition = self._resolve_workflow_definition(
-                    step_workflow_id,
-                    step.get("workflow_version"),
-                )
-                resolved_pipeline_steps.append((index, step_key, step_name, definition))
-        else:
-            workflow_definition = self._resolve_workflow_definition(workflow_id, workflow_version)
-
-        task_id = str(uuid4())
-        now = current_timestamp()
-        event_payload: dict[str, Any] = {"title": title, "project_id": project_id}
+        self.ensure_builtin_workflow_definitions()
         with open_connection(self.sqlite_path) as connection:
-            if resolved_pipeline_steps:
-                connection.execute(
-                    """
-                    INSERT INTO tasks (
-                      id,
-                      project_id,
-                      title,
-                      description,
-                      status,
-                      created_at,
-                      updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        task_id,
-                        project_id,
-                        title,
-                        description,
-                        TASK_STATUS_CREATED,
-                        now,
-                        now,
-                    ),
-                )
-                event_payload["execution_mode"] = "pipeline"
-                event_payload["pipeline_steps"] = [
-                    {
-                        "step_order": step_order,
-                        "step_key": step_key,
-                        "step_name": step_name,
-                        "workflow_id": definition.id,
-                        "workflow_version": definition.version,
-                        "workflow_sha256": definition.sha256,
-                    }
-                    for step_order, step_key, step_name, definition in resolved_pipeline_steps
-                ]
-                for step_order, step_key, step_name, definition in resolved_pipeline_steps:
-                    connection.execute(
-                        """
-                        INSERT INTO task_pipeline_steps (
-                          id,
-                          task_id,
-                          step_order,
-                          step_key,
-                          step_name,
-                          workflow_id,
-                          workflow_version,
-                          workflow_sha256,
-                          created_at,
-                          updated_at
-                        )
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            str(uuid4()),
-                            task_id,
-                            step_order,
-                            step_key,
-                            step_name,
-                            definition.id,
-                            definition.version,
-                            definition.sha256,
-                            now,
-                            now,
-                        ),
-                    )
-            else:
-                assert workflow_definition is not None
-                connection.execute(
-                    """
-                    INSERT INTO tasks (
-                      id,
-                      project_id,
-                      title,
-                      description,
-                      status,
-                      workflow_definition_id,
-                      workflow_definition_version,
-                      workflow_definition_sha256,
-                      created_at,
-                      updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        task_id,
-                        project_id,
-                        title,
-                        description,
-                        TASK_STATUS_CREATED,
-                        workflow_definition.id,
-                        workflow_definition.version,
-                        workflow_definition.sha256,
-                        now,
-                        now,
-                    ),
-                )
-            self._append_event_in_connection(
+            return self._create_task_in_connection(
                 connection,
-                task_id,
-                "TASK_CREATED",
-                "Task created",
-                event_payload,
+                title=title,
+                description=description,
+                project_id=project_id,
+                workflow_id=workflow_id,
+                workflow_version=workflow_version,
+                pipeline_steps=pipeline_steps,
+                max_pipeline_steps=8,
             )
-            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        return _task_from_row(row)
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         with open_connection(self.sqlite_path) as connection:

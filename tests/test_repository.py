@@ -24,7 +24,6 @@ from app.db.repository import (
     PROJECT_AGENT_STATE_IDLE,
     RESOURCE_LOCK_ACTIVE,
     RESOURCE_LOCK_RELEASED,
-    ResourceLockConflictError,
     RUNTIME_COMPONENT_FAILED,
     RUNTIME_COMPONENT_OK,
     RUNTIME_COMPONENT_STALE,
@@ -33,7 +32,6 @@ from app.db.repository import (
     SIDE_EFFECT_COMPLETED,
     SIDE_EFFECT_RUNNING,
     TASK_STATUS_RUNNING,
-    WORKFLOW_RUN_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
@@ -41,11 +39,13 @@ from app.db.repository import (
     WORK_ITEM_STATUS_APPROVED,
     WORK_ITEM_STATUS_AWAITING_APPROVAL,
     WORK_ITEM_STATUS_DRAFT,
-    WorkItemMaterializationNotImplementedError,
-    WorkItemPlanConflictError,
+    WORK_ITEM_STATUS_RUNNING,
+    WORKFLOW_RUN_SUCCEEDED,
+    ResourceLockConflictError,
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
+    WorkItemPlanConflictError,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
@@ -140,7 +140,7 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
         assert connection.execute("SELECT COUNT(*) FROM resource_locks").fetchone()[0] == 0
 
 
-def test_repository_work_item_plan_versions_approve_reject_and_materialize_placeholder(sqlite_path):
+def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(project_id=project.id, title="Plan twice")
@@ -160,8 +160,43 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize_place
 
     with pytest.raises(WorkItemPlanConflictError):
         repository.reject_work_item_plan(work_item.id, second.plan.id)
-    with pytest.raises(WorkItemMaterializationNotImplementedError):
-        repository.materialize_work_item_plan_placeholder(work_item.id, second.plan.id)
+
+    result = repository.materialize_work_item_plan(work_item.id, second.plan.id)
+    assert result.created is True
+    assert result.work_item_id == work_item.id
+    assert result.plan_id == second.plan.id
+    assert result.task_id
+    assert result.pipeline_step_ids
+    assert len([link for link in result.links if link.link_type == "single_pipeline_task"]) == 1
+
+    materialized_plan = repository.get_work_item_plan(second.plan.id)
+    assert materialized_plan is not None
+    assert materialized_plan.status == "materialized"
+    refreshed_work_item = repository.get_work_item(work_item.id)
+    assert refreshed_work_item is not None
+    assert refreshed_work_item.status == WORK_ITEM_STATUS_RUNNING
+
+    task_detail = repository.get_task_detail(result.task_id)
+    assert task_detail is not None
+    assert task_detail.task.project_id == project.id
+    assert task_detail.task.status == "CREATED"
+    assert task_detail.pipeline_steps
+    first_pipeline_step = task_detail.pipeline_steps[0]
+    first_plan_step = second.steps[0]
+    assert first_pipeline_step.plan_step_id == first_plan_step.id
+    assert first_pipeline_step.instructions == first_plan_step.description
+    assert first_pipeline_step.expected_output == first_plan_step.expected_output
+    assert first_pipeline_step.metadata is not None
+    assert first_pipeline_step.metadata["workItemId"] == work_item.id
+    assert first_pipeline_step.metadata["planId"] == second.plan.id
+    assert first_pipeline_step.metadata["acceptanceCriteria"] == first_plan_step.acceptance_criteria
+    assert first_pipeline_step.metadata["verificationStrategy"] == first_plan_step.verification_strategy
+
+    repeat = repository.materialize_work_item_plan(work_item.id, second.plan.id)
+    assert repeat.created is False
+    assert repeat.task_id == result.task_id
+    assert repeat.pipeline_step_ids == result.pipeline_step_ids
+    assert [task.id for task in repository.list_tasks(project_id=project.id)] == [result.task_id]
 
     third = repository.generate_rule_only_work_item_plan(work_item.id)
     rejected = repository.reject_work_item_plan(work_item.id, third.plan.id)
@@ -907,6 +942,53 @@ def test_repository_creates_pipeline_task_with_three_steps(sqlite_path):
     ]
     assert {step.workflow_id for step in detail.pipeline_steps} == {"default_builtin"}
     assert detail.events[0].payload["execution_mode"] == "pipeline"
+
+
+def test_repository_materialization_preserves_dependencies_and_human_gate(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Plan with gate",
+        description="Implement a multi-step change touching API persistence and verification.",
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id)
+    gated_step = approved.steps[1]
+
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE work_item_plan_steps
+            SET human_gate_required = 1,
+                process_phase_name = 'Verification',
+                process_phase_id = 'verification',
+                dependencies_json = ?
+            WHERE id = ?
+            """,
+            ('["step-1"]', gated_step.id),
+        )
+
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    task_detail = repository.get_task_detail(result.task_id)
+    assert task_detail is not None
+    step_keys = [step.step_key for step in task_detail.pipeline_steps]
+    assert f"gate_before_{gated_step.step_key}" in step_keys
+    gated_pipeline_step = next(
+        step for step in task_detail.pipeline_steps if step.plan_step_id == gated_step.id
+    )
+    assert gated_pipeline_step.workflow_id == "verification_autofix"
+    assert gated_pipeline_step.needs == [f"gate_before_{gated_step.step_key}"]
+    assert gated_pipeline_step.metadata is not None
+    assert gated_pipeline_step.metadata["nodeType"] == "verification_step"
+    gate_step = next(
+        step for step in task_detail.pipeline_steps if step.step_key == f"gate_before_{gated_step.step_key}"
+    )
+    assert gate_step.workflow_id == "diff_review_with_human_gate"
+    assert gate_step.needs == ["step-1"]
+    assert gate_step.metadata is not None
+    assert gate_step.metadata["nodeType"] == "human_gate"
+    assert gate_step.metadata["gatedPlanStepId"] == gated_step.id
 
 
 def test_repository_creates_real_four_stage_pipeline_task(sqlite_path):

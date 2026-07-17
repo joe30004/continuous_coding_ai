@@ -114,9 +114,15 @@ CREATE TABLE IF NOT EXISTS task_pipeline_steps (
   workflow_id TEXT NOT NULL,
   workflow_version TEXT NOT NULL,
   workflow_sha256 TEXT NOT NULL,
+  plan_step_id TEXT,
+  instructions TEXT,
+  expected_output TEXT,
+  needs_json TEXT NOT NULL DEFAULT '[]',
+  metadata_json TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
   UNIQUE(task_id, step_order)
 );
 
@@ -522,12 +528,14 @@ CREATE TABLE IF NOT EXISTS work_item_task_links (
   plan_id TEXT NOT NULL,
   plan_step_id TEXT,
   task_id TEXT NOT NULL,
+  pipeline_step_id TEXT,
   link_type TEXT NOT NULL,
   created_at TEXT NOT NULL,
   FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
   FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
   FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
-  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+  FOREIGN KEY(pipeline_step_id) REFERENCES task_pipeline_steps(id) ON DELETE SET NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
@@ -789,16 +797,39 @@ def _migrate_task_pipeline_steps_table(connection) -> None:
           workflow_id TEXT NOT NULL,
           workflow_version TEXT NOT NULL,
           workflow_sha256 TEXT NOT NULL,
+          plan_step_id TEXT,
+          instructions TEXT,
+          expected_output TEXT,
+          needs_json TEXT NOT NULL DEFAULT '[]',
+          metadata_json TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
           FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
           UNIQUE(task_id, step_order)
         )
         """
     )
+    for column_name, column_type in (
+        ("plan_step_id", "TEXT"),
+        ("instructions", "TEXT"),
+        ("expected_output", "TEXT"),
+        ("needs_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ("metadata_json", "TEXT"),
+    ):
+        if not _table_has_column(connection, "task_pipeline_steps", column_name):
+            connection.execute(f"ALTER TABLE task_pipeline_steps ADD COLUMN {column_name} {column_type}")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_task_order "
         "ON task_pipeline_steps(task_id, step_order)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_plan_step "
+        "ON task_pipeline_steps(plan_step_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_task_pipeline_steps_task_key "
+        "ON task_pipeline_steps(task_id, step_key)"
     )
 
 
@@ -1374,12 +1405,14 @@ def _migrate_work_item_tables(connection) -> None:
           plan_id TEXT NOT NULL,
           plan_step_id TEXT,
           task_id TEXT NOT NULL,
+          pipeline_step_id TEXT,
           link_type TEXT NOT NULL,
           created_at TEXT NOT NULL,
           FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
           FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
           FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
-          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(pipeline_step_id) REFERENCES task_pipeline_steps(id) ON DELETE SET NULL
         )
         """
     )
@@ -1403,6 +1436,8 @@ def _migrate_work_item_tables(connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_work_item_plan_steps_plan_order "
         "ON work_item_plan_steps(plan_id, delivery_phase_order, process_phase_order, step_order)"
     )
+    if not _table_has_column(connection, "work_item_task_links", "pipeline_step_id"):
+        connection.execute("ALTER TABLE work_item_task_links ADD COLUMN pipeline_step_id TEXT")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item "
         "ON work_item_task_links(work_item_id)"
@@ -1410,6 +1445,24 @@ def _migrate_work_item_tables(connection) -> None:
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_task "
         "ON work_item_task_links(task_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_plan "
+        "ON work_item_task_links(plan_id, link_type)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_pipeline_step "
+        "ON work_item_task_links(pipeline_step_id)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_task_links_single_pipeline_task "
+        "ON work_item_task_links(plan_id, link_type) "
+        "WHERE plan_step_id IS NULL AND link_type = 'single_pipeline_task'"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_task_links_plan_step "
+        "ON work_item_task_links(plan_id, plan_step_id, link_type) "
+        "WHERE plan_step_id IS NOT NULL"
     )
 
 

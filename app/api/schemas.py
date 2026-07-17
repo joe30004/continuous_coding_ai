@@ -113,9 +113,26 @@ class RejectWorkItemPlanRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
 
 
+class WorkItemTaskLinkResponse(BaseModel):
+    id: str
+    work_item_id: str
+    plan_id: str
+    plan_step_id: str | None
+    task_id: str
+    pipeline_step_id: str | None
+    link_type: str
+    created_at: str
+
+
 class MaterializeWorkItemPlanResponse(BaseModel):
     status: str
     message: str
+    work_item_id: str
+    plan_id: str
+    task_ids: list[str]
+    pipeline_step_ids: list[str]
+    created: bool
+    links: list[WorkItemTaskLinkResponse]
 
 
 class CreateTaskPipelineStepRequest(BaseModel):
@@ -267,6 +284,11 @@ class TaskPipelineStepResponse(BaseModel):
     workflow_id: str
     workflow_version: str
     workflow_sha256: str
+    plan_step_id: str | None
+    instructions: str | None
+    expected_output: str | None
+    needs: list[str]
+    metadata: dict[str, Any] | None
     created_at: str
     updated_at: str
 

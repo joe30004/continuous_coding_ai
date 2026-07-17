@@ -162,7 +162,7 @@ def create_project_task(
 
 
 
-def test_project_work_item_plan_api_persists_approves_and_blocks_materialize(sqlite_path):
+def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(
         "/projects",
@@ -213,11 +213,51 @@ def test_project_work_item_plan_api_persists_approves_and_blocks_materialize(sql
     materialize_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
     )
-    assert materialize_response.status_code == 501
-    assert materialize_response.json()["detail"]["status"] == "not_implemented"
+    assert materialize_response.status_code == 200
+    materialized = materialize_response.json()
+    assert materialized["status"] == "materialized"
+    assert materialized["work_item_id"] == work_item["id"]
+    assert materialized["plan_id"] == plan_id
+    assert materialized["created"] is True
+    assert len(materialized["task_ids"]) == 1
+    assert materialized["pipeline_step_ids"]
+    assert materialized["links"]
+
+    repeat_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    )
+    assert repeat_response.status_code == 200
+    repeat = repeat_response.json()
+    assert repeat["status"] == "already_materialized"
+    assert repeat["created"] is False
+    assert repeat["task_ids"] == materialized["task_ids"]
+    assert repeat["pipeline_step_ids"] == materialized["pipeline_step_ids"]
 
     repository = TaskRepository(sqlite_path)
-    assert repository.list_tasks(project_id=project["id"]) == []
+    tasks = repository.list_tasks(project_id=project["id"])
+    assert [task.id for task in tasks] == materialized["task_ids"]
+
+
+def test_project_work_item_plan_api_rejects_unapproved_materialize(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Planning Project", "repo_path": "/repo/planning"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement planning"},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+
+    materialize_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{detail['plan']['id']}/materialize"
+    )
+
+    assert materialize_response.status_code == 409
+    assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
 
 def test_project_work_item_api_cross_project_access_returns_404(sqlite_path):
