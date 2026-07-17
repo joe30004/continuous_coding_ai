@@ -20,6 +20,14 @@ from app.db.schema import (
 )
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
+from requirement_planning.agents.conversion import to_json_safe
+from requirement_planning.core import (
+    FinalPlan,
+    PlanStepDraft,
+    RequirementInput,
+    plan_requirement_rule_only,
+    validate_plan,
+)
 from app.workflows.loader import (
     BUILTIN_WORKFLOW_PATHS,
     load_workflow_yaml_text,
@@ -169,6 +177,40 @@ APPROVAL_TERMINAL_STATUSES = {
     APPROVAL_STATUS_EXPIRED,
 }
 
+WORK_ITEM_STATUS_DRAFT = "draft"
+WORK_ITEM_STATUS_PLANNING = "planning"
+WORK_ITEM_STATUS_AWAITING_APPROVAL = "awaiting_approval"
+WORK_ITEM_STATUS_APPROVED = "approved"
+WORK_ITEM_STATUS_MATERIALIZING = "materializing"
+WORK_ITEM_STATUS_RUNNING = "running"
+WORK_ITEM_STATUS_COMPLETED = "completed"
+WORK_ITEM_STATUS_FAILED = "failed"
+WORK_ITEM_STATUS_CANCELLED = "cancelled"
+WORK_ITEM_STATUSES = {
+    WORK_ITEM_STATUS_DRAFT,
+    WORK_ITEM_STATUS_PLANNING,
+    WORK_ITEM_STATUS_AWAITING_APPROVAL,
+    WORK_ITEM_STATUS_APPROVED,
+    WORK_ITEM_STATUS_MATERIALIZING,
+    WORK_ITEM_STATUS_RUNNING,
+    WORK_ITEM_STATUS_COMPLETED,
+    WORK_ITEM_STATUS_FAILED,
+    WORK_ITEM_STATUS_CANCELLED,
+}
+
+WORK_ITEM_PLAN_STATUS_PROPOSED = "proposed"
+WORK_ITEM_PLAN_STATUS_APPROVED = "approved"
+WORK_ITEM_PLAN_STATUS_REJECTED = "rejected"
+WORK_ITEM_PLAN_STATUS_SUPERSEDED = "superseded"
+WORK_ITEM_PLAN_STATUS_MATERIALIZED = "materialized"
+WORK_ITEM_PLAN_STATUSES = {
+    WORK_ITEM_PLAN_STATUS_PROPOSED,
+    WORK_ITEM_PLAN_STATUS_APPROVED,
+    WORK_ITEM_PLAN_STATUS_REJECTED,
+    WORK_ITEM_PLAN_STATUS_SUPERSEDED,
+    WORK_ITEM_PLAN_STATUS_MATERIALIZED,
+}
+
 RESOURCE_LOCK_ACTIVE = "ACTIVE"
 RESOURCE_LOCK_RELEASED = "RELEASED"
 RESOURCE_LOCK_EXPIRED = "EXPIRED"
@@ -304,6 +346,80 @@ class TaskDetail:
     pipeline_steps: list[TaskPipelineStepRecord]
     workflow_runs: list[WorkflowRunRecord]
     workflow_node_runs: list[WorkflowNodeRunRecord]
+
+
+@dataclass(frozen=True)
+class WorkItemRecord:
+    id: str
+    project_id: str
+    title: str
+    description: str | None
+    source: str
+    requester: str | None
+    status: str
+    current_plan_id: str | None
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemPlanRecord:
+    id: str
+    work_item_id: str
+    version: int
+    status: str
+    requirement_summary: str
+    complexity_size: str
+    complexity_score: int
+    complexity: dict[str, Any]
+    decomposition_strategy: str
+    open_questions: list[Any]
+    risks: list[Any]
+    human_gates: list[Any]
+    raw_plan: dict[str, Any]
+    validation_status: str
+    validation_errors: list[Any] | None
+    created_by: str | None
+    created_at: str
+    updated_at: str
+    approved_at: str | None
+    rejected_at: str | None
+    superseded_at: str | None
+
+
+@dataclass(frozen=True)
+class WorkItemPlanStepRecord:
+    id: str
+    plan_id: str
+    step_key: str
+    title: str
+    description: str
+    step_order: int
+    delivery_phase_id: str | None
+    delivery_phase_name: str | None
+    delivery_phase_order: int | None
+    process_phase_id: str | None
+    process_phase_name: str | None
+    process_phase_order: int | None
+    expected_output: str
+    acceptance_criteria: list[Any]
+    dependencies: list[str]
+    suggested_task_type: str | None
+    affected_areas: list[Any] | None
+    verification_strategy: list[Any]
+    risk_level: str
+    human_gate_required: bool
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemPlanDetail:
+    work_item: WorkItemRecord
+    plan: WorkItemPlanRecord
+    steps: list[WorkItemPlanStepRecord]
 
 
 @dataclass(frozen=True)
@@ -657,6 +773,22 @@ class TaskTemplateNotFoundError(ValueError):
     pass
 
 
+class WorkItemNotFoundError(ValueError):
+    pass
+
+
+class WorkItemPlanNotFoundError(ValueError):
+    pass
+
+
+class WorkItemPlanConflictError(ValueError):
+    pass
+
+
+class WorkItemMaterializationNotImplementedError(RuntimeError):
+    pass
+
+
 def current_timestamp() -> str:
     return datetime.now(SHANGHAI_TZ).isoformat(timespec="seconds")
 
@@ -763,6 +895,10 @@ def _bound_json(value: Any) -> Any:
 
 def _json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(value, ensure_ascii=False) if value is not None else None
+
+
+def _json_dumps_any(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False)
 
 
 def _bounded_json_dumps(value: dict[str, Any] | None) -> str | None:
@@ -1055,6 +1191,113 @@ def _task_pipeline_step_from_row(row: Any) -> TaskPipelineStepRecord:
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
+
+
+def _work_item_from_row(row: Any) -> WorkItemRecord:
+    return WorkItemRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        title=row["title"],
+        description=row["description"],
+        source=row["source"],
+        requester=row["requester"],
+        status=row["status"],
+        current_plan_id=row["current_plan_id"],
+        metadata=_decode_json(row["metadata_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_plan_from_row(row: Any) -> WorkItemPlanRecord:
+    return WorkItemPlanRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        version=int(row["version"]),
+        status=row["status"],
+        requirement_summary=row["requirement_summary"],
+        complexity_size=row["complexity_size"],
+        complexity_score=int(row["complexity_score"]),
+        complexity=_decode_json(row["complexity_json"]) or {},
+        decomposition_strategy=row["decomposition_strategy"],
+        open_questions=_decode_json_any(row["open_questions_json"]) or [],
+        risks=_decode_json_any(row["risks_json"]) or [],
+        human_gates=_decode_json_any(row["human_gates_json"]) or [],
+        raw_plan=_decode_json(row["raw_plan_json"]) or {},
+        validation_status=row["validation_status"],
+        validation_errors=_decode_json_any(row["validation_errors_json"]),
+        created_by=row["created_by"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+        approved_at=_format_optional_timestamp(row["approved_at"]),
+        rejected_at=_format_optional_timestamp(row["rejected_at"]),
+        superseded_at=_format_optional_timestamp(row["superseded_at"]),
+    )
+
+
+def _work_item_plan_step_from_row(row: Any) -> WorkItemPlanStepRecord:
+    return WorkItemPlanStepRecord(
+        id=row["id"],
+        plan_id=row["plan_id"],
+        step_key=row["step_key"],
+        title=row["title"],
+        description=row["description"],
+        step_order=int(row["step_order"]),
+        delivery_phase_id=row["delivery_phase_id"],
+        delivery_phase_name=row["delivery_phase_name"],
+        delivery_phase_order=row["delivery_phase_order"],
+        process_phase_id=row["process_phase_id"],
+        process_phase_name=row["process_phase_name"],
+        process_phase_order=row["process_phase_order"],
+        expected_output=row["expected_output"],
+        acceptance_criteria=_decode_json_any(row["acceptance_criteria_json"]) or [],
+        dependencies=_decode_json_any(row["dependencies_json"]) or [],
+        suggested_task_type=row["suggested_task_type"],
+        affected_areas=_decode_json_any(row["affected_areas_json"]),
+        verification_strategy=_decode_json_any(row["verification_strategy_json"]) or [],
+        risk_level=row["risk_level"],
+        human_gate_required=bool(row["human_gate_required"]),
+        metadata=_decode_json(row["metadata_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _validate_work_item_plan_steps(steps: list[PlanStepDraft]) -> None:
+    if not steps:
+        raise ValueError("Plan must define at least one step")
+    step_ids: set[str] = set()
+    for step in steps:
+        step_key = step.id.strip()
+        if not step_key:
+            raise ValueError("Plan step id is required")
+        if step_key in step_ids:
+            raise ValueError(f"Duplicate plan step id: {step_key}")
+        step_ids.add(step_key)
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+    dependencies_by_step = {step.id: list(step.dependencies) for step in steps}
+    for step_id, dependencies in dependencies_by_step.items():
+        for dependency in dependencies:
+            if dependency == step_id:
+                raise ValueError(f"Plan step cannot depend on itself: {step_id}")
+            if dependency not in step_ids:
+                raise ValueError(f"Plan step {step_id} depends on missing step: {dependency}")
+
+    def visit(step_id: str) -> None:
+        if step_id in visited:
+            return
+        if step_id in visiting:
+            raise ValueError(f"Plan step dependencies contain a cycle at: {step_id}")
+        visiting.add(step_id)
+        for dependency in dependencies_by_step[step_id]:
+            visit(dependency)
+        visiting.remove(step_id)
+        visited.add(step_id)
+
+    for step_id in step_ids:
+        visit(step_id)
 
 
 def _task_template_from_row(row: Any) -> TaskTemplateRecord:
@@ -1435,6 +1678,518 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
         return [_project_from_row(row) for row in rows]
+
+    def create_work_item(
+        self,
+        *,
+        project_id: str,
+        title: str,
+        description: str | None = None,
+        source: str = "manual",
+        requester: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> WorkItemRecord:
+        work_item_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            project = connection.execute(
+                "SELECT * FROM projects WHERE id = ?",
+                (project_id,),
+            ).fetchone()
+            if project is None:
+                raise WorkItemNotFoundError(f"Project not found: {project_id}")
+            connection.execute(
+                """
+                INSERT INTO work_items (
+                  id,
+                  project_id,
+                  title,
+                  description,
+                  source,
+                  requester,
+                  status,
+                  current_plan_id,
+                  metadata_json,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)
+                """,
+                (
+                    work_item_id,
+                    project_id,
+                    title,
+                    description,
+                    source,
+                    requester,
+                    WORK_ITEM_STATUS_DRAFT,
+                    _json_dumps(metadata),
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+        return _work_item_from_row(row)
+
+    def get_work_item(self, work_item_id: str) -> WorkItemRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+        return _work_item_from_row(row) if row else None
+
+    def list_work_items(
+        self,
+        project_id: str,
+        *,
+        status: str | None = None,
+        limit: int = 50,
+    ) -> list[WorkItemRecord]:
+        limit = max(1, min(limit, 200))
+        with open_connection(self.sqlite_path) as connection:
+            if status is None:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM work_items
+                    WHERE project_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, limit),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT * FROM work_items
+                    WHERE project_id = ? AND status = ?
+                    ORDER BY created_at DESC
+                    LIMIT ?
+                    """,
+                    (project_id, status, limit),
+                ).fetchall()
+        return [_work_item_from_row(row) for row in rows]
+
+    def update_work_item_status(self, work_item_id: str, status: str) -> WorkItemRecord:
+        if status not in WORK_ITEM_STATUSES:
+            raise ValueError(f"Unsupported work item status: {status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_items
+                SET status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, now, work_item_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+        return _work_item_from_row(row)
+
+    def set_current_work_item_plan(self, work_item_id: str, plan_id: str | None) -> WorkItemRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            if plan_id is not None:
+                plan = connection.execute(
+                    "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                    (plan_id, work_item_id),
+                ).fetchone()
+                if plan is None:
+                    raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            cursor = connection.execute(
+                """
+                UPDATE work_items
+                SET current_plan_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (plan_id, now, work_item_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+        return _work_item_from_row(row)
+
+    def generate_rule_only_work_item_plan(
+        self,
+        work_item_id: str,
+        *,
+        created_by: str | None = "rule_only",
+    ) -> WorkItemPlanDetail:
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            work_item_row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if work_item_row is None:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            work_item = _work_item_from_row(work_item_row)
+            now = current_timestamp()
+            connection.execute(
+                "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
+                (WORK_ITEM_STATUS_PLANNING, now, work_item_id),
+            )
+            requirement = RequirementInput(
+                id=work_item.id,
+                title=work_item.title,
+                description=work_item.description or "",
+                requester=work_item.requester,
+                source=work_item.source,
+                metadata=work_item.metadata or {},
+            )
+            final_plan = plan_requirement_rule_only(requirement)
+            validation = validate_plan(final_plan)
+            if not validation.ok:
+                errors = "; ".join(issue.message for issue in validation.errors)
+                raise ValueError(errors or "Generated plan failed validation")
+            _validate_work_item_plan_steps(final_plan.decomposition.steps)
+            plan_id = str(uuid4())
+            version_row = connection.execute(
+                "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM work_item_plans WHERE work_item_id = ?",
+                (work_item_id,),
+            ).fetchone()
+            version = int(version_row["next_version"])
+            self._insert_work_item_plan_in_connection(
+                connection,
+                plan_id=plan_id,
+                work_item_id=work_item_id,
+                version=version,
+                final_plan=final_plan,
+                status=WORK_ITEM_PLAN_STATUS_PROPOSED,
+                created_by=created_by,
+                now=now,
+            )
+            self._insert_work_item_plan_steps_in_connection(
+                connection,
+                plan_id=plan_id,
+                final_plan=final_plan,
+                now=now,
+            )
+            connection.execute(
+                """
+                UPDATE work_items
+                SET current_plan_id = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (plan_id, WORK_ITEM_STATUS_AWAITING_APPROVAL, now, work_item_id),
+            )
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            return detail
+
+    def _insert_work_item_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        plan_id: str,
+        work_item_id: str,
+        version: int,
+        final_plan: FinalPlan,
+        status: str,
+        created_by: str | None,
+        now: str,
+    ) -> None:
+        raw_plan = to_json_safe(final_plan)
+        validation = final_plan.validation or validate_plan(final_plan)
+        validation_errors = to_json_safe(validation.errors) if validation.errors else None
+        connection.execute(
+            """
+            INSERT INTO work_item_plans (
+              id,
+              work_item_id,
+              version,
+              status,
+              requirement_summary,
+              complexity_size,
+              complexity_score,
+              complexity_json,
+              decomposition_strategy,
+              open_questions_json,
+              risks_json,
+              human_gates_json,
+              raw_plan_json,
+              validation_status,
+              validation_errors_json,
+              created_by,
+              created_at,
+              updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan_id,
+                work_item_id,
+                version,
+                status,
+                final_plan.requirement_summary,
+                final_plan.complexity.size,
+                int(final_plan.complexity.score),
+                _json_dumps_any(to_json_safe(final_plan.complexity)),
+                final_plan.decomposition.strategy,
+                _json_dumps_any(to_json_safe(final_plan.open_questions)),
+                _json_dumps_any(to_json_safe(final_plan.risks)),
+                _json_dumps_any(to_json_safe(final_plan.human_gates)),
+                _json_dumps_any(raw_plan),
+                "ok" if validation.ok else "failed",
+                _json_dumps_any(validation_errors) if validation_errors is not None else None,
+                created_by,
+                now,
+                now,
+            ),
+        )
+
+    def _insert_work_item_plan_steps_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        plan_id: str,
+        final_plan: FinalPlan,
+        now: str,
+    ) -> None:
+        delivery_by_id = {phase.id: phase for phase in final_plan.decomposition.delivery_phases}
+        process_by_id = {phase.id: phase for phase in final_plan.decomposition.process_phases}
+        for step in final_plan.decomposition.steps:
+            delivery_phase = delivery_by_id.get(step.delivery_phase_id or "")
+            process_phase = process_by_id.get(step.process_phase_id or "")
+            connection.execute(
+                """
+                INSERT INTO work_item_plan_steps (
+                  id,
+                  plan_id,
+                  step_key,
+                  title,
+                  description,
+                  step_order,
+                  delivery_phase_id,
+                  delivery_phase_name,
+                  delivery_phase_order,
+                  process_phase_id,
+                  process_phase_name,
+                  process_phase_order,
+                  expected_output,
+                  acceptance_criteria_json,
+                  dependencies_json,
+                  suggested_task_type,
+                  affected_areas_json,
+                  verification_strategy_json,
+                  risk_level,
+                  human_gate_required,
+                  metadata_json,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    plan_id,
+                    step.id,
+                    step.title,
+                    step.description,
+                    int(step.order),
+                    delivery_phase.id if delivery_phase else None,
+                    delivery_phase.name if delivery_phase else None,
+                    delivery_phase.order if delivery_phase else None,
+                    process_phase.id if process_phase else None,
+                    process_phase.name if process_phase else None,
+                    process_phase.order if process_phase else None,
+                    step.expected_output,
+                    _json_dumps_any(to_json_safe(step.acceptance_criteria)),
+                    _json_dumps_any(to_json_safe(step.dependencies)),
+                    step.suggested_task_type,
+                    _json_dumps_any(to_json_safe(step.affected_areas)),
+                    _json_dumps_any(to_json_safe(step.verification_strategy)),
+                    step.risk_level,
+                    1 if step.human_gate_required else 0,
+                    None,
+                    now,
+                    now,
+                ),
+            )
+
+    def get_work_item_plan(self, plan_id: str) -> WorkItemPlanRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+        return _work_item_plan_from_row(row) if row else None
+
+    def list_work_item_plans(self, work_item_id: str) -> list[WorkItemPlanRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_plans
+                WHERE work_item_id = ?
+                ORDER BY version DESC
+                """,
+                (work_item_id,),
+            ).fetchall()
+        return [_work_item_plan_from_row(row) for row in rows]
+
+    def get_work_item_plan_detail(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemPlanDetail | None:
+        with open_connection(self.sqlite_path) as connection:
+            return self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+
+    def _get_work_item_plan_detail_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemPlanDetail | None:
+        work_item_row = connection.execute(
+            "SELECT * FROM work_items WHERE id = ?",
+            (work_item_id,),
+        ).fetchone()
+        plan_row = connection.execute(
+            "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+            (plan_id, work_item_id),
+        ).fetchone()
+        if work_item_row is None or plan_row is None:
+            return None
+        step_rows = connection.execute(
+            """
+            SELECT * FROM work_item_plan_steps
+            WHERE plan_id = ?
+            ORDER BY
+              delivery_phase_order IS NOT NULL,
+              delivery_phase_order,
+              process_phase_order IS NOT NULL,
+              process_phase_order,
+              step_order
+            """,
+            (plan_id,),
+        ).fetchall()
+        return WorkItemPlanDetail(
+            work_item=_work_item_from_row(work_item_row),
+            plan=_work_item_plan_from_row(plan_row),
+            steps=[_work_item_plan_step_from_row(row) for row in step_rows],
+        )
+
+    def approve_work_item_plan(self, work_item_id: str, plan_id: str) -> WorkItemPlanDetail:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            plan_row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if plan_row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            plan = _work_item_plan_from_row(plan_row)
+            if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
+                raise WorkItemPlanConflictError("Only proposed work item plans can be approved")
+            connection.execute(
+                """
+                UPDATE work_item_plans
+                SET status = ?, superseded_at = ?, updated_at = ?
+                WHERE work_item_id = ? AND id != ? AND status IN (?, ?)
+                """,
+                (
+                    WORK_ITEM_PLAN_STATUS_SUPERSEDED,
+                    now,
+                    now,
+                    work_item_id,
+                    plan_id,
+                    WORK_ITEM_PLAN_STATUS_PROPOSED,
+                    WORK_ITEM_PLAN_STATUS_APPROVED,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE work_item_plans
+                SET status = ?, approved_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_PLAN_STATUS_APPROVED, now, now, plan_id),
+            )
+            cursor = connection.execute(
+                """
+                UPDATE work_items
+                SET status = ?, current_plan_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_STATUS_APPROVED, plan_id, now, work_item_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            return detail
+
+    def reject_work_item_plan(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        reason: str | None = None,
+    ) -> WorkItemPlanDetail:
+        del reason
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            plan_row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if plan_row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            plan = _work_item_plan_from_row(plan_row)
+            if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
+                raise WorkItemPlanConflictError("Only proposed work item plans can be rejected")
+            connection.execute(
+                """
+                UPDATE work_item_plans
+                SET status = ?, rejected_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_PLAN_STATUS_REJECTED, now, now, plan_id),
+            )
+            connection.execute(
+                """
+                UPDATE work_items
+                SET status = ?,
+                    current_plan_id = CASE WHEN current_plan_id = ? THEN NULL ELSE current_plan_id END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (WORK_ITEM_STATUS_DRAFT, plan_id, now, work_item_id),
+            )
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            return detail
+
+    def materialize_work_item_plan_placeholder(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemPlanDetail:
+        detail = self.get_work_item_plan_detail(work_item_id, plan_id)
+        if detail is None:
+            raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+        if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
+            raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
+        raise WorkItemMaterializationNotImplementedError(
+            "Plan materialization is deferred to Phase 04; no tasks were created."
+        )
 
     def acquire_resource_lock(
         self,

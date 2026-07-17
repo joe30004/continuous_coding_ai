@@ -162,6 +162,78 @@ def create_project_task(
 
 
 
+def test_project_work_item_plan_api_persists_approves_and_blocks_materialize(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Planning Project", "repo_path": "/repo/planning"},
+    ).json()
+
+    create_response = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={
+            "title": "Implement WorkItem planning persistence API",
+            "description": "Persist generated plans and approval flow.",
+            "requester": "api-test",
+            "metadata": {"priority": "high"},
+        },
+    )
+    assert create_response.status_code == 201
+    work_item = create_response.json()
+    assert work_item["status"] == "draft"
+    assert work_item["project_id"] == project["id"]
+
+    list_response = client.get(f"/projects/{project['id']}/work-items")
+    assert list_response.status_code == 200
+    assert [item["id"] for item in list_response.json()] == [work_item["id"]]
+
+    generate_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert generate_response.status_code == 200
+    detail = generate_response.json()
+    assert detail["work_item"]["status"] == "awaiting_approval"
+    assert detail["plan"]["status"] == "proposed"
+    assert detail["steps"]
+    assert detail["grouped_steps"]
+    plan_id = detail["plan"]["id"]
+
+    get_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}"
+    )
+    assert get_response.status_code == 200
+    assert get_response.json()["plan"]["id"] == plan_id
+
+    approve_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve"
+    )
+    assert approve_response.status_code == 200
+    assert approve_response.json()["work_item"]["status"] == "approved"
+
+    materialize_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    )
+    assert materialize_response.status_code == 501
+    assert materialize_response.json()["detail"]["status"] == "not_implemented"
+
+    repository = TaskRepository(sqlite_path)
+    assert repository.list_tasks(project_id=project["id"]) == []
+
+
+def test_project_work_item_api_cross_project_access_returns_404(sqlite_path):
+    client = build_client(sqlite_path)
+    first = client.post("/projects", json={"name": "First", "repo_path": "/repo/first"}).json()
+    second = client.post("/projects", json={"name": "Second", "repo_path": "/repo/second"}).json()
+    work_item = client.post(
+        f"/projects/{first['id']}/work-items",
+        json={"title": "Project scoped work item"},
+    ).json()
+
+    response = client.get(f"/projects/{second['id']}/work-items/{work_item['id']}")
+
+    assert response.status_code == 404
+
+
 def test_project_task_api_accepts_pipeline_selection(sqlite_path):
     client = build_client(sqlite_path)
     project = client.post(

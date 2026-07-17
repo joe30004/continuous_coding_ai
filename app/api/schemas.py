@@ -20,6 +20,104 @@ class ProjectResponse(BaseModel):
     updated_at: str
 
 
+class CreateWorkItemRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=200)
+    description: str | None = None
+    source: str = Field(default="manual", min_length=1, max_length=100)
+    requester: str | None = Field(default=None, max_length=200)
+    metadata: dict[str, Any] | None = None
+
+
+class WorkItemResponse(BaseModel):
+    id: str
+    project_id: str
+    title: str
+    description: str | None
+    source: str
+    requester: str | None
+    status: str
+    current_plan_id: str | None
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class WorkItemPlanSummaryResponse(BaseModel):
+    id: str
+    work_item_id: str
+    version: int
+    status: str
+    requirement_summary: str
+    complexity_size: str
+    complexity_score: int
+    complexity: dict[str, Any]
+    decomposition_strategy: str
+    open_questions: list[Any]
+    risks: list[Any]
+    human_gates: list[Any]
+    raw_plan: dict[str, Any]
+    validation_status: str
+    validation_errors: list[Any] | None
+    created_by: str | None
+    created_at: str
+    updated_at: str
+    approved_at: str | None
+    rejected_at: str | None
+    superseded_at: str | None
+
+
+class WorkItemPlanStepResponse(BaseModel):
+    id: str
+    plan_id: str
+    step_key: str
+    title: str
+    description: str
+    step_order: int
+    delivery_phase_id: str | None
+    delivery_phase_name: str | None
+    delivery_phase_order: int | None
+    process_phase_id: str | None
+    process_phase_name: str | None
+    process_phase_order: int | None
+    expected_output: str
+    acceptance_criteria: list[Any]
+    dependencies: list[str]
+    suggested_task_type: str | None
+    affected_areas: list[Any] | None
+    verification_strategy: list[Any]
+    risk_level: str
+    human_gate_required: bool
+    metadata: dict[str, Any] | None
+    created_at: str
+    updated_at: str
+
+
+class WorkItemPlanStepGroupResponse(BaseModel):
+    delivery_phase_id: str | None
+    delivery_phase_name: str | None
+    delivery_phase_order: int | None
+    process_phase_id: str | None
+    process_phase_name: str | None
+    process_phase_order: int | None
+    steps: list[WorkItemPlanStepResponse]
+
+
+class WorkItemPlanDetailResponse(BaseModel):
+    work_item: WorkItemResponse
+    plan: WorkItemPlanSummaryResponse
+    steps: list[WorkItemPlanStepResponse]
+    grouped_steps: list[WorkItemPlanStepGroupResponse]
+
+
+class RejectWorkItemPlanRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=1000)
+
+
+class MaterializeWorkItemPlanResponse(BaseModel):
+    status: str
+    message: str
+
+
 class CreateTaskPipelineStepRequest(BaseModel):
     workflow_id: str = Field(min_length=1, max_length=200)
     workflow_version: str | int | None = None

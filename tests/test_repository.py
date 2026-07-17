@@ -34,6 +34,15 @@ from app.db.repository import (
     SIDE_EFFECT_RUNNING,
     TASK_STATUS_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
+    WORK_ITEM_PLAN_STATUS_APPROVED,
+    WORK_ITEM_PLAN_STATUS_PROPOSED,
+    WORK_ITEM_PLAN_STATUS_REJECTED,
+    WORK_ITEM_PLAN_STATUS_SUPERSEDED,
+    WORK_ITEM_STATUS_APPROVED,
+    WORK_ITEM_STATUS_AWAITING_APPROVAL,
+    WORK_ITEM_STATUS_DRAFT,
+    WorkItemMaterializationNotImplementedError,
+    WorkItemPlanConflictError,
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
@@ -41,6 +50,7 @@ from app.db.repository import (
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
+from requirement_planning.core import PlanStepDraft
 
 
 def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
@@ -97,6 +107,92 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     second_project_tasks = repository.list_tasks(project_id=second_project.id)
     assert [task.id for task in first_project_tasks] == [first_task.id]
     assert [task.id for task in second_project_tasks] == [second_task.id]
+
+
+def test_repository_persists_work_item_and_rule_only_plan_without_execution_side_effects(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Implement planning persistence API",
+        description="Save work items, plans, and plan steps with approval flow.",
+        requester="tester",
+        metadata={"priority": "high"},
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_AWAITING_APPROVAL
+    assert refreshed.current_plan_id == detail.plan.id
+    assert refreshed.metadata == {"priority": "high"}
+    assert detail.plan.status == WORK_ITEM_PLAN_STATUS_PROPOSED
+    assert detail.plan.version == 1
+    assert detail.plan.validation_status == "ok"
+    assert detail.steps
+    assert all(step.plan_id == detail.plan.id for step in detail.steps)
+
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM task_pipeline_steps").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM resource_locks").fetchone()[0] == 0
+
+
+def test_repository_work_item_plan_versions_approve_reject_and_materialize_placeholder(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Plan twice")
+
+    first = repository.generate_rule_only_work_item_plan(work_item.id)
+    second = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    assert first.plan.version == 1
+    assert second.plan.version == 2
+    approved = repository.approve_work_item_plan(work_item.id, second.plan.id)
+    assert approved.plan.status == WORK_ITEM_PLAN_STATUS_APPROVED
+    assert approved.work_item.status == WORK_ITEM_STATUS_APPROVED
+    assert approved.work_item.current_plan_id == second.plan.id
+    superseded_first = repository.get_work_item_plan(first.plan.id)
+    assert superseded_first is not None
+    assert superseded_first.status == WORK_ITEM_PLAN_STATUS_SUPERSEDED
+
+    with pytest.raises(WorkItemPlanConflictError):
+        repository.reject_work_item_plan(work_item.id, second.plan.id)
+    with pytest.raises(WorkItemMaterializationNotImplementedError):
+        repository.materialize_work_item_plan_placeholder(work_item.id, second.plan.id)
+
+    third = repository.generate_rule_only_work_item_plan(work_item.id)
+    rejected = repository.reject_work_item_plan(work_item.id, third.plan.id)
+    assert rejected.plan.status == WORK_ITEM_PLAN_STATUS_REJECTED
+    assert rejected.work_item.status == WORK_ITEM_STATUS_DRAFT
+    assert rejected.work_item.current_plan_id is None
+
+
+def test_repository_validates_plan_step_dependencies():
+    def step(step_id: str, dependencies: list[str] | None = None) -> PlanStepDraft:
+        return PlanStepDraft(
+            id=step_id,
+            title=step_id,
+            description="Do work",
+            order=1,
+            expected_output="Done",
+            acceptance_criteria=["Accepted"],
+            dependencies=dependencies or [],
+            verification_strategy=["Verify"],
+        )
+
+    from app.db.repository import _validate_work_item_plan_steps
+
+    with pytest.raises(ValueError, match="missing step"):
+        _validate_work_item_plan_steps([step("a", ["missing"])])
+    with pytest.raises(ValueError, match="depend on itself"):
+        _validate_work_item_plan_steps([step("a", ["a"])])
+    with pytest.raises(ValueError, match="cycle"):
+        _validate_work_item_plan_steps([step("a", ["b"]), step("b", ["a"])])
+    with pytest.raises(ValueError, match="Duplicate"):
+        _validate_work_item_plan_steps([step("a"), step("a")])
 
 
 def test_repository_acquires_resource_lock_idempotently_for_same_holder(sqlite_path):

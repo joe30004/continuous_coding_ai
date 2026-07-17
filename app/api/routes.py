@@ -22,6 +22,7 @@ from app.api.schemas import (
     CreateBacklogItemRequest,
     CreateProjectAgentRequest,
     CreateProjectRequest,
+    CreateWorkItemRequest,
     CreateTaskFromTemplateRequest,
     CreateTaskFromTemplateResponse,
     CreateTaskRequest,
@@ -37,6 +38,7 @@ from app.api.schemas import (
     ProjectAgentRunResponse,
     ProjectResponse,
     ProjectStateResponse,
+    RejectWorkItemPlanRequest,
     RunSchedulerRequest,
     RunSchedulerResponse,
     RuntimeLimitsResponse,
@@ -69,6 +71,12 @@ from app.api.schemas import (
     WorkflowEditableResponse,
     WorkflowNodeRunResponse,
     WorkflowRunResponse,
+    WorkItemPlanDetailResponse,
+    WorkItemPlanStepGroupResponse,
+    WorkItemPlanStepResponse,
+    WorkItemPlanSummaryResponse,
+    WorkItemResponse,
+    MaterializeWorkItemPlanResponse,
 )
 from app.config import Settings, get_settings
 from app.db.connection import check_connection
@@ -81,6 +89,10 @@ from app.db.repository import (
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
     TaskRepository,
+    WorkItemMaterializationNotImplementedError,
+    WorkItemNotFoundError,
+    WorkItemPlanConflictError,
+    WorkItemPlanNotFoundError,
     TaskTemplateConflictError,
     TaskTemplateDisabledError,
     TaskTemplateNotFoundError,
@@ -146,6 +158,53 @@ TemporalClientDep = Annotated[object, Depends(get_temporal_client)]
 
 def to_project_response(project) -> ProjectResponse:
     return ProjectResponse(**project.__dict__)
+
+
+def to_work_item_response(work_item) -> WorkItemResponse:
+    return WorkItemResponse(**work_item.__dict__)
+
+
+def to_work_item_plan_summary_response(plan) -> WorkItemPlanSummaryResponse:
+    return WorkItemPlanSummaryResponse(**plan.__dict__)
+
+
+def to_work_item_plan_step_response(step) -> WorkItemPlanStepResponse:
+    return WorkItemPlanStepResponse(**step.__dict__)
+
+
+def to_work_item_plan_detail_response(detail) -> WorkItemPlanDetailResponse:
+    steps = [to_work_item_plan_step_response(step) for step in detail.steps]
+    grouped_steps: list[WorkItemPlanStepGroupResponse] = []
+    groups: dict[tuple[str | None, str | None], WorkItemPlanStepGroupResponse] = {}
+    for step, response_step in zip(detail.steps, steps, strict=True):
+        key = (step.delivery_phase_id, step.process_phase_id)
+        group = groups.get(key)
+        if group is None:
+            group = WorkItemPlanStepGroupResponse(
+                delivery_phase_id=step.delivery_phase_id,
+                delivery_phase_name=step.delivery_phase_name,
+                delivery_phase_order=step.delivery_phase_order,
+                process_phase_id=step.process_phase_id,
+                process_phase_name=step.process_phase_name,
+                process_phase_order=step.process_phase_order,
+                steps=[],
+            )
+            groups[key] = group
+            grouped_steps.append(group)
+        group.steps.append(response_step)
+    return WorkItemPlanDetailResponse(
+        work_item=to_work_item_response(detail.work_item),
+        plan=to_work_item_plan_summary_response(detail.plan),
+        steps=steps,
+        grouped_steps=grouped_steps,
+    )
+
+
+def ensure_project_work_item(repository: TaskRepository, project_id: str, work_item_id: str):
+    work_item = repository.get_work_item(work_item_id)
+    if work_item is None or work_item.project_id != project_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found")
+    return work_item
 
 
 def to_task_response(task) -> TaskResponse:
@@ -7828,6 +7887,178 @@ def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
     return to_project_response(project)
+
+
+@router.post(
+    "/projects/{project_id}/work-items",
+    response_model=WorkItemResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def create_project_work_item(
+    project_id: str,
+    request: CreateWorkItemRequest,
+    repository: RepositoryDep,
+) -> WorkItemResponse:
+    try:
+        work_item = repository.create_work_item(
+            project_id=project_id,
+            title=request.title,
+            description=request.description,
+            source=request.source,
+            requester=request.requester,
+            metadata=request.metadata,
+        )
+    except WorkItemNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_work_item_response(work_item)
+
+
+@router.get("/projects/{project_id}/work-items", response_model=list[WorkItemResponse])
+def list_project_work_items(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[WorkItemResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_work_item_response(work_item)
+        for work_item in repository.list_work_items(
+            project_id,
+            status=status_filter,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/projects/{project_id}/work-items/{work_item_id}", response_model=WorkItemResponse)
+def get_project_work_item(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> WorkItemResponse:
+    return to_work_item_response(ensure_project_work_item(repository, project_id, work_item_id))
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/generate",
+    response_model=WorkItemPlanDetailResponse,
+)
+def generate_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        detail = repository.generate_rule_only_work_item_plan(work_item_id)
+    except WorkItemNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_work_item_plan_detail_response(detail)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans",
+    response_model=list[WorkItemPlanSummaryResponse],
+)
+def list_project_work_item_plans(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> list[WorkItemPlanSummaryResponse]:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    return [
+        to_work_item_plan_summary_response(plan)
+        for plan in repository.list_work_item_plans(work_item_id)
+    ]
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}",
+    response_model=WorkItemPlanDetailResponse,
+)
+def get_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    detail = repository.get_work_item_plan_detail(work_item_id, plan_id)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return to_work_item_plan_detail_response(detail)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/approve",
+    response_model=WorkItemPlanDetailResponse,
+)
+def approve_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        detail = repository.approve_work_item_plan(work_item_id, plan_id)
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_work_item_plan_detail_response(detail)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/reject",
+    response_model=WorkItemPlanDetailResponse,
+)
+def reject_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    request: RejectWorkItemPlanRequest,
+    repository: RepositoryDep,
+) -> WorkItemPlanDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        detail = repository.reject_work_item_plan(work_item_id, plan_id, reason=request.reason)
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_work_item_plan_detail_response(detail)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/materialize",
+    response_model=MaterializeWorkItemPlanResponse,
+)
+def materialize_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> MaterializeWorkItemPlanResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        repository.materialize_work_item_plan_placeholder(work_item_id, plan_id)
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except WorkItemMaterializationNotImplementedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            detail={"status": "not_implemented", "message": str(exc)},
+        ) from exc
+    return MaterializeWorkItemPlanResponse(status="not_implemented", message="Plan materialization is deferred to Phase 04; no tasks were created.")
 
 
 @router.post(

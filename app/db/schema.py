@@ -446,6 +446,90 @@ CREATE TABLE IF NOT EXISTS automation_decisions (
   FOREIGN KEY(backlog_item_id) REFERENCES backlog_items(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS work_items (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT,
+  source TEXT NOT NULL DEFAULT 'manual',
+  requester TEXT,
+  status TEXT NOT NULL,
+  current_plan_id TEXT,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_item_plans (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  requirement_summary TEXT NOT NULL,
+  complexity_size TEXT NOT NULL,
+  complexity_score INTEGER NOT NULL,
+  complexity_json TEXT NOT NULL,
+  decomposition_strategy TEXT NOT NULL,
+  open_questions_json TEXT NOT NULL,
+  risks_json TEXT NOT NULL,
+  human_gates_json TEXT NOT NULL,
+  raw_plan_json TEXT NOT NULL,
+  validation_status TEXT NOT NULL,
+  validation_errors_json TEXT,
+  created_by TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  approved_at TEXT,
+  rejected_at TEXT,
+  superseded_at TEXT,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  UNIQUE(work_item_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_plan_steps (
+  id TEXT PRIMARY KEY,
+  plan_id TEXT NOT NULL,
+  step_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  step_order INTEGER NOT NULL,
+  delivery_phase_id TEXT,
+  delivery_phase_name TEXT,
+  delivery_phase_order INTEGER,
+  process_phase_id TEXT,
+  process_phase_name TEXT,
+  process_phase_order INTEGER,
+  expected_output TEXT NOT NULL,
+  acceptance_criteria_json TEXT NOT NULL,
+  dependencies_json TEXT NOT NULL,
+  suggested_task_type TEXT,
+  affected_areas_json TEXT,
+  verification_strategy_json TEXT NOT NULL,
+  risk_level TEXT NOT NULL,
+  human_gate_required INTEGER NOT NULL DEFAULT 0,
+  metadata_json TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  UNIQUE(plan_id, step_key),
+  UNIQUE(plan_id, step_order)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_task_links (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  plan_step_id TEXT,
+  task_id TEXT NOT NULL,
+  link_type TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
+  FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_projects_name ON projects(name);
 CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status);
 CREATE INDEX IF NOT EXISTS idx_task_events_task_id ON task_events(task_id);
@@ -529,6 +613,20 @@ CREATE INDEX IF NOT EXISTS idx_automation_decisions_backlog_created
   ON automation_decisions(backlog_item_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_automation_decisions_run_created
   ON automation_decisions(project_agent_run_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_items_project_status
+  ON work_items(project_id, status, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_item_plans_work_item_version
+  ON work_item_plans(work_item_id, version);
+CREATE INDEX IF NOT EXISTS idx_work_item_plans_work_item_status
+  ON work_item_plans(work_item_id, status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_plans_one_approved
+  ON work_item_plans(work_item_id) WHERE status = 'approved';
+CREATE INDEX IF NOT EXISTS idx_work_item_plan_steps_plan_order
+  ON work_item_plan_steps(plan_id, delivery_phase_order, process_phase_order, step_order);
+CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item
+  ON work_item_task_links(work_item_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_task_links_task
+  ON work_item_task_links(task_id);
 """
 
 
@@ -1188,6 +1286,133 @@ def _migrate_automation_decision_execution_columns(connection) -> None:
     )
 
 
+def _migrate_work_item_tables(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_items (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT,
+          source TEXT NOT NULL DEFAULT 'manual',
+          requester TEXT,
+          status TEXT NOT NULL,
+          current_plan_id TEXT,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_plans (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          requirement_summary TEXT NOT NULL,
+          complexity_size TEXT NOT NULL,
+          complexity_score INTEGER NOT NULL,
+          complexity_json TEXT NOT NULL,
+          decomposition_strategy TEXT NOT NULL,
+          open_questions_json TEXT NOT NULL,
+          risks_json TEXT NOT NULL,
+          human_gates_json TEXT NOT NULL,
+          raw_plan_json TEXT NOT NULL,
+          validation_status TEXT NOT NULL,
+          validation_errors_json TEXT,
+          created_by TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          approved_at TEXT,
+          rejected_at TEXT,
+          superseded_at TEXT,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          UNIQUE(work_item_id, version)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_plan_steps (
+          id TEXT PRIMARY KEY,
+          plan_id TEXT NOT NULL,
+          step_key TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          step_order INTEGER NOT NULL,
+          delivery_phase_id TEXT,
+          delivery_phase_name TEXT,
+          delivery_phase_order INTEGER,
+          process_phase_id TEXT,
+          process_phase_name TEXT,
+          process_phase_order INTEGER,
+          expected_output TEXT NOT NULL,
+          acceptance_criteria_json TEXT NOT NULL,
+          dependencies_json TEXT NOT NULL,
+          suggested_task_type TEXT,
+          affected_areas_json TEXT,
+          verification_strategy_json TEXT NOT NULL,
+          risk_level TEXT NOT NULL,
+          human_gate_required INTEGER NOT NULL DEFAULT 0,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          UNIQUE(plan_id, step_key),
+          UNIQUE(plan_id, step_order)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_task_links (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          plan_step_id TEXT,
+          task_id TEXT NOT NULL,
+          link_type TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL,
+          FOREIGN KEY(task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_items_project_status "
+        "ON work_items(project_id, status, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_plans_work_item_version "
+        "ON work_item_plans(work_item_id, version)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_plans_work_item_status "
+        "ON work_item_plans(work_item_id, status)"
+    )
+    connection.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_plans_one_approved "
+        "ON work_item_plans(work_item_id) WHERE status = 'approved'"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_plan_steps_plan_order "
+        "ON work_item_plan_steps(plan_id, delivery_phase_order, process_phase_order, step_order)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item "
+        "ON work_item_task_links(work_item_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_task "
+        "ON work_item_task_links(task_id)"
+    )
+
+
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
     return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
@@ -1307,4 +1532,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_approval_requests_table(connection)
         _migrate_automation_decisions_table(connection)
         _migrate_automation_decision_execution_columns(connection)
+        _migrate_work_item_tables(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)
