@@ -1,0 +1,55 @@
+import json
+from typing import Any
+
+PHASE_02_CONTRACT = """You are running as a requirement-planning agent in an isolated Phase 02 run directory.
+You may only read these files in the current directory: input.json, context.json, planning-policy.md, complexity-model.md, output-schema.json.
+Do not create tasks. Do not modify files. Do not call external systems. Do not write code. Do not submit git changes. Do not access databases. Do not start workflows. Do not assign resource locks.
+Return only JSON that conforms to output-schema.json. Do not wrap the JSON in markdown fences."""
+
+
+def _prompt(role: str, role_instructions: str) -> str:
+    return f"""{PHASE_02_CONTRACT}
+
+Role: {role}
+
+{role_instructions}
+"""
+
+
+def build_analyze_requirement_prompt() -> str:
+    return _prompt(
+        "requirement_analyzer",
+        "Analyze the requirement and produce a normalized requirement analysis. Preserve explicit scope, assumptions, unclear points, acceptance criteria, risk signals, and context needs. Use snake_case field names.",
+    )
+
+
+def build_assess_complexity_prompt() -> str:
+    return _prompt(
+        "complexity_judge",
+        "Assess requirement complexity using the complexity model. Score every required dimension key exactly as provided. Use size XS, S, M, L, or XL and explain concise reasons.",
+    )
+
+
+def build_propose_plan_prompt() -> str:
+    return _prompt(
+        "plan_generator",
+        "Propose a PlanDraft decomposition for the analyzed requirement and supplied complexity. Do not include or override complexity in your output. Use stable ids and valid dependency references.",
+    )
+
+
+def build_review_plan_prompt() -> str:
+    return _prompt(
+        "plan_reviewer",
+        "Review whether the proposed plan is structurally valid, policy-compliant, and actionable. Set approved=false for blocking issues that should fall back to rule-only planning.",
+    )
+
+
+def build_repair_prompt(previous_prompt: str, error: Exception, schema: dict[str, Any]) -> str:
+    return f"""{previous_prompt}
+
+Your previous output could not be parsed or validated.
+Error: {error}
+
+Return a corrected JSON object only, with no markdown fence, conforming to this schema:
+{json.dumps(schema, ensure_ascii=False, indent=2, sort_keys=True)}
+"""

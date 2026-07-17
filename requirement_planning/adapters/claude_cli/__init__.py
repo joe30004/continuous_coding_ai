@@ -1,8 +1,6 @@
-"""Claude CLI adapter namespace reserved for Phase 02.
+"""Claude CLI adapter for requirement-planning agent runtime."""
 
-No Claude CLI process invocation is implemented in Phase 00. Future code here
-must stay isolated from task-manager DB, Temporal, workflow, resource-lock,
-human-gate, and materialization systems.
-"""
+from .config import ClaudeCliAgentConfig
+from .runtime import ClaudeCliAgentRuntime
 
-__all__: list[str] = []
+__all__ = ["ClaudeCliAgentConfig", "ClaudeCliAgentRuntime"]

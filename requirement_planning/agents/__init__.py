@@ -1,8 +1,39 @@
-"""Agent Runtime Port namespace for requirement planning.
+"""Adapter-neutral agent runtime contracts for requirement planning."""
 
-Future Phase 02 code here should define adapter-neutral runtime contracts. It
-must not assume Claude CLI, import subprocess/anthropic directly, or depend on
-app.* execution systems.
-"""
+from .mock import MockAgentRuntime
+from .planner import AgentPlanningResult, plan_requirement_with_runtime
+from .routing import AgentRoute, AgentRoutingPolicy, default_agent_routing_policy, route_for_size
+from .rule_only import RuleOnlyAgentRuntime
+from .runtime import (
+    AnalyzeRequirementInput,
+    AssessComplexityInput,
+    PlanningAgentError,
+    PlanningAgentInvalidOutputError,
+    PlanningAgentRuntime,
+    PlanningAgentTimeoutError,
+    PlanningAgentUnavailableError,
+    ProposePlanInput,
+    ReviewPlanInput,
+    ReviewPlanOutput,
+)
 
-__all__: list[str] = []
+__all__ = [
+    "AgentPlanningResult",
+    "AgentRoute",
+    "AgentRoutingPolicy",
+    "AnalyzeRequirementInput",
+    "AssessComplexityInput",
+    "MockAgentRuntime",
+    "PlanningAgentError",
+    "PlanningAgentInvalidOutputError",
+    "PlanningAgentRuntime",
+    "PlanningAgentTimeoutError",
+    "PlanningAgentUnavailableError",
+    "ProposePlanInput",
+    "ReviewPlanInput",
+    "ReviewPlanOutput",
+    "RuleOnlyAgentRuntime",
+    "default_agent_routing_policy",
+    "plan_requirement_with_runtime",
+    "route_for_size",
+]

@@ -1,0 +1,28 @@
+from requirement_planning.core import generate_rule_plan, validate_plan
+
+from .runtime import (
+    AnalyzeRequirementInput,
+    AssessComplexityInput,
+    ProposePlanInput,
+    ReviewPlanInput,
+    ReviewPlanOutput,
+)
+
+
+class RuleOnlyAgentRuntime:
+    def analyze_requirement(self, input: AnalyzeRequirementInput):
+        return input.rule_analysis
+
+    def assess_complexity(self, input: AssessComplexityInput):
+        return input.rule_complexity
+
+    def propose_plan(self, input: ProposePlanInput):
+        return generate_rule_plan(input.requirement, input.analysis, input.complexity)
+
+    def review_plan(self, input: ReviewPlanInput) -> ReviewPlanOutput:
+        validation = validate_plan(input.plan, input.policy)
+        return ReviewPlanOutput(
+            approved=validation.ok,
+            issues=[issue.message for issue in validation.errors],
+            suggestions=[warning.message for warning in validation.warnings],
+        )
