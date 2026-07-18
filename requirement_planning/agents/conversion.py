@@ -3,6 +3,7 @@ from typing import Any, cast
 
 from requirement_planning.core import (
     AgentPlanMetadata,
+    AutomationPredictionBundle,
     ComplexityAssessment,
     DeliveryPhaseDraft,
     FinalPlan,
@@ -12,6 +13,16 @@ from requirement_planning.core import (
     PlanStepDraft,
     ProcessPhaseDraft,
     RequirementAnalysis,
+)
+from requirement_planning.core.predictions import (
+    AffectedAreaHint,
+    AffectedPathHint,
+    CapabilityLockHint,
+    HumanGateHint,
+    IsolationHint,
+    PredictionConflict,
+    TaskSplitHint,
+    VerificationHint,
 )
 from requirement_planning.core.types import (
     COMPLEXITY_DIMENSIONS,
@@ -50,6 +61,20 @@ _ALIASES = {
     "riskLevel": "risk_level",
     "humanGateRequired": "human_gate_required",
     "relatedStepIds": "related_step_ids",
+    "predictionHints": "prediction_hints",
+    "affectedPaths": "affected_paths",
+    "capabilityLockHints": "capability_lock_hints",
+    "resourceLockHints": "capability_lock_hints",
+    "humanGateHints": "human_gate_hints",
+    "isolationHints": "isolation",
+    "worktreeRequired": "worktree_required",
+    "branchRecommended": "branch_recommended",
+    "taskSplit": "task_split",
+    "requiresHumanReview": "requires_human_review",
+    "maxParallelTasks": "max_parallel_tasks",
+    "requiredCapabilities": "required_capabilities",
+    "requiredCapability": "capability",
+    "schemaVersion": "schema_version",
 }
 
 
@@ -72,7 +97,7 @@ def canonicalize_payload(value: Any) -> Any:
     result: dict[str, Any] = {}
     for key, item in value.items():
         canonical_key = _ALIASES.get(str(key), str(key))
-        result[canonical_key] = canonicalize_payload(item)
+        result[canonical_key] = dict(item) if canonical_key == "metadata" and isinstance(item, dict) else canonicalize_payload(item)
     return result
 
 
@@ -88,6 +113,25 @@ def _list(payload: dict[str, Any], key: str) -> list[str]:
 def _optional_str(payload: dict[str, Any], key: str) -> str | None:
     value = payload.get(key)
     return None if value is None else str(value)
+
+
+def _dict(payload: dict[str, Any], key: str) -> dict[str, Any]:
+    value = payload.get(key, {})
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise PlanningAgentInvalidOutputError(f"Expected object for {key}")
+    return dict(value)
+
+
+def _float(payload: dict[str, Any], key: str, default: float = 0.0) -> float:
+    value = payload.get(key, default)
+    return float(value) if value is not None else default
+
+
+def _bool(payload: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = payload.get(key, default)
+    return bool(value)
 
 
 def _require_enum(value: Any, allowed: tuple[str, ...], field: str) -> str:
@@ -176,6 +220,7 @@ def _step_from_payload(payload: dict[str, Any]) -> PlanStepDraft:
         verification_strategy=_list(payload, "verification_strategy"),
         risk_level=risk_level,
         human_gate_required=bool(payload.get("human_gate_required", False)),
+        metadata=_dict(payload, "metadata"),
     )
 
 
@@ -198,6 +243,122 @@ def _human_gate_from_payload(payload: dict[str, Any]) -> HumanGateDraft:
         reason=str(payload["reason"]),
         stage=stage,
         related_step_ids=_list(payload, "related_step_ids"),
+    )
+
+
+def _hint_source(payload: dict[str, Any]) -> str:
+    return str(payload.get("source", "agent"))
+
+
+def _affected_area_hint_from_payload(payload: dict[str, Any]) -> AffectedAreaHint:
+    return AffectedAreaHint(
+        area=str(payload.get("area") or payload.get("name") or payload.get("value") or ""),
+        source=_hint_source(payload),
+        confidence=_float(payload, "confidence", 0.6),
+        reason=str(payload.get("reason", "")),
+    )
+
+
+def _affected_path_hint_from_payload(payload: dict[str, Any]) -> AffectedPathHint:
+    return AffectedPathHint(
+        path=str(payload.get("path") or payload.get("glob") or payload.get("value") or ""),
+        area=_optional_str(payload, "area"),
+        source=_hint_source(payload),
+        confidence=_float(payload, "confidence", 0.6),
+        reason=str(payload.get("reason", "")),
+    )
+
+
+def _capability_hint_from_payload(payload: dict[str, Any]) -> CapabilityLockHint:
+    return CapabilityLockHint(
+        capability=str(payload.get("capability") or payload.get("name") or payload.get("value") or ""),
+        source=_hint_source(payload),
+        confidence=_float(payload, "confidence", 0.6),
+        reason=str(payload.get("reason", "")),
+    )
+
+
+def _human_gate_hint_from_payload(payload: dict[str, Any]) -> HumanGateHint:
+    stage = cast(
+        HumanGateStage,
+        _require_enum(
+            payload.get("stage", "before_plan_acceptance"),
+            ("before_plan_acceptance", "before_materialization", "before_execution", "before_external_side_effect"),
+            "stage",
+        ),
+    )
+    return HumanGateHint(
+        stage=stage,
+        reason=str(payload.get("reason", "")),
+        required=_bool(payload, "required", True),
+        related_step_ids=_list(payload, "related_step_ids"),
+        source=_hint_source(payload),
+        confidence=_float(payload, "confidence", 0.6),
+    )
+
+
+def _verification_hint_from_payload(payload: dict[str, Any]) -> VerificationHint:
+    return VerificationHint(
+        strategy=str(payload.get("strategy") or payload.get("name") or payload.get("value") or ""),
+        source=_hint_source(payload),
+        confidence=_float(payload, "confidence", 0.6),
+        reason=str(payload.get("reason", "")),
+    )
+
+
+def _prediction_conflict_from_payload(payload: dict[str, Any]) -> PredictionConflict:
+    return PredictionConflict(
+        kind=str(payload.get("kind", "prediction_conflict")),
+        rule_value=str(payload.get("rule_value", "")),
+        agent_value=str(payload.get("agent_value", "")),
+        resolution=str(payload.get("resolution", "")),
+        reason=str(payload.get("reason", "")),
+    )
+
+
+def _prediction_bundle_from_payload(payload: Any) -> AutomationPredictionBundle | None:
+    if payload is None:
+        return None
+    data = canonicalize_payload(payload)
+    if not isinstance(data, dict):
+        raise PlanningAgentInvalidOutputError("prediction_hints must be an object")
+    required_capabilities = [
+        CapabilityLockHint(capability=str(capability), source="agent", confidence=0.55, reason="Agent listed required capability.")
+        for capability in data.get("required_capabilities", [])
+    ]
+    isolation = data.get("isolation") or {}
+    if not isinstance(isolation, dict):
+        isolation = {}
+    task_split = data.get("task_split") or {}
+    if not isinstance(task_split, dict):
+        task_split = {}
+    return AutomationPredictionBundle(
+        affected_areas=[_affected_area_hint_from_payload(item) for item in data.get("affected_areas", []) if isinstance(item, dict)],
+        affected_paths=[_affected_path_hint_from_payload(item) for item in data.get("affected_paths", []) if isinstance(item, dict)],
+        capability_lock_hints=[
+            *[_capability_hint_from_payload(item) for item in data.get("capability_lock_hints", []) if isinstance(item, dict)],
+            *required_capabilities,
+        ],
+        isolation=IsolationHint(
+            worktree_required=_bool(isolation, "worktree_required", False),
+            branch_recommended=_bool(isolation, "branch_recommended", False),
+            source=_hint_source(isolation),
+            confidence=_float(isolation, "confidence", 0.0),
+            reason=str(isolation.get("reason", "")),
+        ),
+        human_gate_hints=[_human_gate_hint_from_payload(item) for item in data.get("human_gate_hints", []) if isinstance(item, dict)],
+        verification=[_verification_hint_from_payload(item) for item in data.get("verification", []) if isinstance(item, dict)],
+        task_split=TaskSplitHint(
+            recommended=_bool(task_split, "recommended", False),
+            reason=str(task_split.get("reason", "")),
+            max_parallel_tasks=(int(task_split["max_parallel_tasks"]) if task_split.get("max_parallel_tasks") is not None else None),
+            suggested_task_type=_optional_str(task_split, "suggested_task_type"),
+            source=_hint_source(task_split),
+            confidence=_float(task_split, "confidence", 0.0),
+        ),
+        conflicts=[_prediction_conflict_from_payload(item) for item in data.get("conflicts", []) if isinstance(item, dict)],
+        requires_human_review=_bool(data, "requires_human_review", False),
+        sources=_list(data, "sources") or ["agent"],
     )
 
 
@@ -235,6 +396,7 @@ def plan_draft_from_payload(
         risks=_list(data, "risks"),
         human_gates=[_human_gate_from_payload(item) for item in data.get("human_gates", [])],
         agent=agent,
+        prediction_hints=_prediction_bundle_from_payload(data.get("prediction_hints")),
     )
 
 
@@ -259,4 +421,5 @@ def final_plan_to_plan_draft(plan: FinalPlan) -> PlanDraft:
         risks=plan.risks,
         human_gates=plan.human_gates,
         agent=plan.agent,
+        prediction_hints=plan.prediction_hints,
     )

@@ -1,0 +1,150 @@
+from requirement_planning.core import (
+    ComplexityAssessment,
+    PlanDecomposition,
+    PlanDraft,
+    PlanningContext,
+    PlanStepDraft,
+    RequirementAnalysis,
+    RequirementInput,
+    build_rule_prediction_bundle,
+    apply_prediction_hints_to_plan,
+    default_planning_policy,
+    merge_prediction_bundles,
+)
+from requirement_planning.core.predictions import (
+    AUTOMATION_IMPACT_HINTS_KEY,
+    AffectedAreaHint,
+    AutomationPredictionBundle,
+    CapabilityLockHint,
+    HumanGateHint,
+    IsolationHint,
+    VerificationHint,
+)
+from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
+
+
+def _complexity(size: str = "M") -> ComplexityAssessment:
+    return ComplexityAssessment(
+        size=size,
+        score=6,
+        dimension_scores={dimension: 1 for dimension in COMPLEXITY_DIMENSIONS},
+    )
+
+
+def _analysis() -> RequirementAnalysis:
+    return RequirementAnalysis(
+        normalized_goal="Plan automation impact",
+        in_scope=["database migration", "auth permissions"],
+        out_of_scope=[],
+        assumptions=[],
+        unclear_points=[],
+        acceptance_criteria=["Hints are advisory"],
+        risk_signals=["database", "auth", "deployment"],
+        suggested_context_needs=["api"],
+    )
+
+
+def test_rule_prediction_bundle_derives_advisory_areas_paths_capabilities_and_gates():
+    context = PlanningContext(
+        affected_areas=["frontend"],
+        constraints=["Do not acquire locks during planning."],
+        metadata={
+            "project": {
+                "pathOwnershipCatalog": [
+                    {"area": "api", "path": "app/api/**"},
+                    {"area": "frontend", "path": "frontend/src/**"},
+                ]
+            }
+        },
+    )
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(
+            title="Add database auth deployment UI planning",
+            description="database migration auth permission deploy frontend page",
+        ),
+        context,
+        _analysis(),
+        _complexity(),
+        default_planning_policy(),
+    )
+
+    areas = {hint.area for hint in bundle.affected_areas}
+    paths = {hint.path for hint in bundle.affected_paths}
+    capabilities = {hint.capability for hint in bundle.capability_lock_hints}
+    verification = {hint.strategy for hint in bundle.verification}
+
+    assert {"db", "auth", "deployment", "frontend", "api"}.issubset(areas)
+    assert {"app/db/**", "app/api/**", "frontend/src/**"}.issubset(paths)
+    assert {"database_schema", "auth", "deployment"}.issubset(capabilities)
+    assert {"migration", "security", "ui"}.issubset(verification)
+    assert bundle.requires_human_review is True
+    assert any(gate.stage == "before_execution" for gate in bundle.human_gate_hints)
+    assert "rule" in bundle.sources
+
+
+def test_apply_prediction_hints_to_plan_adds_versioned_step_metadata_without_execution_side_effects():
+    predictions = AutomationPredictionBundle(
+        affected_areas=[AffectedAreaHint(area="db")],
+        capability_lock_hints=[CapabilityLockHint(capability="database_schema", reason="Schema change")],
+        human_gate_hints=[HumanGateHint(stage="before_execution", reason="Review schema impact")],
+        verification=[VerificationHint(strategy="migration", reason="Schema change")],
+        requires_human_review=True,
+        sources=["rule"],
+    )
+    draft = PlanDraft(
+        requirement_summary="Update schema",
+        complexity=_complexity(),
+        decomposition=PlanDecomposition(
+            strategy="process_phase",
+            steps=[
+                PlanStepDraft(
+                    id="step-1",
+                    title="Update schema",
+                    description="Update schema safely.",
+                    order=1,
+                    expected_output="Schema updated.",
+                    acceptance_criteria=["Reviewed"],
+                )
+            ],
+        ),
+    )
+
+    updated = apply_prediction_hints_to_plan(draft, predictions)
+    step = updated.decomposition.steps[0]
+    impact_hints = step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
+
+    assert updated.prediction_hints is predictions
+    assert step.affected_areas == ["db"]
+    assert step.verification_strategy == ["migration"]
+    assert step.risk_level == "high"
+    assert step.human_gate_required is True
+    assert impact_hints["schemaVersion"] == 1
+    assert impact_hints["requiredCapabilities"] == ["database_schema"]
+    assert impact_hints["requiresHumanReview"] is True
+
+
+def test_merge_prediction_bundles_preserves_rule_hints_and_chooses_conservative_isolation():
+    rule = AutomationPredictionBundle(
+        affected_areas=[AffectedAreaHint(area="db", source="rule")],
+        capability_lock_hints=[CapabilityLockHint(capability="database_schema", source="rule")],
+        isolation=IsolationHint(worktree_required=False, branch_recommended=False, source="rule"),
+        sources=["rule"],
+    )
+    agent = AutomationPredictionBundle(
+        affected_areas=[AffectedAreaHint(area="frontend", source="agent")],
+        isolation=IsolationHint(worktree_required=True, branch_recommended=True, source="agent", confidence=0.7),
+        sources=["agent"],
+    )
+
+    merged = merge_prediction_bundles(rule, agent)
+
+    assert merged is not None
+    assert {hint.area for hint in merged.affected_areas} == {"db", "frontend"}
+    assert [hint.capability for hint in merged.capability_lock_hints] == ["database_schema"]
+    assert merged.isolation.worktree_required is True
+    assert merged.isolation.branch_recommended is True
+    assert merged.requires_human_review is True
+    assert {conflict.kind for conflict in merged.conflicts} == {
+        "isolation.worktree_required",
+        "isolation.branch_recommended",
+    }

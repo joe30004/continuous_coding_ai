@@ -136,6 +136,9 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
     assert detail.plan.version == 1
     assert detail.plan.validation_status == "ok"
     assert detail.steps
+    first_hints = detail.steps[0].metadata["automationImpactHints"]
+    assert first_hints["schemaVersion"] == 1
+    assert "app/api/**" in {hint["path"] for hint in first_hints["affectedPaths"]}
     assert all(step.plan_id == detail.plan.id for step in detail.steps)
     approvals = repository.list_planning_approval_records(work_item.id, detail.plan.id)
     assert any(record.gate_stage == "before_materialization" for record in approvals)
@@ -176,12 +179,14 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     with pytest.raises(WorkItemPlanConflictError, match="Required human gate"):
         repository.materialize_work_item_plan(work_item.id, second.plan.id)
 
-    repository.approve_work_item_plan_gate(
-        work_item.id,
-        second.plan.id,
-        "before_materialization",
-        approver="tester",
-    )
+    for record in repository.list_planning_approval_records(work_item.id, second.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(
+                work_item.id,
+                second.plan.id,
+                record.gate_stage,
+                approver="tester",
+            )
     result = repository.materialize_work_item_plan(work_item.id, second.plan.id)
     assert result.created is True
     assert result.work_item_id == work_item.id
@@ -212,6 +217,7 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     assert first_pipeline_step.metadata["planId"] == second.plan.id
     assert first_pipeline_step.metadata["acceptanceCriteria"] == first_plan_step.acceptance_criteria
     assert first_pipeline_step.metadata["verificationStrategy"] == first_plan_step.verification_strategy
+    assert first_pipeline_step.metadata["planStepMetadata"]["automationImpactHints"]["schemaVersion"] == 1
 
     repeat = repository.materialize_work_item_plan(work_item.id, second.plan.id)
     assert repeat.created is False
@@ -245,6 +251,12 @@ def test_repository_multi_task_materialization_dependencies_status_and_retry(sql
         work_item.id,
         detail.plan.id,
         "before_materialization",
+        approver="tester",
+    )
+    repository.approve_work_item_plan_gate(
+        work_item.id,
+        detail.plan.id,
+        "before_execution",
         approver="tester",
     )
     downstream_step = approved.steps[1]

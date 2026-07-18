@@ -110,6 +110,7 @@ def test_plan_draft_nested_payload_converts_to_core_dataclasses():
                     "dependencies": [],
                     "process_phase_id": "process-1",
                     "risk_level": "medium",
+                    "metadata": {"automationImpactHints": {"schemaVersion": 1}},
                 }
             ],
         },
@@ -131,7 +132,54 @@ def test_plan_draft_nested_payload_converts_to_core_dataclasses():
     assert plan.decomposition.process_phases[0].id == "process-1"
     assert plan.decomposition.steps[0].process_phase_id == "process-1"
     assert plan.decomposition.steps[0].risk_level == "medium"
+    assert plan.decomposition.steps[0].metadata["automationImpactHints"]["schemaVersion"] == 1
     assert plan.human_gates[0].related_step_ids == ["step-1"]
+
+
+def test_prediction_hints_schema_and_conversion_accept_camel_case_agent_payload():
+    payload = canonicalize_payload(
+        {
+            "requirementSummary": "Build runtime",
+            "decomposition": {
+                "strategy": "process_phase",
+                "steps": [
+                    {
+                        "id": "step-1",
+                        "title": "Analyze",
+                        "description": "Analyze requirement.",
+                        "order": 1,
+                        "expectedOutput": "Analysis output.",
+                    }
+                ],
+            },
+            "predictionHints": {
+                "affectedAreas": [{"area": "db", "confidence": 0.8}],
+                "affectedPaths": [{"path": "app/db/**", "area": "db"}],
+                "resourceLockHints": [{"capability": "database_schema", "reason": "Schema change"}],
+                "requiredCapabilities": ["auth"],
+                "isolationHints": {"worktreeRequired": True, "branchRecommended": True, "confidence": 0.7},
+                "humanGateHints": [{"stage": "before_execution", "reason": "Review required"}],
+                "verification": [{"strategy": "migration"}],
+                "taskSplit": {"recommended": True, "maxParallelTasks": 2, "suggestedTaskType": "multi_task"},
+                "requiresHumanReview": True,
+                "sources": ["agent"],
+            },
+        }
+    )
+
+    validate_json_schema_instance(payload, PLAN_DRAFT_SCHEMA)
+    plan = plan_draft_from_payload(payload, _complexity())
+
+    assert plan.prediction_hints is not None
+    assert plan.prediction_hints.affected_areas[0].area == "db"
+    assert plan.prediction_hints.affected_paths[0].path == "app/db/**"
+    assert {hint.capability for hint in plan.prediction_hints.capability_lock_hints} == {
+        "database_schema",
+        "auth",
+    }
+    assert plan.prediction_hints.isolation.worktree_required is True
+    assert plan.prediction_hints.task_split.max_parallel_tasks == 2
+    assert plan.prediction_hints.requires_human_review is True
 
 
 def test_additional_properties_false_rejects_unknown_fields():

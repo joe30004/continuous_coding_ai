@@ -8160,6 +8160,12 @@ def preview_project_work_item_plan_materialization(
                 "taskType": "pipeline",
                 "linkType": spec.link_type,
                 "planStepId": spec.plan_step_id,
+                "affectedPaths": spec.affected_paths or [],
+                "requiredCapabilities": spec.required_capabilities or [],
+                "resourceLockHints": spec.resource_lock_hints or [],
+                "isolationHints": spec.isolation_hints or {},
+                "humanGateRequired": spec.human_gate_required,
+                "verificationStrategy": spec.verification_strategy or [],
             }
             for spec in plan.task_specs
         ],

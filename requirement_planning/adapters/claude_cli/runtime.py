@@ -128,6 +128,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 "requirement": input.requirement,
                 "analysis": input.analysis,
                 "complexity": input.complexity,
+                "rulePredictions": input.rule_predictions,
             },
             context_payload={"context": input.context, "policy": input.policy},
             converter=convert,

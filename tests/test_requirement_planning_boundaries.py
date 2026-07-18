@@ -114,11 +114,11 @@ def test_claude_cli_adapter_does_not_import_task_manager_execution_systems():
     )
 
 
-def test_phase_00_integration_namespace_stays_marker_only():
+def test_phase_07_integration_namespace_only_exposes_context_provider_without_execution_imports():
     integration_path = PROJECT_ROOT / "app" / "integrations" / "requirement_planning"
     python_files = sorted(path.name for path in integration_path.glob("*.py"))
 
-    assert python_files == ["__init__.py"]
+    assert python_files == ["__init__.py", "context_provider.py"]
     _assert_no_forbidden_imports(
         integration_path,
         (

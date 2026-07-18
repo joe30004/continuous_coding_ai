@@ -33,6 +33,39 @@ def _default_criteria(plan: PlanDraft) -> list[str]:
     return criteria or ["The requested requirement is implemented and verified."]
 
 
+def _merge_metadata(steps: list[PlanStepDraft]) -> dict[str, object]:
+    merged: dict[str, object] = {}
+    automation_hints: list[object] = []
+    for step in steps:
+        for key, value in (step.metadata or {}).items():
+            if key == "automationImpactHints":
+                automation_hints.append(value)
+            elif key not in merged:
+                merged[key] = value
+    if automation_hints:
+        merged["automationImpactHints"] = automation_hints[0] if len(automation_hints) == 1 else {"schemaVersion": 1, "mergedStepHints": automation_hints}
+    return merged
+
+
+def _max_risk_level(steps: list[PlanStepDraft]) -> str:
+    ranks = {"low": 0, "medium": 1, "high": 2}
+    return max((step.risk_level for step in steps), key=lambda risk: ranks.get(risk, 0), default="low")
+
+
+def _merged_affected_areas(steps: list[PlanStepDraft]) -> list[str]:
+    values: list[str] = []
+    for step in steps:
+        values.extend(step.affected_areas)
+    return _dedupe(values)
+
+
+def _merged_verification_strategy(steps: list[PlanStepDraft]) -> list[str]:
+    values: list[str] = []
+    for step in steps:
+        values.extend(step.verification_strategy)
+    return _dedupe(values)
+
+
 def _normalize_delivery_phases(phases: list[DeliveryPhaseDraft]) -> list[DeliveryPhaseDraft]:
     return [
         replace(
@@ -94,6 +127,11 @@ def _compress_xs(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str
             dependencies=[],
             delivery_phase_id=None,
             process_phase_id=None,
+            affected_areas=_merged_affected_areas(steps),
+            verification_strategy=_merged_verification_strategy(steps) or first.verification_strategy,
+            risk_level=_max_risk_level(steps),
+            human_gate_required=any(step.human_gate_required for step in steps),
+            metadata=_merge_metadata(steps),
         )
     ]
 
@@ -101,7 +139,11 @@ def _compress_xs(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str
 def _compress_s(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str]) -> list[PlanStepDraft]:
     if len(steps) <= 3:
         return steps
-    default_verification = steps[-1].verification_strategy
+    default_verification = _merged_verification_strategy(steps) or steps[-1].verification_strategy
+    affected_areas = _merged_affected_areas(steps)
+    risk_level = _max_risk_level(steps)
+    human_gate_required = any(step.human_gate_required for step in steps)
+    metadata = _merge_metadata(steps)
     return [
         PlanStepDraft(
             id="step-1",
@@ -110,7 +152,11 @@ def _compress_s(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str]
             order=1,
             expected_output="Confirmed scope and implementation target.",
             acceptance_criteria=criteria,
+            affected_areas=affected_areas,
             verification_strategy=default_verification,
+            risk_level=risk_level,  # type: ignore[arg-type]
+            human_gate_required=human_gate_required,
+            metadata=metadata,
         ),
         PlanStepDraft(
             id="step-2",
@@ -120,7 +166,11 @@ def _compress_s(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str]
             expected_output="Updated implementation matching the requirement.",
             acceptance_criteria=criteria,
             dependencies=["step-1"],
+            affected_areas=affected_areas,
             verification_strategy=default_verification,
+            risk_level=risk_level,  # type: ignore[arg-type]
+            human_gate_required=human_gate_required,
+            metadata=metadata,
         ),
         PlanStepDraft(
             id="step-3",
@@ -130,7 +180,11 @@ def _compress_s(plan: PlanDraft, steps: list[PlanStepDraft], criteria: list[str]
             expected_output="Verification result for the requested change.",
             acceptance_criteria=criteria,
             dependencies=["step-2"],
+            affected_areas=affected_areas,
             verification_strategy=default_verification,
+            risk_level=risk_level,  # type: ignore[arg-type]
+            human_gate_required=human_gate_required,
+            metadata=metadata,
         ),
     ]
 
@@ -190,5 +244,6 @@ def normalize_plan(plan: PlanDraft, policy: PlanningPolicy | None = None) -> Fin
         risks=draft.risks,
         human_gates=draft.human_gates,
         agent=draft.agent,
+        prediction_hints=draft.prediction_hints,
         validation=validation,
     )

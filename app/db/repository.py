@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings, resolve_app_path
 from app.db.connection import open_connection
+from app.integrations.requirement_planning import ProjectContextProvider
 from app.db.schema import (
     DEFAULT_PROJECT_BRANCH,
     DEFAULT_PROJECT_DESCRIPTION,
@@ -472,6 +473,12 @@ class TaskMaterializationSpec:
     pipeline_steps: list[dict[str, Any]]
     plan_step_id: str | None
     link_type: str
+    affected_paths: list[Any] | None = None
+    required_capabilities: list[str] | None = None
+    resource_lock_hints: list[Any] | None = None
+    isolation_hints: dict[str, Any] | None = None
+    human_gate_required: bool = False
+    verification_strategy: list[Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1561,6 +1568,12 @@ def _topologically_order_plan_steps(
     return ordered
 
 
+def _automation_impact_hints_from_step(step: WorkItemPlanStepRecord) -> dict[str, Any]:
+    metadata = step.metadata or {}
+    hints = metadata.get("automationImpactHints") if isinstance(metadata, dict) else None
+    return hints if isinstance(hints, dict) else {}
+
+
 def _validate_work_item_plan_steps(steps: list[PlanStepDraft]) -> None:
     if not steps:
         raise ValueError("Plan must define at least one step")
@@ -2146,7 +2159,8 @@ class TaskRepository:
                 source=work_item.source,
                 metadata=work_item.metadata or {},
             )
-            final_plan = plan_requirement_rule_only(requirement)
+            planning_context = ProjectContextProvider().build_planning_context(requirement)
+            final_plan = plan_requirement_rule_only(requirement, planning_context)
             draft_for_gates = replace(final_plan, validation=None)
             draft_for_gates = apply_human_gate_policy(draft_for_gates, materialization_requested=True)
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
@@ -2321,7 +2335,7 @@ class TaskRepository:
                     _json_dumps_any(to_json_safe(step.verification_strategy)),
                     step.risk_level,
                     1 if step.human_gate_required else 0,
-                    None,
+                    _json_dumps(to_json_safe(step.metadata)) if step.metadata else None,
                     now,
                     now,
                 ),
@@ -3179,24 +3193,32 @@ class TaskRepository:
             raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
         _validate_persisted_work_item_plan_steps(detail.steps)
         ordered_steps = _topologically_order_plan_steps(detail.steps)
-        task_specs = [
-            TaskMaterializationSpec(
-                materialization_key=f"{detail.plan.id}:step:{step.step_key}:v1",
-                source_plan_step_ids=[step.id],
-                title=f"{detail.work_item.title}: {step.title}",
-                description=self._materialized_step_task_description(detail, step),
-                pipeline_steps=self._build_materialized_single_step_pipeline_steps(
-                    detail,
-                    step,
-                    source=source,
-                    actor=actor,
-                    created_at=created_at,
-                ),
-                plan_step_id=step.id,
-                link_type="step_task",
+        task_specs: list[TaskMaterializationSpec] = []
+        for step in ordered_steps:
+            impact_hints = _automation_impact_hints_from_step(step)
+            task_specs.append(
+                TaskMaterializationSpec(
+                    materialization_key=f"{detail.plan.id}:step:{step.step_key}:v1",
+                    source_plan_step_ids=[step.id],
+                    title=f"{detail.work_item.title}: {step.title}",
+                    description=self._materialized_step_task_description(detail, step),
+                    pipeline_steps=self._build_materialized_single_step_pipeline_steps(
+                        detail,
+                        step,
+                        source=source,
+                        actor=actor,
+                        created_at=created_at,
+                    ),
+                    plan_step_id=step.id,
+                    link_type="step_task",
+                    affected_paths=impact_hints.get("affectedPaths"),
+                    required_capabilities=impact_hints.get("requiredCapabilities"),
+                    resource_lock_hints=impact_hints.get("resourceLockHints"),
+                    isolation_hints=impact_hints.get("isolationHints"),
+                    human_gate_required=step.human_gate_required,
+                    verification_strategy=step.verification_strategy,
+                )
             )
-            for step in ordered_steps
-        ]
         step_by_key = {step.step_key: step for step in detail.steps}
         task_dependencies: list[TaskDependencySpec] = []
         for step in ordered_steps:

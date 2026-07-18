@@ -10,6 +10,9 @@ from requirement_planning.core import (
     apply_human_gate_policy,
     default_planning_policy,
     normalize_plan,
+    apply_prediction_hints_to_plan,
+    build_rule_prediction_bundle,
+    merge_prediction_bundles,
     normalize_requirement,
     plan_requirement_rule_only,
     reconcile_complexity,
@@ -161,15 +164,24 @@ def plan_requirement_with_runtime(
             )
             complexity = reconcile_complexity(rule_complexity, agent_complexity, resolved_policy)
 
+        rule_predictions = build_rule_prediction_bundle(
+            normalized,
+            resolved_context,
+            analysis,
+            complexity,
+            resolved_policy,
+        )
         draft = runtime.propose_plan(
-            ProposePlanInput(normalized, resolved_context, resolved_policy, analysis, complexity)
+            ProposePlanInput(normalized, resolved_context, resolved_policy, analysis, complexity, rule_predictions)
         )
         if draft.agent is None:
             draft = replace(
                 draft,
                 agent=AgentPlanMetadata(provider=runtime.__class__.__name__),
             )
+        merged_predictions = merge_prediction_bundles(rule_predictions, draft.prediction_hints, resolved_policy)
         draft = replace(draft, complexity=complexity)
+        draft = apply_prediction_hints_to_plan(draft, merged_predictions)
         draft = apply_human_gate_policy(draft, resolved_policy)
 
         review: ReviewPlanOutput | None = None

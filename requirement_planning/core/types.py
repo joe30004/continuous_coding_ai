@@ -1,5 +1,10 @@
+from __future__ import annotations
+
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from .predictions import AutomationPredictionBundle
 
 RequirementSource = Literal["manual", "scheduler", "api", "agent"]
 RequirementSize = Literal["XS", "S", "M", "L", "XL"]
@@ -151,6 +156,7 @@ class PlanStepDraft:
     verification_strategy: list[str] = field(default_factory=list)
     risk_level: RiskLevel = "low"
     human_gate_required: bool = False
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -186,6 +192,7 @@ class PlanDraft:
     risks: list[str] = field(default_factory=list)
     human_gates: list[HumanGateDraft] = field(default_factory=list)
     agent: AgentPlanMetadata | None = None
+    prediction_hints: AutomationPredictionBundle | None = None
 
 
 @dataclass(frozen=True)
@@ -212,4 +219,5 @@ class FinalPlan:
     risks: list[str] = field(default_factory=list)
     human_gates: list[HumanGateDraft] = field(default_factory=list)
     agent: AgentPlanMetadata | None = None
+    prediction_hints: AutomationPredictionBundle | None = None
     validation: ValidationResult | None = None

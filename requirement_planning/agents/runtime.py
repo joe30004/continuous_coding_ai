@@ -2,6 +2,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from requirement_planning.core import (
+    AutomationPredictionBundle,
     ComplexityAssessment,
     PlanDraft,
     PlanningContext,
@@ -35,6 +36,7 @@ class ProposePlanInput:
     policy: PlanningPolicy
     analysis: RequirementAnalysis
     complexity: ComplexityAssessment
+    rule_predictions: AutomationPredictionBundle | None = None
 
 
 @dataclass(frozen=True)

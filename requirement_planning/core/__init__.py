@@ -7,6 +7,13 @@ from .plan_normalizer import normalize_plan
 from .plan_requirement import plan_requirement_rule_only, try_plan_requirement_rule_only
 from .plan_validator import PlanValidationError, raise_for_invalid, validate_plan
 from .planning_policy import default_planning_policy, strategy_for_size
+from .predictions import (
+    AUTOMATION_IMPACT_HINTS_KEY,
+    AutomationPredictionBundle,
+    build_rule_prediction_bundle,
+    merge_prediction_bundles,
+    apply_prediction_hints_to_plan,
+)
 from .requirement_normalizer import RequirementNormalizationError, normalize_requirement
 from .rule_analyzer import analyze_requirement
 from .rule_plan_generator import generate_rule_plan
@@ -38,7 +45,9 @@ from .types import (
 )
 
 __all__ = [
+    "AUTOMATION_IMPACT_HINTS_KEY",
     "AgentPlanMetadata",
+    "AutomationPredictionBundle",
     "ComplexityAssessment",
     "ComplexityDimension",
     "ComplexityPolicy",
@@ -65,9 +74,12 @@ __all__ = [
     "ValidationResult",
     "analyze_requirement",
     "apply_human_gate_policy",
+    "apply_prediction_hints_to_plan",
+    "build_rule_prediction_bundle",
     "default_planning_policy",
     "generate_rule_plan",
     "merge_human_gates",
+    "merge_prediction_bundles",
     "normalize_plan",
     "normalize_requirement",
     "plan_requirement_rule_only",

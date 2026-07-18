@@ -14,7 +14,12 @@ from requirement_planning.agents import (
 )
 from requirement_planning.agents.runtime import ProposePlanInput
 from requirement_planning.agents.schemas import PLAN_DRAFT_SCHEMA
-from requirement_planning.core import PlanningContext, RequirementInput, default_planning_policy
+from requirement_planning.core import (
+    PlanningContext,
+    RequirementInput,
+    build_rule_prediction_bundle,
+    default_planning_policy,
+)
 from requirement_planning.core.complexity_scorer import score_complexity
 from requirement_planning.core.rule_analyzer import analyze_requirement
 
@@ -59,7 +64,8 @@ def _propose_input() -> ProposePlanInput:
     policy = default_planning_policy()
     analysis = analyze_requirement(requirement, context)
     complexity = score_complexity(analysis, policy)
-    return ProposePlanInput(requirement, context, policy, analysis, complexity)
+    rule_predictions = build_rule_prediction_bundle(requirement, context, analysis, complexity, policy)
+    return ProposePlanInput(requirement, context, policy, analysis, complexity, rule_predictions)
 
 
 def test_runner_uses_shell_false_stdin_and_temporary_cwd(monkeypatch, tmp_path):
@@ -110,6 +116,9 @@ def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
         "trace.log",
     }.issubset(names)
     assert plan.decomposition.steps[0].id == "step-1"
+    input_payload = json.loads((run_dirs[0] / "input.json").read_text(encoding="utf-8"))
+    assert input_payload["rulePredictions"]["sources"] == ["rule", "context"]
+    assert input_payload["rulePredictions"]["affected_areas"]
 
 
 def test_output_parser_supports_wrapper_and_raw_json():

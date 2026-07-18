@@ -228,6 +228,14 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     )
     assert gate_response.status_code == 200
     assert gate_response.json()["approval_status"] == "APPROVED"
+    for record in client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
+    ).json():
+        if record["approval_status"] == APPROVAL_STATUS_PENDING:
+            assert client.post(
+                f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/{record['gate_stage']}/approve",
+                json={"decided_by": "api-test", "reason": "ready"},
+            ).status_code == 200
 
     materialize_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
@@ -287,6 +295,21 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert preview_response.status_code == 200
     preview = preview_response.json()
     assert len(preview["task_specs"]) == len(detail["steps"])
+    first_spec = preview["task_specs"][0]
+    assert {
+        "affectedPaths",
+        "requiredCapabilities",
+        "resourceLockHints",
+        "isolationHints",
+        "humanGateRequired",
+        "verificationStrategy",
+    }.issubset(first_spec)
+    assert isinstance(first_spec["affectedPaths"], list)
+    assert isinstance(first_spec["requiredCapabilities"], list)
+    assert isinstance(first_spec["resourceLockHints"], list)
+    assert isinstance(first_spec["isolationHints"], dict)
+    assert isinstance(first_spec["humanGateRequired"], bool)
+    assert isinstance(first_spec["verificationStrategy"], list)
     assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
     materialize_response = client.post(

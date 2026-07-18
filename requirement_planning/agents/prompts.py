@@ -33,7 +33,7 @@ def build_assess_complexity_prompt() -> str:
 def build_propose_plan_prompt() -> str:
     return _prompt(
         "plan_generator",
-        "Propose a PlanDraft decomposition for the analyzed requirement and supplied complexity. Do not include or override complexity in your output. Use stable ids and valid dependency references.",
+        "Propose a PlanDraft decomposition for the analyzed requirement and supplied complexity. Do not include or override complexity in your output. Use stable ids and valid dependency references. Treat rulePredictions as advisory safety hints: preserve them, add only conservative prediction_hints, choose the more conservative option on conflicts, and require human review for lock, migration, concurrency, external side effect, or multi-task risks. Do not apply locks, create worktrees or branches, start implementation agents, or access the project root.",
     )
 
 

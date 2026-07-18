@@ -1,4 +1,4 @@
-from requirement_planning.core import RequirementInput, plan_requirement_rule_only, validate_plan
+from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY, RequirementInput, plan_requirement_rule_only, validate_plan
 
 
 def test_rule_only_planning_returns_valid_final_plan_without_agent_runtime():
@@ -32,3 +32,29 @@ def test_rule_only_generation_validates_representative_sizes():
         assert plan.complexity.size == expected_size
         assert plan.decomposition.strategy == expected_strategy
         assert validate_plan(plan).ok is True
+
+
+def test_rule_only_planning_attaches_advisory_prediction_hints_to_final_plan_and_steps():
+    plan = plan_requirement_rule_only(
+        RequirementInput(
+            title="Add database auth deployment UI planning",
+            description="database migration auth permission deploy frontend page",
+        )
+    )
+
+    assert plan.prediction_hints is not None
+    assert {hint.area for hint in plan.prediction_hints.affected_areas} >= {"db", "auth", "frontend"}
+    assert {hint.capability for hint in plan.prediction_hints.capability_lock_hints} >= {
+        "database_schema",
+        "auth",
+        "deployment",
+    }
+    assert plan.prediction_hints.requires_human_review is True
+    assert plan.human_gates
+
+    first_step = plan.decomposition.steps[0]
+    assert first_step.human_gate_required is True
+    assert first_step.risk_level == "high"
+    assert "migration" in first_step.verification_strategy
+    assert first_step.metadata[AUTOMATION_IMPACT_HINTS_KEY]["schemaVersion"] == 1
+    assert "database_schema" in first_step.metadata[AUTOMATION_IMPACT_HINTS_KEY]["requiredCapabilities"]

@@ -37,9 +37,12 @@ class MockAgentRuntime:
     def propose_plan(self, input: ProposePlanInput) -> PlanDraft:
         self._record("plan_generator")
         if self.plan is None:
-            from requirement_planning.core import generate_rule_plan
+            from requirement_planning.core import apply_prediction_hints_to_plan, generate_rule_plan
 
-            return generate_rule_plan(input.requirement, input.analysis, input.complexity)
+            return apply_prediction_hints_to_plan(
+                generate_rule_plan(input.requirement, input.analysis, input.complexity),
+                input.rule_predictions,
+            )
         return self.plan
 
     def review_plan(self, input: ReviewPlanInput) -> ReviewPlanOutput:
