@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from requirement_planning.core import PlanningContext, RequirementInput
+from requirement_planning.core import PlanningContext, RequirementInput, resolve_planning_language
 from requirement_planning.core.predictions import LOCKABLE_CAPABILITY_HINTS
 
 
@@ -58,6 +58,7 @@ class ProjectContextProvider:
             ],
         )
         metadata["project"] = project_metadata
+        metadata["planningLanguage"] = resolve_planning_language(metadata)
         return PlanningContext(
             available_context=list(project_metadata.get("moduleCatalog", [])),
             affected_areas=[],

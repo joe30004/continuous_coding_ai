@@ -18,6 +18,7 @@ from requirement_planning.core import (
     normalize_requirement,
     plan_requirement_rule_only,
     reconcile_complexity,
+    resolve_planning_language,
     score_complexity,
 )
 from requirement_planning.core.plan_validator import PlanValidationError
@@ -98,16 +99,20 @@ def _with_fallback_metadata(
     reason_code: str,
     original_provider: str,
     policy: PlanningPolicy,
+    language: str | None = None,
 ) -> FinalPlan:
+    metadata = {
+        "fallback_used": "rule_only",
+        "fallback_reason_code": reason_code,
+        "fallback_reason_summary": reason,
+        "original_agent_provider": original_provider,
+        "original_agent_status": "failed",
+    }
+    if language is not None:
+        metadata["planning_language"] = language
     agent = AgentPlanMetadata(
         provider="rule_only",
-        metadata={
-            "fallback_used": "rule_only",
-            "fallback_reason_code": reason_code,
-            "fallback_reason_summary": reason,
-            "original_agent_provider": original_provider,
-            "original_agent_status": "failed",
-        },
+        metadata=metadata,
     )
     draft = replace(final_plan, agent=agent, validation=None)
     draft = apply_human_gate_policy(
@@ -115,6 +120,7 @@ def _with_fallback_metadata(
         policy,
         fallback_used="rule_only",
         fallback_reason_code=reason_code,
+        language=language,
     )
     return replace(final_plan, human_gates=draft.human_gates, agent=agent)
 
@@ -127,6 +133,7 @@ def _fallback(
     *,
     reason_code: str,
     runtime: PlanningAgentRuntime | None,
+    language: str | None = None,
 ) -> AgentPlanningResult:
     original_provider = runtime.__class__.__name__ if runtime is not None else "unknown"
     final_plan = plan_requirement_rule_only(requirement, context, policy)
@@ -136,6 +143,7 @@ def _fallback(
         reason_code=reason_code,
         original_provider=original_provider,
         policy=policy,
+        language=language,
     )
     return AgentPlanningResult(
         final_plan=final_plan,
@@ -223,6 +231,7 @@ def _work_item_plan_metadata(
     fallback_reason: str | None = None,
     fallback_reason_code: str | None = None,
     original_provider: str | None = None,
+    planning_language: str | None = None,
 ) -> AgentPlanMetadata:
     metadata = dict(existing.metadata) if existing is not None else {}
     metadata.update(
@@ -234,6 +243,8 @@ def _work_item_plan_metadata(
         )
     )
     metadata["plan_source"] = plan_source
+    if planning_language is not None:
+        metadata["planning_language"] = planning_language
     if fallback_reason is not None:
         metadata.update(
             {
@@ -266,6 +277,7 @@ def _work_item_rule_fallback(
     fallback_stage: str,
     reason: str,
     reason_code: str,
+    language: str | None = None,
 ) -> AgentPlanningResult:
     predictions = build_rule_prediction_bundle(
         requirement,
@@ -274,9 +286,9 @@ def _work_item_rule_fallback(
         complexity,
         policy,
     )
-    draft = generate_rule_plan(requirement, analysis, complexity)
+    draft = generate_rule_plan(requirement, analysis, complexity, language=language)
     draft = apply_prediction_hints_to_plan(draft, predictions)
-    draft = apply_human_gate_policy(draft, policy)
+    draft = apply_human_gate_policy(draft, policy, language=language)
     draft = replace(
         draft,
         agent=_work_item_plan_metadata(
@@ -290,9 +302,10 @@ def _work_item_rule_fallback(
             fallback_reason=reason,
             fallback_reason_code=reason_code,
             original_provider=runtime.__class__.__name__ if runtime is not None else "unknown",
+            planning_language=language,
         ),
     )
-    final_plan = normalize_plan(draft, policy)
+    final_plan = normalize_plan(draft, policy, language=language)
     return AgentPlanningResult(
         final_plan=final_plan,
         used_agent=runtime is not None,
@@ -319,8 +332,9 @@ def plan_work_item_with_runtime(
     resolved_context = context or PlanningContext()
 
     normalized = normalize_requirement(input)
+    language = resolve_planning_language(normalized.metadata, resolved_context.metadata)
     _emit_progress(progress_callback, "rule_analysis_started")
-    analysis = analyze_requirement(normalized, resolved_context)
+    analysis = analyze_requirement(normalized, resolved_context, language=language)
     rule_complexity = score_complexity(analysis, resolved_policy)
     _emit_progress(
         progress_callback,
@@ -356,6 +370,7 @@ def plan_work_item_with_runtime(
             "complexity_failed",
             error=str(exc),
             fallback_reason_code=fallback_code_for_exception(exc),
+            language=language,
         )
         return _work_item_rule_fallback(
             normalized,
@@ -369,6 +384,7 @@ def plan_work_item_with_runtime(
             fallback_stage="complexity_judge",
             reason=str(exc),
             reason_code=fallback_code_for_exception(exc),
+            language=language,
         )
 
     rule_predictions = build_rule_prediction_bundle(
@@ -397,17 +413,19 @@ def plan_work_item_with_runtime(
                 agent_complexity=agent_complexity,
                 final_complexity=complexity,
                 existing=existing_agent,
+                planning_language=language,
             ),
         )
         draft = apply_prediction_hints_to_plan(draft, merged_predictions)
-        draft = apply_human_gate_policy(draft, resolved_policy)
-        final_plan = normalize_plan(draft, resolved_policy)
+        draft = apply_human_gate_policy(draft, resolved_policy, language=language)
+        final_plan = normalize_plan(draft, resolved_policy, language=language)
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
         _emit_progress(
             progress_callback,
             "plan_generation_failed",
             error=str(exc),
             fallback_reason_code=fallback_code_for_exception(exc),
+            language=language,
         )
         return _work_item_rule_fallback(
             normalized,
@@ -421,6 +439,7 @@ def plan_work_item_with_runtime(
             fallback_stage="plan_generator",
             reason=str(exc),
             reason_code=fallback_code_for_exception(exc),
+            language=language,
         )
 
     return AgentPlanningResult(
@@ -446,7 +465,8 @@ def plan_requirement_with_runtime_complexity(
     resolved_context = context or PlanningContext()
 
     normalized = normalize_requirement(input)
-    analysis = analyze_requirement(normalized, resolved_context)
+    language = resolve_planning_language(normalized.metadata, resolved_context.metadata)
+    analysis = analyze_requirement(normalized, resolved_context, language=language)
     rule_complexity = score_complexity(analysis, resolved_policy)
     complexity = rule_complexity
     agent_complexity = None
@@ -472,9 +492,9 @@ def plan_requirement_with_runtime_complexity(
         complexity,
         resolved_policy,
     )
-    draft = generate_rule_plan(normalized, analysis, complexity)
+    draft = generate_rule_plan(normalized, analysis, complexity, language=language)
     draft = apply_prediction_hints_to_plan(draft, predictions)
-    draft = apply_human_gate_policy(draft, resolved_policy)
+    draft = apply_human_gate_policy(draft, resolved_policy, language=language)
 
     if runtime is not None and fallback_reason is None:
         draft = replace(
@@ -486,7 +506,7 @@ def plan_requirement_with_runtime_complexity(
                     rule_complexity=rule_complexity,
                     agent_complexity=agent_complexity,
                     final_complexity=complexity,
-                ),
+                ) | {"planning_language": language},
             ),
         )
     elif fallback_reason is not None:
@@ -501,11 +521,11 @@ def plan_requirement_with_runtime_complexity(
                     fallback_reason=fallback_reason,
                     fallback_reason_code=fallback_reason_code,
                     original_provider=runtime.__class__.__name__ if runtime is not None else "unknown",
-                ),
+                ) | {"planning_language": language},
             ),
         )
 
-    final_plan = normalize_plan(draft, resolved_policy)
+    final_plan = normalize_plan(draft, resolved_policy, language=language)
     traces = _annotate_traces(
         _drain_traces(runtime),
         rule_complexity=rule_complexity,
@@ -534,7 +554,8 @@ def plan_requirement_with_runtime(
     resolved_context = context or PlanningContext()
 
     normalized = normalize_requirement(input)
-    rule_analysis = analyze_requirement(normalized, resolved_context)
+    language = resolve_planning_language(normalized.metadata, resolved_context.metadata)
+    rule_analysis = analyze_requirement(normalized, resolved_context, language=language)
     rule_complexity = score_complexity(rule_analysis, resolved_policy)
     route = route_for_size(rule_complexity.size, routing_policy)
 
@@ -577,7 +598,7 @@ def plan_requirement_with_runtime(
         merged_predictions = merge_prediction_bundles(rule_predictions, draft.prediction_hints, resolved_policy)
         draft = replace(draft, complexity=complexity)
         draft = apply_prediction_hints_to_plan(draft, merged_predictions)
-        draft = apply_human_gate_policy(draft, resolved_policy)
+        draft = apply_human_gate_policy(draft, resolved_policy, language=language)
 
         review: ReviewPlanOutput | None = None
         if route.plan_reviewer:
@@ -592,9 +613,10 @@ def plan_requirement_with_runtime(
                     "plan review rejected agent plan: " + "; ".join(review.issues),
                     reason_code="plan_review_rejected",
                     runtime=runtime,
+                    language=language,
                 )
 
-        final_plan = normalize_plan(draft, resolved_policy)
+        final_plan = normalize_plan(draft, resolved_policy, language=language)
         return AgentPlanningResult(final_plan=final_plan, used_agent=True, review=review, traces=_drain_traces(runtime))
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
         return _fallback(
@@ -604,4 +626,5 @@ def plan_requirement_with_runtime(
             str(exc),
             reason_code=fallback_code_for_exception(exc),
             runtime=runtime,
+            language=language,
         )

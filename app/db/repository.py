@@ -38,6 +38,7 @@ from requirement_planning.core import (
     PlanStepDraft,
     RequirementInput,
     apply_human_gate_policy,
+    resolve_planning_language,
     plan_requirement_rule_only,
     validate_plan,
 )
@@ -2247,8 +2248,13 @@ class TaskRepository:
                 )
                 final_plan = result.final_plan
                 traces = result.traces or []
+            planning_language = resolve_planning_language(requirement.metadata, planning_context.metadata)
             draft_for_gates = replace(final_plan, validation=None)
-            draft_for_gates = apply_human_gate_policy(draft_for_gates, materialization_requested=True)
+            draft_for_gates = apply_human_gate_policy(
+                draft_for_gates,
+                materialization_requested=True,
+                language=planning_language,
+            )
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
             emit_progress("validation_started")
             validation = validate_plan(final_plan)

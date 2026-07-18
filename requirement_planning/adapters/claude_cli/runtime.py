@@ -42,6 +42,7 @@ from requirement_planning.core import (
     ComplexityAssessment,
     PlanDraft,
     RequirementAnalysis,
+    resolve_planning_language,
 )
 
 from .config import ClaudeCliAgentConfig
@@ -50,7 +51,7 @@ from .run_directory import COMPLEXITY_MODEL_TEXT, PLANNING_POLICY_TEXT, create_r
 from .runner import run_claude_cli
 
 T = TypeVar("T")
-PROMPT_TEMPLATE_VERSION = "phase05.v1"
+PROMPT_TEMPLATE_VERSION = "phase05.v2"
 
 
 def _utc_now() -> str:
@@ -85,9 +86,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         return traces
 
     def analyze_requirement(self, input: AnalyzeRequirementInput) -> RequirementAnalysis:
+        language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="requirement_analyzer",
-            prompt=build_analyze_requirement_prompt(),
+            prompt=build_analyze_requirement_prompt(language),
             schema=REQUIREMENT_ANALYSIS_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -98,9 +100,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         )
 
     def assess_complexity(self, input: AssessComplexityInput) -> ComplexityAssessment:
+        language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="complexity_judge",
-            prompt=build_assess_complexity_prompt(),
+            prompt=build_assess_complexity_prompt(language),
             schema=COMPLEXITY_ASSESSMENT_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -112,6 +115,8 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         )
 
     def propose_plan(self, input: ProposePlanInput) -> PlanDraft:
+        language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
+
         def convert(payload: dict[str, Any]) -> PlanDraft:
             plan = plan_draft_from_payload(
                 payload,
@@ -122,7 +127,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
 
         return self._invoke_role(
             role="plan_generator",
-            prompt=build_propose_plan_prompt(),
+            prompt=build_propose_plan_prompt(language),
             schema=PLAN_DRAFT_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -135,9 +140,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         )
 
     def review_plan(self, input: ReviewPlanInput) -> ReviewPlanOutput:
+        language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="plan_reviewer",
-            prompt=build_review_plan_prompt(),
+            prompt=build_review_plan_prompt(language),
             schema=PLAN_REVIEW_SCHEMA,
             input_payload={
                 "requirement": input.requirement,

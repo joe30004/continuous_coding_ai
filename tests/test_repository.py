@@ -158,6 +158,7 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
     assert detail.plan.version == 1
     assert detail.plan.validation_status == "ok"
     assert detail.steps
+    assert detail.steps[0].title in {"分析需求", "完成需求"}
     first_hints = detail.steps[0].metadata["automationImpactHints"]
     assert first_hints["schemaVersion"] == 1
     assert "app/api/**" in {hint["path"] for hint in first_hints["affectedPaths"]}

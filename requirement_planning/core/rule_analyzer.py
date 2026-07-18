@@ -1,3 +1,4 @@
+from .localization import planning_messages, resolve_planning_language
 from .types import PlanningContext, RequirementAnalysis, RequirementInput
 
 _LOW_SCOPE_TERMS = ("typo", "文案", "copy", "wording", "label", "默认值", "default value")
@@ -21,47 +22,54 @@ def _append_if_missing(values: list[str], value: str) -> None:
 def analyze_requirement(
     input: RequirementInput,
     context: PlanningContext | None = None,
+    *,
+    language: str | None = None,
 ) -> RequirementAnalysis:
+    resolved_language = language or resolve_planning_language(
+        input.metadata,
+        context.metadata if context is not None else None,
+    )
+    messages = planning_messages(resolved_language)
     text = "\n".join(part for part in (input.title, input.description) if part)
     in_scope = [input.title]
     out_of_scope: list[str] = []
     assumptions: list[str] = []
     unclear_points: list[str] = []
-    acceptance_criteria = ["The requested requirement is implemented and verified."]
+    acceptance_criteria = [messages.default_acceptance_criteria]
     risk_signals: list[str] = []
     suggested_context_needs: list[str] = []
 
     if input.description:
-        assumptions.append("The description provides the intended implementation scope.")
+        assumptions.append(messages.description_scope_assumption)
     else:
-        assumptions.append("Only the requirement title is available.")
-        _append_if_missing(suggested_context_needs, "Detailed requirement description")
+        assumptions.append(messages.title_only_assumption)
+        _append_if_missing(suggested_context_needs, messages.detailed_requirement_description)
 
     if _contains_any(text, _LOW_SCOPE_TERMS):
         _append_if_missing(risk_signals, "low_scope_change")
     if _contains_any(text, _STATE_RISK_TERMS):
         _append_if_missing(risk_signals, "state_or_data_risk")
-        _append_if_missing(suggested_context_needs, "State, data, migration, or lock constraints")
+        _append_if_missing(suggested_context_needs, messages.state_data_context)
     if _contains_any(text, _WORKFLOW_TERMS):
         _append_if_missing(risk_signals, "workflow_or_system_impact")
-        _append_if_missing(suggested_context_needs, "Workflow, scheduler, API, or persistence context")
+        _append_if_missing(suggested_context_needs, messages.workflow_context)
     if _contains_any(text, _DELIVERY_SPAN_TERMS):
         _append_if_missing(risk_signals, "multi_stage_delivery")
     if _contains_any(text, _VERIFICATION_TERMS):
         _append_if_missing(risk_signals, "advanced_verification_needed")
-        _append_if_missing(suggested_context_needs, "Verification and regression expectations")
+        _append_if_missing(suggested_context_needs, messages.verification_context)
     if _contains_any(text, _UNCLEAR_TERMS):
-        unclear_points.append("Requirement includes unclear, pending, or confirmation-needed details.")
-        acceptance_criteria.append("Blocking unclear points are resolved before execution.")
+        unclear_points.append(messages.unclear_requirement)
+        acceptance_criteria.append(messages.unresolved_acceptance)
 
     if context is not None:
         for affected_area in context.affected_areas:
-            _append_if_missing(suggested_context_needs, f"Affected area: {affected_area}")
+            _append_if_missing(suggested_context_needs, f"{messages.affected_area_prefix}: {affected_area}")
         for constraint in context.constraints:
-            _append_if_missing(assumptions, f"Constraint: {constraint}")
+            _append_if_missing(assumptions, f"{messages.constraint_prefix}: {constraint}")
 
     if not out_of_scope:
-        out_of_scope.append("Execution, persistence, approval, and materialization are outside core planning.")
+        out_of_scope.append(messages.out_of_scope_core_planning)
 
     return RequirementAnalysis(
         normalized_goal=input.title,

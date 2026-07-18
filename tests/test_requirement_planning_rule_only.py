@@ -10,6 +10,25 @@ def test_rule_only_planning_returns_valid_final_plan_without_agent_runtime():
     assert plan.validation.ok is True
     assert plan.agent is None
     assert plan.decomposition.strategy == "direct_task"
+    assert plan.decomposition.steps[0].title == "完成需求"
+    assert "已实现并验证" in plan.decomposition.steps[0].acceptance_criteria[0]
+    assert plan.decomposition.steps[0].id == "step-1"
+    assert plan.decomposition.steps[0].risk_level == "low"
+
+
+def test_rule_only_metadata_can_request_english_output():
+    plan = plan_requirement_rule_only(
+        RequirementInput(
+            title="Fix typo in settings label",
+            description="修改文案 typo",
+            metadata={"planningLanguage": "en-US"},
+        )
+    )
+
+    assert plan.decomposition.steps[0].title == "Complete the requirement"
+    assert plan.decomposition.steps[0].acceptance_criteria[0] == "The requested requirement is implemented and verified."
+    assert plan.decomposition.steps[0].id == "step-1"
+
 
 
 def test_rule_only_generation_validates_representative_sizes():

@@ -222,6 +222,7 @@ def test_work_item_path_calls_complexity_and_plan_generator_for_small_requiremen
     metadata = result.final_plan.agent.metadata
     assert metadata["complexity_source"] == "claude_cli"
     assert metadata["plan_source"] == "claude_cli"
+    assert metadata["planning_language"] == "zh-CN"
     assert "requirement_analyzer" not in runtime.calls
     assert "plan_reviewer" not in runtime.calls
 
@@ -256,7 +257,9 @@ def test_work_item_path_falls_back_on_complexity_failure():
     metadata = result.final_plan.agent.metadata
     assert metadata["complexity_source"] == "rule_only"
     assert metadata["plan_source"] == "rule_only"
+    assert metadata["planning_language"] == "zh-CN"
     assert metadata["fallback_stage"] == "complexity_judge"
+    assert result.final_plan.decomposition.steps[0].title == "分析需求"
 
 
 def test_work_item_path_falls_back_on_plan_generator_failure():

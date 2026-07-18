@@ -1,46 +1,58 @@
 import json
 from typing import Any
 
+from requirement_planning.core.localization import (
+    DEFAULT_PLANNING_LANGUAGE,
+    planning_prompt_language_instruction,
+)
+
 PHASE_02_CONTRACT = """You are running as a requirement-planning agent in an isolated Phase 02 run directory.
 You may only read these files in the current directory: input.json, context.json, planning-policy.md, complexity-model.md, output-schema.json.
 Do not create tasks. Do not modify files. Do not call external systems. Do not write code. Do not submit git changes. Do not access databases. Do not start workflows. Do not assign resource locks.
 Return only JSON that conforms to output-schema.json. Do not wrap the JSON in markdown fences."""
 
 
-def _prompt(role: str, role_instructions: str) -> str:
+def _prompt(role: str, role_instructions: str, *, language: str) -> str:
     return f"""{PHASE_02_CONTRACT}
 
 Role: {role}
+
+Language: {language}
+{planning_prompt_language_instruction(language)}
 
 {role_instructions}
 """
 
 
-def build_analyze_requirement_prompt() -> str:
+def build_analyze_requirement_prompt(language: str = DEFAULT_PLANNING_LANGUAGE) -> str:
     return _prompt(
         "requirement_analyzer",
         "Analyze the requirement and produce a normalized requirement analysis. Preserve explicit scope, assumptions, unclear points, acceptance criteria, risk signals, and context needs. Use snake_case field names.",
+        language=language,
     )
 
 
-def build_assess_complexity_prompt() -> str:
+def build_assess_complexity_prompt(language: str = DEFAULT_PLANNING_LANGUAGE) -> str:
     return _prompt(
         "complexity_judge",
         "Assess requirement complexity using the complexity model. Score every required dimension key exactly as provided. Use size XS, S, M, L, or XL and explain concise reasons.",
+        language=language,
     )
 
 
-def build_propose_plan_prompt() -> str:
+def build_propose_plan_prompt(language: str = DEFAULT_PLANNING_LANGUAGE) -> str:
     return _prompt(
         "plan_generator",
         "Propose a PlanDraft decomposition for the analyzed requirement and supplied complexity. Do not include or override complexity in your output. Use stable ids and valid dependency references. Plan steps must be concrete executable WorkItem tasks, not generic lifecycle placeholders. Avoid generic step titles such as Analyze requirement, Design implementation, Implement plan, and Verify plan unless the requirement is actually about analysis, design, implementation orchestration, or verification. Each step should be materializable as a standalone Task with a tangible deliverable in expected_output, acceptance criteria, and a verification strategy. Dependencies must model real ordering constraints. Delivery and process phases are grouping metadata; they must not replace concrete task names. Treat rulePredictions as advisory safety hints: preserve them, add only conservative prediction_hints, choose the more conservative option on conflicts, and require human review for lock, migration, concurrency, external side effect, or multi-task risks. Do not apply locks, create worktrees or branches, start implementation agents, or access the project root.",
+        language=language,
     )
 
 
-def build_review_plan_prompt() -> str:
+def build_review_plan_prompt(language: str = DEFAULT_PLANNING_LANGUAGE) -> str:
     return _prompt(
         "plan_reviewer",
         "Review whether the proposed plan is structurally valid, policy-compliant, and actionable. Set approved=false for blocking issues that should fall back to rule-only planning.",
+        language=language,
     )
 
 

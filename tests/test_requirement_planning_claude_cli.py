@@ -81,6 +81,16 @@ def test_plan_generator_prompt_requests_concrete_work_item_tasks():
     assert "materializable as a standalone Task" in prompt
     assert "tangible deliverable in expected_output" in prompt
     assert "verification strategy" in prompt
+    assert "Simplified Chinese (zh-CN)" in prompt
+    assert "Keep JSON keys, ids, dependency ids, enum values" in prompt
+
+
+def test_plan_generator_prompt_can_request_english_output():
+    prompt = build_propose_plan_prompt("en-US")
+
+    assert "English (en-US)" in prompt
+    assert "Keep JSON keys" in prompt
+
 
 
 def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
@@ -108,6 +118,8 @@ def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
         "trace.log",
     }.issubset(names)
     assert plan.decomposition.steps[0].id == "step-1"
+    prompt = (run_dirs[0] / "prompt.md").read_text(encoding="utf-8")
+    assert "Simplified Chinese (zh-CN)" in prompt
     input_payload = json.loads((run_dirs[0] / "input.json").read_text(encoding="utf-8"))
     assert input_payload["rulePredictions"]["sources"] == ["rule", "context"]
     assert input_payload["rulePredictions"]["affected_areas"]

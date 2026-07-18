@@ -3,6 +3,13 @@
 from .complexity_reconciler import reconcile_complexity
 from .complexity_scorer import score_complexity, size_for_score
 from .human_gate_policy import apply_human_gate_policy, merge_human_gates
+from .localization import (
+    DEFAULT_PLANNING_LANGUAGE,
+    SUPPORTED_PLANNING_LANGUAGES,
+    planning_messages,
+    planning_prompt_language_instruction,
+    resolve_planning_language,
+)
 from .plan_normalizer import normalize_plan
 from .plan_requirement import plan_requirement_rule_only, try_plan_requirement_rule_only
 from .plan_validator import PlanValidationError, raise_for_invalid, validate_plan
@@ -48,6 +55,7 @@ __all__ = [
     "AUTOMATION_IMPACT_HINTS_KEY",
     "AgentPlanMetadata",
     "AutomationPredictionBundle",
+    "DEFAULT_PLANNING_LANGUAGE",
     "ComplexityAssessment",
     "ComplexityDimension",
     "ComplexityPolicy",
@@ -70,6 +78,7 @@ __all__ = [
     "RequirementSize",
     "RequirementSource",
     "RiskLevel",
+    "SUPPORTED_PLANNING_LANGUAGES",
     "ValidationIssue",
     "ValidationResult",
     "analyze_requirement",
@@ -83,8 +92,11 @@ __all__ = [
     "normalize_plan",
     "normalize_requirement",
     "plan_requirement_rule_only",
+    "planning_messages",
+    "planning_prompt_language_instruction",
     "raise_for_invalid",
     "reconcile_complexity",
+    "resolve_planning_language",
     "score_complexity",
     "select_strategy",
     "size_for_score",

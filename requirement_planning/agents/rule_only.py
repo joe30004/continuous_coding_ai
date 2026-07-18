@@ -1,4 +1,9 @@
-from requirement_planning.core import apply_prediction_hints_to_plan, generate_rule_plan, validate_plan
+from requirement_planning.core import (
+    apply_prediction_hints_to_plan,
+    generate_rule_plan,
+    resolve_planning_language,
+    validate_plan,
+)
 
 from .runtime import (
     AnalyzeRequirementInput,
@@ -17,8 +22,9 @@ class RuleOnlyAgentRuntime:
         return input.rule_complexity
 
     def propose_plan(self, input: ProposePlanInput):
+        language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return apply_prediction_hints_to_plan(
-            generate_rule_plan(input.requirement, input.analysis, input.complexity),
+            generate_rule_plan(input.requirement, input.analysis, input.complexity, language=language),
             input.rule_predictions,
         )
 

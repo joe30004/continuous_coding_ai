@@ -1,6 +1,7 @@
 from .complexity_scorer import score_complexity
 from .plan_normalizer import normalize_plan
 from .plan_validator import PlanValidationError
+from .localization import resolve_planning_language
 from .planning_policy import default_planning_policy
 from .predictions import apply_prediction_hints_to_plan, build_rule_prediction_bundle
 from .requirement_normalizer import normalize_requirement
@@ -24,12 +25,13 @@ def plan_requirement_rule_only(
     resolved_policy = policy or default_planning_policy()
     normalized = normalize_requirement(input)
     resolved_context = context or PlanningContext()
-    analysis = analyze_requirement(normalized, resolved_context)
+    language = resolve_planning_language(normalized.metadata, resolved_context.metadata)
+    analysis = analyze_requirement(normalized, resolved_context, language=language)
     complexity = score_complexity(analysis, resolved_policy)
     predictions = build_rule_prediction_bundle(normalized, resolved_context, analysis, complexity, resolved_policy)
-    draft = generate_rule_plan(normalized, analysis, complexity)
+    draft = generate_rule_plan(normalized, analysis, complexity, language=language)
     draft = apply_prediction_hints_to_plan(draft, predictions)
-    return normalize_plan(draft, resolved_policy)
+    return normalize_plan(draft, resolved_policy, language=language)
 
 
 def try_plan_requirement_rule_only(

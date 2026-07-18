@@ -1,5 +1,6 @@
 from dataclasses import replace
 
+from .localization import planning_messages
 from .planning_policy import default_planning_policy
 from .types import HumanGateDraft, HumanGateStage, PlanDraft, PlanningPolicy, RequirementSize
 
@@ -20,8 +21,17 @@ _RISK_KEYWORDS_BY_STAGE: tuple[tuple[HumanGateStage, tuple[str, ...], str], ...]
             "race",
             "release",
             "deploy",
+            "数据",
+            "数据库",
+            "迁移",
+            "权限",
+            "认证",
+            "并发",
+            "锁",
+            "发布",
+            "部署",
         ),
-        "Plan risk signals include data, permission, migration, concurrency, or release concerns.",
+        "human_gate_data_risk",
     ),
     (
         "before_external_side_effect",
@@ -35,8 +45,15 @@ _RISK_KEYWORDS_BY_STAGE: tuple[tuple[HumanGateStage, tuple[str, ...], str], ...]
             "pull request",
             "deploy",
             "publish",
+            "外部",
+            "第三方",
+            "消息",
+            "通知",
+            "邮件",
+            "发布",
+            "部署",
         ),
-        "Plan risk signals include external side effects.",
+        "human_gate_external_side_effect",
     ),
 )
 
@@ -118,8 +135,10 @@ def apply_human_gate_policy(
     fallback_used: str | None = None,
     fallback_reason_code: str | None = None,
     normalizer_auto_fixes: list[str] | None = None,
+    language: str | None = None,
 ) -> PlanDraft:
     resolved_policy = policy or default_planning_policy()
+    messages = planning_messages(language)
     gates = list(plan.human_gates or [])
     size = plan.complexity.size
 
@@ -127,33 +146,33 @@ def apply_human_gate_policy(
         _append_gate(
             gates,
             stage="before_plan_acceptance",
-            reason="M plans with unresolved questions require human review before acceptance.",
+            reason=messages.human_gate_m_unresolved_questions,
         )
 
     if size in resolved_policy.human_review_sizes:
         _append_gate(
             gates,
             stage="before_plan_acceptance",
-            reason=f"{size} plans require human review before acceptance.",
+            reason=messages.human_gate_size_acceptance_template.format(size=size),
         )
         _append_gate(
             gates,
             stage="before_materialization",
-            reason=f"{size} plans require human review before materialization.",
+            reason=messages.human_gate_size_materialization_template.format(size=size),
         )
 
     if plan.complexity.requires_human_review:
         _append_gate(
             gates,
             stage="before_plan_acceptance",
-            reason="Complexity assessment requires human review before plan acceptance.",
+            reason=messages.human_gate_complexity_review,
         )
 
     if materialization_requested:
         _append_gate(
             gates,
             stage="before_materialization",
-            reason="Plans that materialize into task or pipeline records require human review before materialization.",
+            reason=messages.human_gate_materialization,
         )
 
     if fallback_used == "rule_only" and _size_at_least(size, "M"):
@@ -161,14 +180,14 @@ def apply_human_gate_policy(
         _append_gate(
             gates,
             stage="before_plan_acceptance",
-            reason=f"Agent fallback to RuleOnly for {size} plan requires human review{suffix}.",
+            reason=messages.human_gate_rule_fallback_template.format(size=size, suffix=suffix),
         )
 
     if normalizer_auto_fixes:
         _append_gate(
             gates,
             stage="before_plan_acceptance",
-            reason="Plan normalizer applied critical structural fixes: " + ", ".join(_dedupe(normalizer_auto_fixes)),
+            reason=messages.human_gate_normalizer_fixes_prefix + ", ".join(_dedupe(normalizer_auto_fixes)),
         )
 
     gated_steps = [step.id for step in plan.decomposition.steps if step.human_gate_required]
@@ -176,7 +195,7 @@ def apply_human_gate_policy(
         _append_gate(
             gates,
             stage="before_execution",
-            reason="One or more plan steps require human approval before execution.",
+            reason=messages.human_gate_step_required,
             related_step_ids=gated_steps,
         )
 
@@ -185,13 +204,13 @@ def apply_human_gate_policy(
         _append_gate(
             gates,
             stage="before_execution",
-            reason="High-risk plan steps require human approval before execution.",
+            reason=messages.human_gate_high_risk,
             related_step_ids=high_risk_steps,
         )
 
     risk_text = _risk_text(plan)
-    for stage, keywords, reason in _RISK_KEYWORDS_BY_STAGE:
+    for stage, keywords, reason_key in _RISK_KEYWORDS_BY_STAGE:
         if any(keyword in risk_text for keyword in keywords):
-            _append_gate(gates, stage=stage, reason=reason)
+            _append_gate(gates, stage=stage, reason=getattr(messages, reason_key))
 
     return replace(plan, human_gates=merge_human_gates(gates))

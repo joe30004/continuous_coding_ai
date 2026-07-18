@@ -57,9 +57,9 @@ def test_s_over_split_plan_compresses_to_canonical_three_steps():
 
     assert [step.id for step in normalized.decomposition.steps] == ["step-1", "step-2", "step-3"]
     assert [step.title for step in normalized.decomposition.steps] == [
-        "Confirm scope",
-        "Implement change",
-        "Verify result",
+        "确认范围",
+        "实现变更",
+        "验证结果",
     ]
     assert normalized.decomposition.steps[1].dependencies == ["step-1"]
     assert normalized.decomposition.steps[2].dependencies == ["step-2"]
