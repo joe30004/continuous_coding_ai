@@ -762,6 +762,15 @@ def ui() -> str:
       transition: background 0.16s ease, color 0.16s ease;
     }
     .nav-icon { color: #93c5fd; width: 1.05rem; text-align: center; }
+    .nav-section-label {
+      color: #64748b;
+      font-size: 0.68rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      margin: 0.7rem 0 0.15rem;
+      padding: 0 0.68rem;
+      text-transform: uppercase;
+    }
     .nav-link:hover,
     .nav-link.active {
       background: rgb(37 99 235 / 0.24);
@@ -770,6 +779,7 @@ def ui() -> str:
     .app-shell.sidebar-collapsed .brand h1,
     .app-shell.sidebar-collapsed .brand p,
     .app-shell.sidebar-collapsed .nav-label,
+    .app-shell.sidebar-collapsed .nav-section-label,
     .app-shell.sidebar-collapsed .toolbar {
       display: none;
     }
@@ -1431,36 +1441,44 @@ def ui() -> str:
         <a class="nav-link" data-route="overview" href="#/overview">
           <span class="nav-icon">⌂</span><span class="nav-label">概览</span>
         </a>
-        <a class="nav-link" data-route="projects" href="#/projects">
-          <span class="nav-icon">▣</span><span class="nav-label">项目</span>
-        </a>
-        <a class="nav-link" data-route="project-agent" href="#/project-agent">
-          <span class="nav-icon">◉</span><span class="nav-label">Project Agent</span>
-        </a>
-        <a class="nav-link" data-route="workflows" href="#/workflows">
-          <span class="nav-icon">◇</span><span class="nav-label">Workflow</span>
-        </a>
-        <a class="nav-link" data-route="builtins" href="#/builtins">
-          <span class="nav-icon">✦</span><span class="nav-label">Builtins</span>
-        </a>
-        <a class="nav-link" data-route="backends" href="#/backends">
-          <span class="nav-icon">⚙</span><span class="nav-label">BACKEND</span>
-        </a>
-        <a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">
-          <span class="nav-icon">⌘</span><span class="nav-label">Backend 配置</span>
+
+        <div class="nav-section-label">工作台</div>
+        <a class="nav-link" data-route="work-items" href="#/work-items">
+          <span class="nav-icon">▧</span><span class="nav-label">WorkItems</span>
         </a>
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
-        <a class="nav-link" data-route="work-items" href="#/work-items">
-          <span class="nav-icon">▧</span><span class="nav-label">WorkItems</span>
+        <a class="nav-link" data-route="human-participation" href="#/human-participation">
+          <span class="nav-icon">人</span><span class="nav-label">人工待办</span>
+        </a>
+
+        <div class="nav-section-label">自动化</div>
+        <a class="nav-link" data-route="project-agent" href="#/project-agent">
+          <span class="nav-icon">◉</span><span class="nav-label">Project Agent</span>
+        </a>
+        <a class="nav-link" data-route="workflows" href="#/workflows">
+          <span class="nav-icon">◇</span><span class="nav-label">流程定义</span>
+        </a>
+        <a class="nav-link" data-route="builtins" href="#/builtins">
+          <span class="nav-icon">✦</span><span class="nav-label">内置节点</span>
         </a>
         <a class="nav-link" data-route="task-templates" href="#/task-templates">
           <span class="nav-icon">▤</span><span class="nav-label">任务模板</span>
         </a>
-        <a class="nav-link" data-route="human-participation" href="#/human-participation">
-          <span class="nav-icon">人</span><span class="nav-label">人工参与</span>
+
+        <div class="nav-section-label">配置</div>
+        <a class="nav-link" data-route="projects" href="#/projects">
+          <span class="nav-icon">▣</span><span class="nav-label">项目</span>
         </a>
+        <a class="nav-link" data-route="backends" href="#/backends">
+          <span class="nav-icon">⚙</span><span class="nav-label">Agent Backend</span>
+        </a>
+        <a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">
+          <span class="nav-icon">⌘</span><span class="nav-label">后端配置</span>
+        </a>
+
+        <div class="nav-section-label">诊断</div>
         <a class="nav-link" data-route="logs" href="#/logs">
           <span class="nav-icon">☰</span><span class="nav-label">日志</span>
         </a>
