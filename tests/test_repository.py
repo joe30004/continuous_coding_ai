@@ -57,7 +57,9 @@ from app.db.repository import (
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
-from requirement_planning.core import PlanStepDraft
+from requirement_planning.agents import AgentRunTrace, MockAgentRuntime
+from requirement_planning.core import ComplexityAssessment, PlanStepDraft
+from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
 
 
 def test_current_timestamp_uses_shanghai_timezone_with_second_precision():
@@ -116,6 +118,17 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     assert [task.id for task in second_project_tasks] == [second_task.id]
 
 
+def _complexity(size: str) -> ComplexityAssessment:
+    score_by_size = {"XS": 0, "S": 3, "M": 6, "L": 10, "XL": 15}
+    return ComplexityAssessment(
+        size=size,
+        score=score_by_size[size],
+        dimension_scores={dimension: 0 for dimension in COMPLEXITY_DIMENSIONS},
+        requires_agent=size in ("M", "L", "XL"),
+        requires_human_review=size in ("L", "XL"),
+    )
+
+
 def test_repository_persists_work_item_and_rule_only_plan_without_execution_side_effects(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Planning", "/repo/planning")
@@ -150,6 +163,88 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
         assert connection.execute("SELECT COUNT(*) FROM task_pipeline_steps").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM workflow_runs").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM resource_locks").fetchone()[0] == 0
+
+
+def test_repository_generate_work_item_plan_persists_claude_complexity_metadata(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Add scheduler workflow API planning",
+        description="workflow scheduler api persistence",
+    )
+    runtime = MockAgentRuntime(complexity=_complexity("L"))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert detail.plan.complexity_size == "L"
+    assert detail.plan.created_by == "claude_cli"
+    metadata = detail.plan.raw_plan["agent"]["metadata"]
+    assert metadata["complexity_source"] == "claude_cli"
+    assert metadata["agent_complexity_size"] == "L"
+    assert metadata["final_complexity_size"] == "L"
+
+
+def test_repository_generate_work_item_plan_falls_back_to_rule_complexity(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Add scheduler workflow API planning",
+        description="workflow scheduler api persistence",
+    )
+    runtime = MockAgentRuntime(fail_on={"complexity_judge"})
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    rule_detail = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert detail.plan.complexity_size == rule_detail.plan.complexity_size
+    metadata = detail.plan.raw_plan["agent"]["metadata"]
+    assert metadata["complexity_source"] == "rule_only"
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "complexity_judge"
+    assert metadata["fallback_reason_code"] == "agent_execution_failed"
+
+
+def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Trace planning")
+    runtime = MockAgentRuntime(complexity=_complexity("S"))
+    runtime.drain_traces = lambda: [
+        AgentRunTrace(
+            run_id="trace-run",
+            agent_provider="mock",
+            agent_role="complexity_judge",
+            prompt_template_version="test",
+            input_hash="input-hash",
+            context_hash="context-hash",
+            output_hash="output-hash",
+            command="mock",
+            working_directory=None,
+            permission_mode="plan",
+            started_at="2026-07-18T10:00:00+08:00",
+            finished_at="2026-07-18T10:00:01+08:00",
+            duration_ms=1000,
+            exit_code=0,
+            parse_status="success",
+            schema_validation_status="success",
+        )
+    ]
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    traces = repository.list_planning_agent_run_traces(work_item_id=work_item.id, plan_id=detail.plan.id)
+    assert len(traces) == 1
+    trace = traces[0]
+    assert trace.work_item_id == work_item.id
+    assert trace.plan_id == detail.plan.id
+    assert trace.agent_role == "complexity_judge"
+    assert trace.rule_score is not None
+    assert trace.agent_score is not None
+    assert trace.final_score is not None
 
 
 def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlite_path):

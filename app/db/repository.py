@@ -29,7 +29,8 @@ from app.workflows.loader import (
     workflow_sha256,
 )
 from app.workflows.validator import validate_workflow
-from requirement_planning.agents import AgentRunTrace
+from requirement_planning.adapters.claude_cli import ClaudeCliAgentRuntime
+from requirement_planning.agents import AgentRunTrace, PlanningAgentRuntime, plan_requirement_with_runtime_complexity
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
@@ -2152,11 +2153,33 @@ class TaskRepository:
             ).fetchone()
         return _work_item_from_row(row)
 
+    def generate_work_item_plan(
+        self,
+        work_item_id: str,
+        *,
+        created_by: str | None = "claude_cli",
+        runtime: PlanningAgentRuntime | None = None,
+    ) -> WorkItemPlanDetail:
+        return self._generate_work_item_plan(
+            work_item_id,
+            created_by=created_by,
+            runtime=runtime or ClaudeCliAgentRuntime(),
+        )
+
     def generate_rule_only_work_item_plan(
         self,
         work_item_id: str,
         *,
         created_by: str | None = "rule_only",
+    ) -> WorkItemPlanDetail:
+        return self._generate_work_item_plan(work_item_id, created_by=created_by, runtime=None)
+
+    def _generate_work_item_plan(
+        self,
+        work_item_id: str,
+        *,
+        created_by: str | None,
+        runtime: PlanningAgentRuntime | None,
     ) -> WorkItemPlanDetail:
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -2181,7 +2204,17 @@ class TaskRepository:
                 metadata=work_item.metadata or {},
             )
             planning_context = ProjectContextProvider().build_planning_context(requirement)
-            final_plan = plan_requirement_rule_only(requirement, planning_context)
+            if runtime is None:
+                final_plan = plan_requirement_rule_only(requirement, planning_context)
+                traces: list[AgentRunTrace] = []
+            else:
+                result = plan_requirement_with_runtime_complexity(
+                    requirement,
+                    planning_context,
+                    runtime=runtime,
+                )
+                final_plan = result.final_plan
+                traces = result.traces or []
             draft_for_gates = replace(final_plan, validation=None)
             draft_for_gates = apply_human_gate_policy(draft_for_gates, materialization_requested=True)
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
@@ -2212,6 +2245,14 @@ class TaskRepository:
                 final_plan=final_plan,
                 now=now,
             )
+            for trace in traces:
+                self._insert_planning_agent_run_trace_in_connection(
+                    connection,
+                    trace,
+                    work_item_id=work_item_id,
+                    plan_id=plan_id,
+                    now=now,
+                )
             self._create_planning_approval_records_for_plan_in_connection(
                 connection,
                 work_item_id=work_item_id,
@@ -2490,6 +2531,65 @@ class TaskRepository:
             ).fetchone()
         return _planning_approval_record_from_row(updated)
 
+    def _insert_planning_agent_run_trace_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        trace: AgentRunTrace,
+        *,
+        work_item_id: str | None,
+        plan_id: str | None,
+        now: str,
+    ) -> PlanningAgentRunTraceRecord:
+        trace_id = str(uuid4())
+        connection.execute(
+            """
+            INSERT INTO planning_agent_run_traces (
+              id, work_item_id, plan_id, run_id, agent_provider, agent_role,
+              prompt_template_version, input_hash, input_summary, context_hash,
+              context_summary, output_hash, output_summary, command, working_directory,
+              permission_mode, started_at, finished_at, duration_ms, exit_code,
+              parse_status, schema_validation_status, rule_score_json, agent_score_json,
+              final_score_json, fallback_used, error_summary, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                trace_id,
+                work_item_id,
+                plan_id,
+                trace.run_id,
+                trace.agent_provider,
+                trace.agent_role,
+                trace.prompt_template_version,
+                trace.input_hash,
+                trace.input_summary,
+                trace.context_hash,
+                trace.context_summary,
+                trace.output_hash,
+                trace.output_summary,
+                trace.command,
+                trace.working_directory,
+                trace.permission_mode,
+                trace.started_at,
+                trace.finished_at,
+                trace.duration_ms,
+                trace.exit_code,
+                trace.parse_status,
+                trace.schema_validation_status,
+                _json_dumps_any(to_json_safe(trace.rule_score)) if trace.rule_score is not None else None,
+                _json_dumps_any(to_json_safe(trace.agent_score)) if trace.agent_score is not None else None,
+                _json_dumps_any(to_json_safe(trace.final_score)) if trace.final_score is not None else None,
+                trace.fallback_used,
+                trace.error_summary,
+                now,
+            ),
+        )
+        row = connection.execute(
+            "SELECT * FROM planning_agent_run_traces WHERE id = ?",
+            (trace_id,),
+        ).fetchone()
+        return _planning_agent_run_trace_from_row(row)
+
     def insert_planning_agent_run_trace(
         self,
         trace: AgentRunTrace,
@@ -2497,57 +2597,14 @@ class TaskRepository:
         work_item_id: str | None = None,
         plan_id: str | None = None,
     ) -> PlanningAgentRunTraceRecord:
-        now = current_timestamp()
-        trace_id = str(uuid4())
         with open_connection(self.sqlite_path) as connection:
-            connection.execute(
-                """
-                INSERT INTO planning_agent_run_traces (
-                  id, work_item_id, plan_id, run_id, agent_provider, agent_role,
-                  prompt_template_version, input_hash, input_summary, context_hash,
-                  context_summary, output_hash, output_summary, command, working_directory,
-                  permission_mode, started_at, finished_at, duration_ms, exit_code,
-                  parse_status, schema_validation_status, rule_score_json, agent_score_json,
-                  final_score_json, fallback_used, error_summary, created_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    trace_id,
-                    work_item_id,
-                    plan_id,
-                    trace.run_id,
-                    trace.agent_provider,
-                    trace.agent_role,
-                    trace.prompt_template_version,
-                    trace.input_hash,
-                    trace.input_summary,
-                    trace.context_hash,
-                    trace.context_summary,
-                    trace.output_hash,
-                    trace.output_summary,
-                    trace.command,
-                    trace.working_directory,
-                    trace.permission_mode,
-                    trace.started_at,
-                    trace.finished_at,
-                    trace.duration_ms,
-                    trace.exit_code,
-                    trace.parse_status,
-                    trace.schema_validation_status,
-                    _json_dumps_any(to_json_safe(trace.rule_score)) if trace.rule_score is not None else None,
-                    _json_dumps_any(to_json_safe(trace.agent_score)) if trace.agent_score is not None else None,
-                    _json_dumps_any(to_json_safe(trace.final_score)) if trace.final_score is not None else None,
-                    trace.fallback_used,
-                    trace.error_summary,
-                    now,
-                ),
+            return self._insert_planning_agent_run_trace_in_connection(
+                connection,
+                trace,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                now=current_timestamp(),
             )
-            row = connection.execute(
-                "SELECT * FROM planning_agent_run_traces WHERE id = ?",
-                (trace_id,),
-            ).fetchone()
-        return _planning_agent_run_trace_from_row(row)
 
     def list_planning_agent_run_traces(
         self,

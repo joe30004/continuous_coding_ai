@@ -3,6 +3,7 @@ from requirement_planning.agents import (
     MockAgentRuntime,
     ReviewPlanOutput,
     plan_requirement_with_runtime,
+    plan_requirement_with_runtime_complexity,
 )
 from requirement_planning.core import (
     ComplexityAssessment,
@@ -149,3 +150,60 @@ def test_rule_only_behavior_does_not_regress():
     assert assisted.agent is None
     assert assisted.decomposition.strategy == direct.decomposition.strategy
     assert assisted.complexity.size == direct.complexity.size
+
+
+def test_complexity_only_path_calls_judge_for_small_requirements():
+    runtime = MockAgentRuntime()
+
+    result = plan_requirement_with_runtime_complexity(
+        RequirementInput(title="Fix typo", description="typo"),
+        runtime=runtime,
+    )
+
+    assert result.used_agent is True
+    assert runtime.calls == ["complexity_judge"]
+    assert result.final_plan.agent is not None
+    assert result.final_plan.agent.metadata["complexity_source"] == "claude_cli"
+
+
+def test_complexity_only_path_does_not_call_other_agent_roles_for_m_requirements():
+    runtime = MockAgentRuntime()
+
+    result = plan_requirement_with_runtime_complexity(_m_requirement(), runtime=runtime)
+
+    assert result.used_agent is True
+    assert runtime.calls == ["complexity_judge"]
+    assert result.final_plan.complexity.size == "M"
+    assert validate_plan(result.final_plan).ok is True
+
+
+def test_complexity_only_path_reconciles_higher_agent_complexity():
+    runtime = MockAgentRuntime(complexity=_complexity("L"))
+
+    result = plan_requirement_with_runtime_complexity(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert result.final_plan.complexity.size == "L"
+    assert result.final_plan.agent is not None
+    metadata = result.final_plan.agent.metadata
+    assert metadata["complexity_source"] == "claude_cli"
+    assert metadata["agent_complexity_size"] == "L"
+    assert metadata["final_complexity_size"] == "L"
+    assert metadata["complexity_reconciled"] is True
+
+
+def test_complexity_only_path_falls_back_to_rule_complexity_on_runtime_failure():
+    runtime = MockAgentRuntime(fail_on={"complexity_judge"})
+    rule_plan = plan_requirement_rule_only(_m_requirement())
+
+    result = plan_requirement_with_runtime_complexity(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_execution_failed"
+    assert result.final_plan.complexity.size == rule_plan.complexity.size
+    assert result.final_plan.agent is not None
+    metadata = result.final_plan.agent.metadata
+    assert metadata["complexity_source"] == "rule_only"
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "complexity_judge"

@@ -8369,7 +8369,7 @@ def generate_project_work_item_plan(
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
-        detail = repository.generate_rule_only_work_item_plan(work_item_id)
+        detail = repository.generate_work_item_plan(work_item_id)
     except WorkItemNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found") from exc
     except ValueError as exc:

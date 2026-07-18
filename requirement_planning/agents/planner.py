@@ -12,6 +12,7 @@ from requirement_planning.core import (
     normalize_plan,
     apply_prediction_hints_to_plan,
     build_rule_prediction_bundle,
+    generate_rule_plan,
     merge_prediction_bundles,
     normalize_requirement,
     plan_requirement_rule_only,
@@ -126,6 +127,157 @@ def _fallback(
         fallback_reason_code=reason_code,
         traces=_drain_traces(runtime),
     )
+
+
+def _complexity_metadata(
+    *,
+    source: str,
+    rule_complexity: object,
+    agent_complexity: object | None = None,
+    final_complexity: object | None = None,
+    fallback_reason: str | None = None,
+    fallback_reason_code: str | None = None,
+    original_provider: str | None = None,
+) -> dict[str, object]:
+    metadata: dict[str, object] = {
+        "complexity_source": source,
+        "rule_complexity_size": getattr(rule_complexity, "size"),
+        "rule_complexity_score": getattr(rule_complexity, "score"),
+    }
+    if agent_complexity is not None:
+        metadata.update(
+            {
+                "agent_complexity_size": getattr(agent_complexity, "size"),
+                "agent_complexity_score": getattr(agent_complexity, "score"),
+            }
+        )
+    if final_complexity is not None:
+        metadata.update(
+            {
+                "final_complexity_size": getattr(final_complexity, "size"),
+                "final_complexity_score": getattr(final_complexity, "score"),
+                "complexity_reconciled": True,
+            }
+        )
+    if fallback_reason is not None:
+        metadata.update(
+            {
+                "fallback_used": "rule_only",
+                "fallback_stage": "complexity_judge",
+                "fallback_reason_summary": fallback_reason,
+                "fallback_reason_code": fallback_reason_code or "agent_execution_failed",
+                "original_agent_provider": original_provider or "unknown",
+                "original_agent_status": "failed",
+            }
+        )
+    return metadata
+
+
+def _annotate_traces(
+    traces: list[AgentRunTrace],
+    *,
+    rule_complexity: object,
+    agent_complexity: object | None,
+    final_complexity: object,
+    fallback_used: str | None = None,
+) -> list[AgentRunTrace]:
+    return [
+        replace(
+            trace,
+            rule_score=rule_complexity,
+            agent_score=agent_complexity,
+            final_score=final_complexity,
+            fallback_used=fallback_used,
+        )
+        for trace in traces
+    ]
+
+
+def plan_requirement_with_runtime_complexity(
+    input: RequirementInput,
+    context: PlanningContext | None = None,
+    policy: PlanningPolicy | None = None,
+    runtime: PlanningAgentRuntime | None = None,
+) -> AgentPlanningResult:
+    resolved_policy = policy or default_planning_policy()
+    resolved_context = context or PlanningContext()
+
+    normalized = normalize_requirement(input)
+    analysis = analyze_requirement(normalized, resolved_context)
+    rule_complexity = score_complexity(analysis, resolved_policy)
+    complexity = rule_complexity
+    agent_complexity = None
+    fallback_reason = None
+    fallback_reason_code = None
+    used_agent = runtime is not None
+
+    if runtime is not None:
+        try:
+            agent_complexity = runtime.assess_complexity(
+                AssessComplexityInput(normalized, resolved_context, resolved_policy, analysis, rule_complexity)
+            )
+            complexity = reconcile_complexity(rule_complexity, agent_complexity, resolved_policy)
+        except (PlanningAgentError, ValueError, TypeError, KeyError) as exc:
+            fallback_reason = str(exc)
+            fallback_reason_code = fallback_code_for_exception(exc)
+            complexity = rule_complexity
+
+    predictions = build_rule_prediction_bundle(
+        normalized,
+        resolved_context,
+        analysis,
+        complexity,
+        resolved_policy,
+    )
+    draft = generate_rule_plan(normalized, analysis, complexity)
+    draft = apply_prediction_hints_to_plan(draft, predictions)
+    draft = apply_human_gate_policy(draft, resolved_policy)
+
+    if runtime is not None and fallback_reason is None:
+        draft = replace(
+            draft,
+            agent=AgentPlanMetadata(
+                provider=runtime.__class__.__name__,
+                metadata=_complexity_metadata(
+                    source="claude_cli",
+                    rule_complexity=rule_complexity,
+                    agent_complexity=agent_complexity,
+                    final_complexity=complexity,
+                ),
+            ),
+        )
+    elif fallback_reason is not None:
+        draft = replace(
+            draft,
+            agent=AgentPlanMetadata(
+                provider="rule_only",
+                metadata=_complexity_metadata(
+                    source="rule_only",
+                    rule_complexity=rule_complexity,
+                    final_complexity=complexity,
+                    fallback_reason=fallback_reason,
+                    fallback_reason_code=fallback_reason_code,
+                    original_provider=runtime.__class__.__name__ if runtime is not None else "unknown",
+                ),
+            ),
+        )
+
+    final_plan = normalize_plan(draft, resolved_policy)
+    traces = _annotate_traces(
+        _drain_traces(runtime),
+        rule_complexity=rule_complexity,
+        agent_complexity=agent_complexity,
+        final_complexity=complexity,
+        fallback_used="rule_only" if fallback_reason is not None else None,
+    )
+    return AgentPlanningResult(
+        final_plan=final_plan,
+        used_agent=used_agent,
+        fallback_reason=fallback_reason,
+        fallback_reason_code=fallback_reason_code,
+        traces=traces,
+    )
+
 
 
 def plan_requirement_with_runtime(

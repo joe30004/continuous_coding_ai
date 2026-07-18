@@ -42,6 +42,11 @@ class FakeTemporalClient:
         return FakeWorkflowHandle()
 
 
+class ApiTestRepository(TaskRepository):
+    def generate_work_item_plan(self, work_item_id: str, *, created_by: str | None = "claude_cli", runtime=None):
+        return self.generate_rule_only_work_item_plan(work_item_id, created_by=created_by)
+
+
 class RecordingWorkflowHandle:
     def __init__(self, workflow_id: str) -> None:
         self.workflow_id = workflow_id
@@ -78,7 +83,7 @@ def build_client(
     init_db(sqlite_path)
     app = create_app()
     app.dependency_overrides[get_settings] = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
-    app.dependency_overrides[get_repository] = lambda: TaskRepository(sqlite_path)
+    app.dependency_overrides[get_repository] = lambda: ApiTestRepository(sqlite_path)
     if override_temporal:
         app.dependency_overrides[get_temporal_client] = temporal_dependency or (
             lambda: FakeTemporalClient()
