@@ -942,6 +942,54 @@ def ui() -> str:
     .task-meta { display: grid; gap: 0.15rem; margin-top: 0.45rem; }
     .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
     .task-meta-line span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .work-item-page-layout {
+      display: grid;
+      gap: 0.85rem;
+    }
+    .work-item-toolbar {
+      align-items: end;
+      display: grid;
+      gap: 0.65rem;
+      grid-template-columns: minmax(220px, 1.2fr) repeat(2, minmax(160px, 0.6fr)) auto;
+    }
+    .work-item-filter-summary {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      justify-content: space-between;
+    }
+    .workflow-definition-table--work-items { min-width: 960px; }
+    .work-item-title-cell { min-width: 0; }
+    .work-item-title-cell strong { margin-bottom: 0.18rem; }
+    .work-item-row { cursor: pointer; }
+    .work-item-plan-cell { width: 12%; }
+    .work-item-status-cell { width: 12%; }
+    .work-item-time-cell { width: 15%; }
+    .work-item-id-cell { width: 16%; }
+    .work-item-action-bar {
+      align-items: end;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+    }
+    .work-item-action-group {
+      background: #fbfdff;
+      border: 1px solid var(--border);
+      border-radius: 0.75rem;
+      display: grid;
+      gap: 0.55rem;
+      padding: 0.68rem;
+    }
+    .work-item-action-group h4 { margin: 0; }
+    .work-item-section-grid {
+      display: grid;
+      gap: 0.7rem;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    }
+    .work-item-detail-shell details { border-top: 1px solid var(--border); padding-top: 0.65rem; }
+    .work-item-detail-shell details:first-of-type { border-top: 0; }
+    .work-item-raw-json pre { max-height: 22rem; }
     .detail-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1352,6 +1400,7 @@ def ui() -> str:
     }
     @media (max-width: 900px) {
       .app-shell { display: block; }
+      .work-item-toolbar { grid-template-columns: 1fr; }
       .sidebar {
         min-height: auto;
         position: static;
@@ -1964,34 +2013,85 @@ def ui() -> str:
             <span id="work-item-project-scope" class="badge primary-soft">未选择项目</span>
           </div>
         </div>
-        <section class="grid">
+        <section class="work-item-page-layout">
           <div class="panel stack">
             <div class="row">
               <div>
                 <h3>WorkItem 列表</h3>
-                <p class="muted">选择 WorkItem 后加载 overview、phase 结构、执行映射和报告。</p>
+                <p class="muted">用搜索和筛选快速定位需求级工作单元。</p>
               </div>
-              <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
+              <div class="row">
+                <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
+                <button id="open-work-item-create-dialog" type="button">创建 WorkItem</button>
+              </div>
             </div>
-            <div id="work-item-list" class="artifact-list"></div>
+            <div id="work-item-summary" class="summary-grid"></div>
+            <div class="work-item-toolbar">
+              <label>搜索
+                <input id="work-item-search" placeholder="搜索标题、描述、ID 或状态">
+              </label>
+              <label>WorkItem 状态
+                <select id="work-item-status-filter"></select>
+              </label>
+              <label>Plan
+                <select id="work-item-plan-filter">
+                  <option value="ALL">全部</option>
+                  <option value="WITH_PLAN">已生成 Plan</option>
+                  <option value="NO_PLAN">未生成 Plan</option>
+                </select>
+              </label>
+              <button id="clear-work-item-filters" class="secondary" type="button">清空筛选</button>
+            </div>
+            <div id="work-item-filter-summary" class="work-item-filter-summary"></div>
+            <div id="work-item-list" class="workflow-definition-list"></div>
           </div>
-          <div class="panel stack">
+          <div class="panel stack work-item-detail-shell">
             <div id="work-item-overview">
               <h3>Overview</h3>
               <p class="muted">请选择 WorkItem。</p>
             </div>
-            <div id="work-item-plan-structure"></div>
-            <details open>
+            <div id="work-item-actions"></div>
+            <div id="work-item-plan-detail"></div>
+            <div id="work-item-plan-approvals"></div>
+            <div id="work-item-materialization-preview"></div>
+            <div id="work-item-materialized-tasks"></div>
+            <details>
+              <summary>Plan Structure</summary>
+              <div id="work-item-plan-structure" class="artifact-list"></div>
+            </details>
+            <details>
               <summary>Execution Map</summary>
               <div id="work-item-execution-map" class="artifact-list"></div>
             </details>
             <details>
-              <summary>Delivery Report JSON</summary>
-              <pre id="work-item-delivery-report" class="log-content"></pre>
+              <summary>Delivery Report</summary>
+              <div id="work-item-delivery-report"></div>
             </details>
           </div>
         </section>
       </section>
+
+      <dialog id="work-item-create-dialog" class="modal">
+        <form id="work-item-create-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>创建 WorkItem</h3>
+              <p class="muted">为当前项目登记新的需求级工作单元。</p>
+            </div>
+            <button id="close-work-item-create-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>需求标题
+            <input id="work-item-title" maxlength="200" required placeholder="例如：实现需求拆分计划入口">
+          </label>
+          <label>需求描述
+            <textarea id="work-item-description" placeholder="补充背景、验收标准或约束（可选）"></textarea>
+          </label>
+          <div class="row">
+            <button id="cancel-work-item-create-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">创建 WorkItem</button>
+          </div>
+        </form>
+      </dialog>
 
       <section id="page-task-templates" class="page" data-page="task-templates" hidden>
         <div class="page-header">
@@ -2283,11 +2383,18 @@ def ui() -> str:
       selectedTaskHumanGates: [],
       selectedDeliveryReport: null,
       workItems: [],
+      workItemSearch: '',
+      workItemStatusFilter: 'ALL',
+      workItemPlanFilter: 'ALL',
       selectedWorkItemId: null,
       selectedWorkItemOverview: null,
+      selectedWorkItemPlanDetail: null,
+      selectedWorkItemApprovals: [],
+      selectedWorkItemMaterializationPreview: null,
       selectedWorkItemStructure: null,
       selectedWorkItemExecutionMap: null,
       selectedWorkItemDeliveryReport: null,
+      workItemActionPending: false,
       humanParticipation: [],
       humanParticipationCounts: {},
       humanParticipationFilter: 'ALL',
@@ -2330,13 +2437,14 @@ def ui() -> str:
     }
 
     function badgeClass(status) {
-      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED'].includes(status)) return 'ok';
-      if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'EXPIRED'].includes(status)) return 'bad';
+      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED', 'approved', 'materialized'].includes(status)) return 'ok';
+      if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'rejected', 'EXPIRED'].includes(status)) return 'bad';
       if ([
         'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
         'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'CHANGES_REQUESTED',
+        'awaiting_approval', 'proposed', 'superseded',
       ].includes(status)) return 'warn';
-      if (['PENDING'].includes(status)) return 'neutral';
+      if (['PENDING', 'draft'].includes(status)) return 'neutral';
       return 'neutral';
     }
 
@@ -2366,6 +2474,29 @@ def ui() -> str:
 
     function closeTaskCreateDialog() {
       const dialog = document.querySelector('#task-create-dialog');
+      if (typeof dialog.close === 'function') {
+        dialog.close();
+      } else {
+        dialog.removeAttribute('open');
+      }
+    }
+
+    function openWorkItemCreateDialog() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const dialog = document.querySelector('#work-item-create-dialog');
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+      document.querySelector('#work-item-title').focus();
+    }
+
+    function closeWorkItemCreateDialog() {
+      const dialog = document.querySelector('#work-item-create-dialog');
       if (typeof dialog.close === 'function') {
         dialog.close();
       } else {
@@ -5918,27 +6049,180 @@ def ui() -> str:
       document.querySelector('#last-refresh').textContent = `刷新于 ${refreshTime}`;
     }
 
+    function shortId(value) {
+      const text = String(value || '');
+      return text.length > 12 ? `${text.slice(0, 8)}…${text.slice(-4)}` : text;
+    }
+
+    function workItemPlanState(item) {
+      return item?.current_plan_id ? 'WITH_PLAN' : 'NO_PLAN';
+    }
+
+    function workItemSearchText(item) {
+      return [item.title, item.description, item.id, item.status, item.current_plan_id]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+    }
+
+    function filteredWorkItems() {
+      const search = state.workItemSearch.trim().toLowerCase();
+      return state.workItems.filter((item) => {
+        if (state.workItemStatusFilter !== 'ALL' && item.status !== state.workItemStatusFilter) return false;
+        if (state.workItemPlanFilter !== 'ALL' && workItemPlanState(item) !== state.workItemPlanFilter) return false;
+        return !search || workItemSearchText(item).includes(search);
+      });
+    }
+
+    function workItemStatusOptions() {
+      return [...new Set(state.workItems.map((item) => item.status).filter(Boolean))].sort();
+    }
+
+    function workItemSummaryCounts() {
+      const total = state.workItems.length;
+      const withPlan = state.workItems.filter((item) => workItemPlanState(item) === 'WITH_PLAN').length;
+      const done = state.workItems.filter((item) => ['approved', 'materialized', 'completed', 'COMPLETED'].includes(item.status)).length;
+      const failed = state.workItems.filter((item) => ['failed', 'FAILED', 'rejected', 'REJECTED'].includes(item.status)).length;
+      return {
+        total,
+        withPlan,
+        noPlan: total - withPlan,
+        active: Math.max(total - done - failed, 0),
+        done,
+      };
+    }
+
+    function selectedWorkItem() {
+      return state.workItems.find((item) => item.id === state.selectedWorkItemId) || null;
+    }
+
+    function selectedWorkItemPlanId() {
+      return state.selectedWorkItemPlanDetail?.plan?.id
+        || state.selectedWorkItemOverview?.current_plan?.id
+        || selectedWorkItem()?.current_plan_id
+        || null;
+    }
+
+    function workItemBasePath() {
+      if (!state.selectedProjectId || !state.selectedWorkItemId) return null;
+      return `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(state.selectedWorkItemId)}`;
+    }
+
+    function workItemMaterializationMode() {
+      return document.querySelector('#work-item-materialization-mode')?.value || 'single_pipeline_task';
+    }
+
+    function resetSelectedWorkItemPlanningState() {
+      state.selectedWorkItemPlanDetail = null;
+      state.selectedWorkItemApprovals = [];
+      state.selectedWorkItemMaterializationPreview = null;
+      state.selectedWorkItemStructure = null;
+      state.selectedWorkItemExecutionMap = null;
+      state.selectedWorkItemDeliveryReport = null;
+      state.workItemActionPending = false;
+    }
+
+    async function optionalApi(path) {
+      try {
+        return await api(path);
+      } catch (error) {
+        if (error.status === 404) return null;
+        throw error;
+      }
+    }
+
+    function setWorkItemActionPending(isPending) {
+      state.workItemActionPending = isPending;
+      renderWorkItemActions();
+      renderWorkItemApprovals();
+    }
+
+    function workItemMutationMessageKind(error) {
+      return error.status === 400 || error.status === 409 ? 'warn' : 'bad';
+    }
+
+    async function refreshSelectedWorkItemAfterMutation() {
+      const workItemId = state.selectedWorkItemId;
+      await loadWorkItems();
+      if (workItemId && state.workItems.some((item) => item.id === workItemId)) {
+        await selectWorkItem(workItemId, { navigateToDetail: false });
+      }
+    }
+
     function renderWorkItemList() {
       const target = document.querySelector('#work-item-list');
+      const summaryTarget = document.querySelector('#work-item-summary');
+      const filterSummary = document.querySelector('#work-item-filter-summary');
+      const searchInput = document.querySelector('#work-item-search');
+      const statusFilter = document.querySelector('#work-item-status-filter');
+      const planFilter = document.querySelector('#work-item-plan-filter');
       if (!target) return;
+      if (searchInput && searchInput.value !== state.workItemSearch) searchInput.value = state.workItemSearch;
+      if (statusFilter) {
+        const options = ['ALL', ...workItemStatusOptions()];
+        statusFilter.innerHTML = options.map((status) => `
+          <option value="${escapeHtml(status)}" ${status === state.workItemStatusFilter ? 'selected' : ''}>${escapeHtml(status === 'ALL' ? '全部状态' : status)}</option>
+        `).join('');
+      }
+      if (planFilter) planFilter.value = state.workItemPlanFilter;
+      const counts = workItemSummaryCounts();
+      if (summaryTarget) {
+        summaryTarget.innerHTML = `
+          <article class="panel summary-card"><span class="muted">Total</span><strong>${escapeHtml(counts.total)}</strong><small class="muted">全部 WorkItems</small></article>
+          <article class="panel summary-card"><span class="muted">Active</span><strong>${escapeHtml(counts.active)}</strong><small class="muted">待推进</small></article>
+          <article class="panel summary-card"><span class="muted">With Plan</span><strong>${escapeHtml(counts.withPlan)}</strong><small class="muted">已生成 Plan</small></article>
+          <article class="panel summary-card"><span class="muted">No Plan</span><strong>${escapeHtml(counts.noPlan)}</strong><small class="muted">待拆分</small></article>
+          <article class="panel summary-card"><span class="muted">Done</span><strong>${escapeHtml(counts.done)}</strong><small class="muted">已完成/批准</small></article>
+        `;
+      }
       if (!state.selectedProjectId) {
+        if (filterSummary) filterSummary.innerHTML = '<span class="muted">请先创建或选择项目。</span>';
         target.innerHTML = '<p class="muted">请先创建或选择项目。</p>';
         return;
       }
-      target.innerHTML = state.workItems.length
-        ? state.workItems.map((item) => `
-          <article class="artifact stage-card ${item.id === state.selectedWorkItemId ? 'running' : ''}" data-work-item-id="${escapeHtml(item.id)}">
-            <div class="row">
-              <div>
-                <strong>${escapeHtml(item.title)}</strong>
-                <p class="muted">${escapeHtml(item.id)} · Plan ${escapeHtml(item.current_plan_id || '未生成')}</p>
-              </div>
-              <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
-            </div>
-            <p class="muted">${escapeHtml(item.description || '无描述')}</p>
-          </article>
-        `).join('')
-        : '<p class="muted">当前项目暂无 WorkItem。</p>';
+      const items = filteredWorkItems();
+      const selectedHidden = state.selectedWorkItemId && !items.some((item) => item.id === state.selectedWorkItemId);
+      if (filterSummary) {
+        filterSummary.innerHTML = `
+          <span class="muted">显示 ${escapeHtml(items.length)} / ${escapeHtml(state.workItems.length)} 个 WorkItems</span>
+          ${selectedHidden ? '<span class="badge warn">当前选中项被筛选隐藏</span>' : ''}
+        `;
+      }
+      if (!state.workItems.length) {
+        target.innerHTML = '<p class="muted">当前项目暂无 WorkItem。</p>';
+        return;
+      }
+      if (!items.length) {
+        target.innerHTML = '<p class="muted">没有符合筛选条件的 WorkItem。</p>';
+        return;
+      }
+      target.innerHTML = `
+        <table class="workflow-definition-table workflow-definition-table--work-items">
+          <thead>
+            <tr>
+              <th class="workflow-table-main">WorkItem</th>
+              <th class="work-item-status-cell">状态</th>
+              <th class="work-item-plan-cell">Plan</th>
+              <th class="work-item-time-cell">更新时间</th>
+              <th class="work-item-id-cell">ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map((item) => `
+              <tr class="work-item-row ${item.id === state.selectedWorkItemId ? 'selected' : ''}" data-work-item-id="${escapeHtml(item.id)}">
+                <td class="work-item-title-cell">
+                  <strong class="workflow-table-title">${escapeHtml(item.title)}</strong>
+                  <span class="workflow-table-clamp muted">${escapeHtml(item.description || '无描述')}</span>
+                </td>
+                <td><span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span></td>
+                <td><span class="badge ${item.current_plan_id ? 'primary-soft' : 'neutral'}">${escapeHtml(item.current_plan_id ? '已生成' : '未生成')}</span></td>
+                <td class="workflow-table-time">${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</td>
+                <td class="workflow-table-mono" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</td>
+              </tr>
+            `).join('')}
+          </tbody>
+        </table>
+      `;
       target.querySelectorAll('[data-work-item-id]').forEach((card) => {
         card.addEventListener('click', () => selectWorkItem(card.dataset.workItemId));
       });
@@ -5946,13 +6230,23 @@ def ui() -> str:
 
     function renderEmptyWorkItemDetail(message = '请选择 WorkItem。') {
       const overview = document.querySelector('#work-item-overview');
+      const actions = document.querySelector('#work-item-actions');
+      const planDetail = document.querySelector('#work-item-plan-detail');
+      const approvals = document.querySelector('#work-item-plan-approvals');
+      const preview = document.querySelector('#work-item-materialization-preview');
+      const materializedTasks = document.querySelector('#work-item-materialized-tasks');
       const structure = document.querySelector('#work-item-plan-structure');
       const executionMap = document.querySelector('#work-item-execution-map');
       const report = document.querySelector('#work-item-delivery-report');
       if (overview) overview.innerHTML = `<h3>Overview</h3><p class="muted">${escapeHtml(message)}</p>`;
+      if (actions) actions.innerHTML = '';
+      if (planDetail) planDetail.innerHTML = '';
+      if (approvals) approvals.innerHTML = '';
+      if (preview) preview.innerHTML = '';
+      if (materializedTasks) materializedTasks.innerHTML = '';
       if (structure) structure.innerHTML = '';
       if (executionMap) executionMap.innerHTML = '';
-      if (report) report.textContent = '';
+      if (report) report.innerHTML = '';
     }
 
     function renderWorkItemOverview() {
@@ -5980,7 +6274,285 @@ def ui() -> str:
           <div class="detail-item"><small class="muted">Ready Steps</small><div>${escapeHtml((signal.ready_step_ids || []).length)}</div></div>
           <div class="detail-item"><small class="muted">Failed Tasks</small><div>${escapeHtml((overview.failed_tasks || []).length)}</div></div>
         </div>
-        ${(progress.blocking_reasons || []).length ? `<div class="callout"><strong>Blocking reasons</strong><ul>${renderListItems(progress.blocking_reasons)}</ul></div>` : ''}
+        ${(progress.blocking_reasons || []).length ? `<div class="callout"><strong>Blocking reasons</strong>${renderListItems(progress.blocking_reasons)}</div>` : ''}
+      `;
+    }
+
+    function renderWorkItemActions() {
+      const target = document.querySelector('#work-item-actions');
+      if (!target) return;
+      const item = selectedWorkItem();
+      if (!state.selectedProjectId || !item) {
+        target.innerHTML = '';
+        return;
+      }
+      const planId = selectedWorkItemPlanId();
+      const disabled = state.workItemActionPending ? 'disabled' : '';
+      const planDisabled = !planId || state.workItemActionPending ? 'disabled' : '';
+      target.innerHTML = `
+        <section class="callout stack">
+          <div class="row">
+            <div>
+              <h3>需求拆分操作</h3>
+              <p class="muted">按阶段生成 Plan、审批，并物化为 Task。</p>
+            </div>
+            <div class="row">
+              <span class="badge ${badgeClass(item.status)}">WorkItem ${escapeHtml(item.status)}</span>
+              <span class="badge ${badgeClass(state.selectedWorkItemPlanDetail?.plan?.status || 'draft')}">Plan ${escapeHtml(state.selectedWorkItemPlanDetail?.plan?.status || '未生成')}</span>
+            </div>
+          </div>
+          <div class="work-item-section-grid">
+            <div class="work-item-action-group">
+              <div>
+                <h4>1. 拆分</h4>
+                <p class="muted">从需求生成可审批、可物化的 Plan。</p>
+              </div>
+              <button type="button" data-work-item-action="generate-plan" ${disabled}>生成拆分 Plan</button>
+            </div>
+            <div class="work-item-action-group">
+              <div>
+                <h4>2. 审批</h4>
+                <p class="muted">批准或拒绝当前 Plan。</p>
+              </div>
+              <div class="work-item-action-bar">
+                <button type="button" data-work-item-action="approve-plan" ${planDisabled}>批准 Plan</button>
+                <button type="button" class="secondary" data-work-item-action="reject-plan" ${planDisabled}>拒绝 Plan</button>
+              </div>
+              <label>拒绝原因
+                <input id="work-item-reject-reason" placeholder="拒绝 Plan 时填写（可选）">
+              </label>
+            </div>
+            <div class="work-item-action-group">
+              <div>
+                <h4>3. 物化</h4>
+                <p class="muted">预览并创建实际任务。</p>
+              </div>
+              <label>物化模式
+                <select id="work-item-materialization-mode" ${planDisabled}>
+                  <option value="single_pipeline_task">single_pipeline_task</option>
+                  <option value="multi_task">multi_task</option>
+                </select>
+              </label>
+              <div class="work-item-action-bar">
+                <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
+                <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
+              </div>
+            </div>
+          </div>
+          ${planId ? '' : '<p class="muted">请先生成 Plan，再进行审批或物化。</p>'}
+        </section>
+      `;
+    }
+
+    function renderWorkItemPlanDetail() {
+      const target = document.querySelector('#work-item-plan-detail');
+      if (!target) return;
+      const detail = state.selectedWorkItemPlanDetail;
+      if (!detail) {
+        target.innerHTML = '<p class="muted">暂无 Plan 详情。</p>';
+        return;
+      }
+      const plan = detail.plan || {};
+      const groups = detail.grouped_steps || [];
+      target.innerHTML = `
+        <section class="stack">
+          <div class="row">
+            <div>
+              <h3>Plan 详情</h3>
+              <p class="muted">v${escapeHtml(plan.version)} · ${escapeHtml(plan.id)}</p>
+            </div>
+            <span class="badge ${badgeClass(plan.status)}">${escapeHtml(plan.status)}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Complexity</small><div>${escapeHtml(plan.complexity_size)} / ${escapeHtml(plan.complexity_score)}</div></div>
+            <div class="detail-item"><small class="muted">Strategy</small><div>${escapeHtml(plan.decomposition_strategy)}</div></div>
+            <div class="detail-item"><small class="muted">Validation</small><div>${escapeHtml(plan.validation_status)}</div></div>
+            <div class="detail-item"><small class="muted">Steps</small><div>${escapeHtml((detail.steps || []).length)}</div></div>
+          </div>
+          <div class="callout"><strong>Requirement summary</strong><p>${escapeHtml(plan.requirement_summary)}</p></div>
+          ${(plan.open_questions || []).length ? `<div class="callout"><strong>Open questions</strong>${renderListItems(plan.open_questions)}</div>` : ''}
+          ${(plan.risks || []).length ? `<div class="callout"><strong>Risks</strong>${renderListItems(plan.risks)}</div>` : ''}
+          ${(plan.human_gates || []).length ? `<div class="callout"><strong>Human gates</strong>${renderListItems(plan.human_gates)}</div>` : ''}
+          ${(plan.validation_errors || []).length ? `<div class="callout"><strong>Validation errors</strong>${renderListItems(plan.validation_errors)}</div>` : ''}
+          <div class="artifact-list">
+            ${groups.length ? groups.map((group) => `
+              <article class="artifact stage-card">
+                <div class="row">
+                  <strong>${escapeHtml(group.delivery_phase_name || group.delivery_phase_id || 'Delivery phase')} / ${escapeHtml(group.process_phase_name || group.process_phase_id || 'Process phase')}</strong>
+                  <span class="badge neutral">${escapeHtml((group.steps || []).length)} steps</span>
+                </div>
+                ${(group.steps || []).map((step) => `
+                  <div class="detail-item">
+                    <small class="muted">${escapeHtml(step.step_key)} · ${escapeHtml(step.risk_level)}${step.human_gate_required ? ' · Human gate' : ''}</small>
+                    <div>${escapeHtml(step.title)}</div>
+                    <p class="muted">${escapeHtml(step.description)}</p>
+                  </div>
+                `).join('')}
+              </article>
+            `).join('') : '<p class="muted">暂无拆分步骤。</p>'}
+          </div>
+          <details>
+            <summary>Raw plan JSON</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(plan.raw_plan || plan))}</pre>
+          </details>
+        </section>
+      `;
+    }
+
+    function renderWorkItemApprovals() {
+      const target = document.querySelector('#work-item-plan-approvals');
+      if (!target) return;
+      if (!selectedWorkItemPlanId()) {
+        target.innerHTML = '';
+        return;
+      }
+      const approvals = state.selectedWorkItemApprovals || [];
+      target.innerHTML = `
+        <section class="stack">
+          <div class="row">
+            <div>
+              <h3>Plan 审批 / Human Gates</h3>
+              <p class="muted">批准 pending gate 后才能继续物化。</p>
+            </div>
+            <span class="badge neutral">${escapeHtml(approvals.length)} records</span>
+          </div>
+          <div class="artifact-list">
+            ${approvals.length ? approvals.map((record) => `
+              <article class="artifact stage-card ${escapeHtml(record.approval_status)}">
+                <div class="row">
+                  <div>
+                    <strong>${escapeHtml(record.gate_stage)}</strong>
+                    <p class="muted">${escapeHtml(record.required_reason)}</p>
+                  </div>
+                  <span class="badge ${badgeClass(record.approval_status)}">${escapeHtml(record.approval_status)}</span>
+                </div>
+                <div class="detail-grid">
+                  <div class="detail-item"><small class="muted">Approver</small><div>${escapeHtml(record.approver || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Comment</small><div>${escapeHtml(record.comment || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Requested</small><div>${escapeHtml(formatDateTime(record.requested_at))}</div></div>
+                  <div class="detail-item"><small class="muted">Decided</small><div>${escapeHtml(formatDateTime(record.decided_at))}</div></div>
+                </div>
+                ${(record.related_step_ids || []).length ? `<p class="muted">Related steps: ${escapeHtml(record.related_step_ids.join(', '))}</p>` : ''}
+                ${record.approval_status === 'PENDING' ? `<button type="button" data-work-item-gate-stage="${escapeHtml(record.gate_stage)}" ${state.workItemActionPending ? 'disabled' : ''}>批准 Gate</button>` : ''}
+              </article>
+            `).join('') : '<p class="muted">暂无审批记录。</p>'}
+          </div>
+        </section>
+      `;
+    }
+
+    function renderWorkItemMaterializationPreview() {
+      const target = document.querySelector('#work-item-materialization-preview');
+      if (!target) return;
+      const preview = state.selectedWorkItemMaterializationPreview;
+      if (!preview) {
+        target.innerHTML = '';
+        return;
+      }
+      target.innerHTML = `
+        <section class="callout stack">
+          <div class="row">
+            <div>
+              <h3>物化预览</h3>
+              <p class="muted">预览即将创建的任务规格和依赖关系。</p>
+            </div>
+            <span class="badge neutral">${escapeHtml((preview.task_specs || []).length)} tasks</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Task Specs</small><div>${escapeHtml((preview.task_specs || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml((preview.dependencies || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml((preview.warnings || []).length)}</div></div>
+          </div>
+          ${(preview.warnings || []).length ? `<div><strong>Warnings</strong>${renderListItems(preview.warnings)}</div>` : ''}
+          <details>
+            <summary>Preview JSON</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(preview))}</pre>
+          </details>
+        </section>
+      `;
+    }
+
+    function renderWorkItemMaterializedTasks() {
+      const target = document.querySelector('#work-item-materialized-tasks');
+      if (!target) return;
+      const map = state.selectedWorkItemExecutionMap;
+      const entries = map?.entries || [];
+      if (!selectedWorkItemPlanId()) {
+        target.innerHTML = '';
+        return;
+      }
+      const materializedEntries = entries.filter((entry) => entry.task || (entry.pipeline_steps || []).length);
+      if (!materializedEntries.length) {
+        target.innerHTML = '<p class="muted">Plan 尚未物化为 Task。物化后这里会显示拆分任务详情。</p>';
+        return;
+      }
+      target.innerHTML = `
+        <section class="stack">
+          <div class="row">
+            <div>
+              <h3>分拆任务详情</h3>
+              <p class="muted">直接查看当前 WorkItem 物化出的 Task、Pipeline Step、指令和执行状态。</p>
+            </div>
+            <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
+          </div>
+          <div class="artifact-list">
+            ${materializedEntries.map((entry) => {
+              const task = entry.task || {};
+              const pipelineSteps = entry.pipeline_steps || [];
+              return `
+                <article class="artifact stage-card ${escapeHtml(entry.step_status)}">
+                  <div class="row">
+                    <div>
+                      <strong>${escapeHtml(entry.plan_step?.step_key || '-')} · ${escapeHtml(entry.plan_step?.title || '未命名步骤')}</strong>
+                      <p class="muted">Task ${escapeHtml(task.id || '未创建')} · ${escapeHtml(task.title || '未命名任务')}</p>
+                    </div>
+                    <span class="badge ${badgeClass(task.status || entry.step_status)}">${escapeHtml(task.status || entry.step_status)}</span>
+                  </div>
+                  <p>${escapeHtml(entry.plan_step?.description || '')}</p>
+                  <div class="detail-grid">
+                    <div class="detail-item"><small class="muted">Step status</small><div>${escapeHtml(entry.step_status || '-')}</div></div>
+                    <div class="detail-item"><small class="muted">Task status</small><div>${escapeHtml(task.status || '未创建')}</div></div>
+                    <div class="detail-item"><small class="muted">Workflow Runs</small><div>${escapeHtml((entry.workflow_runs || []).length)}</div></div>
+                    <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((entry.artifacts || []).length)}</div></div>
+                    <div class="detail-item"><small class="muted">Created</small><div>${escapeHtml(task.created_at || '-')}</div></div>
+                    <div class="detail-item"><small class="muted">Updated</small><div>${escapeHtml(task.updated_at || '-')}</div></div>
+                  </div>
+                  ${pipelineSteps.length ? `
+                    <details open>
+                      <summary>Pipeline Steps</summary>
+                      <div class="artifact-list">
+                        ${pipelineSteps.map((step) => `
+                          <article class="artifact stage-card">
+                            <div class="row">
+                              <div>
+                                <strong>${escapeHtml(step.step_order)}. ${escapeHtml(step.step_name)}</strong>
+                                <p class="muted">${escapeHtml(step.workflow_id)}@${escapeHtml(step.workflow_version)} · ${escapeHtml(step.step_key)}</p>
+                              </div>
+                              <span class="badge ${badgeClass(step.status || 'PENDING')}">${escapeHtml(step.status || 'PENDING')}</span>
+                            </div>
+                            <div class="detail-grid">
+                              <div class="detail-item"><small class="muted">Expected output</small><div>${escapeHtml(step.expected_output || '-')}</div></div>
+                              <div class="detail-item"><small class="muted">Needs</small><div>${escapeHtml((step.needs || []).join(', ') || '无')}</div></div>
+                              <div class="detail-item"><small class="muted">Risk</small><div>${escapeHtml(step.metadata?.riskLevel || '-')}</div></div>
+                              <div class="detail-item"><small class="muted">Affected areas</small><div>${escapeHtml((step.metadata?.affectedAreas || []).join(', ') || '-')}</div></div>
+                            </div>
+                            ${step.instructions ? `<div class="callout"><strong>Instructions</strong><p>${escapeHtml(step.instructions)}</p></div>` : ''}
+                            ${(step.metadata?.acceptanceCriteria || []).length ? `<div class="callout"><strong>Acceptance criteria</strong>${renderListItems(step.metadata.acceptanceCriteria)}</div>` : ''}
+                            ${(step.metadata?.verificationStrategy || []).length ? `<div class="callout"><strong>Verification strategy</strong>${renderListItems(step.metadata.verificationStrategy)}</div>` : ''}
+                          </article>
+                        `).join('')}
+                      </div>
+                    </details>
+                  ` : '<p class="muted">该任务暂无 Pipeline Step。</p>'}
+                  <div class="row">
+                    ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
+                    ${task.id && task.status === 'CREATED' ? `<button type="button" data-work-item-task-start="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>启动 Task</button>` : ''}
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        </section>
       `;
     }
 
@@ -6046,12 +6618,48 @@ def ui() -> str:
     }
 
     function renderWorkItemDeliveryReport() {
-      const report = document.querySelector('#work-item-delivery-report');
-      if (report) report.textContent = formatPayload(state.selectedWorkItemDeliveryReport || {});
+      const target = document.querySelector('#work-item-delivery-report');
+      if (!target) return;
+      const report = state.selectedWorkItemDeliveryReport;
+      if (!report) {
+        target.innerHTML = '<p class="muted">暂无交付报告。</p>';
+        return;
+      }
+      const progress = report.progress || {};
+      const recommendations = report.follow_up_recommendations || [];
+      target.innerHTML = `
+        <section class="stack">
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Progress</small><div>${escapeHtml(progress.progress_percent || 0)}%</div></div>
+            <div class="detail-item"><small class="muted">Tasks</small><div>${escapeHtml((report.task_summaries || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Completed Steps</small><div>${escapeHtml((report.completed_steps || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Failed Steps</small><div>${escapeHtml((report.failed_steps || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Blocked Steps</small><div>${escapeHtml((report.blocked_steps || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((report.delivery_artifacts || []).length)}</div></div>
+          </div>
+          ${(report.failed_steps || []).length ? `<div class="callout bad"><strong>Failed steps</strong>${renderListItems((report.failed_steps || []).map((step) => `${step.step_key || '-'} · ${step.title || '-'}`))}</div>` : ''}
+          ${(report.blocked_steps || []).length ? `<div class="callout"><strong>Blocked steps</strong>${renderListItems((report.blocked_steps || []).map((step) => `${step.step_key || '-'} · ${step.title || '-'}`))}</div>` : ''}
+          ${recommendations.length ? `<div class="callout"><strong>后续建议</strong>${renderListItems(recommendations)}</div>` : ''}
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Verification Results</small><div>${escapeHtml((report.verification_results || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Approvals</small><div>${escapeHtml((report.approvals || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Fallback Records</small><div>${escapeHtml((report.fallback_records || []).length)}</div></div>
+          </div>
+          <details class="work-item-raw-json">
+            <summary>Delivery Report JSON</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(report))}</pre>
+          </details>
+        </section>
+      `;
     }
 
     function renderWorkItemDetail() {
       renderWorkItemOverview();
+      renderWorkItemActions();
+      renderWorkItemPlanDetail();
+      renderWorkItemApprovals();
+      renderWorkItemMaterializationPreview();
+      renderWorkItemMaterializedTasks();
       renderWorkItemStructure();
       renderWorkItemExecutionMap();
       renderWorkItemDeliveryReport();
@@ -6061,6 +6669,7 @@ def ui() -> str:
       renderWorkItemProjectScope();
       if (!state.selectedProjectId) {
         state.workItems = [];
+        resetSelectedWorkItemPlanningState();
         renderWorkItemList();
         renderEmptyWorkItemDetail('请先创建或选择项目。');
         return;
@@ -6068,6 +6677,7 @@ def ui() -> str:
       state.workItems = await api(`/projects/${state.selectedProjectId}/work-items?limit=200`);
       if (state.selectedWorkItemId && !state.workItems.some((item) => item.id === state.selectedWorkItemId)) {
         state.selectedWorkItemId = null;
+        resetSelectedWorkItemPlanningState();
       }
       renderWorkItemList();
       if (state.selectedWorkItemId) await selectWorkItem(state.selectedWorkItemId, { navigateToDetail: false });
@@ -6077,15 +6687,194 @@ def ui() -> str:
     async function selectWorkItem(workItemId, { navigateToDetail = true } = {}) {
       if (!state.selectedProjectId || !workItemId) return;
       state.selectedWorkItemId = workItemId;
+      state.selectedWorkItemMaterializationPreview = null;
       renderWorkItemList();
+      renderEmptyWorkItemDetail('正在加载 WorkItem 详情...');
       const base = `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`;
       state.selectedWorkItemOverview = await api(`${base}/overview`);
       const planId = state.selectedWorkItemOverview.current_plan?.id;
-      state.selectedWorkItemStructure = planId ? await api(`${base}/plans/${encodeURIComponent(planId)}/structure`) : null;
-      state.selectedWorkItemExecutionMap = await api(`${base}/execution-map`);
-      state.selectedWorkItemDeliveryReport = await api(`${base}/delivery-report`);
+      if (planId) {
+        const encodedPlanId = encodeURIComponent(planId);
+        const [detail, approvals, structure] = await Promise.all([
+          api(`${base}/plans/${encodedPlanId}`),
+          api(`${base}/plans/${encodedPlanId}/approvals`),
+          api(`${base}/plans/${encodedPlanId}/structure`),
+        ]);
+        state.selectedWorkItemPlanDetail = detail;
+        state.selectedWorkItemApprovals = approvals;
+        state.selectedWorkItemStructure = structure;
+      } else {
+        state.selectedWorkItemPlanDetail = null;
+        state.selectedWorkItemApprovals = [];
+        state.selectedWorkItemStructure = null;
+      }
+      state.selectedWorkItemExecutionMap = await optionalApi(`${base}/execution-map`);
+      state.selectedWorkItemDeliveryReport = await optionalApi(`${base}/delivery-report`);
       renderWorkItemDetail();
       if (navigateToDetail) location.hash = `#/work-items/${encodeURIComponent(workItemId)}`;
+    }
+
+    async function createWorkItem(event) {
+      event.preventDefault();
+      clearMessage();
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const titleInput = document.querySelector('#work-item-title');
+      const descriptionInput = document.querySelector('#work-item-description');
+      const title = titleInput.value.trim();
+      if (!title) {
+        showMessage('请输入需求标题。', 'warn');
+        titleInput.focus();
+        return;
+      }
+      try {
+        const workItem = await api(`/projects/${state.selectedProjectId}/work-items`, {
+          method: 'POST',
+          body: JSON.stringify({
+            title,
+            description: descriptionInput.value.trim() || null,
+            source: 'manual',
+            requester: 'ui',
+            metadata: {},
+          }),
+        });
+        titleInput.value = '';
+        descriptionInput.value = '';
+        closeWorkItemCreateDialog();
+        state.selectedWorkItemId = workItem.id;
+        showMessage(`WorkItem 已创建：${workItem.id}`, 'ok');
+        await loadWorkItems();
+      } catch (error) {
+        showMessage(`创建 WorkItem 失败：${error.message}`, workItemMutationMessageKind(error));
+      }
+    }
+
+    async function runWorkItemAction(action) {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      if (!state.selectedWorkItemId) {
+        showMessage('请先选择 WorkItem。', 'warn');
+        return;
+      }
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      const rejectReason = document.querySelector('#work-item-reject-reason')?.value.trim() || null;
+      const materializationMode = workItemMaterializationMode();
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        if (action === 'generate-plan') {
+          const detail = await api(`${base}/plans/generate`, { method: 'POST' });
+          state.selectedWorkItemPlanDetail = detail;
+          showMessage(`Plan 已生成：${detail.plan.id}`, 'ok');
+          await refreshSelectedWorkItemAfterMutation();
+          return;
+        }
+        if (!planId) {
+          showMessage('请先生成 Plan。', 'warn');
+          return;
+        }
+        const encodedPlanId = encodeURIComponent(planId);
+        if (action === 'approve-plan') {
+          await api(`${base}/plans/${encodedPlanId}/approve`, {
+            method: 'POST',
+            body: JSON.stringify({ decided_by: 'ui', comment: 'Approved from UI' }),
+          });
+          showMessage('Plan 已批准。', 'ok');
+          await refreshSelectedWorkItemAfterMutation();
+        } else if (action === 'reject-plan') {
+          await api(`${base}/plans/${encodedPlanId}/reject`, {
+            method: 'POST',
+            body: JSON.stringify({ decided_by: 'ui', reason: rejectReason }),
+          });
+          showMessage('Plan 已拒绝。', 'ok');
+          await refreshSelectedWorkItemAfterMutation();
+        } else if (action === 'preview-materialization') {
+          state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
+            method: 'POST',
+            body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
+          });
+          renderWorkItemMaterializationPreview();
+          showMessage('物化预览已生成。', 'ok');
+        } else if (action === 'materialize-plan') {
+          if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;
+          const result = await api(`${base}/plans/${encodedPlanId}/materialize`, {
+            method: 'POST',
+            body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
+          });
+          showMessage(`${result.message} Tasks: ${(result.task_ids || []).join(', ') || 'none'}`, 'ok');
+          await refreshSelectedWorkItemAfterMutation();
+        }
+      } catch (error) {
+        showMessage(`WorkItem 操作失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    async function approveSelectedWorkItemGate(gateStage) {
+      if (!gateStage) return;
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已生成 Plan 的 WorkItem。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        await api(`${base}/plans/${encodeURIComponent(planId)}/human-gates/${encodeURIComponent(gateStage)}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ decided_by: 'ui', reason: 'Approved from UI' }),
+        });
+        showMessage(`Gate 已批准：${gateStage}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`批准 Gate 失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    function handleWorkItemActionsClick(event) {
+      const button = event.target.closest('[data-work-item-action]');
+      if (!button) return;
+      runWorkItemAction(button.dataset.workItemAction);
+    }
+
+    async function startWorkItemTask(taskId) {
+      if (!taskId) return;
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        const result = await api(`/tasks/${encodeURIComponent(taskId)}/start`, { method: 'POST' });
+        showMessage(`任务已启动：${result.workflow_id}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`启动任务失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    function handleWorkItemApprovalsClick(event) {
+      const button = event.target.closest('[data-work-item-gate-stage]');
+      if (!button) return;
+      approveSelectedWorkItemGate(button.dataset.workItemGateStage);
+    }
+
+    function handleWorkItemMaterializedTasksClick(event) {
+      const viewButton = event.target.closest('[data-work-item-task-view]');
+      if (viewButton) {
+        selectTask(viewButton.dataset.workItemTaskView);
+        return;
+      }
+      const startButton = event.target.closest('[data-work-item-task-start]');
+      if (startButton) startWorkItemTask(startButton.dataset.workItemTaskStart);
     }
 
     function humanParticipationStatusGroup(item) {
@@ -7736,10 +8525,11 @@ def ui() -> str:
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
       state.selectedWorkItemId = null;
+      state.workItemSearch = '';
+      state.workItemStatusFilter = 'ALL';
+      state.workItemPlanFilter = 'ALL';
       state.selectedWorkItemOverview = null;
-      state.selectedWorkItemStructure = null;
-      state.selectedWorkItemExecutionMap = null;
-      state.selectedWorkItemDeliveryReport = null;
+      resetSelectedWorkItemPlanningState();
       state.projectAgent = null;
       state.projectAgentRuns = [];
       state.projectAgentState = [];
@@ -7796,6 +8586,34 @@ def ui() -> str:
       bindRequired('#reset-task-template-form', 'click', resetTaskTemplateForm);
       bindRequired('#delete-task-template-button', 'click', deleteSelectedTaskTemplate);
       bindRequired('#refresh-task-templates-button', 'click', () => loadTaskTemplates());
+      bindRequired('#open-work-item-create-dialog', 'click', openWorkItemCreateDialog);
+      bindRequired('#close-work-item-create-dialog', 'click', closeWorkItemCreateDialog);
+      bindRequired('#cancel-work-item-create-dialog', 'click', closeWorkItemCreateDialog);
+      bindRequired('#work-item-create-dialog', 'click', (event) => {
+        if (event.target === event.currentTarget) closeWorkItemCreateDialog();
+      });
+      bindRequired('#work-item-create-form', 'submit', createWorkItem);
+      bindRequired('#work-item-search', 'input', (event) => {
+        state.workItemSearch = event.target.value;
+        renderWorkItemList();
+      });
+      bindRequired('#work-item-status-filter', 'change', (event) => {
+        state.workItemStatusFilter = event.target.value || 'ALL';
+        renderWorkItemList();
+      });
+      bindRequired('#work-item-plan-filter', 'change', (event) => {
+        state.workItemPlanFilter = event.target.value || 'ALL';
+        renderWorkItemList();
+      });
+      bindRequired('#clear-work-item-filters', 'click', () => {
+        state.workItemSearch = '';
+        state.workItemStatusFilter = 'ALL';
+        state.workItemPlanFilter = 'ALL';
+        renderWorkItemList();
+      });
+      bindRequired('#work-item-actions', 'click', handleWorkItemActionsClick);
+      bindRequired('#work-item-plan-approvals', 'click', handleWorkItemApprovalsClick);
+      bindRequired('#work-item-materialized-tasks', 'click', handleWorkItemMaterializedTasksClick);
       bindRequired('#refresh-work-items-button', 'click', () => loadWorkItems());
       bindRequired('#task-template-execution-mode', 'change', renderTaskTemplateExecutionMode);
       bindRequired('#close-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
