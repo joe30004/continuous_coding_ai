@@ -2681,6 +2681,36 @@ def test_task_api_create_list_get_and_start(sqlite_path):
     }
 
 
+def test_task_api_deletes_created_task(sqlite_path):
+    client = build_client(sqlite_path)
+    project, task = create_project_task(client)
+
+    delete_response = client.delete(f"/tasks/{task['id']}")
+
+    assert delete_response.status_code == 204
+    assert client.get(f"/tasks/{task['id']}").status_code == 404
+    list_response = client.get(f"/projects/{project['id']}/tasks")
+    assert list_response.status_code == 200
+    assert [item["id"] for item in list_response.json()] == []
+
+
+def test_task_api_delete_started_task_returns_409(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    _, task = create_project_task(client)
+    assert client.post(f"/tasks/{task['id']}/start").status_code == 200
+
+    delete_response = client.delete(f"/tasks/{task['id']}")
+
+    assert delete_response.status_code == 409
+    assert delete_response.json() == {
+        "detail": "Only CREATED tasks with no workflow execution can be deleted"
+    }
+    detail_response = client.get(f"/tasks/{task['id']}")
+    assert detail_response.status_code == 200
+    assert detail_response.json()["task"]["status"] == TASK_STATUS_QUEUED
+
+
 def test_task_api_second_start_does_not_start_second_workflow(sqlite_path):
     temporal_client = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
@@ -2884,6 +2914,7 @@ def test_task_api_missing_task_returns_404(sqlite_path):
     client = build_client(sqlite_path)
 
     assert client.get("/tasks/missing").status_code == 404
+    assert client.delete("/tasks/missing").status_code == 404
     assert client.post("/tasks/missing/start").status_code == 404
 
 

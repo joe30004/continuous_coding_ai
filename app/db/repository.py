@@ -921,6 +921,10 @@ class TaskNotFoundError(ValueError):
     pass
 
 
+class TaskDeleteConflictError(ValueError):
+    pass
+
+
 class TaskTemplateConflictError(ValueError):
     pass
 
@@ -6593,6 +6597,35 @@ class TaskRepository:
         with open_connection(self.sqlite_path) as connection:
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
+
+    def delete_task(self, task_id: str) -> None:
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                raise TaskNotFoundError("Task not found")
+            task = _task_from_row(row)
+            if (
+                task.status != TASK_STATUS_CREATED
+                or task.workflow_id is not None
+                or task.workflow_run_id is not None
+            ):
+                raise TaskDeleteConflictError(
+                    "Only CREATED tasks with no workflow execution can be deleted"
+                )
+            workflow_run = connection.execute(
+                "SELECT 1 FROM workflow_runs WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if workflow_run is not None:
+                raise TaskDeleteConflictError(
+                    "Only CREATED tasks with no workflow execution can be deleted"
+                )
+            connection.execute(
+                "UPDATE automation_decisions SET task_id = NULL WHERE task_id = ?",
+                (task_id,),
+            )
+            connection.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
 
     def list_task_pipeline_steps(self, task_id: str) -> list[TaskPipelineStepRecord]:
         with open_connection(self.sqlite_path) as connection:

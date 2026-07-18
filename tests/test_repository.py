@@ -47,6 +47,8 @@ from app.db.repository import (
     WORK_ITEM_STATUS_WAITING,
     WORKFLOW_RUN_SUCCEEDED,
     ResourceLockConflictError,
+    TaskDeleteConflictError,
+    TaskNotFoundError,
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
@@ -1272,6 +1274,103 @@ def test_repository_updates_task_template(sqlite_path):
     assert updated.title_template == "{description_summary}"
     assert repository.delete_task_template(template.id) is True
     assert repository.get_task_template(template.id) is None
+
+
+def test_repository_deletes_created_task_and_related_rows(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline cleanup",
+        "Delete unstarted pipeline task",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+            {"step_key": "workflow_b", "step_name": "Workflow B", "workflow_id": "default_builtin"},
+        ],
+    )
+    repository.create_artifact(task.id, "EXPLORE_REPORT", "Explore report", {"summary": "draft"})
+
+    assert repository.get_task_detail(task.id) is not None
+    assert [step.step_key for step in repository.list_task_pipeline_steps(task.id)] == [
+        "workflow_a",
+        "workflow_b",
+    ]
+
+    repository.delete_task(task.id)
+
+    assert repository.get_task(task.id) is None
+    assert repository.get_task_detail(task.id) is None
+    assert repository.list_task_pipeline_steps(task.id) == []
+    with open_connection(sqlite_path) as connection:
+        task_event_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM task_events WHERE task_id = ?",
+            (task.id,),
+        ).fetchone()["count"]
+        artifact_count = connection.execute(
+            "SELECT COUNT(*) AS count FROM artifacts WHERE task_id = ?",
+            (task.id,),
+        ).fetchone()["count"]
+    assert task_event_count == 0
+    assert artifact_count == 0
+
+
+def test_repository_delete_task_rejects_started_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Started", "Keep execution history")
+    repository.set_workflow_metadata(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        workflow_run_id="run-1",
+        status=TASK_STATUS_RUNNING,
+    )
+
+    with pytest.raises(TaskDeleteConflictError, match="Only CREATED tasks"):
+        repository.delete_task(task.id)
+
+    assert repository.get_task(task.id) is not None
+
+
+def test_repository_delete_task_rejects_existing_workflow_run(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Workflow run", "Keep workflow run")
+    repository.create_workflow_run(task_id=task.id, status="RUNNING")
+
+    with pytest.raises(TaskDeleteConflictError, match="Only CREATED tasks"):
+        repository.delete_task(task.id)
+
+    assert repository.get_task(task.id) is not None
+
+
+def test_repository_delete_task_missing_raises_not_found(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    with pytest.raises(TaskNotFoundError, match="Task not found"):
+        repository.delete_task("missing")
+
+
+def test_repository_delete_task_nulls_automation_decision_task_reference(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Automation cleanup", "/repo/automation-cleanup")
+    task = repository.create_task("Automation task", "Clear automation reference", project_id=project.id)
+    decision = repository.record_automation_decision(
+        project_id=project.id,
+        candidate_id="candidate-1",
+        mode=AUTOMATION_MODE_AUTO_RUN_TO_PR,
+        decision=AUTOMATION_DECISION_WOULD_RUN,
+        would_run=True,
+        risk_level="LOW",
+        idempotency_key="decision:delete-task",
+    )
+    repository.mark_automation_decision_execution_started(
+        decision.id,
+        task_id=task.id,
+        workflow_id=f"task-{task.id}",
+    )
+
+    repository.delete_task(task.id)
+
+    decisions = repository.list_automation_decisions(project_id=project.id)
+    assert len(decisions) == 1
+    assert decisions[0].id == decision.id
+    assert decisions[0].task_id is None
 
 
 def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_path):

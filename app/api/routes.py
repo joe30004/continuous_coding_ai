@@ -100,6 +100,7 @@ from app.db.repository import (
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
     RuntimeComponentHealth,
+    TaskDeleteConflictError,
     TaskNotFoundError,
     TaskRepository,
     TaskTemplateConflictError,
@@ -7020,13 +7021,18 @@ def ui() -> str:
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
       const canStart = task.status === 'CREATED' && !task.workflow_id;
+      const canDelete = task.status === 'CREATED' && !task.workflow_id && !task.workflow_run_id;
       const workerBlocked = task.status === 'QUEUED' && state.workerStatus !== 'ok';
       const helper = workerBlocked
         ? '任务已排队，但未检测到可用 worker，可能会停留在 QUEUED。'
         : canStart
           ? '该任务可以启动 Temporal workflow。'
           : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
+      const deleteHelper = canDelete
+        ? '未启动任务可删除，删除后不可恢复。'
+        : '只有 CREATED 且没有 workflow metadata 的任务可以删除。';
       const startDisabled = canStart ? '' : 'disabled';
+      const deleteDisabled = canDelete ? '' : 'disabled';
       const failureReason = failureReasonFromDetail(detail);
       const failureHtml = failureReason ? `
         <div class="callout bad"><strong>失败原因：</strong>${escapeHtml(failureReason)}</div>
@@ -7092,6 +7098,10 @@ def ui() -> str:
           <small class="muted">${escapeHtml(helper)}</small>
           <button id="start-task-button" type="button" ${startDisabled}>启动任务</button>
         </div>
+        <div class="row">
+          <small class="muted">${escapeHtml(deleteHelper)}</small>
+          <button id="delete-task-button" type="button" class="secondary danger" ${deleteDisabled}>删除任务</button>
+        </div>
         ${pipelineStagesHtml}
         <h3>执行图</h3>
         ${pipelineStagesHtml ? '<p class="muted">Pipeline 任务的节点执行图按各阶段 Workflow Run 记录在上方阶段卡片中。</p>' : renderExecutionGraph(detail, workflowDefinition)}
@@ -7105,6 +7115,7 @@ def ui() -> str:
         </div>
       `;
       document.querySelector('#start-task-button').addEventListener('click', startSelectedTask);
+      document.querySelector('#delete-task-button').addEventListener('click', deleteSelectedTask);
       bindHumanGateActions();
     }
 
@@ -7607,6 +7618,40 @@ def ui() -> str:
         showMessage(`启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
       } finally {
         button.disabled = false;
+      }
+    }
+
+    async function deleteSelectedTask() {
+      if (!state.selectedTaskId) return;
+      const task = state.selectedTaskDetail?.task;
+      const taskLabel = task?.title || state.selectedTaskId;
+      if (!window.confirm(`删除任务「${taskLabel}」？该操作不可恢复。`)) return;
+      clearMessage();
+      const taskId = state.selectedTaskId;
+      const button = document.querySelector('#delete-task-button');
+      if (button) button.disabled = true;
+      try {
+        await api(`/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
+        state.selectedTaskId = null;
+        state.selectedTaskDetail = null;
+        state.selectedTaskHumanGates = [];
+        renderEmptyTaskDetail();
+        showMessage('任务已删除。', 'ok');
+        await loadBoard();
+        if (state.route === 'task-detail') location.hash = '#/tasks';
+      } catch (error) {
+        showMessage(`任务删除失败：${error.message}`, error.status === 409 ? 'warn' : 'bad');
+        await loadBoard();
+        if (state.selectedTaskId === taskId) {
+          try {
+            await selectTask(taskId, { navigateToDetail: false });
+          } catch (refreshError) {
+            state.selectedTaskId = null;
+            state.selectedTaskDetail = null;
+            state.selectedTaskHumanGates = [];
+            renderEmptyTaskDetail();
+          }
+        }
       }
     }
 
@@ -9611,6 +9656,17 @@ def get_task(
             to_workflow_node_run_response(node_run) for node_run in detail.workflow_node_runs
         ],
     )
+
+
+@router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_task(task_id: str, repository: RepositoryDep) -> Response:
+    try:
+        repository.delete_task(task_id)
+    except TaskNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskDeleteConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.post("/tasks/{task_id}/start", response_model=StartTaskResponse)
