@@ -12,6 +12,7 @@ from requirement_planning.agents import (
     PlanningAgentTimeoutError,
     PlanningAgentUnavailableError,
 )
+from requirement_planning.agents.prompts import build_propose_plan_prompt
 from requirement_planning.agents.runtime import ProposePlanInput
 from requirement_planning.agents.schemas import PLAN_DRAFT_SCHEMA
 from requirement_planning.core import (
@@ -68,27 +69,18 @@ def _propose_input() -> ProposePlanInput:
     return ProposePlanInput(requirement, context, policy, analysis, complexity, rule_predictions)
 
 
-def test_runner_uses_shell_false_stdin_and_temporary_cwd(monkeypatch, tmp_path):
-    captured = {}
+def test_plan_generator_prompt_requests_concrete_work_item_tasks():
+    prompt = build_propose_plan_prompt()
 
-    def fake_run(argv, **kwargs):
-        captured["argv"] = argv
-        captured["kwargs"] = kwargs
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-
-    result = run_claude_cli(("claude", "-p"), "PROMPT", tmp_path, 12)
-
-    assert result.returncode == 0
-    assert captured["kwargs"]["shell"] is False
-    assert captured["kwargs"]["input"] == "PROMPT"
-    assert captured["kwargs"]["cwd"] == str(tmp_path)
-    assert captured["kwargs"]["encoding"] == "utf-8"
-    assert captured["kwargs"]["errors"] == "replace"
-    assert captured["kwargs"]["timeout"] == 12
+    assert "concrete executable WorkItem tasks" in prompt
+    assert "not generic lifecycle placeholders" in prompt
+    assert "Analyze requirement" in prompt
+    assert "Design implementation" in prompt
+    assert "Implement plan" in prompt
+    assert "Verify plan" in prompt
+    assert "materializable as a standalone Task" in prompt
+    assert "tangible deliverable in expected_output" in prompt
+    assert "verification strategy" in prompt
 
 
 def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):

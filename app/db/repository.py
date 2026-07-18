@@ -30,7 +30,7 @@ from app.workflows.loader import (
 )
 from app.workflows.validator import validate_workflow
 from requirement_planning.adapters.claude_cli import ClaudeCliAgentRuntime
-from requirement_planning.agents import AgentRunTrace, PlanningAgentRuntime, plan_requirement_with_runtime_complexity
+from requirement_planning.agents import AgentRunTrace, PlanningAgentRuntime, plan_work_item_with_runtime
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
@@ -2208,7 +2208,7 @@ class TaskRepository:
                 final_plan = plan_requirement_rule_only(requirement, planning_context)
                 traces: list[AgentRunTrace] = []
             else:
-                result = plan_requirement_with_runtime_complexity(
+                result = plan_work_item_with_runtime(
                     requirement,
                     planning_context,
                     runtime=runtime,
@@ -3852,7 +3852,7 @@ class TaskRepository:
         *,
         source: str = "api",
         actor: str | None = None,
-        mode: str = "single_pipeline_task",
+        mode: str = "multi_task",
     ) -> MaterializedWorkItemPlanResult:
         self.ensure_builtin_workflow_definitions()
         now = current_timestamp()

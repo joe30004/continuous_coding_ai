@@ -110,6 +110,7 @@ from app.db.repository import (
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
     WorkItemNotFoundError,
+    WorkItemMaterializationNotImplementedError,
     WorkItemPlanConflictError,
     WorkItemPlanNotFoundError,
 )
@@ -2391,6 +2392,7 @@ def ui() -> str:
       selectedWorkItemPlanDetail: null,
       selectedWorkItemApprovals: [],
       selectedWorkItemMaterializationPreview: null,
+      selectedWorkItemMaterializationPreviewError: null,
       selectedWorkItemStructure: null,
       selectedWorkItemExecutionMap: null,
       selectedWorkItemDeliveryReport: null,
@@ -6109,13 +6111,14 @@ def ui() -> str:
     }
 
     function workItemMaterializationMode() {
-      return document.querySelector('#work-item-materialization-mode')?.value || 'single_pipeline_task';
+      return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task';
     }
 
     function resetSelectedWorkItemPlanningState() {
       state.selectedWorkItemPlanDetail = null;
       state.selectedWorkItemApprovals = [];
       state.selectedWorkItemMaterializationPreview = null;
+      state.selectedWorkItemMaterializationPreviewError = null;
       state.selectedWorkItemStructure = null;
       state.selectedWorkItemExecutionMap = null;
       state.selectedWorkItemDeliveryReport = null;
@@ -6329,8 +6332,8 @@ def ui() -> str:
               </div>
               <label>物化模式
                 <select id="work-item-materialization-mode" ${planDisabled}>
+                  <option value="multi_task" selected>multi_task</option>
                   <option value="single_pipeline_task">single_pipeline_task</option>
-                  <option value="multi_task">multi_task</option>
                 </select>
               </label>
               <div class="work-item-action-bar">
@@ -6445,25 +6448,64 @@ def ui() -> str:
       const target = document.querySelector('#work-item-materialization-preview');
       if (!target) return;
       const preview = state.selectedWorkItemMaterializationPreview;
+      const previewError = state.selectedWorkItemMaterializationPreviewError;
+      if (previewError) {
+        target.innerHTML = `
+          <section class="callout stack danger">
+            <div>
+              <h3>物化预览失败</h3>
+              <p class="muted">预览未写入任何任务。请处理以下问题后重试。</p>
+            </div>
+            <p>${escapeHtml(previewError)}</p>
+          </section>
+        `;
+        return;
+      }
       if (!preview) {
         target.innerHTML = '';
         return;
       }
+      const taskSpecs = preview.task_specs || [];
+      const dependencies = preview.dependencies || [];
+      const warnings = preview.warnings || [];
       target.innerHTML = `
         <section class="callout stack">
           <div class="row">
             <div>
               <h3>物化预览</h3>
-              <p class="muted">预览即将创建的任务规格和依赖关系。</p>
+              <p class="muted">仅预览即将创建的任务规格和依赖关系，不会写入 Task 或关联记录。</p>
             </div>
-            <span class="badge neutral">${escapeHtml((preview.task_specs || []).length)} tasks</span>
+            <span class="badge neutral">${escapeHtml(taskSpecs.length)} tasks</span>
           </div>
           <div class="detail-grid">
-            <div class="detail-item"><small class="muted">Task Specs</small><div>${escapeHtml((preview.task_specs || []).length)}</div></div>
-            <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml((preview.dependencies || []).length)}</div></div>
-            <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml((preview.warnings || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Task Specs</small><div>${escapeHtml(taskSpecs.length)}</div></div>
+            <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml(dependencies.length)}</div></div>
+            <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml(warnings.length)}</div></div>
           </div>
-          ${(preview.warnings || []).length ? `<div><strong>Warnings</strong>${renderListItems(preview.warnings)}</div>` : ''}
+          <div class="artifact-list">
+            ${taskSpecs.length ? taskSpecs.map((spec) => `
+              <article class="artifact stage-card">
+                <div class="row">
+                  <div>
+                    <strong>${escapeHtml(spec.title || '未命名任务')}</strong>
+                    <p class="muted">${escapeHtml(spec.linkType || '-')} · Plan steps: ${escapeHtml((spec.sourcePlanStepIds || []).join(', ') || spec.planStepId || '-')}</p>
+                  </div>
+                  <span class="badge ${spec.humanGateRequired ? 'warn' : 'neutral'}">${spec.humanGateRequired ? 'Human gate' : 'No gate'}</span>
+                </div>
+                <p>${escapeHtml(spec.description || '')}</p>
+                <div class="detail-grid">
+                  <div class="detail-item"><small class="muted">Affected Paths</small><div>${escapeHtml((spec.affectedPaths || []).join(', ') || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Required Capabilities</small><div>${escapeHtml((spec.requiredCapabilities || []).join(', ') || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Verification Strategy</small><div>${escapeHtml((spec.verificationStrategy || []).join(' / ') || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Idempotency Key</small><div class="workflow-table-mono">${escapeHtml(spec.idempotencyKey || '-')}</div></div>
+                </div>
+              </article>
+            `).join('') : '<p class="muted">暂无任务规格。</p>'}
+          </div>
+          ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
+            <li>${escapeHtml(dependency.upstream_task_key || dependency.source_upstream_plan_step_id || '-')} → ${escapeHtml(dependency.downstream_task_key || dependency.source_downstream_plan_step_id || '-')} <span class="muted">${escapeHtml(dependency.dependency_type || '')}</span></li>
+          `).join('')}</ul></div>` : '<p class="muted">无任务依赖。</p>'}
+          ${warnings.length ? `<div><strong>Warnings</strong>${renderListItems(warnings)}</div>` : ''}
           <details>
             <summary>Preview JSON</summary>
             <pre class="log-content">${escapeHtml(formatPayload(preview))}</pre>
@@ -6688,6 +6730,7 @@ def ui() -> str:
       if (!state.selectedProjectId || !workItemId) return;
       state.selectedWorkItemId = workItemId;
       state.selectedWorkItemMaterializationPreview = null;
+      state.selectedWorkItemMaterializationPreviewError = null;
       renderWorkItemList();
       renderEmptyWorkItemDetail('正在加载 WorkItem 详情...');
       const base = `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`;
@@ -6794,12 +6837,22 @@ def ui() -> str:
           showMessage('Plan 已拒绝。', 'ok');
           await refreshSelectedWorkItemAfterMutation();
         } else if (action === 'preview-materialization') {
-          state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
-            method: 'POST',
-            body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
-          });
+          state.selectedWorkItemMaterializationPreview = null;
+          state.selectedWorkItemMaterializationPreviewError = null;
           renderWorkItemMaterializationPreview();
-          showMessage('物化预览已生成。', 'ok');
+          try {
+            state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
+              method: 'POST',
+              body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
+            });
+            renderWorkItemMaterializationPreview();
+            showMessage('物化预览已生成。', 'ok');
+          } catch (error) {
+            state.selectedWorkItemMaterializationPreview = null;
+            state.selectedWorkItemMaterializationPreviewError = error.message;
+            renderWorkItemMaterializationPreview();
+            showMessage(`物化预览失败：${error.message}`, workItemMutationMessageKind(error));
+          }
         } else if (action === 'materialize-plan') {
           if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;
           const result = await api(`${base}/plans/${encodedPlanId}/materialize`, {
@@ -6810,6 +6863,11 @@ def ui() -> str:
           await refreshSelectedWorkItemAfterMutation();
         }
       } catch (error) {
+        if (action === 'materialize-plan') {
+          state.selectedWorkItemMaterializationPreview = null;
+          state.selectedWorkItemMaterializationPreviewError = error.message;
+          renderWorkItemMaterializationPreview();
+        }
         showMessage(`WorkItem 操作失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
         setWorkItemActionPending(false);
@@ -6843,6 +6901,8 @@ def ui() -> str:
     function handleWorkItemActionsClick(event) {
       const button = event.target.closest('[data-work-item-action]');
       if (!button) return;
+      event.preventDefault();
+      event.stopPropagation();
       runWorkItemAction(button.dataset.workItemAction);
     }
 
@@ -9368,6 +9428,8 @@ def preview_project_work_item_plan_materialization(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except WorkflowDefinitionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemMaterializationNotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return PreviewWorkItemPlanMaterializationResponse(

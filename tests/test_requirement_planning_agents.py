@@ -4,11 +4,15 @@ from requirement_planning.agents import (
     ReviewPlanOutput,
     plan_requirement_with_runtime,
     plan_requirement_with_runtime_complexity,
+    plan_work_item_with_runtime,
 )
 from requirement_planning.core import (
     ComplexityAssessment,
+    DeliveryPhaseDraft,
     PlanDecomposition,
     PlanDraft,
+    PlanStepDraft,
+    ProcessPhaseDraft,
     RequirementInput,
     plan_requirement_rule_only,
     validate_plan,
@@ -46,6 +50,58 @@ def _invalid_plan() -> PlanDraft:
         requirement_summary="Invalid",
         complexity=_complexity("M"),
         decomposition=PlanDecomposition(strategy="process_phase", steps=[]),
+    )
+
+
+def _concrete_plan(complexity: ComplexityAssessment | None = None) -> PlanDraft:
+    resolved_complexity = complexity or _complexity("M")
+    if resolved_complexity.size in ("L", "XL"):
+        delivery_phases = [DeliveryPhaseDraft(id="delivery-1", name="Game MVP", order=1, goal="Deliver the game MVP")]
+        process_phases = [
+            ProcessPhaseDraft(id="implementation", name="Implementation", order=1, goal="Build gameplay", delivery_phase_id="delivery-1")
+        ]
+        strategy = "delivery_then_process_phase"
+        delivery_phase_id = "delivery-1"
+        process_phase_id = "implementation"
+    else:
+        delivery_phases = []
+        process_phases = []
+        strategy = "steps_only"
+        delivery_phase_id = None
+        process_phase_id = None
+    return PlanDraft(
+        requirement_summary="Build a 3D snake game",
+        complexity=resolved_complexity,
+        decomposition=PlanDecomposition(
+            strategy=strategy,
+            delivery_phases=delivery_phases,
+            process_phases=process_phases,
+            steps=[
+                PlanStepDraft(
+                    id="scene",
+                    title="Build 3D snake scene",
+                    description="Create the 3D board, camera, lights, and render loop.",
+                    order=1,
+                    expected_output="Playable 3D scene shell with visible board and snake.",
+                    acceptance_criteria=["Scene renders", "Snake is visible"],
+                    delivery_phase_id=delivery_phase_id,
+                    process_phase_id=process_phase_id,
+                    verification_strategy=["Run UI smoke test"],
+                ),
+                PlanStepDraft(
+                    id="movement",
+                    title="Implement snake movement and collisions",
+                    description="Add direction controls, timed movement, wall collision, and self collision.",
+                    order=2,
+                    expected_output="Snake moves in 3D and collision rules end the game.",
+                    acceptance_criteria=["Controls update direction", "Collisions trigger game over"],
+                    dependencies=["scene"],
+                    delivery_phase_id=delivery_phase_id,
+                    process_phase_id=process_phase_id,
+                    verification_strategy=["Run gameplay unit tests"],
+                ),
+            ],
+        ),
     )
 
 
@@ -152,7 +208,88 @@ def test_rule_only_behavior_does_not_regress():
     assert assisted.complexity.size == direct.complexity.size
 
 
-def test_complexity_only_path_calls_judge_for_small_requirements():
+def test_work_item_path_calls_complexity_and_plan_generator_for_small_requirements():
+    runtime = MockAgentRuntime(plan=_concrete_plan(complexity=_complexity("S")))
+
+    result = plan_work_item_with_runtime(
+        RequirementInput(title="Add small 3D snake game", description="Build a small 3D snake game with UI verification"),
+        runtime=runtime,
+    )
+
+    assert result.used_agent is True
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.final_plan.agent is not None
+    metadata = result.final_plan.agent.metadata
+    assert metadata["complexity_source"] == "claude_cli"
+    assert metadata["plan_source"] == "claude_cli"
+    assert "requirement_analyzer" not in runtime.calls
+    assert "plan_reviewer" not in runtime.calls
+
+
+def test_work_item_path_preserves_concrete_agent_plan_and_reconciled_complexity():
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_plan(complexity=_complexity("L")))
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.fallback_reason is None
+    assert result.final_plan.complexity.size == "L"
+    titles = [step.title for step in result.final_plan.decomposition.steps]
+    assert "Build 3D snake scene" in titles
+    assert "Implement snake movement and collisions" in titles
+    metadata = result.final_plan.agent.metadata
+    assert metadata["plan_source"] == "claude_cli"
+    assert metadata["agent_complexity_size"] == "L"
+    assert metadata["final_complexity_size"] == "L"
+
+
+def test_work_item_path_falls_back_on_complexity_failure():
+    runtime = MockAgentRuntime(fail_on={"complexity_judge"})
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_execution_failed"
+    assert result.final_plan.validation is not None
+    assert result.final_plan.validation.ok is True
+    metadata = result.final_plan.agent.metadata
+    assert metadata["complexity_source"] == "rule_only"
+    assert metadata["plan_source"] == "rule_only"
+    assert metadata["fallback_stage"] == "complexity_judge"
+
+
+def test_work_item_path_falls_back_on_plan_generator_failure():
+    runtime = MockAgentRuntime(complexity=_complexity("L"), fail_on={"plan_generator"})
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_execution_failed"
+    assert result.final_plan.complexity.size == "L"
+    assert result.final_plan.validation is not None
+    assert result.final_plan.validation.ok is True
+    metadata = result.final_plan.agent.metadata
+    assert metadata["complexity_source"] == "claude_cli"
+    assert metadata["plan_source"] == "rule_only"
+    assert metadata["fallback_stage"] == "plan_generator"
+
+
+def test_work_item_path_falls_back_on_invalid_agent_plan():
+    runtime = MockAgentRuntime(plan=_invalid_plan())
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "plan_validation_failed"
+    assert result.final_plan.validation is not None
+    assert result.final_plan.validation.ok is True
+    assert result.final_plan.decomposition.steps
+    assert result.final_plan.agent.metadata["fallback_stage"] == "plan_generator"
+
+
     runtime = MockAgentRuntime()
 
     result = plan_requirement_with_runtime_complexity(

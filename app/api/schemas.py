@@ -152,7 +152,7 @@ class WorkItemTaskLinkResponse(BaseModel):
 
 
 class MaterializeWorkItemPlanRequest(BaseModel):
-    mode: Literal["single_pipeline_task", "multi_task"] = "single_pipeline_task"
+    mode: Literal["single_pipeline_task", "multi_task"] = "multi_task"
     require_preview_accepted: bool = False
 
 

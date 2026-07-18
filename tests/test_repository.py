@@ -58,7 +58,14 @@ from app.db.repository import (
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 from requirement_planning.agents import AgentRunTrace, MockAgentRuntime
-from requirement_planning.core import ComplexityAssessment, PlanStepDraft
+from requirement_planning.core import (
+    ComplexityAssessment,
+    DeliveryPhaseDraft,
+    PlanDecomposition,
+    PlanDraft,
+    PlanStepDraft,
+    ProcessPhaseDraft,
+)
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
 
 
@@ -165,7 +172,59 @@ def test_repository_persists_work_item_and_rule_only_plan_without_execution_side
         assert connection.execute("SELECT COUNT(*) FROM resource_locks").fetchone()[0] == 0
 
 
-def test_repository_generate_work_item_plan_persists_claude_complexity_metadata(sqlite_path):
+def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> PlanDraft:
+    resolved_complexity = complexity or _complexity("M")
+    if resolved_complexity.size in ("L", "XL"):
+        delivery_phases = [DeliveryPhaseDraft(id="delivery-1", name="Game MVP", order=1, goal="Deliver the game MVP")]
+        process_phases = [
+            ProcessPhaseDraft(id="implementation", name="Implementation", order=1, goal="Build gameplay", delivery_phase_id="delivery-1")
+        ]
+        strategy = "delivery_then_process_phase"
+        delivery_phase_id = "delivery-1"
+        process_phase_id = "implementation"
+    else:
+        delivery_phases = []
+        process_phases = []
+        strategy = "steps_only"
+        delivery_phase_id = None
+        process_phase_id = None
+    return PlanDraft(
+        requirement_summary="Build a concrete WorkItem plan",
+        complexity=resolved_complexity,
+        decomposition=PlanDecomposition(
+            strategy=strategy,
+            delivery_phases=delivery_phases,
+            process_phases=process_phases,
+            steps=[
+                PlanStepDraft(
+                    id="scene",
+                    title="Build 3D snake scene",
+                    description="Create the 3D board, camera, lights, and render loop.",
+                    order=1,
+                    expected_output="3D scene renders with a visible snake.",
+                    acceptance_criteria=["Scene renders", "Snake mesh appears"],
+                    delivery_phase_id=delivery_phase_id,
+                    process_phase_id=process_phase_id,
+                    verification_strategy=["Run UI smoke test"],
+                ),
+                PlanStepDraft(
+                    id="movement",
+                    title="Implement snake movement and collisions",
+                    description="Add controls, timed movement, food pickup, and collision handling.",
+                    order=2,
+                    expected_output="Snake movement, food, scoring, and game-over rules work.",
+                    acceptance_criteria=["Controls move snake", "Collision ends game"],
+                    dependencies=["scene"],
+                    delivery_phase_id=delivery_phase_id,
+                    process_phase_id=process_phase_id,
+                    verification_strategy=["Run gameplay tests"],
+                ),
+            ],
+        ),
+    )
+
+
+def test_repository_generate_work_item_plan_persists_claude_plan_metadata(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(
@@ -173,15 +232,22 @@ def test_repository_generate_work_item_plan_persists_claude_complexity_metadata(
         title="Add scheduler workflow API planning",
         description="workflow scheduler api persistence",
     )
-    runtime = MockAgentRuntime(complexity=_complexity("L"))
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
 
     detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
 
-    assert runtime.calls == ["complexity_judge"]
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
     assert detail.plan.complexity_size == "L"
     assert detail.plan.created_by == "claude_cli"
+    assert [step.title for step in detail.steps] == [
+        "Build 3D snake scene",
+        "Implement snake movement and collisions",
+    ]
+    assert detail.steps[0].description == "Create the 3D board, camera, lights, and render loop."
+    assert detail.steps[0].expected_output == "3D scene renders with a visible snake."
     metadata = detail.plan.raw_plan["agent"]["metadata"]
     assert metadata["complexity_source"] == "claude_cli"
+    assert metadata["plan_source"] == "claude_cli"
     assert metadata["agent_complexity_size"] == "L"
     assert metadata["final_complexity_size"] == "L"
 
@@ -203,6 +269,7 @@ def test_repository_generate_work_item_plan_falls_back_to_rule_complexity(sqlite
     assert detail.plan.complexity_size == rule_detail.plan.complexity_size
     metadata = detail.plan.raw_plan["agent"]["metadata"]
     assert metadata["complexity_source"] == "rule_only"
+    assert metadata["plan_source"] == "rule_only"
     assert metadata["fallback_used"] == "rule_only"
     assert metadata["fallback_stage"] == "complexity_judge"
     assert metadata["fallback_reason_code"] == "agent_execution_failed"
@@ -215,7 +282,7 @@ def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_pat
     runtime = MockAgentRuntime(complexity=_complexity("S"))
     runtime.drain_traces = lambda: [
         AgentRunTrace(
-            run_id="trace-run",
+            run_id="trace-run-complexity",
             agent_provider="mock",
             agent_role="complexity_judge",
             prompt_template_version="test",
@@ -231,20 +298,39 @@ def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_pat
             exit_code=0,
             parse_status="success",
             schema_validation_status="success",
-        )
+        ),
+        AgentRunTrace(
+            run_id="trace-run-plan",
+            agent_provider="mock",
+            agent_role="plan_generator",
+            prompt_template_version="test",
+            input_hash="input-hash-plan",
+            context_hash="context-hash",
+            output_hash="output-hash-plan",
+            command="mock",
+            working_directory=None,
+            permission_mode="plan",
+            started_at="2026-07-18T10:00:01+08:00",
+            finished_at="2026-07-18T10:00:02+08:00",
+            duration_ms=1000,
+            exit_code=0,
+            parse_status="success",
+            schema_validation_status="success",
+        ),
     ]
 
     detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
 
     traces = repository.list_planning_agent_run_traces(work_item_id=work_item.id, plan_id=detail.plan.id)
-    assert len(traces) == 1
-    trace = traces[0]
-    assert trace.work_item_id == work_item.id
-    assert trace.plan_id == detail.plan.id
-    assert trace.agent_role == "complexity_judge"
-    assert trace.rule_score is not None
-    assert trace.agent_score is not None
-    assert trace.final_score is not None
+    assert len(traces) == 2
+    roles = {trace.agent_role for trace in traces}
+    assert roles == {"complexity_judge", "plan_generator"}
+    for trace in traces:
+        assert trace.work_item_id == work_item.id
+        assert trace.plan_id == detail.plan.id
+        assert trace.rule_score is not None
+        assert trace.agent_score is not None
+        assert trace.final_score is not None
 
 
 def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlite_path):
@@ -284,7 +370,7 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
                 record.gate_stage,
                 approver="tester",
             )
-    result = repository.materialize_work_item_plan(work_item.id, second.plan.id)
+    result = repository.materialize_work_item_plan(work_item.id, second.plan.id, mode="single_pipeline_task")
     assert result.created is True
     assert result.work_item_id == work_item.id
     assert result.plan_id == second.plan.id
@@ -316,7 +402,7 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     assert first_pipeline_step.metadata["verificationStrategy"] == first_plan_step.verification_strategy
     assert first_pipeline_step.metadata["planStepMetadata"]["automationImpactHints"]["schemaVersion"] == 1
 
-    repeat = repository.materialize_work_item_plan(work_item.id, second.plan.id)
+    repeat = repository.materialize_work_item_plan(work_item.id, second.plan.id, mode="single_pipeline_task")
     assert repeat.created is False
     assert repeat.task_id == result.task_id
     assert repeat.pipeline_step_ids == result.pipeline_step_ids
@@ -331,7 +417,26 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
     assert any(record.approval_status == "REJECTED" and record.comment == "Needs changes" for record in rejected_approvals)
 
 
-def test_repository_multi_task_materialization_dependencies_status_and_retry(sqlite_path):
+def test_repository_default_materialization_creates_one_task_per_plan_step(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Default multi task")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+
+    assert result.created is True
+    assert len(result.task_ids) == len(approved.steps)
+    assert len([link for link in result.links if link.link_type == "step_task"]) == len(approved.steps)
+    repeat = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    assert repeat.created is False
+    assert repeat.task_ids == result.task_ids
+
+
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(
@@ -1201,7 +1306,7 @@ def test_repository_materialization_preserves_dependencies_and_human_gate(sqlite
             ('["step-1"]', gated_step.id),
         )
 
-    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="single_pipeline_task")
     task_detail = repository.get_task_detail(result.task_id)
     assert task_detail is not None
     step_keys = [step.step_key for step in task_detail.pipeline_steps]

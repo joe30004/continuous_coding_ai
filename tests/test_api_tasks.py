@@ -251,9 +251,9 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     assert materialized["work_item_id"] == work_item["id"]
     assert materialized["plan_id"] == plan_id
     assert materialized["created"] is True
-    assert len(materialized["task_ids"]) == 1
-    assert materialized["pipeline_step_ids"]
+    assert len(materialized["task_ids"]) == len(detail["steps"])
     assert materialized["links"]
+    assert len([link for link in materialized["links"] if link["link_type"] == "step_task"]) == len(detail["steps"])
 
     repeat_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
@@ -263,11 +263,10 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     assert repeat["status"] == "already_materialized"
     assert repeat["created"] is False
     assert repeat["task_ids"] == materialized["task_ids"]
-    assert repeat["pipeline_step_ids"] == materialized["pipeline_step_ids"]
 
     repository = TaskRepository(sqlite_path)
     tasks = repository.list_tasks(project_id=project["id"])
-    assert [task.id for task in tasks] == materialized["task_ids"]
+    assert {task.id for task in tasks} == set(materialized["task_ids"])
 
     overview_response = client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/overview"
@@ -334,8 +333,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     ).status_code == 200
 
     preview_response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization",
-        json={"mode": "multi_task"},
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization"
     )
     assert preview_response.status_code == 200
     preview = preview_response.json()
@@ -358,8 +356,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
     materialize_response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
-        json={"mode": "multi_task"},
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
     )
     assert materialize_response.status_code == 200
     materialized = materialize_response.json()
@@ -371,8 +368,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert all(link["source_plan_step_ids"] == [link["plan_step_id"]] for link in step_links)
 
     repeat_response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
-        json={"mode": "multi_task"},
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
     )
     assert repeat_response.status_code == 200
     repeat = repeat_response.json()
@@ -380,7 +376,45 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert repeat["task_ids"] == materialized["task_ids"]
 
 
-def test_project_work_item_plan_api_rejects_unapproved_materialize(sqlite_path):
+def test_project_work_item_plan_api_accepts_explicit_single_pipeline_materialize(sqlite_path):
+    client = build_client(sqlite_path)
+    project = client.post(
+        "/projects",
+        json={"name": "Planning Project", "repo_path": "/repo/planning"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement legacy materialization"},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    for record in client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
+    ).json():
+        if record["approval_status"] == APPROVAL_STATUS_PENDING:
+            assert client.post(
+                f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/{record['gate_stage']}/approve",
+                json={"decided_by": "api-test"},
+            ).status_code == 200
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"mode": "single_pipeline_task"},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["created"] is True
+    assert len(body["task_ids"]) == 1
+    assert len([link for link in body["links"] if link["link_type"] == "single_pipeline_task"]) == 1
+
+
     client = build_client(sqlite_path)
     project = client.post(
         "/projects",
@@ -1867,6 +1901,39 @@ def test_ui_prototype_renders(sqlite_path):
     assert "loadHumanParticipation" in response.text
     assert "renderHumanParticipation" in response.text
     assert "/projects/${state.selectedProjectId}/human-participation" in response.text
+    assert "work-item-create-form" in response.text
+    assert "work-item-title" in response.text
+    assert "work-item-actions" in response.text
+    assert "work-item-plan-detail" in response.text
+    assert "work-item-plan-approvals" in response.text
+    assert "work-item-materialization-preview" in response.text
+    assert "work-item-materialized-tasks" in response.text
+    assert "selectedWorkItemMaterializationPreviewError" in response.text
+    assert "workItemMaterializationMode" in response.text
+    assert "return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task'" in response.text
+    assert '<option value="multi_task" selected>multi_task</option>' in response.text
+    assert "renderWorkItemMaterializationPreview" in response.text
+    assert "sourcePlanStepIds" in response.text
+    assert "Affected Paths" in response.text
+    assert "Required Capabilities" in response.text
+    assert "Verification Strategy" in response.text
+    assert "Dependencies" in response.text
+    assert "物化预览失败" in response.text
+    assert "event.stopPropagation()" in response.text
+    assert "创建 WorkItem" in response.text
+    assert "生成拆分 Plan" in response.text
+    assert "${base}/plans/generate" in response.text
+    assert "/preview-materialization" in response.text
+    assert "/materialize" in response.text
+    assert "/human-gates/${encodeURIComponent(gateStage)}/approve" in response.text
+    assert "createWorkItem" in response.text
+    assert "runWorkItemAction" in response.text
+    assert "approveSelectedWorkItemGate" in response.text
+    assert "renderWorkItemMaterializedTasks" in response.text
+    assert "分拆任务详情" in response.text
+    assert "data-work-item-task-start" in response.text
+    assert "data-work-item-task-view" in response.text
+    assert "startWorkItemTask" in response.text
     assert "loadLogs" in response.text
     assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
