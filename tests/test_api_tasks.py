@@ -264,6 +264,46 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
     tasks = repository.list_tasks(project_id=project["id"])
     assert [task.id for task in tasks] == materialized["task_ids"]
 
+    overview_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/overview"
+    )
+    assert overview_response.status_code == 200
+    overview = overview_response.json()
+    assert overview["work_item"]["id"] == work_item["id"]
+    assert overview["progress"]["total_steps"] == len(detail["steps"])
+    assert overview["scheduling_signal"]["plan_id"] == plan_id
+
+    structure_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/structure"
+    )
+    assert structure_response.status_code == 200
+    structure = structure_response.json()
+    assert structure["plan"]["id"] == plan_id
+    assert structure["delivery_phases"]
+    assert structure["delivery_phases"][0]["source"] == "derived"
+
+    execution_map_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/execution-map"
+    )
+    assert execution_map_response.status_code == 200
+    execution_map = execution_map_response.json()
+    assert execution_map["entries"]
+    assert {entry["plan_step"]["id"] for entry in execution_map["entries"]} == {
+        step["id"] for step in detail["steps"]
+    }
+
+    report_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/delivery-report"
+    )
+    assert report_response.status_code == 200
+    assert report_response.json()["work_item"]["id"] == work_item["id"]
+
+    recovery_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/recovery-actions"
+    )
+    assert recovery_response.status_code == 200
+    assert recovery_response.json()["actions"]
+
 
 def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_path):
     client = build_client(sqlite_path)
@@ -1899,6 +1939,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         "backends",
         "backend-profiles",
         "tasks",
+        "work-items",
         "human-participation",
     ]
     for route in sidebar_routes:

@@ -1,0 +1,106 @@
+from app.db.repository import (
+    APPROVAL_STATUS_PENDING,
+    TASK_STATUS_FAILED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TaskRepository,
+)
+from app.services.work_item_observability import WorkItemObservabilityService
+
+
+def _materialized_multi_task_work_item(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Phase 08", "/repo/phase-08")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Implement WorkItem observability and scheduling signal",
+        description=(
+            "Expose WorkItem overview, phase structure, execution mapping, delivery report, "
+            "and scheduling signal for a multi-step implementation."
+        ),
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == APPROVAL_STATUS_PENDING:
+            repository.approve_work_item_plan_gate(
+                work_item.id,
+                detail.plan.id,
+                record.gate_stage,
+                approver="tester",
+            )
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="multi_task")
+    return repository, project, work_item, detail, result
+
+
+def test_work_item_observability_maps_plan_steps_to_tasks_and_structure(sqlite_path):
+    repository, _project, work_item, detail, result = _materialized_multi_task_work_item(sqlite_path)
+    service = WorkItemObservabilityService(repository)
+
+    execution_map = service.execution_map(work_item.id)
+    assert execution_map is not None
+    assert execution_map["work_item"]["id"] == work_item.id
+    assert execution_map["plan"]["id"] == detail.plan.id
+    assert len(execution_map["entries"]) == len(detail.steps)
+    assert {entry["plan_step"]["id"] for entry in execution_map["entries"]} == {
+        step.id for step in detail.steps
+    }
+    assert {entry["task"]["id"] for entry in execution_map["entries"] if entry["task"]} == set(result.task_ids)
+
+    structure = service.plan_structure(work_item.id, detail.plan.id)
+    assert structure is not None
+    assert structure["delivery_phases"]
+    assert structure["delivery_phases"][0]["source"] == "derived"
+    assert structure["delivery_phases"][0]["process_phases"]
+    assert any(
+        phase["steps"]
+        for delivery in structure["delivery_phases"]
+        for phase in delivery["process_phases"]
+    )
+
+
+def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
+    repository, _project, work_item, detail, result = _materialized_multi_task_work_item(sqlite_path)
+    service = WorkItemObservabilityService(repository)
+    repository.update_task_status(result.task_ids[0], TASK_STATUS_SUCCEEDED)
+    repository.update_task_status(result.task_ids[1], TASK_STATUS_FAILED)
+    if len(result.task_ids) > 2:
+        repository.update_task_status(result.task_ids[2], TASK_STATUS_RUNNING)
+
+    overview = service.overview(work_item.id)
+
+    assert overview is not None
+    assert overview["progress"]["total_steps"] == len(detail.steps)
+    assert overview["progress"]["completed_steps"] == 1
+    assert overview["progress"]["failed_steps"] == 1
+    assert overview["failed_tasks"][0]["id"] == result.task_ids[1]
+    assert overview["next_action"] == "retry_failed_task"
+    assert overview["scheduling_signal"]["work_item_id"] == work_item.id
+    assert result.task_ids[1] == overview["recovery_actions"][0]["target_id"]
+    assert overview["recovery_actions"][0]["enabled"] is True
+
+
+def test_work_item_delivery_report_includes_verification_artifacts(sqlite_path):
+    repository, _project, work_item, _detail, result = _materialized_multi_task_work_item(sqlite_path)
+    first_task_id = result.task_ids[0]
+    run = repository.create_workflow_run_for_task_step(
+        task_id=first_task_id,
+        step_order=1,
+        status="RUNNING",
+    )
+    repository.complete_workflow_run(run.id, output={"ok": True})
+    repository.create_artifact(
+        first_task_id,
+        "VERIFY_RESULT",
+        "Verify result",
+        {"passed": True, "summary": "ok"},
+        workflow_run_id=run.id,
+    )
+
+    report = WorkItemObservabilityService(repository).delivery_report(work_item.id)
+
+    assert report is not None
+    assert report["work_item"]["id"] == work_item.id
+    assert report["task_summaries"]
+    assert report["verification_results"][0]["type"] == "VERIFY_RESULT"
+    assert report["approvals"]

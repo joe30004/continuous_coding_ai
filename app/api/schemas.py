@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -171,6 +173,148 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     links: list[WorkItemTaskLinkResponse]
 
 
+class ResourceLockResponse(BaseModel):
+    id: str
+    project_id: str
+    resource_key: str
+    mode: str
+    holder_type: str
+    holder_id: str
+    task_id: str | None
+    workflow_run_id: str | None
+    acquired_at: str
+    released_at: str | None
+    expires_at: str | None
+    heartbeat_at: str | None
+    status: str
+    metadata: dict[str, Any] | None
+
+
+class WorkItemProgressSummaryResponse(BaseModel):
+    total_steps: int
+    completed_steps: int
+    running_steps: int
+    failed_steps: int
+    blocked_steps: int
+    pending_steps: int
+    cancelled_steps: int
+    progress_percent: int
+    current_delivery_phase: str | None = None
+    current_process_phase: str | None = None
+    current_step: str | None = None
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class PlanningSchedulingSignalResponse(BaseModel):
+    work_item_id: str
+    plan_id: str
+    ready_step_ids: list[str]
+    blocked_step_ids: list[str]
+    required_capabilities: list[str]
+    human_gate_blocked: bool
+    risk_level: Literal["low", "medium", "high"]
+    recommended_concurrency: int
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class WorkItemRecoveryActionResponse(BaseModel):
+    action: str
+    label: str
+    enabled: bool
+    reason: str | None = None
+    target_type: str
+    target_id: str | None = None
+    requires_human_approval: bool = False
+
+
+class WorkItemOverviewResponse(BaseModel):
+    work_item: WorkItemResponse
+    current_plan: WorkItemPlanSummaryResponse | None = None
+    progress: WorkItemProgressSummaryResponse
+    open_risks: list[dict[str, Any]] = Field(default_factory=list)
+    blocking_approvals: list[PlanningApprovalRecordResponse] = Field(default_factory=list)
+    failed_tasks: list[TaskSummary] = Field(default_factory=list)
+    active_locks: list[ResourceLockResponse] = Field(default_factory=list)
+    next_action: str
+    scheduling_signal: PlanningSchedulingSignalResponse | None = None
+    recovery_actions: list[WorkItemRecoveryActionResponse] = Field(default_factory=list)
+
+
+class WorkItemPlanStepStatusResponse(BaseModel):
+    step: WorkItemPlanStepResponse
+    status: str
+    task_ids: list[str] = Field(default_factory=list)
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class WorkItemProcessPhaseResponse(BaseModel):
+    phase_id: str | None = None
+    phase_key: str
+    name: str | None = None
+    order: int | None = None
+    status: str
+    source: Literal["derived", "table"] = "derived"
+    steps: list[WorkItemPlanStepStatusResponse] = Field(default_factory=list)
+
+
+class WorkItemDeliveryPhaseResponse(BaseModel):
+    phase_id: str | None = None
+    phase_key: str
+    name: str | None = None
+    order: int | None = None
+    status: str
+    source: Literal["derived", "table"] = "derived"
+    process_phases: list[WorkItemProcessPhaseResponse] = Field(default_factory=list)
+
+
+class WorkItemPlanStructureResponse(BaseModel):
+    work_item: WorkItemResponse
+    plan: WorkItemPlanSummaryResponse
+    delivery_phases: list[WorkItemDeliveryPhaseResponse] = Field(default_factory=list)
+
+
+class WorkItemExecutionMapEntryResponse(BaseModel):
+    plan_step: WorkItemPlanStepResponse
+    step_status: str
+    task: TaskSummary | None = None
+    link: WorkItemTaskLinkResponse | None = None
+    pipeline_steps: list[TaskPipelineStepResponse] = Field(default_factory=list)
+    workflow_runs: list[WorkflowRunResponse] = Field(default_factory=list)
+    node_runs: list[WorkflowNodeRunResponse] = Field(default_factory=list)
+    artifacts: list[ArtifactResponse] = Field(default_factory=list)
+    locks: list[ResourceLockResponse] = Field(default_factory=list)
+    blocking_reasons: list[str] = Field(default_factory=list)
+
+
+class WorkItemExecutionMapResponse(BaseModel):
+    work_item: WorkItemResponse
+    plan: WorkItemPlanSummaryResponse | None = None
+    entries: list[WorkItemExecutionMapEntryResponse] = Field(default_factory=list)
+    unmapped_tasks: list[TaskSummary] = Field(default_factory=list)
+
+
+class WorkItemRecoveryActionsResponse(BaseModel):
+    work_item: WorkItemResponse
+    plan: WorkItemPlanSummaryResponse | None = None
+    actions: list[WorkItemRecoveryActionResponse] = Field(default_factory=list)
+
+
+class WorkItemDeliveryReportResponse(BaseModel):
+    work_item: WorkItemResponse
+    plan: WorkItemPlanSummaryResponse | None = None
+    progress: WorkItemProgressSummaryResponse
+    task_summaries: list[TaskSummary] = Field(default_factory=list)
+    completed_steps: list[WorkItemPlanStepResponse] = Field(default_factory=list)
+    skipped_steps: list[WorkItemPlanStepResponse] = Field(default_factory=list)
+    failed_steps: list[WorkItemPlanStepResponse] = Field(default_factory=list)
+    blocked_steps: list[WorkItemPlanStepResponse] = Field(default_factory=list)
+    verification_results: list[ArtifactResponse] = Field(default_factory=list)
+    approvals: list[PlanningApprovalRecordResponse] = Field(default_factory=list)
+    fallback_records: list[dict[str, Any]] = Field(default_factory=list)
+    delivery_artifacts: list[ArtifactResponse] = Field(default_factory=list)
+    follow_up_recommendations: list[str] = Field(default_factory=list)
+
+
 class CreateTaskPipelineStepRequest(BaseModel):
     workflow_id: str = Field(min_length=1, max_length=200)
     workflow_version: str | int | None = None
@@ -190,7 +334,7 @@ class CreateTaskRequest(BaseModel):
     pipeline: CreateTaskPipelineRequest | None = None
 
     @model_validator(mode="after")
-    def ensure_workflow_or_pipeline(self) -> "CreateTaskRequest":
+    def ensure_workflow_or_pipeline(self) -> CreateTaskRequest:
         if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
             raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
         return self
@@ -207,7 +351,7 @@ class CreateTaskTemplateRequest(BaseModel):
     metadata: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def ensure_workflow_or_pipeline(self) -> "CreateTaskTemplateRequest":
+    def ensure_workflow_or_pipeline(self) -> CreateTaskTemplateRequest:
         if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
             raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
         if self.pipeline is None and self.workflow_id is None:
@@ -226,7 +370,7 @@ class UpdateTaskTemplateRequest(BaseModel):
     metadata: dict[str, Any] | None = None
 
     @model_validator(mode="after")
-    def ensure_workflow_or_pipeline(self) -> "UpdateTaskTemplateRequest":
+    def ensure_workflow_or_pipeline(self) -> UpdateTaskTemplateRequest:
         if self.pipeline is not None and (self.workflow_id is not None or self.workflow_version is not None):
             raise ValueError("workflow_id/workflow_version cannot be used with pipeline")
         return self

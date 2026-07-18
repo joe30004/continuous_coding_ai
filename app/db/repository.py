@@ -13,13 +13,13 @@ from zoneinfo import ZoneInfo
 
 from app.config import get_settings, resolve_app_path
 from app.db.connection import open_connection
-from app.integrations.requirement_planning import ProjectContextProvider
 from app.db.schema import (
     DEFAULT_PROJECT_BRANCH,
     DEFAULT_PROJECT_DESCRIPTION,
     DEFAULT_PROJECT_ID,
     DEFAULT_PROJECT_NAME,
 )
+from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
 from app.workflows.loader import (
@@ -359,6 +359,23 @@ class TaskDetail:
     pipeline_steps: list[TaskPipelineStepRecord]
     workflow_runs: list[WorkflowRunRecord]
     workflow_node_runs: list[WorkflowNodeRunRecord]
+
+
+@dataclass(frozen=True)
+class WorkItemExecutionContext:
+    work_item: WorkItemRecord
+    current_plan: WorkItemPlanRecord | None
+    steps: list[WorkItemPlanStepRecord]
+    task_links: list[WorkItemTaskLinkRecord]
+    tasks: list[TaskRecord]
+    task_dependencies: list[TaskDependencyRecord]
+    pipeline_steps: list[TaskPipelineStepRecord]
+    workflow_runs: list[WorkflowRunRecord]
+    workflow_node_runs: list[WorkflowNodeRunRecord]
+    artifacts: list[ArtifactRecord]
+    planning_approvals: list[PlanningApprovalRecord]
+    active_resource_locks: list[ResourceLockRecord]
+    planning_traces: list[PlanningAgentRunTraceRecord]
 
 
 @dataclass(frozen=True)
@@ -2577,6 +2594,158 @@ class TaskRepository:
     ) -> WorkItemPlanDetail | None:
         with open_connection(self.sqlite_path) as connection:
             return self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+
+    def get_work_item_execution_context(
+        self,
+        work_item_id: str,
+        plan_id: str | None = None,
+    ) -> WorkItemExecutionContext | None:
+        with open_connection(self.sqlite_path) as connection:
+            work_item_row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if work_item_row is None:
+                return None
+            work_item = _work_item_from_row(work_item_row)
+            selected_plan_id = plan_id or work_item.current_plan_id
+            plan: WorkItemPlanRecord | None = None
+            steps: list[WorkItemPlanStepRecord] = []
+            task_links: list[WorkItemTaskLinkRecord] = []
+            task_dependencies: list[TaskDependencyRecord] = []
+            planning_approvals: list[PlanningApprovalRecord] = []
+            planning_traces: list[PlanningAgentRunTraceRecord] = []
+            if selected_plan_id is not None:
+                plan_row = connection.execute(
+                    "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                    (selected_plan_id, work_item_id),
+                ).fetchone()
+                if plan_row is None:
+                    return None
+                plan = _work_item_plan_from_row(plan_row)
+                step_rows = connection.execute(
+                    """
+                    SELECT * FROM work_item_plan_steps
+                    WHERE plan_id = ?
+                    ORDER BY
+                      delivery_phase_order IS NOT NULL,
+                      delivery_phase_order,
+                      process_phase_order IS NOT NULL,
+                      process_phase_order,
+                      step_order
+                    """,
+                    (selected_plan_id,),
+                ).fetchall()
+                steps = [_work_item_plan_step_from_row(row) for row in step_rows]
+                task_links = self._work_item_task_links_for_plan_in_connection(
+                    connection,
+                    selected_plan_id,
+                )
+                task_dependencies = self._task_dependencies_for_plan_in_connection(
+                    connection,
+                    selected_plan_id,
+                )
+                approval_rows = connection.execute(
+                    """
+                    SELECT * FROM planning_approval_records
+                    WHERE work_item_id = ? AND plan_id = ?
+                    ORDER BY requested_at ASC, id ASC
+                    """,
+                    (work_item_id, selected_plan_id),
+                ).fetchall()
+                planning_approvals = [_planning_approval_record_from_row(row) for row in approval_rows]
+                trace_rows = connection.execute(
+                    """
+                    SELECT * FROM planning_agent_run_traces
+                    WHERE work_item_id = ? OR plan_id = ?
+                    ORDER BY created_at DESC
+                    """,
+                    (work_item_id, selected_plan_id),
+                ).fetchall()
+                planning_traces = [_planning_agent_run_trace_from_row(row) for row in trace_rows]
+
+            task_ids = list(dict.fromkeys(link.task_id for link in task_links))
+            tasks: list[TaskRecord] = []
+            pipeline_steps: list[TaskPipelineStepRecord] = []
+            workflow_runs: list[WorkflowRunRecord] = []
+            workflow_node_runs: list[WorkflowNodeRunRecord] = []
+            artifacts: list[ArtifactRecord] = []
+            active_resource_locks: list[ResourceLockRecord] = []
+            if task_ids:
+                placeholders = ", ".join("?" for _ in task_ids)
+                task_rows = connection.execute(
+                    f"SELECT * FROM tasks WHERE id IN ({placeholders}) ORDER BY created_at ASC, id ASC",
+                    tuple(task_ids),
+                ).fetchall()
+                tasks = [_task_from_row(row) for row in task_rows]
+                pipeline_step_rows = connection.execute(
+                    f"""
+                    SELECT * FROM task_pipeline_steps
+                    WHERE task_id IN ({placeholders})
+                    ORDER BY task_id ASC, step_order ASC
+                    """,
+                    tuple(task_ids),
+                ).fetchall()
+                pipeline_steps = [_task_pipeline_step_from_row(row) for row in pipeline_step_rows]
+                workflow_run_rows = connection.execute(
+                    f"""
+                    SELECT * FROM workflow_runs
+                    WHERE task_id IN ({placeholders})
+                    ORDER BY
+                      task_id ASC,
+                      CASE WHEN pipeline_step_order IS NULL THEN 1 ELSE 0 END,
+                      pipeline_step_order ASC,
+                      created_at ASC
+                    """,
+                    tuple(task_ids),
+                ).fetchall()
+                workflow_runs = [_workflow_run_from_row(row) for row in workflow_run_rows]
+                workflow_run_ids = [run.id for run in workflow_runs]
+                if workflow_run_ids:
+                    workflow_placeholders = ", ".join("?" for _ in workflow_run_ids)
+                    node_rows = connection.execute(
+                        f"""
+                        SELECT * FROM workflow_node_runs
+                        WHERE workflow_run_id IN ({workflow_placeholders})
+                        ORDER BY workflow_run_id ASC, created_at ASC, attempt ASC
+                        """,
+                        tuple(workflow_run_ids),
+                    ).fetchall()
+                    workflow_node_runs = [_workflow_node_run_from_row(row) for row in node_rows]
+                artifact_rows = connection.execute(
+                    f"""
+                    SELECT * FROM artifacts
+                    WHERE task_id IN ({placeholders})
+                    ORDER BY task_id ASC, id ASC
+                    """,
+                    tuple(task_ids),
+                ).fetchall()
+                artifacts = [_artifact_from_row(row) for row in artifact_rows]
+                lock_rows = connection.execute(
+                    f"""
+                    SELECT * FROM resource_locks
+                    WHERE task_id IN ({placeholders}) AND status = ?
+                    ORDER BY acquired_at ASC
+                    """,
+                    (*task_ids, RESOURCE_LOCK_ACTIVE),
+                ).fetchall()
+                active_resource_locks = [_resource_lock_from_row(row) for row in lock_rows]
+
+        return WorkItemExecutionContext(
+            work_item=work_item,
+            current_plan=plan,
+            steps=steps,
+            task_links=task_links,
+            tasks=tasks,
+            task_dependencies=task_dependencies,
+            pipeline_steps=pipeline_steps,
+            workflow_runs=workflow_runs,
+            workflow_node_runs=workflow_node_runs,
+            artifacts=artifacts,
+            planning_approvals=planning_approvals,
+            active_resource_locks=active_resource_locks,
+            planning_traces=planning_traces,
+        )
 
     def _get_work_item_plan_detail_in_connection(
         self,

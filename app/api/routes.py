@@ -10,9 +10,9 @@ from fastapi.responses import HTMLResponse
 from app.api.schemas import (
     AgentBackendResponse,
     ApprovalDecisionRequest,
-    ApproveWorkItemPlanRequest,
     ApprovalDecisionResponse,
     ApprovalRequestResponse,
+    ApproveWorkItemPlanRequest,
     ArtifactResponse,
     AutomationDecisionResponse,
     AutomationRuleResponse,
@@ -37,6 +37,7 @@ from app.api.schemas import (
     MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
     PlanningApprovalRecordResponse,
+    PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
@@ -44,6 +45,7 @@ from app.api.schemas import (
     ProjectResponse,
     ProjectStateResponse,
     RejectWorkItemPlanRequest,
+    ResourceLockResponse,
     RunSchedulerRequest,
     RunSchedulerResponse,
     RuntimeLimitsResponse,
@@ -76,10 +78,15 @@ from app.api.schemas import (
     WorkflowEditableResponse,
     WorkflowNodeRunResponse,
     WorkflowRunResponse,
+    WorkItemDeliveryReportResponse,
+    WorkItemExecutionMapResponse,
+    WorkItemOverviewResponse,
     WorkItemPlanDetailResponse,
     WorkItemPlanStepGroupResponse,
     WorkItemPlanStepResponse,
+    WorkItemPlanStructureResponse,
     WorkItemPlanSummaryResponse,
+    WorkItemRecoveryActionsResponse,
     WorkItemResponse,
     WorkItemTaskLinkResponse,
 )
@@ -141,6 +148,7 @@ from app.services.task_template_runner import (
     TEMPLATE_TASK_START_RETRY_LATER,
     create_and_start_task_from_template,
 )
+from app.services.work_item_observability import WorkItemObservabilityService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import TaskWorkflow
@@ -237,6 +245,10 @@ def to_task_summary(task) -> TaskSummary:
 
 def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
     return TaskPipelineStepResponse(**step.__dict__)
+
+
+def to_resource_lock_response(lock) -> ResourceLockResponse:
+    return ResourceLockResponse(**lock.__dict__)
 
 
 def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepResponse:
@@ -1389,6 +1401,9 @@ def ui() -> str:
         <a class="nav-link" data-route="tasks" href="#/tasks">
           <span class="nav-icon">☷</span><span class="nav-label">任务</span>
         </a>
+        <a class="nav-link" data-route="work-items" href="#/work-items">
+          <span class="nav-icon">▧</span><span class="nav-label">WorkItems</span>
+        </a>
         <a class="nav-link" data-route="task-templates" href="#/task-templates">
           <span class="nav-icon">▤</span><span class="nav-label">任务模板</span>
         </a>
@@ -1935,6 +1950,48 @@ def ui() -> str:
         </div>
       </section>
 
+      <section id="page-work-items" class="page" data-page="work-items" hidden>
+        <div class="page-header">
+          <div>
+            <h2>WorkItems</h2>
+            <p class="muted">查看需求级工作单元的计划、进度、阻塞点和执行映射。</p>
+          </div>
+          <div class="stack">
+            <label>当前项目
+              <select id="work-item-project-select"></select>
+            </label>
+            <span id="work-item-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <section class="grid">
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3>WorkItem 列表</h3>
+                <p class="muted">选择 WorkItem 后加载 overview、phase 结构、执行映射和报告。</p>
+              </div>
+              <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
+            </div>
+            <div id="work-item-list" class="artifact-list"></div>
+          </div>
+          <div class="panel stack">
+            <div id="work-item-overview">
+              <h3>Overview</h3>
+              <p class="muted">请选择 WorkItem。</p>
+            </div>
+            <div id="work-item-plan-structure"></div>
+            <details open>
+              <summary>Execution Map</summary>
+              <div id="work-item-execution-map" class="artifact-list"></div>
+            </details>
+            <details>
+              <summary>Delivery Report JSON</summary>
+              <pre id="work-item-delivery-report" class="log-content"></pre>
+            </details>
+          </div>
+        </section>
+      </section>
+
       <section id="page-task-templates" class="page" data-page="task-templates" hidden>
         <div class="page-header">
           <div>
@@ -2224,6 +2281,12 @@ def ui() -> str:
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
       selectedDeliveryReport: null,
+      workItems: [],
+      selectedWorkItemId: null,
+      selectedWorkItemOverview: null,
+      selectedWorkItemStructure: null,
+      selectedWorkItemExecutionMap: null,
+      selectedWorkItemDeliveryReport: null,
       humanParticipation: [],
       humanParticipationCounts: {},
       humanParticipationFilter: 'ALL',
@@ -2346,7 +2409,7 @@ def ui() -> str:
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
-        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'task-templates',
+        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'work-items', 'task-templates',
         'task-detail', 'task-delivery-report', 'human-participation', 'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
@@ -2360,6 +2423,9 @@ def ui() -> str:
       if (['task-detail', 'task-delivery-report'].includes(route)) {
         const taskId = taskIdFromRouteParts(parts);
         if (taskId) state.selectedTaskId = taskId;
+      }
+      if (route === 'work-items' && parts.length) {
+        state.selectedWorkItemId = decodeURIComponent(parts[0]);
       }
       return route;
     }
@@ -3557,11 +3623,12 @@ def ui() -> str:
           </option>
         `).join('')
         : '<option value="">暂无项目</option>';
-      document.querySelectorAll('#project-select, #task-project-select, #task-template-project-select').forEach((select) => {
+      document.querySelectorAll('#project-select, #task-project-select, #work-item-project-select, #task-template-project-select').forEach((select) => {
         select.innerHTML = options;
         select.disabled = !state.projects.length;
       });
       renderHumanParticipationProjectScope();
+      renderWorkItemProjectScope();
       const taskSubmitButton = document.querySelector('#task-form button[type="submit"]');
       if (taskSubmitButton) taskSubmitButton.disabled = !state.selectedProjectId;
       const taskCreateButton = document.querySelector('#open-task-create-dialog');
@@ -3592,6 +3659,13 @@ def ui() -> str:
 
     function renderTaskProjectScope() {
       const target = document.querySelector('#task-project-scope');
+      if (!target) return;
+      const project = selectedProject();
+      target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
+    }
+
+    function renderWorkItemProjectScope() {
+      const target = document.querySelector('#work-item-project-scope');
       if (!target) return;
       const project = selectedProject();
       target.textContent = project ? `当前项目：${project.name}` : '未选择项目';
@@ -5843,6 +5917,176 @@ def ui() -> str:
       document.querySelector('#last-refresh').textContent = `刷新于 ${refreshTime}`;
     }
 
+    function renderWorkItemList() {
+      const target = document.querySelector('#work-item-list');
+      if (!target) return;
+      if (!state.selectedProjectId) {
+        target.innerHTML = '<p class="muted">请先创建或选择项目。</p>';
+        return;
+      }
+      target.innerHTML = state.workItems.length
+        ? state.workItems.map((item) => `
+          <article class="artifact stage-card ${item.id === state.selectedWorkItemId ? 'running' : ''}" data-work-item-id="${escapeHtml(item.id)}">
+            <div class="row">
+              <div>
+                <strong>${escapeHtml(item.title)}</strong>
+                <p class="muted">${escapeHtml(item.id)} · Plan ${escapeHtml(item.current_plan_id || '未生成')}</p>
+              </div>
+              <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
+            </div>
+            <p class="muted">${escapeHtml(item.description || '无描述')}</p>
+          </article>
+        `).join('')
+        : '<p class="muted">当前项目暂无 WorkItem。</p>';
+      target.querySelectorAll('[data-work-item-id]').forEach((card) => {
+        card.addEventListener('click', () => selectWorkItem(card.dataset.workItemId));
+      });
+    }
+
+    function renderEmptyWorkItemDetail(message = '请选择 WorkItem。') {
+      const overview = document.querySelector('#work-item-overview');
+      const structure = document.querySelector('#work-item-plan-structure');
+      const executionMap = document.querySelector('#work-item-execution-map');
+      const report = document.querySelector('#work-item-delivery-report');
+      if (overview) overview.innerHTML = `<h3>Overview</h3><p class="muted">${escapeHtml(message)}</p>`;
+      if (structure) structure.innerHTML = '';
+      if (executionMap) executionMap.innerHTML = '';
+      if (report) report.textContent = '';
+    }
+
+    function renderWorkItemOverview() {
+      const overview = state.selectedWorkItemOverview;
+      if (!overview) return renderEmptyWorkItemDetail();
+      const progress = overview.progress || {};
+      const signal = overview.scheduling_signal || {};
+      document.querySelector('#work-item-overview').innerHTML = `
+        <div class="row">
+          <div>
+            <h3>${escapeHtml(overview.work_item.title)}</h3>
+            <p class="muted">${escapeHtml(overview.work_item.id)} · ${escapeHtml(overview.current_plan?.id || '未生成 Plan')}</p>
+          </div>
+          <span class="badge ${badgeClass(overview.work_item.status)}">${escapeHtml(overview.work_item.status)}</span>
+        </div>
+        <div class="summary-grid">
+          <article class="panel summary-card"><span class="muted">Progress</span><strong>${escapeHtml(progress.progress_percent || 0)}%</strong><small class="muted">${escapeHtml(progress.completed_steps || 0)} / ${escapeHtml(progress.total_steps || 0)} steps</small></article>
+          <article class="panel summary-card"><span class="muted">Running</span><strong>${escapeHtml(progress.running_steps || 0)}</strong><small class="muted">当前步骤：${escapeHtml(progress.current_step || '-')}</small></article>
+          <article class="panel summary-card"><span class="muted">Blocked</span><strong>${escapeHtml(progress.blocked_steps || 0)}</strong><small class="muted">${escapeHtml((progress.blocking_reasons || [])[0] || '无阻塞')}</small></article>
+          <article class="panel summary-card"><span class="muted">Next Action</span><strong>${escapeHtml(overview.next_action)}</strong><small class="muted">Concurrency ${escapeHtml(signal.recommended_concurrency || '-')}</small></article>
+        </div>
+        <div class="detail-grid">
+          <div class="detail-item"><small class="muted">Delivery Phase</small><div>${escapeHtml(progress.current_delivery_phase || '-')}</div></div>
+          <div class="detail-item"><small class="muted">Process Phase</small><div>${escapeHtml(progress.current_process_phase || '-')}</div></div>
+          <div class="detail-item"><small class="muted">Ready Steps</small><div>${escapeHtml((signal.ready_step_ids || []).length)}</div></div>
+          <div class="detail-item"><small class="muted">Failed Tasks</small><div>${escapeHtml((overview.failed_tasks || []).length)}</div></div>
+        </div>
+        ${(progress.blocking_reasons || []).length ? `<div class="callout"><strong>Blocking reasons</strong><ul>${renderListItems(progress.blocking_reasons)}</ul></div>` : ''}
+      `;
+    }
+
+    function renderWorkItemStructure() {
+      const structure = state.selectedWorkItemStructure;
+      const target = document.querySelector('#work-item-plan-structure');
+      if (!target) return;
+      if (!structure) {
+        target.innerHTML = '<p class="muted">暂无 Plan structure。</p>';
+        return;
+      }
+      target.innerHTML = `
+        <h3>Plan Structure</h3>
+        <div class="artifact-list">
+          ${(structure.delivery_phases || []).map((delivery) => `
+            <article class="artifact stage-card ${escapeHtml(delivery.status)}">
+              <div class="row"><strong>${escapeHtml(delivery.name || delivery.phase_key)}</strong><span class="badge ${badgeClass(delivery.status)}">${escapeHtml(delivery.status)}</span></div>
+              ${(delivery.process_phases || []).map((phase) => `
+                <div class="callout">
+                  <div class="row"><strong>${escapeHtml(phase.name || phase.phase_key)}</strong><span class="badge ${badgeClass(phase.status)}">${escapeHtml(phase.status)}</span></div>
+                  ${(phase.steps || []).map((entry) => `
+                    <div class="detail-item">
+                      <small class="muted">${escapeHtml(entry.step.step_key)} · ${escapeHtml(entry.status)}</small>
+                      <div>${escapeHtml(entry.step.title)}</div>
+                    </div>
+                  `).join('')}
+                </div>
+              `).join('')}
+            </article>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderWorkItemExecutionMap() {
+      const map = state.selectedWorkItemExecutionMap;
+      const target = document.querySelector('#work-item-execution-map');
+      if (!target) return;
+      if (!map) {
+        target.innerHTML = '<p class="muted">暂无执行映射。</p>';
+        return;
+      }
+      target.innerHTML = (map.entries || []).length
+        ? map.entries.map((entry) => `
+          <article class="artifact stage-card ${escapeHtml(entry.step_status)}">
+            <div class="row">
+              <div>
+                <strong>${escapeHtml(entry.plan_step.title)}</strong>
+                <p class="muted">${escapeHtml(entry.plan_step.step_key)} → Task ${escapeHtml(entry.task?.id || '未映射')}</p>
+              </div>
+              <span class="badge ${badgeClass(entry.step_status)}">${escapeHtml(entry.step_status)}</span>
+            </div>
+            <div class="detail-grid">
+              <div class="detail-item"><small class="muted">Pipeline Steps</small><div>${escapeHtml((entry.pipeline_steps || []).length)}</div></div>
+              <div class="detail-item"><small class="muted">Workflow Runs</small><div>${escapeHtml((entry.workflow_runs || []).length)}</div></div>
+              <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((entry.artifacts || []).length)}</div></div>
+              <div class="detail-item"><small class="muted">Locks</small><div>${escapeHtml((entry.locks || []).length)}</div></div>
+            </div>
+            ${(entry.blocking_reasons || []).length ? `<p class="muted">${escapeHtml(entry.blocking_reasons.join('；'))}</p>` : ''}
+          </article>
+        `).join('')
+        : '<p class="muted">暂无执行映射。</p>';
+    }
+
+    function renderWorkItemDeliveryReport() {
+      const report = document.querySelector('#work-item-delivery-report');
+      if (report) report.textContent = formatPayload(state.selectedWorkItemDeliveryReport || {});
+    }
+
+    function renderWorkItemDetail() {
+      renderWorkItemOverview();
+      renderWorkItemStructure();
+      renderWorkItemExecutionMap();
+      renderWorkItemDeliveryReport();
+    }
+
+    async function loadWorkItems() {
+      renderWorkItemProjectScope();
+      if (!state.selectedProjectId) {
+        state.workItems = [];
+        renderWorkItemList();
+        renderEmptyWorkItemDetail('请先创建或选择项目。');
+        return;
+      }
+      state.workItems = await api(`/projects/${state.selectedProjectId}/work-items?limit=200`);
+      if (state.selectedWorkItemId && !state.workItems.some((item) => item.id === state.selectedWorkItemId)) {
+        state.selectedWorkItemId = null;
+      }
+      renderWorkItemList();
+      if (state.selectedWorkItemId) await selectWorkItem(state.selectedWorkItemId, { navigateToDetail: false });
+      else renderEmptyWorkItemDetail();
+    }
+
+    async function selectWorkItem(workItemId, { navigateToDetail = true } = {}) {
+      if (!state.selectedProjectId || !workItemId) return;
+      state.selectedWorkItemId = workItemId;
+      renderWorkItemList();
+      const base = `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`;
+      state.selectedWorkItemOverview = await api(`${base}/overview`);
+      const planId = state.selectedWorkItemOverview.current_plan?.id;
+      state.selectedWorkItemStructure = planId ? await api(`${base}/plans/${encodeURIComponent(planId)}/structure`) : null;
+      state.selectedWorkItemExecutionMap = await api(`${base}/execution-map`);
+      state.selectedWorkItemDeliveryReport = await api(`${base}/delivery-report`);
+      renderWorkItemDetail();
+      if (navigateToDetail) location.hash = `#/work-items/${encodeURIComponent(workItemId)}`;
+    }
+
     function humanParticipationStatusGroup(item) {
       return item?.human_gate?.status === 'PENDING' ? 'PENDING' : 'HANDLED';
     }
@@ -7398,6 +7642,9 @@ def ui() -> str:
           await loadWorkflows({ mode: 'list' });
           await loadTaskTemplates();
           await loadBoard();
+        } else if (state.route === 'work-items') {
+          await loadProjects();
+          await loadWorkItems();
         } else if (state.route === 'task-templates') {
           await loadProjects();
           await loadWorkflows({ mode: 'list' });
@@ -7443,6 +7690,11 @@ def ui() -> str:
     async function changeSelectedProject(projectId) {
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
+      state.selectedWorkItemId = null;
+      state.selectedWorkItemOverview = null;
+      state.selectedWorkItemStructure = null;
+      state.selectedWorkItemExecutionMap = null;
+      state.selectedWorkItemDeliveryReport = null;
       state.projectAgent = null;
       state.projectAgentRuns = [];
       state.projectAgentState = [];
@@ -7450,14 +7702,17 @@ def ui() -> str:
       renderProjects();
       renderProjectConfig();
       renderTaskProjectScope();
+      renderWorkItemProjectScope();
       renderHumanParticipationProjectScope();
       renderTaskTemplateProjectScope();
       renderProjectAgentPanel();
       if (state.route === 'project-agent') await loadProjectAgent();
       if (state.route === 'human-participation') await loadHumanParticipation();
+      if (state.route === 'work-items') await loadWorkItems();
       if (state.route === 'task-templates' || state.route === 'tasks') await loadTaskTemplates();
       await loadBoard();
       renderEmptyTaskDetail();
+      renderEmptyWorkItemDetail();
     }
 
     async function initUi() {
@@ -7479,7 +7734,7 @@ def ui() -> str:
       bindRequired('#project-agent-wakeup-form', 'submit', updateProjectAgentWakeupSeconds);
       bindRequired('#project-agent-enable-button', 'click', () => setProjectAgentEnabled(true));
       bindRequired('#project-agent-disable-button', 'click', () => setProjectAgentEnabled(false));
-      document.querySelectorAll('#project-select, #task-project-select, #task-template-project-select').forEach((select) => {
+      document.querySelectorAll('#project-select, #task-project-select, #work-item-project-select, #task-template-project-select').forEach((select) => {
         select.addEventListener('change', async (event) => {
           await changeSelectedProject(event.target.value);
         });
@@ -7496,6 +7751,7 @@ def ui() -> str:
       bindRequired('#reset-task-template-form', 'click', resetTaskTemplateForm);
       bindRequired('#delete-task-template-button', 'click', deleteSelectedTaskTemplate);
       bindRequired('#refresh-task-templates-button', 'click', () => loadTaskTemplates());
+      bindRequired('#refresh-work-items-button', 'click', () => loadWorkItems());
       bindRequired('#task-template-execution-mode', 'change', renderTaskTemplateExecutionMode);
       bindRequired('#close-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
       bindRequired('#cancel-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
@@ -7973,6 +8229,90 @@ def get_project_work_item(
     return to_work_item_response(ensure_project_work_item(repository, project_id, work_item_id))
 
 
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/overview",
+    response_model=WorkItemOverviewResponse,
+)
+def get_project_work_item_overview(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> WorkItemOverviewResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    overview = WorkItemObservabilityService(repository).overview(work_item_id)
+    if overview is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found")
+    return WorkItemOverviewResponse(**overview)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/execution-map",
+    response_model=WorkItemExecutionMapResponse,
+)
+def get_project_work_item_execution_map(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> WorkItemExecutionMapResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    execution_map = WorkItemObservabilityService(repository).execution_map(work_item_id, plan_id)
+    if execution_map is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return WorkItemExecutionMapResponse(**execution_map)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/delivery-report",
+    response_model=WorkItemDeliveryReportResponse,
+)
+def get_project_work_item_delivery_report(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> WorkItemDeliveryReportResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    report = WorkItemObservabilityService(repository).delivery_report(work_item_id, plan_id)
+    if report is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found")
+    return WorkItemDeliveryReportResponse(**report)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/scheduling-signal",
+    response_model=PlanningSchedulingSignalResponse,
+)
+def get_project_work_item_scheduling_signal(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> PlanningSchedulingSignalResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    signal = WorkItemObservabilityService(repository).scheduling_signal(work_item_id, plan_id)
+    if signal is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return PlanningSchedulingSignalResponse(**signal)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/recovery-actions",
+    response_model=WorkItemRecoveryActionsResponse,
+)
+def get_project_work_item_recovery_actions(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> WorkItemRecoveryActionsResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    recovery_actions = WorkItemObservabilityService(repository).recovery_actions(work_item_id, plan_id)
+    if recovery_actions is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found")
+    return WorkItemRecoveryActionsResponse(**recovery_actions)
+
+
 @router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/generate",
     response_model=WorkItemPlanDetailResponse,
@@ -8023,6 +8363,23 @@ def get_project_work_item_plan(
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
     return to_work_item_plan_detail_response(detail)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/structure",
+    response_model=WorkItemPlanStructureResponse,
+)
+def get_project_work_item_plan_structure(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanStructureResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    structure = WorkItemObservabilityService(repository).plan_structure(work_item_id, plan_id)
+    if structure is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return WorkItemPlanStructureResponse(**structure)
 
 
 @router.post(
