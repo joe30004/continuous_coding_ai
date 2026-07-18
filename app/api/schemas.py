@@ -111,6 +111,20 @@ class WorkItemPlanDetailResponse(BaseModel):
     grouped_steps: list[WorkItemPlanStepGroupResponse]
 
 
+class WorkItemPlanGenerationJobResponse(BaseModel):
+    job_id: str
+    status: str
+    stream_url: str
+
+
+class WorkItemPlanGenerationJobStatusResponse(BaseModel):
+    job_id: str
+    status: str
+    stream_url: str
+    result: dict[str, Any] | None = None
+    error: str | None = None
+
+
 class RejectWorkItemPlanRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
     decided_by: str | None = Field(default=None, max_length=200)

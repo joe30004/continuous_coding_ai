@@ -5,7 +5,7 @@ from pathlib import Path, PurePath
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 
 from app.api.schemas import (
     AgentBackendResponse,
@@ -82,6 +82,8 @@ from app.api.schemas import (
     WorkItemExecutionMapResponse,
     WorkItemOverviewResponse,
     WorkItemPlanDetailResponse,
+    WorkItemPlanGenerationJobResponse,
+    WorkItemPlanGenerationJobStatusResponse,
     WorkItemPlanStepGroupResponse,
     WorkItemPlanStepResponse,
     WorkItemPlanStructureResponse,
@@ -151,6 +153,7 @@ from app.services.task_template_runner import (
     create_and_start_task_from_template,
 )
 from app.services.work_item_observability import WorkItemObservabilityService
+from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import TaskWorkflow
@@ -158,6 +161,9 @@ from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
 router = APIRouter()
+
+
+_work_item_plan_generation_service = WorkItemPlanGenerationService()
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -169,6 +175,16 @@ def get_repository(settings: SettingsDep) -> TaskRepository:
 
 RepositoryDep = Annotated[TaskRepository, Depends(get_repository)]
 TemporalClientDep = Annotated[object, Depends(get_temporal_client)]
+
+
+def get_work_item_plan_generation_service() -> WorkItemPlanGenerationService:
+    return _work_item_plan_generation_service
+
+
+WorkItemPlanGenerationServiceDep = Annotated[
+    WorkItemPlanGenerationService,
+    Depends(get_work_item_plan_generation_service),
+]
 
 
 def to_project_response(project) -> ProjectResponse:
@@ -993,6 +1009,27 @@ def ui() -> str:
       padding: 0.68rem;
     }
     .work-item-action-group h4 { margin: 0; }
+    .work-item-plan-progress {
+      border-left: 3px solid var(--primary);
+      margin-top: 0.65rem;
+    }
+    .work-item-plan-progress-events {
+      display: grid;
+      gap: 0.4rem;
+      margin: 0;
+      padding: 0;
+    }
+    .work-item-plan-progress-event {
+      align-items: start;
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 0.55rem;
+      display: grid;
+      gap: 0.12rem;
+      grid-template-columns: minmax(7.5rem, 0.3fr) minmax(0, 1fr);
+      list-style: none;
+      padding: 0.45rem 0.55rem;
+    }
     .work-item-section-grid {
       display: grid;
       gap: 0.7rem;
@@ -2415,6 +2452,10 @@ def ui() -> str:
       selectedWorkItemExecutionMap: null,
       selectedWorkItemDeliveryReport: null,
       workItemActionPending: false,
+      planningJob: null,
+      planningEvents: [],
+      planningEventSource: null,
+      planningStartedAt: null,
       humanParticipation: [],
       humanParticipationCounts: {},
       humanParticipationFilter: 'ALL',
@@ -2457,12 +2498,12 @@ def ui() -> str:
     }
 
     function badgeClass(status) {
-      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED', 'approved', 'materialized'].includes(status)) return 'ok';
+      if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED', 'approved', 'materialized', 'succeeded'].includes(status)) return 'ok';
       if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'rejected', 'EXPIRED'].includes(status)) return 'bad';
       if ([
         'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
         'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'CHANGES_REQUESTED',
-        'awaiting_approval', 'proposed', 'superseded',
+        'awaiting_approval', 'proposed', 'superseded', 'queued', 'running',
       ].includes(status)) return 'warn';
       if (['PENDING', 'draft'].includes(status)) return 'neutral';
       return 'neutral';
@@ -6132,6 +6173,20 @@ def ui() -> str:
       return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task';
     }
 
+    function closePlanningEventSource() {
+      if (state.planningEventSource) {
+        state.planningEventSource.close();
+        state.planningEventSource = null;
+      }
+    }
+
+    function resetWorkItemPlanGenerationStream() {
+      closePlanningEventSource();
+      state.planningJob = null;
+      state.planningEvents = [];
+      state.planningStartedAt = null;
+    }
+
     function resetSelectedWorkItemPlanningState() {
       state.selectedWorkItemPlanDetail = null;
       state.selectedWorkItemApprovals = [];
@@ -6141,6 +6196,7 @@ def ui() -> str:
       state.selectedWorkItemExecutionMap = null;
       state.selectedWorkItemDeliveryReport = null;
       state.workItemActionPending = false;
+      resetWorkItemPlanGenerationStream();
     }
 
     async function optionalApi(path) {
@@ -6156,6 +6212,21 @@ def ui() -> str:
       state.workItemActionPending = isPending;
       renderWorkItemActions();
       renderWorkItemApprovals();
+    }
+
+    function renderWorkItemPlanGenerationStream() {
+      renderWorkItemActions();
+    }
+
+    function workItemPlanGenerationEventMessage(event) {
+      return event?.message || event?.data?.message || event?.type || 'Plan 生成状态已更新。';
+    }
+
+    function workItemPlanGenerationElapsedLabel(event) {
+      const elapsed = event?.data?.elapsed_seconds;
+      if (Number.isFinite(elapsed)) return `已等待 ${elapsed} 秒`;
+      if (event?.created_at) return formatDateTime(event.created_at);
+      return '-';
     }
 
     function workItemMutationMessageKind(error) {
@@ -6308,8 +6379,35 @@ def ui() -> str:
         return;
       }
       const planId = selectedWorkItemPlanId();
+      const isGeneratingPlan = Boolean(state.planningJob) && !['succeeded', 'failed'].includes(state.planningJob.status);
       const disabled = state.workItemActionPending ? 'disabled' : '';
       const planDisabled = !planId || state.workItemActionPending ? 'disabled' : '';
+      const latestPlanningEvent = state.planningEvents[state.planningEvents.length - 1] || null;
+      const planningStatus = state.planningJob?.status || latestPlanningEvent?.data?.status || 'queued';
+      const planningPanel = state.planningJob ? `
+        <section class="callout stack work-item-plan-progress">
+          <div class="row">
+            <div>
+              <h4>Plan 生成动态</h4>
+              <p class="muted">${escapeHtml(workItemPlanGenerationEventMessage(latestPlanningEvent))}</p>
+            </div>
+            <span class="badge ${badgeClass(planningStatus)}">${escapeHtml(planningStatus)}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Job</small><div class="workflow-table-mono">${escapeHtml(shortId(state.planningJob.job_id))}</div></div>
+            <div class="detail-item"><small class="muted">事件数</small><div>${escapeHtml(state.planningEvents.length)}</div></div>
+            <div class="detail-item"><small class="muted">最新更新</small><div>${escapeHtml(workItemPlanGenerationElapsedLabel(latestPlanningEvent))}</div></div>
+          </div>
+          <ul class="work-item-plan-progress-events">
+            ${(state.planningEvents.slice(-8)).map((event) => `
+              <li class="work-item-plan-progress-event">
+                <span class="badge ${badgeClass(event.data?.status || event.type)}">${escapeHtml(event.type)}</span>
+                <span>${escapeHtml(workItemPlanGenerationEventMessage(event))}</span>
+              </li>
+            `).join('') || '<li class="muted">等待后台任务返回进度...</li>'}
+          </ul>
+        </section>
+      ` : '';
       target.innerHTML = `
         <section class="callout stack">
           <div class="row">
@@ -6328,7 +6426,7 @@ def ui() -> str:
                 <h4>1. 拆分</h4>
                 <p class="muted">从需求生成可审批、可物化的 Plan。</p>
               </div>
-              <button type="button" data-work-item-action="generate-plan" ${disabled}>生成拆分 Plan</button>
+              <button type="button" data-work-item-action="generate-plan" ${disabled}>${isGeneratingPlan ? '生成中...' : '生成拆分 Plan'}</button>
             </div>
             <div class="work-item-action-group">
               <div>
@@ -6360,6 +6458,7 @@ def ui() -> str:
               </div>
             </div>
           </div>
+          ${planningPanel}
           ${planId ? '' : '<p class="muted">请先生成 Plan，再进行审批或物化。</p>'}
         </section>
       `;
@@ -6746,6 +6845,7 @@ def ui() -> str:
 
     async function selectWorkItem(workItemId, { navigateToDetail = true } = {}) {
       if (!state.selectedProjectId || !workItemId) return;
+      if (state.selectedWorkItemId !== workItemId) resetWorkItemPlanGenerationStream();
       state.selectedWorkItemId = workItemId;
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
@@ -6812,6 +6912,89 @@ def ui() -> str:
       }
     }
 
+    function updatePlanningJobFromEvent(event) {
+      const status = event?.data?.status;
+      if (state.planningJob && status) {
+        state.planningJob = { ...state.planningJob, status };
+      }
+      state.planningEvents = [...state.planningEvents, event].slice(-30);
+      renderWorkItemPlanGenerationStream();
+    }
+
+    async function handlePlanningStreamEvent(streamEvent) {
+      let event;
+      try {
+        event = JSON.parse(streamEvent.data);
+      } catch (error) {
+        return;
+      }
+      updatePlanningJobFromEvent(event);
+      if (event.type === 'plan_completed') {
+        closePlanningEventSource();
+        state.planningJob = { ...state.planningJob, status: 'succeeded' };
+        const detail = event.data?.detail;
+        if (detail) state.selectedWorkItemPlanDetail = detail;
+        setWorkItemActionPending(false);
+        showMessage(`Plan 已生成：${event.data?.plan_id || detail?.plan?.id || '-'}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } else if (event.type === 'job_failed') {
+        closePlanningEventSource();
+        state.planningJob = { ...state.planningJob, status: 'failed' };
+        setWorkItemActionPending(false);
+        renderWorkItemPlanGenerationStream();
+        showMessage(`Plan 生成失败：${event.data?.error || event.message || '未知错误'}`, 'bad');
+      }
+    }
+
+    async function startWorkItemPlanGenerationStream(base) {
+      if (typeof EventSource !== 'function') {
+        throw new Error('当前浏览器不支持 EventSource，无法实时接收 Plan 生成动态。');
+      }
+      resetWorkItemPlanGenerationStream();
+      const job = await api(`${base}/plans/generate-jobs`, { method: 'POST' });
+      state.planningJob = job;
+      state.planningEvents = [];
+      state.planningStartedAt = new Date().toISOString();
+      renderWorkItemPlanGenerationStream();
+      const source = new EventSource(job.stream_url);
+      state.planningEventSource = source;
+      [
+        'job_started',
+        'work_item_loaded',
+        'status_updated',
+        'context_started',
+        'context_completed',
+        'rule_analysis_started',
+        'rule_analysis_completed',
+        'complexity_started',
+        'complexity_completed',
+        'complexity_failed',
+        'plan_generation_started',
+        'plan_generation_completed',
+        'plan_generation_failed',
+        'validation_started',
+        'validation_completed',
+        'persistence_started',
+        'persistence_completed',
+        'heartbeat',
+        'plan_completed',
+        'job_failed',
+      ].forEach((eventType) => {
+        source.addEventListener(eventType, (event) => {
+          handlePlanningStreamEvent(event);
+        });
+      });
+      source.onerror = () => {
+        if (!state.planningJob || ['succeeded', 'failed'].includes(state.planningJob.status)) return;
+        updatePlanningJobFromEvent({
+          type: 'stream_reconnecting',
+          message: '进度连接暂时中断，浏览器正在自动重连。',
+          data: { status: state.planningJob.status || 'running' },
+          created_at: new Date().toISOString(),
+        });
+      };
+    }
+
     async function runWorkItemAction(action) {
       if (!state.selectedProjectId) {
         showMessage('请先创建或选择项目。', 'warn');
@@ -6829,10 +7012,8 @@ def ui() -> str:
       setWorkItemActionPending(true);
       try {
         if (action === 'generate-plan') {
-          const detail = await api(`${base}/plans/generate`, { method: 'POST' });
-          state.selectedWorkItemPlanDetail = detail;
-          showMessage(`Plan 已生成：${detail.plan.id}`, 'ok');
-          await refreshSelectedWorkItemAfterMutation();
+          await startWorkItemPlanGenerationStream(base);
+          showMessage('Plan 生成任务已提交，正在接收实时动态。', 'ok');
           return;
         }
         if (!planId) {
@@ -6888,7 +7069,9 @@ def ui() -> str:
         }
         showMessage(`WorkItem 操作失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
-        setWorkItemActionPending(false);
+        if (action !== 'generate-plan' || !state.planningJob || ['succeeded', 'failed'].includes(state.planningJob.status)) {
+          setWorkItemActionPending(false);
+        }
       }
     }
 
@@ -8600,6 +8783,7 @@ def ui() -> str:
     }
 
     async function changeSelectedProject(projectId) {
+      resetWorkItemPlanGenerationStream();
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
       state.selectedWorkItemId = null;
@@ -8630,6 +8814,7 @@ def ui() -> str:
 
     async function initUi() {
       window.addEventListener('hashchange', () => renderRoute());
+      window.addEventListener('beforeunload', closePlanningEventSource);
 
       requiredElement('.sidebar-nav').addEventListener('click', (event) => {
         const link = event.target.closest('[data-route]');
@@ -9271,6 +9456,91 @@ def generate_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_work_item_plan_detail_response(detail)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/generate-jobs",
+    response_model=WorkItemPlanGenerationJobResponse,
+    status_code=status.HTTP_202_ACCEPTED,
+)
+async def start_project_work_item_plan_generation_job(
+    project_id: str,
+    work_item_id: str,
+    request: Request,
+    repository: RepositoryDep,
+    service: WorkItemPlanGenerationServiceDep,
+) -> WorkItemPlanGenerationJobResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+
+    def stream_url_factory(job_id: str) -> str:
+        return str(
+            request.url_for(
+                "stream_project_work_item_plan_generation_job_events",
+                project_id=project_id,
+                work_item_id=work_item_id,
+                job_id=job_id,
+            )
+        )
+
+    def runner(progress_callback):
+        worker_repository = repository.__class__(repository.sqlite_path)
+        detail = worker_repository.generate_work_item_plan(work_item_id, progress_callback=progress_callback)
+        return to_work_item_plan_detail_response(detail).model_dump(mode="json")
+
+    job = service.start_job(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        stream_url_factory=stream_url_factory,
+        runner=runner,
+    )
+    return WorkItemPlanGenerationJobResponse(**service.job_response(job))
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/generate-jobs/{job_id}",
+    response_model=WorkItemPlanGenerationJobStatusResponse,
+)
+def get_project_work_item_plan_generation_job(
+    project_id: str,
+    work_item_id: str,
+    job_id: str,
+    repository: RepositoryDep,
+    service: WorkItemPlanGenerationServiceDep,
+) -> WorkItemPlanGenerationJobStatusResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    job = service.get_job(job_id)
+    if job is None or job.project_id != project_id or job.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan generation job not found")
+    return WorkItemPlanGenerationJobStatusResponse(**service.job_status_response(job))
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/generate-jobs/{job_id}/events",
+)
+async def stream_project_work_item_plan_generation_job_events(
+    project_id: str,
+    work_item_id: str,
+    job_id: str,
+    request: Request,
+    repository: RepositoryDep,
+    service: WorkItemPlanGenerationServiceDep,
+    last_event_id: int | None = Query(default=None),
+):
+    ensure_project_work_item(repository, project_id, work_item_id)
+    job = service.get_job(job_id)
+    if job is None or job.project_id != project_id or job.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan generation job not found")
+    header_last_event_id = request.headers.get("last-event-id")
+    if last_event_id is None and header_last_event_id:
+        try:
+            last_event_id = int(header_last_event_id)
+        except ValueError:
+            last_event_id = None
+    return StreamingResponse(
+        service.stream_events(job_id, last_event_id=last_event_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get(

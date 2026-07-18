@@ -7,6 +7,7 @@ import sqlite3
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -193,6 +194,9 @@ WORK_ITEM_STATUS_COMPLETED = "completed"
 WORK_ITEM_STATUS_FAILED = "failed"
 WORK_ITEM_STATUS_PARTIALLY_FAILED = "partially_failed"
 WORK_ITEM_STATUS_CANCELLED = "cancelled"
+WorkItemPlanProgressCallback = Callable[[str, dict[str, Any]], None]
+
+
 WORK_ITEM_STATUSES = {
     WORK_ITEM_STATUS_DRAFT,
     WORK_ITEM_STATUS_PLANNING,
@@ -2159,11 +2163,13 @@ class TaskRepository:
         *,
         created_by: str | None = "claude_cli",
         runtime: PlanningAgentRuntime | None = None,
+        progress_callback: WorkItemPlanProgressCallback | None = None,
     ) -> WorkItemPlanDetail:
         return self._generate_work_item_plan(
             work_item_id,
             created_by=created_by,
             runtime=runtime or ClaudeCliAgentRuntime(),
+            progress_callback=progress_callback,
         )
 
     def generate_rule_only_work_item_plan(
@@ -2171,8 +2177,14 @@ class TaskRepository:
         work_item_id: str,
         *,
         created_by: str | None = "rule_only",
+        progress_callback: WorkItemPlanProgressCallback | None = None,
     ) -> WorkItemPlanDetail:
-        return self._generate_work_item_plan(work_item_id, created_by=created_by, runtime=None)
+        return self._generate_work_item_plan(
+            work_item_id,
+            created_by=created_by,
+            runtime=None,
+            progress_callback=progress_callback,
+        )
 
     def _generate_work_item_plan(
         self,
@@ -2180,7 +2192,16 @@ class TaskRepository:
         *,
         created_by: str | None,
         runtime: PlanningAgentRuntime | None,
+        progress_callback: WorkItemPlanProgressCallback | None,
     ) -> WorkItemPlanDetail:
+        def emit_progress(event_type: str, **data: Any) -> None:
+            if progress_callback is None:
+                return
+            try:
+                progress_callback(event_type, data)
+            except Exception:
+                return
+
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
             work_item_row = connection.execute(
@@ -2190,11 +2211,13 @@ class TaskRepository:
             if work_item_row is None:
                 raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
             work_item = _work_item_from_row(work_item_row)
+            emit_progress("work_item_loaded", work_item_id=work_item.id, status=work_item.status)
             now = current_timestamp()
             connection.execute(
                 "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
                 (WORK_ITEM_STATUS_PLANNING, now, work_item_id),
             )
+            emit_progress("status_updated", work_item_id=work_item_id, work_item_status=WORK_ITEM_STATUS_PLANNING)
             requirement = RequirementInput(
                 id=work_item.id,
                 title=work_item.title,
@@ -2203,26 +2226,38 @@ class TaskRepository:
                 source=work_item.source,
                 metadata=work_item.metadata or {},
             )
+            emit_progress("context_started")
             planning_context = ProjectContextProvider().build_planning_context(requirement)
+            emit_progress("context_completed")
             if runtime is None:
+                emit_progress("rule_analysis_started")
                 final_plan = plan_requirement_rule_only(requirement, planning_context)
+                emit_progress(
+                    "rule_analysis_completed",
+                    rule_complexity_size=final_plan.complexity.size,
+                    rule_complexity_score=final_plan.complexity.score,
+                )
                 traces: list[AgentRunTrace] = []
             else:
                 result = plan_work_item_with_runtime(
                     requirement,
                     planning_context,
                     runtime=runtime,
+                    progress_callback=progress_callback,
                 )
                 final_plan = result.final_plan
                 traces = result.traces or []
             draft_for_gates = replace(final_plan, validation=None)
             draft_for_gates = apply_human_gate_policy(draft_for_gates, materialization_requested=True)
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
+            emit_progress("validation_started")
             validation = validate_plan(final_plan)
             if not validation.ok:
                 errors = "; ".join(issue.message for issue in validation.errors)
                 raise ValueError(errors or "Generated plan failed validation")
             _validate_work_item_plan_steps(final_plan.decomposition.steps)
+            emit_progress("validation_completed", validation_status="ok")
+            emit_progress("persistence_started")
             plan_id = str(uuid4())
             version_row = connection.execute(
                 "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM work_item_plans WHERE work_item_id = ?",
@@ -2271,6 +2306,12 @@ class TaskRepository:
             detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
             if detail is None:
                 raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            emit_progress(
+                "persistence_completed",
+                plan_id=plan_id,
+                version=version,
+                work_item_status=WORK_ITEM_STATUS_AWAITING_APPROVAL,
+            )
             return detail
 
     def _insert_work_item_plan_in_connection(

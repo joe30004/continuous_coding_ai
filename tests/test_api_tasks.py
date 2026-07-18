@@ -1,7 +1,9 @@
+import json
 import os
 import re
 import shutil
 import subprocess
+import time
 from dataclasses import dataclass
 
 import pytest
@@ -9,7 +11,7 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api import routes as api_routes
-from app.api.routes import get_repository, get_temporal_client
+from app.api.routes import get_repository, get_temporal_client, get_work_item_plan_generation_service
 from app.config import Settings, get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
@@ -27,6 +29,7 @@ from app.db.repository import (
 from app.db.schema import init_db
 from app.main import create_app
 from app.services import task_starter
+from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
@@ -43,8 +46,19 @@ class FakeTemporalClient:
 
 
 class ApiTestRepository(TaskRepository):
-    def generate_work_item_plan(self, work_item_id: str, *, created_by: str | None = "claude_cli", runtime=None):
-        return self.generate_rule_only_work_item_plan(work_item_id, created_by=created_by)
+    def generate_work_item_plan(
+        self,
+        work_item_id: str,
+        *,
+        created_by: str | None = "claude_cli",
+        runtime=None,
+        progress_callback=None,
+    ):
+        return self.generate_rule_only_work_item_plan(
+            work_item_id,
+            created_by=created_by,
+            progress_callback=progress_callback,
+        )
 
 
 class RecordingWorkflowHandle:
@@ -79,11 +93,14 @@ def build_client(
     override_temporal: bool = True,
     temporal_dependency=None,
     settings_override=None,
+    plan_generation_service=None,
 ) -> TestClient:
     init_db(sqlite_path)
     app = create_app()
     app.dependency_overrides[get_settings] = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
     app.dependency_overrides[get_repository] = lambda: ApiTestRepository(sqlite_path)
+    if plan_generation_service is not None:
+        app.dependency_overrides[get_work_item_plan_generation_service] = lambda: plan_generation_service
     if override_temporal:
         app.dependency_overrides[get_temporal_client] = temporal_dependency or (
             lambda: FakeTemporalClient()
@@ -166,15 +183,28 @@ def create_project_task(
 
 
 
+def _decode_sse_events(text: str) -> list[dict]:
+    events = []
+    for raw_event in text.strip().split("\n\n"):
+        event_type = None
+        data = None
+        for line in raw_event.splitlines():
+            if line.startswith("event: "):
+                event_type = line.removeprefix("event: ")
+            elif line.startswith("data: "):
+                data = json.loads(line.removeprefix("data: "))
+        if data is not None:
+            data["event"] = event_type
+            events.append(data)
+    return events
 
-def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_path):
-    client = build_client(sqlite_path)
+
+def create_project_work_item(client: TestClient):
     project = client.post(
         "/projects",
         json={"name": "Planning Project", "repo_path": "/repo/planning"},
     ).json()
-
-    create_response = client.post(
+    response = client.post(
         f"/projects/{project['id']}/work-items",
         json={
             "title": "Implement WorkItem planning persistence API",
@@ -183,8 +213,58 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
             "metadata": {"priority": "high"},
         },
     )
-    assert create_response.status_code == 201
-    work_item = create_response.json()
+    assert response.status_code == 201
+    return project, response.json()
+
+
+def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
+    service = WorkItemPlanGenerationService(heartbeat_seconds=0.01)
+    with build_client(sqlite_path, plan_generation_service=service) as client:
+        project, work_item = create_project_work_item(client)
+
+        start_response = client.post(
+            f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate-jobs"
+        )
+
+        assert start_response.status_code == 202
+        job = start_response.json()
+        assert job["status"] in {"queued", "running", "succeeded"}
+        assert job["stream_url"].endswith(f"/{job['job_id']}/events")
+
+        job_record = service.get_job(job["job_id"])
+        deadline = time.monotonic() + 5
+        while job_record is not None and not job_record.is_terminal and time.monotonic() < deadline:
+            time.sleep(0.01)
+            job_record = service.get_job(job["job_id"])
+        assert job_record is not None
+        assert job_record.status == "succeeded"
+
+        stream_response = client.get(job["stream_url"])
+        assert stream_response.status_code == 200
+        assert stream_response.headers["content-type"].startswith("text/event-stream")
+        events = _decode_sse_events(stream_response.text)
+
+        event_types = [event["type"] for event in events]
+        assert "job_started" in event_types
+        assert "work_item_loaded" in event_types
+        assert "persistence_completed" in event_types
+        assert event_types[-1] == "plan_completed"
+        completed = events[-1]
+        assert completed["event"] == "plan_completed"
+        assert completed["data"]["status"] == "succeeded"
+        assert completed["data"]["detail"]["plan"]["status"] == "proposed"
+
+        status_response = client.get(
+            f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate-jobs/{job['job_id']}"
+        )
+        assert status_response.status_code == 200
+        assert status_response.json()["status"] == "succeeded"
+        assert status_response.json()["result"]["plan"]["id"] == completed["data"]["plan_id"]
+
+
+def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_path):
+    client = build_client(sqlite_path)
+    project, work_item = create_project_work_item(client)
     assert work_item["status"] == "draft"
     assert work_item["project_id"] == project["id"]
 

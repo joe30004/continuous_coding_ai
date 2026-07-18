@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from requirement_planning.core import (
@@ -47,6 +48,22 @@ class AgentPlanningResult:
     fallback_reason_code: str | None = None
     review: ReviewPlanOutput | None = None
     traces: list[AgentRunTrace] | None = None
+
+
+PlanningProgressCallback = Callable[[str, dict[str, object]], None]
+
+
+def _emit_progress(
+    progress_callback: PlanningProgressCallback | None,
+    event_type: str,
+    **data: object,
+) -> None:
+    if progress_callback is None:
+        return
+    try:
+        progress_callback(event_type, data)
+    except Exception:
+        return
 
 
 def _drain_traces(runtime: PlanningAgentRuntime | None) -> list[AgentRunTrace]:
@@ -296,13 +313,21 @@ def plan_work_item_with_runtime(
     context: PlanningContext | None = None,
     policy: PlanningPolicy | None = None,
     runtime: PlanningAgentRuntime | None = None,
+    progress_callback: PlanningProgressCallback | None = None,
 ) -> AgentPlanningResult:
     resolved_policy = policy or default_planning_policy()
     resolved_context = context or PlanningContext()
 
     normalized = normalize_requirement(input)
+    _emit_progress(progress_callback, "rule_analysis_started")
     analysis = analyze_requirement(normalized, resolved_context)
     rule_complexity = score_complexity(analysis, resolved_policy)
+    _emit_progress(
+        progress_callback,
+        "rule_analysis_completed",
+        rule_complexity_size=rule_complexity.size,
+        rule_complexity_score=rule_complexity.score,
+    )
     complexity = rule_complexity
     agent_complexity = None
     used_agent = runtime is not None
@@ -312,11 +337,26 @@ def plan_work_item_with_runtime(
         return AgentPlanningResult(final_plan=final_plan, used_agent=False, traces=[])
 
     try:
+        _emit_progress(progress_callback, "complexity_started")
         agent_complexity = runtime.assess_complexity(
             AssessComplexityInput(normalized, resolved_context, resolved_policy, analysis, rule_complexity)
         )
         complexity = reconcile_complexity(rule_complexity, agent_complexity, resolved_policy)
+        _emit_progress(
+            progress_callback,
+            "complexity_completed",
+            agent_complexity_size=agent_complexity.size,
+            agent_complexity_score=agent_complexity.score,
+            final_complexity_size=complexity.size,
+            final_complexity_score=complexity.score,
+        )
     except (PlanningAgentError, ValueError, TypeError, KeyError) as exc:
+        _emit_progress(
+            progress_callback,
+            "complexity_failed",
+            error=str(exc),
+            fallback_reason_code=fallback_code_for_exception(exc),
+        )
         return _work_item_rule_fallback(
             normalized,
             resolved_context,
@@ -339,9 +379,11 @@ def plan_work_item_with_runtime(
         resolved_policy,
     )
     try:
+        _emit_progress(progress_callback, "plan_generation_started")
         draft = runtime.propose_plan(
             ProposePlanInput(normalized, resolved_context, resolved_policy, analysis, complexity, rule_predictions)
         )
+        _emit_progress(progress_callback, "plan_generation_completed")
         existing_agent = draft.agent
         merged_predictions = merge_prediction_bundles(rule_predictions, draft.prediction_hints, resolved_policy)
         draft = replace(
@@ -361,6 +403,12 @@ def plan_work_item_with_runtime(
         draft = apply_human_gate_policy(draft, resolved_policy)
         final_plan = normalize_plan(draft, resolved_policy)
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
+        _emit_progress(
+            progress_callback,
+            "plan_generation_failed",
+            error=str(exc),
+            fallback_reason_code=fallback_code_for_exception(exc),
+        )
         return _work_item_rule_fallback(
             normalized,
             resolved_context,
