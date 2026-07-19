@@ -1,7 +1,9 @@
 import pytest
 
 from requirement_planning.core import (
+    ACCEPTANCE_TEST_SKELETON_PACKAGE_ID,
     AUTOMATION_IMPACT_HINTS_KEY,
+    SPEC_FREEZE_PACKAGE_ID,
     ComplexityAssessment,
     FinalPlan,
     PlanDecomposition,
@@ -116,6 +118,51 @@ def test_compile_execution_plan_detects_path_and_capability_conflicts():
     assert wire["conflictEdges"]
     assert wire["conflictEdges"][0]["severity"] == "blocking"
     assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_injects_spec_freeze_before_high_risk_implementation():
+    plan = _plan(
+        [
+            _step("api", order=1, title="Implement API", affected_paths=["app/api/routes.py"]),
+            _step(
+                "db",
+                order=2,
+                title="Implement database migration",
+                affected_paths=["app/db/schema.py"],
+                capabilities=["database_schema"],
+            ),
+        ]
+    )
+
+    execution_plan = compile_execution_plan(plan, plan_id="plan-1")
+    wire = execution_plan_to_wire(execution_plan)
+    package_by_id = {package["id"]: package for package in wire["packages"]}
+
+    assert SPEC_FREEZE_PACKAGE_ID in package_by_id
+    assert ACCEPTANCE_TEST_SKELETON_PACKAGE_ID in package_by_id
+    assert execution_plan.spec_freeze is not None
+    assert execution_plan.acceptance_test_skeleton is not None
+    assert wire["waves"][0]["packageIds"] == [SPEC_FREEZE_PACKAGE_ID]
+    assert wire["waves"][1]["packageIds"] == [ACCEPTANCE_TEST_SKELETON_PACKAGE_ID]
+    assert package_by_id[SPEC_FREEZE_PACKAGE_ID]["humanGateRequired"] is True
+    implementation = package_by_id["pkg-db"]
+    assert implementation["metadata"]["specFreezeId"] == execution_plan.spec_freeze.id
+    assert implementation["metadata"]["specVersion"] == 1
+    assert implementation["metadata"]["mustNotModify"]
+    assert any(
+        edge["upstreamPackageId"] == ACCEPTANCE_TEST_SKELETON_PACKAGE_ID
+        and edge["downstreamPackageId"] == "pkg-db"
+        for edge in wire["dependencyEdges"]
+    )
+
+
+def test_compile_execution_plan_skips_spec_freeze_for_low_risk_l_plan():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(_plan([_step("one", order=1, affected_paths=["app/service.py"])]), plan_id="plan-1")
+    )
+
+    assert SPEC_FREEZE_PACKAGE_ID not in {package["id"] for package in wire["packages"]}
+
 
 
 def test_execution_plan_wire_schema_rejects_missing_or_wrong_schema_version():

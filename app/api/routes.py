@@ -10294,6 +10294,60 @@ def approve_project_work_item_plan_gate(
 
 
 @router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/spec-freeze/approve",
+    response_model=PlanningApprovalRecordResponse,
+)
+def approve_project_work_item_plan_spec_freeze(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+) -> PlanningApprovalRecordResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        record = repository.decide_work_item_plan_spec_freeze(
+            work_item_id,
+            plan_id,
+            approval_status="APPROVED",
+            approver=request.decided_by,
+            comment=request.reason,
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_planning_approval_record_response(record)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/spec-freeze/reject",
+    response_model=PlanningApprovalRecordResponse,
+)
+def reject_project_work_item_plan_spec_freeze(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    request: ApprovalDecisionRequest,
+    repository: RepositoryDep,
+) -> PlanningApprovalRecordResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        record = repository.decide_work_item_plan_spec_freeze(
+            work_item_id,
+            plan_id,
+            approval_status="REJECTED",
+            approver=request.decided_by,
+            comment=request.reason,
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_planning_approval_record_response(record)
+
+
+@router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/preview-materialization",
     response_model=PreviewWorkItemPlanMaterializationResponse,
 )
@@ -10365,6 +10419,8 @@ def preview_project_work_item_plan_materialization(
         dependencies=[dependency.__dict__ for dependency in plan.task_dependencies],
         warnings=plan.warnings,
         execution_plan=plan.execution_plan,
+        spec_freeze=plan.spec_freeze,
+        acceptance_test_skeleton=plan.acceptance_test_skeleton,
         strategy=policy.strategy,
         fallback_strategy=policy.fallback_strategy,
         parallelization_eligible=policy.eligible,

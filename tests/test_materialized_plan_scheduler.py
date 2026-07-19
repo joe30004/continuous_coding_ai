@@ -12,12 +12,14 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     TaskRepository,
 )
+from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY
 from app.services.materialized_dag_scheduler import (
     REASON_DRY_RUN,
     REASON_HUMAN_GATE_PENDING,
     REASON_PARALLELISM_LIMIT_REACHED,
     REASON_PREDICTED_RESOURCE_CONFLICT,
     REASON_UNSATISFIED_DEPENDENCY,
+    select_ready_materialized_work_item_tasks,
     start_ready_materialized_work_item_tasks,
 )
 
@@ -180,6 +182,98 @@ async def test_materialized_scheduler_human_gate_pending_blocks_all_starts(sqlit
     assert len(temporal.calls) == 0
     assert {item.task_id for item in scheduled.blocked} == set(result.task_ids)
     assert {item.reason for item in scheduled.blocked} == {REASON_HUMAN_GATE_PENDING}
+
+
+@pytest.mark.asyncio
+async def test_materialized_scheduler_allows_spec_skeleton_but_blocks_implementation_until_spec_approved(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Database execution plan",
+        description="Implement DB and API changes.",
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    first_step = detail.steps[0]
+    metadata = dict(first_step.metadata or {})
+    metadata[AUTOMATION_IMPACT_HINTS_KEY] = {
+        "schemaVersion": 1,
+        "affectedPaths": [{"path": "app/db/schema.py"}],
+        "requiredCapabilities": ["database_schema"],
+        "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
+    }
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET metadata_json = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), first_step.id),
+        )
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == APPROVAL_STATUS_PENDING and record.required_reason != "Spec Freeze approval required before implementation.":
+            repository.decide_planning_approval_record(
+                work_item.id,
+                detail.plan.id,
+                record.id,
+                approval_status="APPROVED",
+                approver="tester",
+            )
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+    temporal = RecordingTemporalClient()
+
+    scheduled = await start_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        requested_by="test",
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        max_parallel=10,
+    )
+
+    spec_link = next(link for link in result.links if link.link_type == "spec_freeze_task")
+    implementation_links = [link for link in result.links if link.link_type == "work_package_task"]
+    assert [task.task_id for task in scheduled.started] == [spec_link.task_id]
+    assert implementation_links
+    for link in implementation_links:
+        blocked = next(item for item in scheduled.blocked if item.task_id == link.task_id)
+        assert blocked.reason in {REASON_HUMAN_GATE_PENDING, REASON_UNSATISFIED_DEPENDENCY}
+
+    skeleton_link = next(link for link in result.links if link.link_type == "acceptance_test_skeleton_task")
+    repository.update_task_status(spec_link.task_id, TASK_STATUS_SUCCEEDED)
+    temporal = RecordingTemporalClient()
+    scheduled = await start_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        requested_by="test",
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        max_parallel=10,
+    )
+    assert [task.task_id for task in scheduled.started] == [skeleton_link.task_id]
+    for link in implementation_links:
+        blocked = next(item for item in scheduled.blocked if item.task_id == link.task_id)
+        assert blocked.reason == REASON_HUMAN_GATE_PENDING
+
+    repository.update_task_status(skeleton_link.task_id, TASK_STATUS_SUCCEEDED)
+    repository.decide_work_item_plan_spec_freeze(
+        work_item.id,
+        detail.plan.id,
+        approval_status="APPROVED",
+        approver="tester",
+    )
+    selection = select_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        max_parallel=10,
+    )
+    assert {link.task_id for link in implementation_links}.issubset(set(selection.selected_task_ids) | {item.task_id for item in selection.blocked})
+    assert all(item.reason != REASON_HUMAN_GATE_PENDING for item in selection.blocked)
 
 
 @pytest.mark.asyncio

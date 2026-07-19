@@ -948,6 +948,13 @@ def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(
     preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
 
     assert preview.execution_plan is not None
+    assert preview.spec_freeze is not None
+    assert preview.acceptance_test_skeleton is not None
+    assert preview.spec_freeze["status"] == "draft"
+    assert preview.spec_freeze["humanGateRequired"] is True
+    assert preview.acceptance_test_skeleton["testFiles"]
+    package_ids = {package["id"] for package in preview.execution_plan["packages"]}
+    assert {"pkg-spec-freeze", "pkg-acceptance-test-skeleton"}.issubset(package_ids)
     policy = preview.parallelization_policy
     assert policy.strategy == "execution_plan"
     assert policy.max_recommended_parallelism == preview.execution_plan["maxParallelism"]
@@ -956,7 +963,16 @@ def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(
     assert policy.requires_patch_queue is True
     assert "patch_queue_not_implemented_phase_00" in policy.downgrade_reasons
     assert len(preview.task_specs) == len(preview.execution_plan["packages"])
-    assert all(spec.link_type in {"work_package_task", "integration_task", "verification_task"} for spec in preview.task_specs)
+    assert all(
+        spec.link_type in {
+            "work_package_task",
+            "integration_task",
+            "verification_task",
+            "spec_freeze_task",
+            "acceptance_test_skeleton_task",
+        }
+        for spec in preview.task_specs
+    )
     with open_connection(sqlite_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM task_dependencies").fetchone()[0] == 0

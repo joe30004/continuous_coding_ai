@@ -5,6 +5,7 @@ from typing import Any
 
 from app.config import Settings
 from app.db.repository import (
+    SPEC_FREEZE_GATE_MARKER,
     STARTABLE_STATUSES,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_QUEUED,
@@ -127,6 +128,34 @@ def _blocked_by_dependencies(
     )
 
 
+def _task_is_phase06_artifact(hints: dict[str, Any]) -> bool:
+    return str(_execution_plan_metadata_from_hints(hints).get("phase06Artifact") or "") in {
+        "specFreeze",
+        "acceptanceTestSkeleton",
+    }
+
+
+def _task_blocked_by_spec_freeze(spec_freeze_status: str | None, hints: dict[str, Any]) -> bool:
+    if spec_freeze_status not in {"draft", "rejected"}:
+        return False
+    metadata = _execution_plan_metadata_from_hints(hints)
+    artifact = str(metadata.get("phase06Artifact") or "")
+    if artifact in {"specFreeze", "acceptanceTestSkeleton"}:
+        return False
+    role = str(hints.get("workPackageRole") or metadata.get("role") or "").lower()
+    if role in {"implementation", "integration", "verification"}:
+        return True
+    return bool(metadata.get("specFreezeId"))
+
+
+def _execution_plan_metadata_from_hints(hints: dict[str, Any]) -> dict[str, Any]:
+    execution_plan = hints.get("executionPlan") if isinstance(hints, dict) else None
+    if isinstance(execution_plan, dict) and isinstance(execution_plan.get("metadata"), dict):
+        return dict(execution_plan["metadata"])
+    return {}
+
+
+
 def _skip_reason_for_task(task: TaskRecord) -> str:
     if task.status == TASK_STATUS_SUCCEEDED:
         return REASON_ALREADY_SUCCEEDED
@@ -233,6 +262,7 @@ def select_ready_materialized_work_item_tasks(
             active_count=active_count,
             capacity=capacity,
         )
+    spec_freeze_status = repository.get_work_item_plan_spec_freeze_status(work_item_id, plan_id)
 
     active_resource_locks = repository.list_active_resource_locks(project_id=project_id)
     blocked: list[BlockedMaterializedTask] = []
@@ -244,14 +274,23 @@ def select_ready_materialized_work_item_tasks(
 
     for record in readiness:
         task = record.task
-        if record.unsatisfied_dependencies:
-            blocked.append(_blocked_by_dependencies(task.id, record.unsatisfied_dependencies))
-            continue
         if task.status not in STARTABLE_STATUSES or task.workflow_id:
             skipped.append(SkippedMaterializedTask(task_id=task.id, reason=_skip_reason_for_task(task)))
             continue
         hints, locks = _task_locks(repository, project_id, task.id, settings)
-        if hints and bool(hints.get("humanGateRequired")):
+        if _task_blocked_by_spec_freeze(spec_freeze_status, hints):
+            blocked.append(
+                BlockedMaterializedTask(
+                    task_id=task.id,
+                    reason=REASON_HUMAN_GATE_PENDING,
+                    gate_stages=[SPEC_FREEZE_GATE_MARKER],
+                )
+            )
+            continue
+        if record.unsatisfied_dependencies:
+            blocked.append(_blocked_by_dependencies(task.id, record.unsatisfied_dependencies))
+            continue
+        if hints and bool(hints.get("humanGateRequired")) and not _task_is_phase06_artifact(hints):
             blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
             continue
         if capacity is not None and len(selected_task_ids) >= capacity:

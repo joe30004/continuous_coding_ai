@@ -77,6 +77,8 @@ async def enqueue_existing_task_workflow_start(
         raise TaskStartConflictError("Task is already started")
     if repository.list_unsatisfied_task_dependencies(task_id):
         raise TaskStartConflictError("Task dependencies are not satisfied")
+    if repository.is_materialized_task_blocked_by_spec_freeze(task_id):
+        raise TaskStartConflictError("Spec Freeze is not approved")
 
     workflow_id = f"task-{task_id}"
     prepared = repository.prepare_task_start(

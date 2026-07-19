@@ -553,7 +553,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     for record in client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
     ).json():
-        if record["approval_status"] == APPROVAL_STATUS_PENDING:
+        if record["approval_status"] == APPROVAL_STATUS_PENDING and record["required_reason"] != "Spec Freeze approval required before implementation.":
             assert client.post(
                 f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/{record['gate_stage']}/approve",
                 json={"decided_by": "api-test"},
@@ -567,6 +567,8 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert preview["executionPlan"]["schemaVersion"] == 1
     assert preview["executionPlan"]["waves"]
     assert preview["executionPlan"]["packages"]
+    assert preview["specFreeze"]["status"] == "draft"
+    assert preview["acceptanceTestSkeleton"]["testFiles"]
     assert isinstance(preview["executionPlan"]["dependencyEdges"], list)
     assert isinstance(preview["executionPlan"]["conflictEdges"], list)
     assert preview["executionPlan"]["maxParallelism"] >= 1
@@ -587,7 +589,13 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
         "integrationRequired",
     }.issubset(first_spec)
     assert ":package:" in first_spec["idempotencyKey"]
-    assert first_spec["linkType"] in {"work_package_task", "integration_task", "verification_task"}
+    assert first_spec["linkType"] in {
+        "work_package_task",
+        "integration_task",
+        "verification_task",
+        "spec_freeze_task",
+        "acceptance_test_skeleton_task",
+    }
     assert isinstance(first_spec["affectedPaths"], list)
     assert isinstance(first_spec["requiredCapabilities"], list)
     assert isinstance(first_spec["resourceLockHints"], list)
@@ -609,6 +617,17 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert policy["downgradeReasons"] == preview["downgrade_reasons"]
     assert policy["materializationOnly"] is True
     assert policy["autoExecution"] is False
+    approve_spec_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/spec-freeze/approve",
+        json={"decided_by": "api-test", "reason": "Spec reviewed"},
+    )
+    assert approve_spec_response.status_code == 200
+    assert approve_spec_response.json()["approval_status"] == "APPROVED"
+    approved_preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization"
+    )
+    assert approved_preview_response.status_code == 200
+    assert approved_preview_response.json()["specFreeze"]["status"] == "approved"
     assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
     materialize_response = client.post(
@@ -621,7 +640,14 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     package_links = [
         link
         for link in materialized["links"]
-        if link["link_type"] in {"work_package_task", "integration_task", "verification_task"}
+        if link["link_type"]
+        in {
+            "work_package_task",
+            "integration_task",
+            "verification_task",
+            "spec_freeze_task",
+            "acceptance_test_skeleton_task",
+        }
     ]
     assert len(package_links) == len(preview["executionPlan"]["packages"])
     assert all(link["materialization_key"] and ":package:" in link["materialization_key"] for link in package_links)

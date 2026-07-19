@@ -234,6 +234,42 @@ class ExecutionPlanIntegrationDraft:
 
 
 @dataclass(frozen=True)
+class SpecFreezePolicyDecision:
+    requires_spec_freeze: bool
+    requires_patch_queue: bool
+    human_gate_required: bool
+    reasons: list[str] = field(default_factory=list)
+    high_risk_capabilities: list[str] = field(default_factory=list)
+    shared_contract_areas: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class SpecFreezeDraft:
+    schema_version: int
+    id: str
+    version: int
+    status: str
+    api_contract: dict[str, Any] = field(default_factory=dict)
+    db_contract: dict[str, Any] = field(default_factory=dict)
+    state_transitions: dict[str, Any] = field(default_factory=dict)
+    acceptance_criteria: list[str] = field(default_factory=list)
+    shared_types: dict[str, Any] = field(default_factory=dict)
+    module_ownership: dict[str, Any] = field(default_factory=dict)
+    human_gate_required: bool = False
+    approved_at: str | None = None
+    summary: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AcceptanceTestSkeletonDraft:
+    schema_version: int
+    id: str
+    test_files: list[str] = field(default_factory=list)
+    expected_behaviors: list[str] = field(default_factory=list)
+    verification_commands: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class ExecutionPlanDraft:
     schema_version: int
     strategy: ExecutionPlanStrategy
@@ -245,6 +281,8 @@ class ExecutionPlanDraft:
     conflict_edges: list[ExecutionPlanConflictEdge]
     integration: ExecutionPlanIntegrationDraft
     downgrade_reasons: list[str] = field(default_factory=list)
+    spec_freeze: SpecFreezeDraft | None = None
+    acceptance_test_skeleton: AcceptanceTestSkeletonDraft | None = None
 
 
 @dataclass(frozen=True)

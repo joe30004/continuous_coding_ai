@@ -223,6 +223,8 @@ class PreviewWorkItemPlanMaterializationResponse(BaseModel):
     dependencies: list[dict[str, Any]]
     warnings: list[str]
     execution_plan: dict[str, Any] | None = Field(default=None, alias="executionPlan")
+    spec_freeze: dict[str, Any] | None = Field(default=None, alias="specFreeze")
+    acceptance_test_skeleton: dict[str, Any] | None = Field(default=None, alias="acceptanceTestSkeleton")
     strategy: str
     fallback_strategy: str
     parallelization_eligible: bool

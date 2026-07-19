@@ -3,12 +3,20 @@
 from .complexity_reconciler import reconcile_complexity
 from .complexity_scorer import score_complexity, size_for_score
 from .execution_plan_compiler import (
+    ACCEPTANCE_TEST_SKELETON_ARTIFACT,
+    ACCEPTANCE_TEST_SKELETON_PACKAGE_ID,
+    SPEC_FREEZE_ARTIFACT,
+    SPEC_FREEZE_GATE_STAGE_MARKER,
+    SPEC_FREEZE_PACKAGE_ID,
     ExecutionPlanCompilerError,
     ExecutionPlanSchemaError,
+    acceptance_test_skeleton_to_wire,
     compile_execution_plan,
     execution_plan_from_wire,
     execution_plan_to_wire,
     should_compile_execution_plan,
+    spec_freeze_policy_for_plan,
+    spec_freeze_to_wire,
     validate_execution_plan_wire,
 )
 from .human_gate_policy import PlanningHumanGateMode, apply_human_gate_policy, merge_human_gates
@@ -35,6 +43,7 @@ from .rule_analyzer import analyze_requirement
 from .rule_plan_generator import generate_rule_plan
 from .strategy_selector import select_strategy
 from .types import (
+    AcceptanceTestSkeletonDraft,
     AgentPlanMetadata,
     ComplexityAssessment,
     ComplexityDimension,
@@ -67,12 +76,17 @@ from .types import (
     RequirementSize,
     RequirementSource,
     RiskLevel,
+    SpecFreezeDraft,
+    SpecFreezePolicyDecision,
     ValidationIssue,
     ValidationResult,
 )
 
 __all__ = [
+    "ACCEPTANCE_TEST_SKELETON_ARTIFACT",
+    "ACCEPTANCE_TEST_SKELETON_PACKAGE_ID",
     "AUTOMATION_IMPACT_HINTS_KEY",
+    "AcceptanceTestSkeletonDraft",
     "AgentPlanMetadata",
     "AutomationPredictionBundle",
     "DEFAULT_PLANNING_LANGUAGE",
@@ -109,12 +123,18 @@ __all__ = [
     "RequirementSize",
     "RequirementSource",
     "RiskLevel",
+    "SPEC_FREEZE_ARTIFACT",
+    "SPEC_FREEZE_GATE_STAGE_MARKER",
+    "SPEC_FREEZE_PACKAGE_ID",
     "SUPPORTED_PLANNING_LANGUAGES",
+    "SpecFreezeDraft",
+    "SpecFreezePolicyDecision",
     "ValidationIssue",
     "ValidationResult",
     "WorkPackageDraft",
     "WorkPackageIsolationMode",
     "WorkPackageRole",
+    "acceptance_test_skeleton_to_wire",
     "analyze_requirement",
     "apply_human_gate_policy",
     "apply_prediction_hints_to_plan",
@@ -138,6 +158,8 @@ __all__ = [
     "select_strategy",
     "should_compile_execution_plan",
     "size_for_score",
+    "spec_freeze_policy_for_plan",
+    "spec_freeze_to_wire",
     "strategy_for_size",
     "try_plan_requirement_rule_only",
     "validate_execution_plan_wire",

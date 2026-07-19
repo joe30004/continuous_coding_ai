@@ -39,16 +39,22 @@ from requirement_planning.agents import (
 )
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
+    ACCEPTANCE_TEST_SKELETON_ARTIFACT,
+    SPEC_FREEZE_ARTIFACT,
+    SPEC_FREEZE_GATE_STAGE_MARKER,
     FinalPlan,
     PlanningHumanGateMode,
     PlanStepDraft,
     RequirementInput,
+    acceptance_test_skeleton_to_wire,
     apply_human_gate_policy,
     compile_execution_plan,
     execution_plan_to_wire,
     plan_requirement_rule_only,
     resolve_planning_language,
     should_compile_execution_plan,
+    spec_freeze_policy_for_plan,
+    spec_freeze_to_wire,
     validate_execution_plan_wire,
     validate_plan,
 )
@@ -193,6 +199,9 @@ APPROVAL_TERMINAL_STATUSES = {
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_EXPIRED,
 }
+SPEC_FREEZE_GATE_STAGE = "before_execution"
+SPEC_FREEZE_GATE_REASON = "Spec Freeze approval required before implementation."
+SPEC_FREEZE_GATE_MARKER = SPEC_FREEZE_GATE_STAGE_MARKER
 
 WORK_ITEM_STATUS_DRAFT = "draft"
 WORK_ITEM_STATUS_PLANNING = "planning"
@@ -614,6 +623,8 @@ class TaskMaterializationPlan:
     warnings: list[str]
     parallelization_policy: ParallelizationPolicySnapshot
     execution_plan: dict[str, Any] | None = None
+    spec_freeze: dict[str, Any] | None = None
+    acceptance_test_skeleton: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2582,6 +2593,12 @@ class TaskRepository:
                 final_plan=final_plan,
                 now=now,
             )
+            self._create_spec_freeze_approval_record_for_plan_in_connection(
+                connection,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                now=now,
+            )
             connection.execute(
                 """
                 UPDATE work_items
@@ -2616,9 +2633,14 @@ class TaskRepository:
         raw_plan = to_json_safe(final_plan)
         raw_plan.pop("execution_plan", None)
         if should_compile_execution_plan(final_plan):
-            raw_plan["executionPlan"] = execution_plan_to_wire(
-                compile_execution_plan(final_plan, plan_id=plan_id)
-            )
+            execution_plan = compile_execution_plan(final_plan, plan_id=plan_id)
+            raw_plan["executionPlan"] = execution_plan_to_wire(execution_plan)
+            if execution_plan.spec_freeze is not None:
+                raw_plan["specFreeze"] = spec_freeze_to_wire(execution_plan.spec_freeze)
+            if execution_plan.acceptance_test_skeleton is not None:
+                raw_plan["acceptanceTestSkeleton"] = acceptance_test_skeleton_to_wire(
+                    execution_plan.acceptance_test_skeleton
+                )
         validation = final_plan.validation or validate_plan(final_plan)
         validation_errors = to_json_safe(validation.errors) if validation.errors else None
         connection.execute(
@@ -2782,6 +2804,73 @@ class TaskRepository:
                 ),
             )
 
+    def _create_spec_freeze_approval_record_for_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        now: str,
+    ) -> None:
+        if self._planning_human_gate_mode() == "always_skip":
+            return
+        row = connection.execute(
+            "SELECT raw_plan_json FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+            (plan_id, work_item_id),
+        ).fetchone()
+        if row is None:
+            return
+        try:
+            raw_plan = json.loads(row["raw_plan_json"] or "{}")
+        except json.JSONDecodeError:
+            raw_plan = {}
+        spec_freeze = raw_plan.get("specFreeze") if isinstance(raw_plan, dict) else None
+        if not isinstance(spec_freeze, dict) or not spec_freeze.get("humanGateRequired"):
+            return
+        existing = connection.execute(
+            """
+            SELECT id FROM planning_approval_records
+            WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ? AND required_reason = ?
+            LIMIT 1
+            """,
+            (work_item_id, plan_id, SPEC_FREEZE_GATE_STAGE, SPEC_FREEZE_GATE_REASON),
+        ).fetchone()
+        if existing is not None:
+            return
+        connection.execute(
+            """
+            INSERT INTO planning_approval_records (
+              id,
+              approval_request_id,
+              work_item_id,
+              plan_id,
+              gate_stage,
+              required_reason,
+              related_step_ids_json,
+              approval_status,
+              approver,
+              comment,
+              requested_at,
+              decided_at,
+              created_at,
+              updated_at
+            )
+            VALUES (?, NULL, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, NULL, ?, ?)
+            """,
+            (
+                str(uuid4()),
+                work_item_id,
+                plan_id,
+                SPEC_FREEZE_GATE_STAGE,
+                SPEC_FREEZE_GATE_REASON,
+                _json_dumps_any([SPEC_FREEZE_GATE_MARKER]),
+                APPROVAL_STATUS_PENDING,
+                now,
+                now,
+                now,
+            ),
+        )
+
     def list_planning_approval_records(
         self,
         work_item_id: str,
@@ -2828,6 +2917,105 @@ class TaskRepository:
             ).fetchone()
         return _planning_approval_record_from_row(row)
 
+    def _find_spec_freeze_approval_record_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+    ) -> Any:
+        row = connection.execute(
+            """
+            SELECT * FROM planning_approval_records
+            WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ? AND required_reason = ?
+            ORDER BY requested_at ASC, id ASC
+            LIMIT 1
+            """,
+            (work_item_id, plan_id, SPEC_FREEZE_GATE_STAGE, SPEC_FREEZE_GATE_REASON),
+        ).fetchone()
+        if row is None:
+            raise WorkItemPlanNotFoundError("Spec Freeze approval gate not found")
+        return row
+
+    def decide_work_item_plan_spec_freeze(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        approval_status: str,
+        approver: str | None = None,
+        comment: str | None = None,
+    ) -> PlanningApprovalRecord:
+        if approval_status not in {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}:
+            raise ValueError(f"Unsupported Spec Freeze approval status: {approval_status}")
+        now = current_timestamp()
+        spec_status = "approved" if approval_status == APPROVAL_STATUS_APPROVED else "rejected"
+        with open_connection(self.sqlite_path) as connection:
+            row = self._find_spec_freeze_approval_record_in_connection(
+                connection,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+            )
+            connection.execute(
+                """
+                UPDATE planning_approval_records
+                SET approval_status = ?, approver = ?, comment = ?, decided_at = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (approval_status, approver, comment, now, now, row["id"]),
+            )
+            plan_row = connection.execute(
+                "SELECT raw_plan_json, status FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if plan_row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            if plan_row["status"] == WORK_ITEM_PLAN_STATUS_PROPOSED:
+                connection.execute(
+                    """
+                    UPDATE work_item_plans
+                    SET status = ?, approved_at = ?, updated_at = ?
+                    WHERE id = ? AND work_item_id = ?
+                    """,
+                    (WORK_ITEM_PLAN_STATUS_APPROVED, now, now, plan_id, work_item_id),
+                )
+            try:
+                raw_plan = json.loads(plan_row["raw_plan_json"] or "{}")
+            except json.JSONDecodeError:
+                raw_plan = {}
+            spec_freeze = raw_plan.get("specFreeze") if isinstance(raw_plan, dict) else None
+            if not isinstance(spec_freeze, dict):
+                raise WorkItemPlanNotFoundError("Spec Freeze artifact not found")
+            spec_freeze["status"] = spec_status
+            spec_freeze["approvedAt"] = now if approval_status == APPROVAL_STATUS_APPROVED else None
+            raw_plan["specFreeze"] = spec_freeze
+            connection.execute(
+                """
+                UPDATE work_item_plans
+                SET raw_plan_json = ?, updated_at = ?
+                WHERE id = ? AND work_item_id = ?
+                """,
+                (_json_dumps_any(raw_plan), now, plan_id, work_item_id),
+            )
+            updated = connection.execute(
+                "SELECT * FROM planning_approval_records WHERE id = ?",
+                (row["id"],),
+            ).fetchone()
+        return _planning_approval_record_from_row(updated)
+
+    def get_work_item_plan_spec_freeze_status(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> str | None:
+        detail = self.get_work_item_plan_detail(work_item_id, plan_id)
+        if detail is None:
+            return None
+        spec_freeze = detail.plan.raw_plan.get("specFreeze") if isinstance(detail.plan.raw_plan, dict) else None
+        if not isinstance(spec_freeze, dict):
+            return None
+        return str(spec_freeze.get("status") or "draft")
+
     def approve_work_item_plan_gate(
         self,
         work_item_id: str,
@@ -2843,10 +3031,13 @@ class TaskRepository:
                 """
                 SELECT * FROM planning_approval_records
                 WHERE work_item_id = ? AND plan_id = ? AND gate_stage = ?
-                ORDER BY requested_at ASC, id ASC
+                ORDER BY
+                  CASE WHEN required_reason = ? THEN 1 ELSE 0 END,
+                  requested_at ASC,
+                  id ASC
                 LIMIT 1
                 """,
-                (work_item_id, plan_id, gate_stage),
+                (work_item_id, plan_id, gate_stage, SPEC_FREEZE_GATE_REASON),
             ).fetchone()
             if row is None:
                 raise WorkItemPlanNotFoundError(f"Planning approval gate not found: {gate_stage}")
@@ -3478,6 +3669,28 @@ class TaskRepository:
             ).fetchall()
         return [_work_item_task_link_from_row(row) for row in rows]
 
+    def is_materialized_task_blocked_by_spec_freeze(self, task_id: str) -> bool:
+        links = self.list_materialized_task_links_for_task(task_id)
+        for link in links:
+            status = self.get_work_item_plan_spec_freeze_status(link.work_item_id, link.plan_id)
+            if status not in {"draft", "rejected"}:
+                continue
+            metadata = link.metadata or {}
+            work_package_metadata = metadata.get("workPackageMetadata") if isinstance(metadata, dict) else None
+            if not isinstance(work_package_metadata, dict):
+                hints = self.get_materialized_task_execution_hints(task_id) or {}
+                execution_plan = hints.get("executionPlan") if isinstance(hints, dict) else None
+                work_package_metadata = execution_plan.get("metadata") if isinstance(execution_plan, dict) else None
+            if not isinstance(work_package_metadata, dict):
+                continue
+            artifact = str(work_package_metadata.get("phase06Artifact") or "")
+            if artifact in {SPEC_FREEZE_ARTIFACT, ACCEPTANCE_TEST_SKELETON_ARTIFACT}:
+                continue
+            role = str(metadata.get("workPackageRole") or "").lower()
+            if role in {"implementation", "integration", "verification"} or work_package_metadata.get("specFreezeId"):
+                return True
+        return False
+
     def get_materialized_task_execution_hints(self, task_id: str) -> dict[str, Any] | None:
         with open_connection(self.sqlite_path) as connection:
             link_rows = connection.execute(
@@ -3646,6 +3859,7 @@ class TaskRepository:
         plan_id: str,
         *,
         stages: set[str] | None = None,
+        include_spec_freeze: bool = False,
     ) -> list[str]:
         if self._planning_human_gate_mode() == "always_skip":
             return []
@@ -3668,6 +3882,10 @@ class TaskRepository:
                 continue
             if stage not in approved_stages:
                 pending.append(stage)
+        if include_spec_freeze:
+            spec_status = self.get_work_item_plan_spec_freeze_status(work_item_id, plan_id)
+            if spec_status in {"draft", "rejected"}:
+                pending.append(SPEC_FREEZE_GATE_MARKER)
         return pending
 
     def _get_work_item_plan_detail_in_connection(
@@ -4129,7 +4347,7 @@ class TaskRepository:
             approved = any(
                 record.approval_status == APPROVAL_STATUS_APPROVED
                 for record in approval_records
-                if record.gate_stage == stage
+                if record.gate_stage == stage and record.required_reason != SPEC_FREEZE_GATE_REASON
             )
             if not approved:
                 raise WorkItemPlanConflictError(f"Required human gate is not approved: {stage}")
@@ -4326,22 +4544,18 @@ class TaskRepository:
                     area = area_hint.get("area") or area_hint.get("name") or area_hint.get("value")
                     if area:
                         affected_areas.add(str(area))
-        high_risk_capabilities = {"database_schema", "auth", "release", "deployment"}
-        shared_contract_areas = {"db", "database", "api", "ui", "shared_api_contract"}
-        high_risk_matches = required_capabilities & high_risk_capabilities
-        broad_contract_impact = len(affected_areas & shared_contract_areas) >= 2
         requires_human_gate = any(
             isinstance(gate, dict) and bool(gate.get("required"))
             for gate in detail.plan.human_gates
         ) or any(step.human_gate_required for step in detail.steps)
         requires_execution_plan = complexity_size in {"L", "XL"}
-        requires_spec_freeze = complexity_size == "XL" or bool(high_risk_matches)
-        requires_patch_queue = requires_spec_freeze and (
-            complexity_size == "XL"
-            or (max_recommended_parallelism is not None and max_recommended_parallelism >= 4)
-            or len(high_risk_matches) >= 2
-            or broad_contract_impact
+        policy_decision = spec_freeze_policy_for_plan(
+            self._final_plan_for_policy_snapshot(detail),
+            self._work_packages_for_policy_snapshot(execution_plan),
+            max_parallelism=max_recommended_parallelism,
         )
+        requires_spec_freeze = policy_decision.requires_spec_freeze
+        requires_patch_queue = policy_decision.requires_patch_queue
         eligible = complexity_size in {"M", "L", "XL"} or split_recommended or len(detail.steps) > 1
         downgrade_reasons: list[str] = []
         if requires_execution_plan and execution_plan is None:
@@ -4363,6 +4577,75 @@ class TaskRepository:
             materialization_only=True,
             auto_execution=False,
         )
+
+    def _final_plan_for_policy_snapshot(self, detail: WorkItemPlanDetail) -> FinalPlan:
+        steps = [
+            PlanStepDraft(
+                id=step.step_key,
+                title=step.title,
+                description=step.description,
+                order=step.step_order,
+                expected_output=step.expected_output,
+                acceptance_criteria=[str(item) for item in step.acceptance_criteria or []],
+                dependencies=list(step.dependencies or []),
+                delivery_phase_id=step.delivery_phase_id,
+                process_phase_id=step.process_phase_id,
+                suggested_task_type=step.suggested_task_type,
+                affected_areas=[str(item) for item in step.affected_areas or []],
+                verification_strategy=[str(item) for item in step.verification_strategy or []],
+                risk_level="high" if step.risk_level == "high" else "medium" if step.risk_level == "medium" else "low",
+                human_gate_required=step.human_gate_required,
+                metadata=dict(step.metadata or {}),
+            )
+            for step in detail.steps
+        ]
+        from requirement_planning.core import ComplexityAssessment, PlanDecomposition
+
+        return FinalPlan(
+            requirement_summary=detail.plan.requirement_summary,
+            complexity=ComplexityAssessment(
+                size=detail.plan.complexity_size if detail.plan.complexity_size in {"XS", "S", "M", "L", "XL"} else "M",
+                score=detail.plan.complexity_score,
+                dimension_scores={},
+            ),
+            decomposition=PlanDecomposition(strategy="steps_only", steps=steps),
+            open_questions=[str(item) for item in detail.plan.open_questions or []],
+            risks=[str(item) for item in detail.plan.risks or []],
+            human_gates=[],
+        )
+
+    def _work_packages_for_policy_snapshot(self, execution_plan: dict[str, Any] | None) -> list[Any]:
+        if not execution_plan:
+            return []
+        packages = []
+        from requirement_planning.core import WorkPackageDraft
+
+        for package in execution_plan.get("packages") or []:
+            if not isinstance(package, dict):
+                continue
+            packages.append(
+                WorkPackageDraft(
+                    id=str(package.get("id") or "package"),
+                    title=str(package.get("title") or ""),
+                    description=str(package.get("description") or ""),
+                    source_step_ids=[str(item) for item in package.get("sourceStepIds") or []],
+                    role=str(package.get("role") or "implementation"),
+                    task_type=str(package.get("taskType") or "code"),
+                    affected_paths=[str(item) for item in package.get("affectedPaths") or []],
+                    required_capabilities=[str(item) for item in package.get("requiredCapabilities") or []],
+                    human_gate_required=bool(package.get("humanGateRequired")),
+                    metadata=dict(package.get("metadata") or {}),
+                )
+            )
+        return packages
+
+    def _spec_freeze_from_raw_plan(self, raw_plan: dict[str, Any]) -> dict[str, Any] | None:
+        spec_freeze = raw_plan.get("specFreeze") if isinstance(raw_plan, dict) else None
+        return dict(spec_freeze) if isinstance(spec_freeze, dict) else None
+
+    def _acceptance_test_skeleton_from_raw_plan(self, raw_plan: dict[str, Any]) -> dict[str, Any] | None:
+        skeleton = raw_plan.get("acceptanceTestSkeleton") if isinstance(raw_plan, dict) else None
+        return dict(skeleton) if isinstance(skeleton, dict) else None
 
     def _execution_plan_from_raw_plan(self, raw_plan: dict[str, Any]) -> dict[str, Any] | None:
         execution_plan = raw_plan.get("executionPlan")
@@ -4473,6 +4756,12 @@ class TaskRepository:
         }
 
     def _execution_plan_package_link_type(self, package: dict[str, Any]) -> str:
+        metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+        artifact = str(metadata.get("phase06Artifact") or "")
+        if artifact == SPEC_FREEZE_ARTIFACT:
+            return "spec_freeze_task"
+        if artifact == ACCEPTANCE_TEST_SKELETON_ARTIFACT:
+            return "acceptance_test_skeleton_task"
         role = str(package.get("role") or "").strip().lower()
         if role == "integration":
             return "integration_task"
@@ -4734,6 +5023,8 @@ class TaskRepository:
                 execution_plan=execution_plan,
             ),
             execution_plan=execution_plan,
+            spec_freeze=self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
+            acceptance_test_skeleton=self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan),
         )
 
     def _build_execution_plan_task_materialization_plan(
@@ -4860,6 +5151,8 @@ class TaskRepository:
                 execution_plan=execution_plan,
             ),
             execution_plan=execution_plan,
+            spec_freeze=self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
+            acceptance_test_skeleton=self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan),
         )
 
     def _build_task_materialization_plan_in_connection(

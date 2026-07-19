@@ -7,6 +7,7 @@ from typing import Any, Iterable, cast
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
 from .planning_policy import default_planning_policy
 from .types import (
+    AcceptanceTestSkeletonDraft,
     ConflictSeverity,
     ExecutionDependencyType,
     ExecutionPlanConflictEdge,
@@ -18,14 +19,28 @@ from .types import (
     PlanningPolicy,
     PlanStepDraft,
     RequirementSize,
+    SpecFreezeDraft,
+    SpecFreezePolicyDecision,
     WorkPackageDraft,
     WorkPackageIsolationMode,
     WorkPackageRole,
 )
 
 EXECUTION_PLAN_SCHEMA_VERSION = 1
+SPEC_FREEZE_PACKAGE_ID = "pkg-spec-freeze"
+ACCEPTANCE_TEST_SKELETON_PACKAGE_ID = "pkg-acceptance-test-skeleton"
+SPEC_FREEZE_VERSION = 1
+SPEC_FREEZE_ARTIFACT = "specFreeze"
+ACCEPTANCE_TEST_SKELETON_ARTIFACT = "acceptanceTestSkeleton"
+SPEC_FREEZE_GATE_STAGE_MARKER = "spec_freeze"
+SPEC_FREEZE_MUST_NOT_MODIFY = (
+    "approved endpoint names",
+    "approved status names",
+    "approved repository method signatures",
+)
 _HIGH_RISK_CAPABILITIES = {"database_schema", "auth", "release", "deployment"}
 _SHARED_CONTRACT_TERMS = ("api", "contract", "schema", "migration", "migrations", "models", "database", "db")
+_SHARED_CONTRACT_AREAS = {"db", "database", "api", "ui", "shared_api_contract"}
 _VERIFICATION_TERMS = ("verify", "verification", "test", "tests", "validation", "验收", "验证", "测试")
 _SPEC_TERMS = ("analysis", "analyze", "design", "spec", "contract", "plan", "确认", "分析", "设计", "规格", "契约")
 
@@ -62,10 +77,27 @@ def compile_execution_plan(
     dependency_edges = _dedupe_dependency_edges([*dependency_edges, *serialization_edges])
     packages = _apply_package_dependencies(packages, dependency_edges)
     max_parallelism = _compute_max_parallelism(plan, packages, resolved_policy)
+    policy_decision = spec_freeze_policy_for_plan(plan, packages, max_parallelism=max_parallelism)
+    spec_freeze: SpecFreezeDraft | None = None
+    acceptance_test_skeleton: AcceptanceTestSkeletonDraft | None = None
+    if policy_decision.requires_spec_freeze:
+        spec_freeze = build_spec_freeze(plan, packages, plan_id=plan_id, policy_decision=policy_decision)
+        acceptance_test_skeleton = build_acceptance_test_skeleton(plan, packages, plan_id=plan_id)
+        packages, dependency_edges = _inject_spec_freeze_packages(
+            packages,
+            dependency_edges,
+            spec_freeze=spec_freeze,
+            acceptance_test_skeleton=acceptance_test_skeleton,
+        )
+        dependency_edges = _dedupe_dependency_edges(dependency_edges)
+        packages = _apply_package_dependencies(packages, dependency_edges)
     waves, packages = _compute_waves(packages, dependency_edges, max_parallelism)
     packages, dependency_edges, integration = _inject_integration_packages(packages, dependency_edges, waves)
     if integration.required:
+        if spec_freeze is not None:
+            packages = _apply_spec_reference_to_packages(packages, spec_freeze)
         dependency_edges = _dedupe_dependency_edges(dependency_edges)
+        packages = _apply_package_dependencies(packages, dependency_edges)
         waves, packages = _compute_waves(packages, dependency_edges, max_parallelism)
     return ExecutionPlanDraft(
         schema_version=EXECUTION_PLAN_SCHEMA_VERSION,
@@ -78,6 +110,8 @@ def compile_execution_plan(
         conflict_edges=conflict_edges,
         integration=integration,
         downgrade_reasons=[],
+        spec_freeze=spec_freeze,
+        acceptance_test_skeleton=acceptance_test_skeleton,
     )
 
 
@@ -251,6 +285,286 @@ def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
         right = edge.get("rightPackageId")
         if left not in package_ids or right not in package_ids:
             raise ExecutionPlanSchemaError("executionPlan conflict edge references unknown package")
+
+
+def spec_freeze_policy_for_plan(
+    plan: FinalPlan,
+    packages: list[WorkPackageDraft],
+    *,
+    max_parallelism: int | None = None,
+) -> SpecFreezePolicyDecision:
+    required_capabilities = _required_capabilities_for_policy(plan, packages)
+    affected_areas = _affected_areas_for_policy(plan, packages)
+    high_risk_matches = sorted(required_capabilities & _HIGH_RISK_CAPABILITIES)
+    broad_contract_impact = len(affected_areas & _SHARED_CONTRACT_AREAS) >= 2
+    requires_spec_freeze = plan.complexity.size == "XL" or bool(high_risk_matches)
+    requires_patch_queue = requires_spec_freeze and (
+        plan.complexity.size == "XL"
+        or (max_parallelism is not None and max_parallelism >= 4)
+        or len(high_risk_matches) >= 2
+        or broad_contract_impact
+    )
+    reasons: list[str] = []
+    if plan.complexity.size == "XL":
+        reasons.append("XL work item requires Spec Freeze before parallel implementation.")
+    if high_risk_matches:
+        reasons.append("High-risk capabilities require Spec Freeze: " + ", ".join(high_risk_matches) + ".")
+    if broad_contract_impact:
+        reasons.append("Multiple shared contract areas are affected.")
+    return SpecFreezePolicyDecision(
+        requires_spec_freeze=requires_spec_freeze,
+        requires_patch_queue=requires_patch_queue,
+        human_gate_required=requires_spec_freeze,
+        reasons=reasons,
+        high_risk_capabilities=high_risk_matches,
+        shared_contract_areas=sorted(affected_areas & _SHARED_CONTRACT_AREAS),
+    )
+
+
+def spec_freeze_to_wire(spec_freeze: SpecFreezeDraft) -> dict[str, Any]:
+    return {
+        "schemaVersion": spec_freeze.schema_version,
+        "id": spec_freeze.id,
+        "version": spec_freeze.version,
+        "status": spec_freeze.status,
+        "apiContract": dict(spec_freeze.api_contract),
+        "dbContract": dict(spec_freeze.db_contract),
+        "stateTransitions": dict(spec_freeze.state_transitions),
+        "acceptanceCriteria": list(spec_freeze.acceptance_criteria),
+        "sharedTypes": dict(spec_freeze.shared_types),
+        "moduleOwnership": dict(spec_freeze.module_ownership),
+        "humanGateRequired": spec_freeze.human_gate_required,
+        "approvedAt": spec_freeze.approved_at,
+        "summary": dict(spec_freeze.summary),
+    }
+
+
+def acceptance_test_skeleton_to_wire(skeleton: AcceptanceTestSkeletonDraft) -> dict[str, Any]:
+    return {
+        "schemaVersion": skeleton.schema_version,
+        "id": skeleton.id,
+        "testFiles": list(skeleton.test_files),
+        "expectedBehaviors": list(skeleton.expected_behaviors),
+        "verificationCommands": list(skeleton.verification_commands),
+    }
+
+
+def build_spec_freeze(
+    plan: FinalPlan,
+    packages: list[WorkPackageDraft],
+    *,
+    plan_id: str | None,
+    policy_decision: SpecFreezePolicyDecision,
+) -> SpecFreezeDraft:
+    spec_id = _spec_freeze_id(plan_id)
+    api_paths = _dedupe(path for package in packages for path in package.affected_paths if _contains_any(path, ("api", "route", "endpoint")))
+    db_paths = _dedupe(path for package in packages for path in package.affected_paths if _contains_any(path, ("db", "database", "migration", "model")))
+    state_terms = _dedupe(
+        step.title
+        for step in plan.decomposition.steps
+        if _contains_any(" ".join([step.title, step.description, *step.affected_areas]), ("status", "state", "workflow", "状态", "流转"))
+    )
+    shared_type_paths = _dedupe(path for package in packages for path in package.affected_paths if _contains_any(path, ("schema", "type", "model", "contract")))
+    module_ownership = {
+        package.id: {
+            "role": package.role,
+            "sourceStepIds": list(package.source_step_ids),
+            "affectedPaths": list(package.affected_paths),
+        }
+        for package in packages
+    }
+    acceptance_criteria = _dedupe(
+        criterion
+        for step in plan.decomposition.steps
+        for criterion in step.acceptance_criteria
+    )
+    return SpecFreezeDraft(
+        schema_version=1,
+        id=spec_id,
+        version=SPEC_FREEZE_VERSION,
+        status="draft",
+        api_contract={"endpoints": api_paths, "schemas": []},
+        db_contract={"tables": [], "fields": [], "paths": db_paths},
+        state_transitions={"flows": state_terms},
+        acceptance_criteria=acceptance_criteria,
+        shared_types={"paths": shared_type_paths},
+        module_ownership=module_ownership,
+        human_gate_required=policy_decision.human_gate_required,
+        approved_at=None,
+        summary={
+            "required": True,
+            "apiEndpoints": api_paths,
+            "dbTables": [],
+            "dbPaths": db_paths,
+            "stateTransitions": state_terms,
+            "highRiskCapabilities": list(policy_decision.high_risk_capabilities),
+            "sharedContractAreas": list(policy_decision.shared_contract_areas),
+            "reasons": list(policy_decision.reasons),
+        },
+    )
+
+
+def build_acceptance_test_skeleton(
+    plan: FinalPlan,
+    packages: list[WorkPackageDraft],
+    *,
+    plan_id: str | None,
+) -> AcceptanceTestSkeletonDraft:
+    test_files = _test_files_for_packages(packages)
+    expected_behaviors = _dedupe(
+        [plan.requirement_summary]
+        + [criterion for step in plan.decomposition.steps for criterion in step.acceptance_criteria]
+        + [step.expected_output for step in plan.decomposition.steps if step.expected_output]
+    )
+    verification_commands = [f"pytest {' '.join(test_files)}"] if test_files else ["pytest"]
+    return AcceptanceTestSkeletonDraft(
+        schema_version=1,
+        id=f"tests-{_slug(plan_id or 'plan')}-v{SPEC_FREEZE_VERSION}",
+        test_files=test_files,
+        expected_behaviors=expected_behaviors,
+        verification_commands=verification_commands,
+    )
+
+
+def _inject_spec_freeze_packages(
+    packages: list[WorkPackageDraft],
+    edges: list[ExecutionPlanDependencyEdge],
+    *,
+    spec_freeze: SpecFreezeDraft,
+    acceptance_test_skeleton: AcceptanceTestSkeletonDraft,
+) -> tuple[list[WorkPackageDraft], list[ExecutionPlanDependencyEdge]]:
+    spec_package = WorkPackageDraft(
+        id=SPEC_FREEZE_PACKAGE_ID,
+        title="Spec Freeze",
+        description="Freeze API, DB, state-flow, shared-type, module-ownership, and acceptance contracts before parallel implementation starts.",
+        source_step_ids=[],
+        role="spec",
+        task_type="spec_freeze",
+        human_gate_required=spec_freeze.human_gate_required,
+        metadata={
+            "phase06Artifact": SPEC_FREEZE_ARTIFACT,
+            "specFreezeId": spec_freeze.id,
+            "specVersion": spec_freeze.version,
+            "allowedContractChanges": [],
+            "mustNotModify": list(SPEC_FREEZE_MUST_NOT_MODIFY),
+            "specFreezeGate": SPEC_FREEZE_GATE_STAGE_MARKER,
+        },
+    )
+    skeleton_package = WorkPackageDraft(
+        id=ACCEPTANCE_TEST_SKELETON_PACKAGE_ID,
+        title="Acceptance Test Skeleton",
+        description="Create the acceptance test skeleton or test plan that parallel implementation packages must satisfy.",
+        source_step_ids=[],
+        role="verification",
+        task_type="acceptance_test_skeleton",
+        dependencies=[SPEC_FREEZE_PACKAGE_ID],
+        metadata={
+            "phase06Artifact": ACCEPTANCE_TEST_SKELETON_ARTIFACT,
+            "specFreezeId": spec_freeze.id,
+            "specVersion": spec_freeze.version,
+            "testSkeletonId": acceptance_test_skeleton.id,
+            "allowedContractChanges": [],
+            "mustNotModify": list(SPEC_FREEZE_MUST_NOT_MODIFY),
+        },
+    )
+    next_packages = _apply_spec_reference_to_packages([spec_package, skeleton_package, *packages], spec_freeze)
+    next_edges = [
+        *edges,
+        ExecutionPlanDependencyEdge(
+            upstream_package_id=SPEC_FREEZE_PACKAGE_ID,
+            downstream_package_id=ACCEPTANCE_TEST_SKELETON_PACKAGE_ID,
+            type="finish_to_start",
+            reason="Acceptance Test Skeleton is generated after Spec Freeze.",
+        ),
+    ]
+    for package in packages:
+        next_edges.append(
+            ExecutionPlanDependencyEdge(
+                upstream_package_id=ACCEPTANCE_TEST_SKELETON_PACKAGE_ID,
+                downstream_package_id=package.id,
+                type="finish_to_start",
+                reason="Work packages start after Spec Freeze and Acceptance Test Skeleton.",
+            )
+        )
+    return next_packages, next_edges
+
+
+def _apply_spec_reference_to_packages(
+    packages: list[WorkPackageDraft],
+    spec_freeze: SpecFreezeDraft,
+) -> list[WorkPackageDraft]:
+    result: list[WorkPackageDraft] = []
+    for package in packages:
+        metadata = dict(package.metadata)
+        if package.id != SPEC_FREEZE_PACKAGE_ID:
+            metadata.setdefault("specFreezeId", spec_freeze.id)
+            metadata.setdefault("specVersion", spec_freeze.version)
+            metadata.setdefault("allowedContractChanges", [])
+            metadata.setdefault("mustNotModify", list(SPEC_FREEZE_MUST_NOT_MODIFY))
+        result.append(replace(package, metadata=metadata))
+    return result
+
+
+def _required_capabilities_for_policy(plan: FinalPlan, packages: list[WorkPackageDraft]) -> set[str]:
+    capabilities = {str(item) for package in packages for item in package.required_capabilities if item}
+    for step in plan.decomposition.steps:
+        hints = _automation_hints(step)
+        capabilities.update(str(item) for item in hints.get("requiredCapabilities") or [] if item)
+        for lock_hint in hints.get("resourceLockHints") or []:
+            if isinstance(lock_hint, dict):
+                value = lock_hint.get("capability") or lock_hint.get("name") or lock_hint.get("value")
+            else:
+                value = lock_hint
+            if value:
+                capabilities.add(str(value))
+    return capabilities
+
+
+def _affected_areas_for_policy(plan: FinalPlan, packages: list[WorkPackageDraft]) -> set[str]:
+    areas = {str(item) for package in packages for item in package.metadata.get("affectedAreas", []) if item}
+    for package in packages:
+        for path in package.affected_paths:
+            normalized = _normalize_path(path)
+            for term in _SHARED_CONTRACT_AREAS:
+                if term in normalized:
+                    areas.add(term)
+    for step in plan.decomposition.steps:
+        areas.update(str(item) for item in step.affected_areas if item)
+        hints = _automation_hints(step)
+        for area_hint in hints.get("affectedAreas") or []:
+            if isinstance(area_hint, dict):
+                value = area_hint.get("area") or area_hint.get("name") or area_hint.get("value")
+            else:
+                value = area_hint
+            if value:
+                areas.add(str(value))
+    return areas
+
+
+def _test_files_for_packages(packages: list[WorkPackageDraft]) -> list[str]:
+    files: list[str] = []
+    all_paths = " ".join(path.lower() for package in packages for path in package.affected_paths)
+    capabilities = {capability for package in packages for capability in package.required_capabilities}
+    roles = {package.role for package in packages}
+    if "api" in all_paths or "auth" in capabilities:
+        files.append("tests/test_api_tasks.py")
+    if any(term in all_paths for term in ("db", "database", "repository", "migration")) or "database_schema" in capabilities:
+        files.append("tests/test_repository.py")
+    if "scheduler" in all_paths or len([package for package in packages if package.role == "implementation"]) > 1:
+        files.append("tests/test_materialized_plan_scheduler.py")
+    if roles & {"spec", "contract", "implementation"}:
+        files.append("tests/test_requirement_planning_execution_plan_compiler.py")
+    return _dedupe(files) or ["tests/test_repository.py"]
+
+
+def _spec_freeze_id(plan_id: str | None) -> str:
+    return f"spec-{_slug(plan_id or 'plan')}-v{SPEC_FREEZE_VERSION}"
+
+
+def _contains_any(value: str, terms: Iterable[str]) -> bool:
+    text = str(value).lower()
+    return any(term.lower() in text for term in terms)
+
 
 
 def _topologically_order_steps(steps: list[PlanStepDraft]) -> list[PlanStepDraft]:
@@ -556,6 +870,12 @@ def _inject_integration_packages(
     parallel_implementation_ids = _dedupe(parallel_implementation_ids)
     if len(parallel_implementation_ids) < 2:
         return packages, edges, ExecutionPlanIntegrationDraft(required=False)
+    first_parallel_metadata = dict(package_by_id[parallel_implementation_ids[0]].metadata)
+    integration_metadata = {
+        key: first_parallel_metadata[key]
+        for key in ("specFreezeId", "specVersion", "allowedContractChanges", "mustNotModify")
+        if key in first_parallel_metadata
+    }
     integration = WorkPackageDraft(
         id="pkg-integration",
         title="Integration",
@@ -567,6 +887,7 @@ def _inject_integration_packages(
         required_capabilities=[],
         dependencies=list(parallel_implementation_ids),
         isolation_mode="worktree_recommended",
+        metadata=integration_metadata,
     )
     verification = WorkPackageDraft(
         id="pkg-verification",
@@ -579,6 +900,7 @@ def _inject_integration_packages(
         required_capabilities=[],
         dependencies=[integration.id],
         isolation_mode="none",
+        metadata=dict(integration_metadata),
     )
     next_edges = list(edges)
     for package_id in parallel_implementation_ids:
