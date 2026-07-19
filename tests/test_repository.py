@@ -1,3 +1,4 @@
+import json
 from datetime import datetime
 from pathlib import Path
 
@@ -226,7 +227,7 @@ def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> 
 
 
 def test_repository_generate_work_item_plan_persists_claude_plan_metadata(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(
         project_id=project.id,
@@ -653,6 +654,97 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
             "SELECT COUNT(*) FROM workflow_start_outbox WHERE task_id = ?",
             (downstream_link.task_id,),
         ).fetchone()[0] == 0
+
+
+def test_repository_parallelization_policy_recommends_execution_plan_for_large_preview(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Large parallel plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
+
+    assert len(preview.task_specs) == len(approved.steps)
+    assert all(spec.link_type == "step_task" for spec in preview.task_specs)
+    policy = preview.parallelization_policy
+    assert policy.schema_version == 1
+    assert policy.strategy == "multi_task"
+    assert policy.fallback_strategy == "multi_task"
+    assert policy.eligible is True
+    assert policy.max_recommended_parallelism == 2
+    assert policy.requires_execution_plan is True
+    assert policy.materialization_only is True
+    assert policy.auto_execution is False
+    assert "execution_plan_not_implemented_phase_00" in policy.downgrade_reasons
+
+
+def test_repository_parallelization_policy_recommends_spec_freeze_for_high_risk_capability(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Database schema change")
+    runtime = MockAgentRuntime(complexity=_complexity("M"), plan=_concrete_work_item_plan(_complexity("M")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    first_step = approved.steps[0]
+    metadata = dict(first_step.metadata or {})
+    hints = dict(metadata.get("automationImpactHints") or {"schemaVersion": 1})
+    hints["requiredCapabilities"] = ["database_schema"]
+    hints["resourceLockHints"] = [
+        {"capability": "database_schema", "source": "test", "confidence": 1.0, "reason": "Schema migration"}
+    ]
+    metadata["automationImpactHints"] = hints
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE work_item_plan_steps
+            SET metadata_json = ?
+            WHERE id = ?
+            """,
+            (json.dumps(metadata, ensure_ascii=False), first_step.id),
+        )
+
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
+
+    policy = preview.parallelization_policy
+    assert policy.strategy == "multi_task"
+    assert policy.requires_spec_freeze is True
+    assert policy.materialization_only is True
+    assert policy.auto_execution is False
+
+
+def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="XL high-risk parallel change")
+    runtime = MockAgentRuntime(complexity=_complexity("XL"), plan=_concrete_work_item_plan(_complexity("XL")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
+
+    policy = preview.parallelization_policy
+    assert policy.strategy == "multi_task"
+    assert policy.max_recommended_parallelism == 4
+    assert policy.requires_execution_plan is True
+    assert policy.requires_spec_freeze is True
+    assert policy.requires_patch_queue is True
+    assert "patch_queue_not_implemented_phase_00" in policy.downgrade_reasons
+    assert len(preview.task_specs) == len(approved.steps)
+    assert all(spec.link_type == "step_task" for spec in preview.task_specs)
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM task_dependencies").fetchone()[0] == 0
 
 
 def test_repository_validates_plan_step_dependencies():
@@ -1395,7 +1487,7 @@ def test_repository_creates_pipeline_task_with_three_steps(sqlite_path):
 
 
 def test_repository_materialization_preserves_dependencies_and_human_gate(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(
         project_id=project.id,

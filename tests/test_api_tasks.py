@@ -567,6 +567,20 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert isinstance(first_spec["isolationHints"], dict)
     assert isinstance(first_spec["humanGateRequired"], bool)
     assert isinstance(first_spec["verificationStrategy"], list)
+    assert preview["strategy"] == "multi_task"
+    assert preview["fallback_strategy"] == "multi_task"
+    assert isinstance(preview["parallelization_eligible"], bool)
+    assert isinstance(preview["downgrade_reasons"], list)
+    assert preview["materialization_only"] is True
+    assert preview["auto_execution"] is False
+    policy = preview["parallelization_policy"]
+    assert policy["schemaVersion"] == 1
+    assert policy["strategy"] == preview["strategy"]
+    assert policy["fallbackStrategy"] == preview["fallback_strategy"]
+    assert policy["eligible"] == preview["parallelization_eligible"]
+    assert policy["downgradeReasons"] == preview["downgrade_reasons"]
+    assert policy["materializationOnly"] is True
+    assert policy["autoExecution"] is False
     assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
     materialize_response = client.post(

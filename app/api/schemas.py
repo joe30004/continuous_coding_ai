@@ -192,6 +192,18 @@ class PreviewWorkItemPlanMaterializationResponse(BaseModel):
     task_specs: list[dict[str, Any]]
     dependencies: list[dict[str, Any]]
     warnings: list[str]
+    strategy: str
+    fallback_strategy: str
+    parallelization_eligible: bool
+    downgrade_reasons: list[str] = Field(default_factory=list)
+    max_recommended_parallelism: int | None = None
+    requires_human_gate: bool
+    requires_execution_plan: bool
+    requires_spec_freeze: bool
+    requires_patch_queue: bool
+    materialization_only: bool
+    auto_execution: bool
+    parallelization_policy: dict[str, Any]
 
 
 class MaterializeWorkItemPlanResponse(BaseModel):

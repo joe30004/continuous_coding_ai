@@ -10215,6 +10215,21 @@ def preview_project_work_item_plan_materialization(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    policy = plan.parallelization_policy
+    parallelization_policy = {
+        "schemaVersion": policy.schema_version,
+        "strategy": policy.strategy,
+        "eligible": policy.eligible,
+        "downgradeReasons": policy.downgrade_reasons,
+        "maxRecommendedParallelism": policy.max_recommended_parallelism,
+        "requiresExecutionPlan": policy.requires_execution_plan,
+        "requiresHumanGate": policy.requires_human_gate,
+        "requiresSpecFreeze": policy.requires_spec_freeze,
+        "requiresPatchQueue": policy.requires_patch_queue,
+        "fallbackStrategy": policy.fallback_strategy,
+        "materializationOnly": policy.materialization_only,
+        "autoExecution": policy.auto_execution,
+    }
     return PreviewWorkItemPlanMaterializationResponse(
         task_specs=[
             {
@@ -10236,6 +10251,18 @@ def preview_project_work_item_plan_materialization(
         ],
         dependencies=[dependency.__dict__ for dependency in plan.task_dependencies],
         warnings=plan.warnings,
+        strategy=policy.strategy,
+        fallback_strategy=policy.fallback_strategy,
+        parallelization_eligible=policy.eligible,
+        downgrade_reasons=policy.downgrade_reasons,
+        max_recommended_parallelism=policy.max_recommended_parallelism,
+        requires_human_gate=policy.requires_human_gate,
+        requires_execution_plan=policy.requires_execution_plan,
+        requires_spec_freeze=policy.requires_spec_freeze,
+        requires_patch_queue=policy.requires_patch_queue,
+        materialization_only=policy.materialization_only,
+        auto_execution=policy.auto_execution,
+        parallelization_policy=parallelization_policy,
     )
 
 

@@ -521,12 +521,29 @@ class TaskDependencySpec:
 
 
 @dataclass(frozen=True)
+class ParallelizationPolicySnapshot:
+    schema_version: int
+    strategy: str
+    fallback_strategy: str
+    eligible: bool
+    downgrade_reasons: list[str]
+    max_recommended_parallelism: int | None
+    requires_execution_plan: bool
+    requires_human_gate: bool
+    requires_spec_freeze: bool
+    requires_patch_queue: bool
+    materialization_only: bool
+    auto_execution: bool
+
+
+@dataclass(frozen=True)
 class TaskMaterializationPlan:
     work_item_id: str
     plan_id: str
     task_specs: list[TaskMaterializationSpec]
     task_dependencies: list[TaskDependencySpec]
     warnings: list[str]
+    parallelization_policy: ParallelizationPolicySnapshot
 
 
 @dataclass(frozen=True)
@@ -3580,6 +3597,85 @@ class TaskRepository:
         )
         return pipeline_steps
 
+    def _build_parallelization_policy_snapshot(
+        self,
+        detail: WorkItemPlanDetail,
+        *,
+        mode: str,
+    ) -> ParallelizationPolicySnapshot:
+        complexity_size = (detail.plan.complexity_size or "").upper()
+        impact_hints_by_step = [_automation_impact_hints_from_step(step) for step in detail.steps]
+        task_split_hints = [
+            hints.get("taskSplit")
+            for hints in impact_hints_by_step
+            if isinstance(hints.get("taskSplit"), dict)
+        ]
+        max_parallel_values = [
+            int(hint["max_parallel_tasks"])
+            for hint in task_split_hints
+            if hint.get("max_parallel_tasks") is not None
+        ]
+        max_recommended_parallelism = max(max_parallel_values) if max_parallel_values else None
+        if max_recommended_parallelism is None:
+            if complexity_size == "XL":
+                max_recommended_parallelism = 4
+            elif complexity_size == "L":
+                max_recommended_parallelism = 2
+        split_recommended = any(bool(hint.get("recommended")) for hint in task_split_hints)
+        required_capabilities: set[str] = set()
+        affected_areas: set[str] = set()
+        for hints in impact_hints_by_step:
+            for capability in hints.get("requiredCapabilities") or []:
+                if capability:
+                    required_capabilities.add(str(capability))
+            for lock_hint in hints.get("resourceLockHints") or []:
+                if isinstance(lock_hint, dict):
+                    capability = lock_hint.get("capability") or lock_hint.get("name") or lock_hint.get("value")
+                    if capability:
+                        required_capabilities.add(str(capability))
+            for area_hint in hints.get("affectedAreas") or []:
+                if isinstance(area_hint, dict):
+                    area = area_hint.get("area") or area_hint.get("name") or area_hint.get("value")
+                    if area:
+                        affected_areas.add(str(area))
+        high_risk_capabilities = {"database_schema", "auth", "release", "deployment"}
+        shared_contract_areas = {"db", "database", "api", "ui", "shared_api_contract"}
+        high_risk_matches = required_capabilities & high_risk_capabilities
+        broad_contract_impact = len(affected_areas & shared_contract_areas) >= 2
+        requires_human_gate = any(
+            isinstance(gate, dict) and bool(gate.get("required"))
+            for gate in detail.plan.human_gates
+        ) or any(step.human_gate_required for step in detail.steps)
+        requires_execution_plan = complexity_size in {"L", "XL"}
+        requires_spec_freeze = complexity_size == "XL" or bool(high_risk_matches)
+        requires_patch_queue = requires_spec_freeze and (
+            complexity_size == "XL"
+            or (max_recommended_parallelism is not None and max_recommended_parallelism >= 4)
+            or len(high_risk_matches) >= 2
+            or broad_contract_impact
+        )
+        eligible = complexity_size in {"M", "L", "XL"} or split_recommended or len(detail.steps) > 1
+        downgrade_reasons: list[str] = []
+        if requires_execution_plan:
+            downgrade_reasons.append("execution_plan_not_implemented_phase_00")
+        if requires_patch_queue:
+            downgrade_reasons.append("patch_queue_not_implemented_phase_00")
+        downgrade_reasons.append("materialization_only_phase_00")
+        return ParallelizationPolicySnapshot(
+            schema_version=1,
+            strategy=mode,
+            fallback_strategy="multi_task",
+            eligible=eligible,
+            downgrade_reasons=downgrade_reasons,
+            max_recommended_parallelism=max_recommended_parallelism,
+            requires_execution_plan=requires_execution_plan,
+            requires_human_gate=requires_human_gate,
+            requires_spec_freeze=requires_spec_freeze,
+            requires_patch_queue=requires_patch_queue,
+            materialization_only=True,
+            auto_execution=False,
+        )
+
     def _build_task_materialization_plan_in_connection(
         self,
         connection: sqlite3.Connection,
@@ -3641,6 +3737,7 @@ class TaskRepository:
             task_specs=task_specs,
             task_dependencies=task_dependencies,
             warnings=[],
+            parallelization_policy=self._build_parallelization_policy_snapshot(detail, mode=mode),
         )
 
     def _insert_task_dependency_in_connection(
