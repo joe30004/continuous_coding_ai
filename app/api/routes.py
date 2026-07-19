@@ -39,11 +39,7 @@ from app.api.schemas import (
     HumanParticipationResponse,
     MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
-    StartReadyMaterializedPlanRequest,
-    StartReadyMaterializedPlanResponse,
-    WorkItemPlanExecutionRetryRequest,
-    WorkItemPlanExecutionRunResponse,
-    WorkItemPlanExecutionStartRequest,
+    PatchQueueResponse,
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
@@ -62,6 +58,8 @@ from app.api.schemas import (
     SignalProjectAgentRequest,
     SignalProjectAgentResponse,
     StartProjectAgentResponse,
+    StartReadyMaterializedPlanRequest,
+    StartReadyMaterializedPlanResponse,
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
@@ -91,6 +89,9 @@ from app.api.schemas import (
     WorkItemExecutionMapResponse,
     WorkItemOverviewResponse,
     WorkItemPlanDetailResponse,
+    WorkItemPlanExecutionRetryRequest,
+    WorkItemPlanExecutionRunResponse,
+    WorkItemPlanExecutionStartRequest,
     WorkItemPlanGenerationJobResponse,
     WorkItemPlanGenerationJobStatusResponse,
     WorkItemPlanStepGroupResponse,
@@ -111,7 +112,6 @@ from app.db.repository import (
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
-    WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     RuntimeComponentHealth,
     TaskDeleteConflictError,
@@ -153,6 +153,7 @@ from app.services.materialized_dag_scheduler import (
     StartMaterializedPlanNotFoundError,
     start_ready_materialized_work_item_tasks,
 )
+from app.services.patch_queue import build_patch_queue
 from app.services.project_agent_starter import (
     ProjectAgentStartNotFoundError,
     ProjectAgentStartTemporalError,
@@ -9959,6 +9960,41 @@ def get_project_work_item_execution_map(
     return WorkItemExecutionMapResponse(**execution_map)
 
 
+def _patch_queue_response(repository: TaskRepository, work_item_id: str, plan_id: str | None) -> PatchQueueResponse:
+    context = repository.get_work_item_execution_context(work_item_id, plan_id)
+    if context is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return PatchQueueResponse(**build_patch_queue(context, plan_id))
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/patch-queue",
+    response_model=PatchQueueResponse,
+)
+def get_project_work_item_patch_queue(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> PatchQueueResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    return _patch_queue_response(repository, work_item_id, plan_id or work_item.current_plan_id)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/integration-arbiter-report",
+    response_model=PatchQueueResponse,
+)
+def get_project_work_item_integration_arbiter_report(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> PatchQueueResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    return _patch_queue_response(repository, work_item_id, plan_id or work_item.current_plan_id)
+
+
 @router.get(
     "/projects/{project_id}/work-items/{work_item_id}/delivery-report",
     response_model=WorkItemDeliveryReportResponse,
@@ -10356,7 +10392,7 @@ def preview_project_work_item_plan_materialization(
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
-    request: MaterializeWorkItemPlanRequest | None = Body(default=None),
+    request: Annotated[MaterializeWorkItemPlanRequest | None, Body()] = None,
 ) -> PreviewWorkItemPlanMaterializationResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or MaterializeWorkItemPlanRequest()
@@ -10445,7 +10481,7 @@ def materialize_project_work_item_plan(
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
-    request: MaterializeWorkItemPlanRequest | None = Body(default=None),
+    request: Annotated[MaterializeWorkItemPlanRequest | None, Body()] = None,
 ) -> MaterializeWorkItemPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or MaterializeWorkItemPlanRequest()
@@ -10480,7 +10516,7 @@ async def start_project_work_item_plan_execution(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
-    request: WorkItemPlanExecutionStartRequest | None = Body(default=None),
+    request: Annotated[WorkItemPlanExecutionStartRequest | None, Body()] = None,
 ) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or WorkItemPlanExecutionStartRequest()
@@ -10595,7 +10631,7 @@ async def retry_project_work_item_plan_execution(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
-    request: WorkItemPlanExecutionRetryRequest | None = Body(default=None),
+    request: Annotated[WorkItemPlanExecutionRetryRequest | None, Body()] = None,
 ) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or WorkItemPlanExecutionRetryRequest()
@@ -10663,7 +10699,7 @@ async def start_ready_project_work_item_plan_execution(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
-    request: StartReadyMaterializedPlanRequest | None = Body(default=None),
+    request: Annotated[StartReadyMaterializedPlanRequest | None, Body()] = None,
 ) -> StartReadyMaterializedPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or StartReadyMaterializedPlanRequest()

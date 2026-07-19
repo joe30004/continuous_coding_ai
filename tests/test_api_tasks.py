@@ -1038,6 +1038,84 @@ def test_task_template_api_accepts_pipeline_template(sqlite_path):
     assert [step["step_key"] for step in body["pipeline_steps"]] == ["workflow_a", "workflow_b"]
 
 
+def test_work_item_patch_queue_endpoint_returns_empty_queue(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Patch Queue", "repo_path": "/repo/patch"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Patch queue", "description": "Queue patches"},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+
+    response = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/patch-queue")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["patchSets"] == []
+    assert body["pending"] == []
+    assert body["latestArbiterReport"] is None
+    assert plan_id
+
+
+def test_work_item_patch_queue_endpoint_returns_patch_sets_and_latest_report(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Patch Queue", "repo_path": "/repo/patch"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Patch queue", "description": "Queue patches"},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+    repository = TaskRepository(sqlite_path)
+    task_id = materialized["task_ids"][0]
+    patch_payload = {
+        "schemaVersion": 1,
+        "artifactType": "PATCH_SET",
+        "patchSet": {
+            "id": "patch-api",
+            "workItemId": work_item["id"],
+            "planId": plan_id,
+            "workPackageId": "pkg-api",
+            "producingTaskId": task_id,
+            "baseCommit": "abc123",
+            "status": "pending",
+            "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+            "diffArtifactPath": None,
+            "affectedPaths": ["app/api/routes.py"],
+            "addedTests": ["tests/test_api_tasks.py"],
+            "verificationCommands": ["python -m pytest tests/test_api_tasks.py"],
+            "verificationResult": {"passed": True},
+            "assumptions": [],
+            "integrationNotes": "API route patch.",
+            "riskLevel": "medium",
+            "specFreezeId": "spec-plan-v1",
+            "specVersion": 1,
+            "declaredSpecDrift": False,
+            "declaredSpecDriftReason": None,
+        },
+    }
+    repository.create_artifact(task_id, "PATCH_SET", "PatchSet", patch_payload)
+    old_report = repository.create_artifact(task_id, "INTEGRATION_ARBITER_REPORT", "Old", {"planId": plan_id, "old": True})
+    latest_report = repository.create_artifact(task_id, "INTEGRATION_ARBITER_REPORT", "Latest", {"planId": plan_id})
+
+    response = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/patch-queue")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [artifact["type"] for artifact in body["patchSets"]] == ["PATCH_SET"]
+    assert [artifact["id"] for artifact in body["pending"]] == [body["patchSets"][0]["id"]]
+    assert body["latestArbiterReport"]["id"] == latest_report.id
+    assert body["latestArbiterReport"]["id"] != old_report.id
+
+
 def test_task_delivery_report_api_returns_latest_report(sqlite_path):
     client = build_client(sqlite_path)
     _project, task = create_project_task(client)
@@ -2774,6 +2852,8 @@ def test_builtins_api_lists_metadata_and_config_schemas(sqlite_path):
         "builtin:git_checkout",
         "builtin:upload_artifact",
         "builtin:download_artifact",
+        "builtin:patch_set",
+        "builtin:integration_arbiter",
         "builtin:git_merge_worktree_branch",
         "builtin:create_pr",
         "builtin:delivery_report",

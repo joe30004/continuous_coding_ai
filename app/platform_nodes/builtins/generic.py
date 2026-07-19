@@ -612,6 +612,12 @@ def _render_template(value: str | None, state: TaskGraphState) -> str:
         "project.id": state["project"].get("id", ""),
         "project.name": state["project"].get("name", ""),
         "project.default_branch": state["project"].get("default_branch", ""),
+        "project.work_item_id": state["project"].get("work_item_id", ""),
+        "project.plan_id": state["project"].get("plan_id", ""),
+        "project.work_package_id": state["project"].get("work_package_id", ""),
+        "project.work_package_role": state["project"].get("work_package_role", ""),
+        "project.spec_freeze_id": state["project"].get("spec_freeze_id", ""),
+        "project.spec_version": state["project"].get("spec_version", ""),
     }
 
     def replace(match: re.Match[str]) -> str:

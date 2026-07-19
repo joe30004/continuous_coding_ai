@@ -188,6 +188,28 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Verification",
     )
     registry.register(
+        key="builtin:patch_set",
+        stage="IMPLEMENT",
+        artifact_type="PATCH_SET",
+        node_fn=platform.patch_set,
+        config_schema=platform.PatchSetConfig,
+        output_artifacts=("PATCH_SET",),
+        title="PatchSet",
+        description="Package implementation diff, affected paths, verification, and spec references for integration.",
+        category="Artifacts",
+    )
+    registry.register(
+        key="builtin:integration_arbiter",
+        stage="VERIFY",
+        artifact_type="INTEGRATION_ARBITER_REPORT",
+        node_fn=platform.integration_arbiter,
+        config_schema=platform.IntegrationArbiterConfig,
+        output_artifacts=("INTEGRATION_ARBITER_REPORT",),
+        title="Integration Arbiter",
+        description="Validate upstream PatchSets and produce semi-automatic integration guidance.",
+        category="Integration",
+    )
+    registry.register(
         key="builtin:delivery_report",
         stage="DELIVER",
         artifact_type="DELIVERY_REPORT",

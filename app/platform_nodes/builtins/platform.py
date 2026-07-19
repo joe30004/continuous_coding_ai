@@ -21,6 +21,13 @@ from app.graph.schemas import (
 from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_payload, preview_field
 from app.graph.verify_command import VERIFY_ACTIVE_ENV
 from app.platform_nodes.builtins import generic
+from app.services.patch_queue import (
+    INTEGRATION_ARBITER_REPORT_ARTIFACT_TYPE,
+    PATCH_SET_ARTIFACT_TYPE,
+    PATCH_SET_SCHEMA_VERSION,
+    build_integration_arbiter_report,
+    validate_patch_set_artifact,
+)
 
 SENSITIVE_KEY_PARTS = (
     "token",
@@ -250,6 +257,35 @@ class DiffReviewPackageConfig(BaseModel):
     )
     max_notable_diffs: int = Field(default=20, ge=1, le=100)
     max_diff_chars: int = Field(default=12000, ge=0, le=50000)
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class PatchSetConfig(BaseModel):
+    source_node: str | None = None
+    verify_node: str | None = None
+    review_node: str | None = None
+    work_package_id: str | None = None
+    plan_id: str | None = None
+    spec_freeze_id: str | None = None
+    spec_version: int | None = None
+    base_commit: str | None = None
+    status: Literal["pending", "ready_to_apply", "needs_repair", "rejected"] = "pending"
+    risk_level: Literal["low", "medium", "high"] = "medium"
+    verification_commands: list[str] = Field(default_factory=list)
+    assumptions: list[str] = Field(default_factory=list)
+    integration_notes: str | None = None
+    declared_spec_drift: bool = False
+    declared_spec_drift_reason: str | None = None
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class IntegrationArbiterConfig(BaseModel):
+    plan_id: str | None = None
+    spec_freeze_id: str | None = None
+    frozen_path_patterns: list[str] = Field(default_factory=list)
+    require_same_base_commit: bool = True
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1281,6 +1317,184 @@ def _compact_delivery_result(artifact: dict[str, Any] | None, keys: tuple[str, .
     return {key: payload.get(key) for key in keys if key in payload}
 
 
+def patch_set(
+    state: TaskGraphState,
+    config: PatchSetConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    implementation_artifact = _latest_artifact_by_node_or_type(
+        state,
+        config.source_node,
+        ("IMPLEMENT_RESULT", "DIFF_PREVIEW"),
+    )
+    verification_artifact = _latest_artifact_by_node_or_type(
+        state,
+        config.verify_node,
+        ("VERIFY_RESULT", "TEST_RESULT"),
+    )
+    review_artifact = _latest_artifact_by_node_or_type(
+        state,
+        config.review_node,
+        ("AGENT_REVIEW_RESULT", "DIFF_REVIEW_PACKAGE"),
+    )
+    worktree_artifact = _latest_artifact_of_type(state, "WORKTREE_CREATED")
+    implementation_payload = _artifact_payload_dict(implementation_artifact)
+    verification_payload = _artifact_payload_dict(verification_artifact)
+    review_payload = _artifact_payload_dict(review_artifact)
+    worktree_payload = _artifact_payload_dict(worktree_artifact)
+    project = state.get("project", {})
+
+    diff = implementation_payload.get("diff")
+    affected_paths = _dedupe_strings(
+        [
+            *_string_list(implementation_payload.get("files_touched")),
+            *_string_list(implementation_payload.get("files")),
+            *_string_list(implementation_payload.get("changed_files")),
+        ]
+    )
+    added_tests = [
+        path
+        for path in affected_paths
+        if path.replace("\\", "/").startswith("tests/") or Path(path).name.startswith("test_")
+    ]
+    command = verification_payload.get("command")
+    argv = verification_payload.get("argv")
+    verification_commands = list(config.verification_commands)
+    if not verification_commands:
+        if isinstance(command, str) and command:
+            verification_commands.append(command)
+        elif isinstance(argv, list) and argv:
+            verification_commands.append(" ".join(str(item) for item in argv))
+    verification_summary = verification_payload.get("summary")
+    if not isinstance(verification_summary, str):
+        verification_summary = "verification passed" if verification_payload.get("passed") else "verification result recorded"
+
+    work_package_id = _first_non_empty(
+        generic._render_template(config.work_package_id, state) if config.work_package_id else None,
+        project.get("work_package_id"),
+        project.get("workPackageId"),
+        state["task_id"],
+    )
+    plan_id = _first_non_empty(
+        generic._render_template(config.plan_id, state) if config.plan_id else None,
+        project.get("plan_id"),
+        project.get("planId"),
+    )
+    base_commit = _first_non_empty(
+        generic._render_template(config.base_commit, state) if config.base_commit else None,
+        worktree_payload.get("base_commit"),
+        worktree_payload.get("baseCommit"),
+        project.get("base_commit"),
+    )
+    spec_freeze_id = _first_non_empty(
+        generic._render_template(config.spec_freeze_id, state) if config.spec_freeze_id else None,
+        project.get("spec_freeze_id"),
+        project.get("specFreezeId"),
+    )
+    spec_version = config.spec_version or _int_or_none(project.get("spec_version")) or _int_or_none(project.get("specVersion"))
+    patch_set_id = f"patch-{work_package_id}-{state['task_id']}"
+    payload = {
+        "schemaVersion": PATCH_SET_SCHEMA_VERSION,
+        "artifactType": PATCH_SET_ARTIFACT_TYPE,
+        "patchSet": {
+            "id": patch_set_id,
+            "workItemId": _first_non_empty(project.get("work_item_id"), project.get("workItemId")) or "",
+            "planId": plan_id or "",
+            "workPackageId": work_package_id or "",
+            "producingTaskId": state["task_id"],
+            "baseCommit": base_commit or "",
+            "status": config.status,
+            "diff": diff if isinstance(diff, str) and diff else None,
+            "diffArtifactPath": implementation_payload.get("diffArtifactPath"),
+            "affectedPaths": affected_paths,
+            "addedTests": added_tests,
+            "verificationCommands": verification_commands,
+            "verificationResult": {
+                "passed": verification_payload.get("passed"),
+                "summary": verification_summary,
+            }
+            if verification_artifact is not None
+            else None,
+            "assumptions": config.assumptions,
+            "integrationNotes": config.integration_notes
+            or review_payload.get("summary")
+            or "PatchSet produced by isolated implementation worker; apply only through Integration Arbiter.",
+            "riskLevel": config.risk_level,
+            "specFreezeId": spec_freeze_id,
+            "specVersion": spec_version,
+            "declaredSpecDrift": config.declared_spec_drift,
+            "declaredSpecDriftReason": config.declared_spec_drift_reason,
+        },
+    }
+    _model, issues = validate_patch_set_artifact(payload)
+    if any(issue.get("severity") == "error" for issue in issues):
+        raise ValueError(f"Invalid PatchSet artifact: {issues}")
+    next_state = _append_artifact(
+        state,
+        stage="IMPLEMENT",
+        artifact_type=PATCH_SET_ARTIFACT_TYPE,
+        name="PatchSet",
+        payload=_artifact_payload(
+            stage="IMPLEMENT",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Produced PatchSet {patch_set_id} for Integration Arbiter.",
+            ui_title="PatchSet",
+            values={**payload, "validationIssues": issues},
+            preview_fields=[
+                preview_field("PatchSet", patch_set_id),
+                preview_field("Files", len(affected_paths)),
+                preview_field("Risk", config.risk_level),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
+def integration_arbiter(
+    state: TaskGraphState,
+    config: IntegrationArbiterConfig,
+    _runtime: dict[str, Any],
+) -> TaskGraphState:
+    project = state.get("project", {})
+    plan_id = _first_non_empty(
+        generic._render_template(config.plan_id, state) if config.plan_id else None,
+        project.get("plan_id"),
+        project.get("planId"),
+    )
+    spec_freeze_id = _first_non_empty(
+        generic._render_template(config.spec_freeze_id, state) if config.spec_freeze_id else None,
+        project.get("spec_freeze_id"),
+        project.get("specFreezeId"),
+    )
+    report = build_integration_arbiter_report(
+        state["artifacts"],
+        work_item_id=_first_non_empty(project.get("work_item_id"), project.get("workItemId")),
+        plan_id=plan_id,
+        spec_freeze_id=spec_freeze_id,
+        frozen_path_patterns=config.frozen_path_patterns,
+        require_same_base_commit=config.require_same_base_commit,
+    )
+    next_state = _append_artifact(
+        state,
+        stage="VERIFY",
+        artifact_type=INTEGRATION_ARBITER_REPORT_ARTIFACT_TYPE,
+        name="Integration Arbiter report",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary=f"Generated integration arbiter report for {len(report['patchSets'])} PatchSet(s).",
+            ui_title="Integration Arbiter report",
+            values=report,
+            preview_fields=[
+                preview_field("PatchSets", len(report["patchSets"])),
+                preview_field("Conflicts", len(report["conflicts"])),
+                preview_field("Spec drift", len(report["specDrift"])),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
 def delivery_report(
     state: TaskGraphState,
     config: DeliveryReportConfig,
@@ -1598,6 +1812,37 @@ def _latest_artifact_of_type(state: TaskGraphState, artifact_type: str) -> dict[
         if artifact.get("type") == artifact_type:
             return artifact
     return None
+
+
+def _latest_artifact_by_node_or_type(
+    state: TaskGraphState,
+    node_id: str | None,
+    artifact_types: tuple[str, ...],
+) -> dict[str, Any] | None:
+    for artifact in reversed(state["artifacts"]):
+        payload = _artifact_payload_dict(artifact)
+        if node_id and payload.get("node_id") == node_id:
+            return artifact
+        if artifact.get("type") in artifact_types:
+            return artifact
+    return None
+
+
+def _first_non_empty(*values: Any) -> str | None:
+    for value in values:
+        if value is None:
+            continue
+        text = str(value).strip()
+        if text:
+            return text
+    return None
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None and str(value).strip() else None
+    except (TypeError, ValueError):
+        return None
 
 
 def _pr_source_artifacts(state: TaskGraphState) -> dict[str, int | None]:

@@ -723,6 +723,16 @@ class TaskDetailResponse(BaseModel):
     workflow_node_runs: list[WorkflowNodeRunResponse] = Field(default_factory=list)
 
 
+class PatchQueueResponse(BaseModel):
+    patchSets: list[ArtifactResponse] = Field(default_factory=list)
+    pending: list[ArtifactResponse] = Field(default_factory=list)
+    readyToApply: list[ArtifactResponse] = Field(default_factory=list)
+    needsRepair: list[ArtifactResponse] = Field(default_factory=list)
+    rejected: list[ArtifactResponse] = Field(default_factory=list)
+    latestArbiterReport: ArtifactResponse | None = None
+    validationIssues: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class StartTaskResponse(BaseModel):
     task_id: str
     workflow_id: str

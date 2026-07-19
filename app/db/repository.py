@@ -4561,7 +4561,7 @@ class TaskRepository:
         if requires_execution_plan and execution_plan is None:
             downgrade_reasons.append("execution_plan_missing_legacy_plan")
         if requires_patch_queue:
-            downgrade_reasons.append("patch_queue_not_implemented_phase_00")
+            downgrade_reasons.append("patch_queue_artifact_mode_phase_07")
         downgrade_reasons.append("materialization_only_phase_00")
         return ParallelizationPolicySnapshot(
             schema_version=1,
@@ -4687,6 +4687,17 @@ class TaskRepository:
             execution_plan_hints["role"] = spec.work_package_role
         if spec.source_plan_step_ids and not execution_plan_hints.get("sourceStepIds"):
             execution_plan_hints["sourceStepIds"] = list(spec.source_plan_step_ids)
+        raw_plan = detail.plan.raw_plan if isinstance(detail.plan.raw_plan, dict) else {}
+        spec_freeze = raw_plan.get("specFreeze") if isinstance(raw_plan.get("specFreeze"), dict) else None
+        if isinstance(spec_freeze, dict):
+            if not execution_plan_hints.get("specFreezeId"):
+                execution_plan_hints["specFreezeId"] = spec_freeze.get("id")
+            if not execution_plan_hints.get("specVersion"):
+                execution_plan_hints["specVersion"] = spec_freeze.get("version")
+            execution_hints["specFreezeId"] = spec_freeze.get("id")
+            execution_hints["specVersion"] = spec_freeze.get("version")
+        policy = self._build_parallelization_policy_snapshot(detail, mode=mode, execution_plan=execution_plan)
+        execution_hints["requiresPatchQueue"] = bool(policy.requires_patch_queue)
         if execution_plan is not None:
             if not execution_plan_hints.get("schemaVersion"):
                 execution_plan_hints["schemaVersion"] = execution_plan.get("schemaVersion")
@@ -4726,6 +4737,9 @@ class TaskRepository:
         execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan) or {}
         wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
         metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+        raw_plan = detail.plan.raw_plan if isinstance(detail.plan.raw_plan, dict) else {}
+        spec_freeze = raw_plan.get("specFreeze") if isinstance(raw_plan.get("specFreeze"), dict) else None
+        policy = self._build_parallelization_policy_snapshot(detail, mode="execution_plan", execution_plan=execution_plan)
         max_parallel = _positive_int(execution_plan.get("maxParallelism"))
         execution_plan_payload = {
             "schemaVersion": execution_plan.get("schemaVersion"),
@@ -4739,6 +4753,9 @@ class TaskRepository:
         }
         if max_parallel is not None:
             execution_plan_payload["maxParallelism"] = max_parallel
+        if isinstance(spec_freeze, dict):
+            execution_plan_payload["specFreezeId"] = spec_freeze.get("id")
+            execution_plan_payload["specVersion"] = spec_freeze.get("version")
         if metadata:
             execution_plan_payload["metadata"] = metadata
         return {
@@ -4752,7 +4769,11 @@ class TaskRepository:
             },
             "humanGateRequired": bool(package.get("humanGateRequired", False)),
             "workPackageId": package_id,
+            "workPackageRole": package.get("role"),
             "parallelGroup": package.get("parallelGroup"),
+            "requiresPatchQueue": bool(policy.requires_patch_queue),
+            "specFreezeId": spec_freeze.get("id") if isinstance(spec_freeze, dict) else None,
+            "specVersion": spec_freeze.get("version") if isinstance(spec_freeze, dict) else None,
         }
 
     def _execution_plan_package_link_type(self, package: dict[str, Any]) -> str:
@@ -4782,7 +4803,7 @@ class TaskRepository:
         if role == "verification":
             return "verification_autofix"
         if role == "integration":
-            return "development_implementation"
+            return "integration_merge"
         if role in {"spec", "planning"}:
             return "implementation_planning"
         return "development_implementation"

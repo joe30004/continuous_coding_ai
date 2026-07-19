@@ -5,7 +5,7 @@ metadata:
   id: development_implementation
   version: 1
   name: 开发实现
-  description: 基于 requirement package 创建 worktree，完成实现、自测、review 并提交 feature branch。
+  description: 基于 requirement package 创建 worktree，完成实现、自测、review，并输出 PatchSet artifact 供 Integration Arbiter 半自动集成。
   category: engineering
   pinned: true
 
@@ -29,7 +29,7 @@ spec:
   phases:
     - id: implement
       name: 开发实现
-      description: 创建需求级 worktree，在隔离分支中实现、验证、审查并提交。
+      description: 创建需求级 worktree，在隔离分支中实现、验证、审查并输出 PatchSet。
       order: 1
 
   permissions:
@@ -83,6 +83,7 @@ spec:
 
           Follow the acceptance criteria and task dependencies.
           Add or update tests where appropriate.
+          In Patch Queue mode, do not mark the WorkItem delivered and do not merge directly; the final output is a PatchSet artifact for Integration Arbiter review.
         allowed_paths:
           - "app/**"
           - "src/**"
@@ -111,6 +112,7 @@ spec:
           {{ artifacts.requirement_breakdown.package }}
 
           Check correctness, missing acceptance criteria, test coverage, and merge risk.
+          Confirm the change is suitable to be represented as a PatchSet artifact for Integration Arbiter review.
         model: claude-opus-4-8
         effort: high
         include_paths:
@@ -119,16 +121,18 @@ spec:
           - "tests"
           - "DOCS"
 
-    - id: commit_feature_branch
-      uses: builtin:git_commit
+    - id: produce_patch_set
+      uses: builtin:patch_set
       phase: implement
       needs: [review]
       with:
-        cwd: "{{ artifacts.create_worktree.worktree_path }}"
-        message: "Implement {{ task.title }}"
-        timeout_seconds: 300
-
-    - id: deliver
-      uses: builtin:deliver
-      phase: implement
-      needs: [commit_feature_branch]
+        source_node: implement_in_worktree
+        verify_node: verify_in_worktree
+        review_node: review
+        work_package_id: "{{ project.work_package_id }}"
+        plan_id: "{{ project.plan_id }}"
+        spec_freeze_id: "{{ project.spec_freeze_id }}"
+        base_commit: "{{ artifacts.create_worktree.base_commit }}"
+        status: pending
+        risk_level: medium
+        integration_notes: "PatchSet produced by isolated implementation worker; apply only through Integration Arbiter."

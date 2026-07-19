@@ -10,7 +10,6 @@ from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     RESOURCE_LOCK_EXCLUSIVE,
-    ResourceLockConflictError,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CANCELLED,
     TASK_STATUS_DEAD_LETTER,
@@ -23,12 +22,11 @@ from app.db.repository import (
     TASK_STATUS_WAITING_FOR_APPROVAL,
     WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
-    WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
-    WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
     WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
+    ResourceLockConflictError,
     TaskRepository,
     current_timestamp,
 )
@@ -51,7 +49,10 @@ from app.graph.task_graph import (
 )
 from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
-from app.services.materialized_dag_scheduler import select_ready_materialized_work_item_tasks, start_ready_materialized_work_item_tasks
+from app.services.materialized_dag_scheduler import (
+    select_ready_materialized_work_item_tasks,
+    start_ready_materialized_work_item_tasks,
+)
 from app.workflows.compiler import next_node_after
 from app.workflows.isolation import (
     extract_path_tokens,
@@ -398,6 +399,29 @@ def _load_pipeline_initial_artifacts(repository: TaskRepository, workflow_run) -
     workflow_run_ids = _previous_workflow_run_ids(workflow_run.input)
     records = repository.list_artifacts_for_workflow_runs(workflow_run_ids)
     return _artifact_records_to_graph_artifacts(records)
+
+
+def _load_work_item_patch_queue_initial_artifacts(
+    repository: TaskRepository,
+    *,
+    work_item_id: str | None,
+    plan_id: str | None,
+    start_sequence: int,
+) -> list[dict]:
+    if not work_item_id or not plan_id:
+        return []
+    context = repository.get_work_item_execution_context(work_item_id, plan_id)
+    if context is None:
+        return []
+    records = [
+        artifact
+        for artifact in context.artifacts
+        if artifact.type in {"PATCH_SET", "INTEGRATION_ARBITER_REPORT"}
+    ]
+    return [
+        _artifact_record_to_graph_artifact(record, sequence=index)
+        for index, record in enumerate(records, start=start_sequence)
+    ]
 
 
 def _load_workflow_run_artifacts(repository: TaskRepository, workflow_run_id: str) -> list[dict]:
@@ -1395,6 +1419,24 @@ def _run_task_graph_for_workflow_run(
             "verify_timeout_seconds": settings.verify_timeout_seconds,
             "human_gate_decisions": _load_task_human_gate_decisions(repository, task_id),
         }
+        materialized_links = repository.list_materialized_task_links_for_task(task_id)
+        materialized_link = materialized_links[0] if materialized_links else None
+        execution_hints = repository.get_materialized_task_execution_hints(task_id) or {}
+        execution_plan_hints = execution_hints.get("executionPlan") if isinstance(execution_hints, dict) else None
+        if not isinstance(execution_plan_hints, dict):
+            execution_plan_hints = {}
+        if materialized_link is not None:
+            project_context.update(
+                {
+                    "work_item_id": materialized_link.work_item_id,
+                    "plan_id": materialized_link.plan_id,
+                    "work_package_id": execution_hints.get("workPackageId") or execution_plan_hints.get("workPackageId"),
+                    "work_package_role": execution_hints.get("workPackageRole") or execution_plan_hints.get("role"),
+                    "spec_freeze_id": execution_hints.get("specFreezeId") or execution_plan_hints.get("specFreezeId"),
+                    "spec_version": execution_hints.get("specVersion") or execution_plan_hints.get("specVersion"),
+                    "requires_patch_queue": bool(execution_hints.get("requiresPatchQueue")),
+                }
+            )
         if workflow_run.pipeline_step_order is not None:
             project_context.update(
                 {
@@ -1406,6 +1448,18 @@ def _run_task_graph_for_workflow_run(
             )
         if initial_artifacts is None:
             initial_artifacts = _load_pipeline_initial_artifacts(repository, workflow_run)
+            if workflow_definition.id == "integration_merge" or any(
+                node.uses == "builtin:integration_arbiter" for node in workflow.spec.nodes
+            ):
+                initial_artifacts = [
+                    *initial_artifacts,
+                    *_load_work_item_patch_queue_initial_artifacts(
+                        repository,
+                        work_item_id=project_context.get("work_item_id"),
+                        plan_id=project_context.get("plan_id"),
+                        start_sequence=len(initial_artifacts) + 1,
+                    ),
+                ]
         log_event(
             logger,
             "activity.run_task_graph_for_workflow_run.graph_started",

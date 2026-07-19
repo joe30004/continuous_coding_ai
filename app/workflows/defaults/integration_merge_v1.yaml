@@ -4,18 +4,18 @@ kind: Workflow
 metadata:
   id: integration_merge
   version: 1
-  name: 集成合并
-  description: 将 feature branch 合并回默认分支，并在合并后运行验证。
+  name: 集成仲裁
+  description: 读取上游 PatchSet artifacts，生成半自动集成顺序、冲突、漂移和验证报告；不自动合并。
   category: engineering
   pinned: true
 
 spec:
-  entrypoint: merge_to_main
+  entrypoint: arbiter
 
   phases:
     - id: integrate
-      name: 集成合并
-      description: 合并 feature branch，记录冲突并在合并后验证。
+      name: 集成仲裁
+      description: 聚合 PatchSet，检查冲突/spec drift，并输出 Integration Arbiter report。
       order: 1
 
   permissions:
@@ -25,24 +25,10 @@ spec:
         - argv: ["python"]
 
   nodes:
-    - id: merge_to_main
-      uses: builtin:git_merge_worktree_branch
+    - id: arbiter
+      uses: builtin:integration_arbiter
       phase: integrate
       with:
-        target_branch: "{{ project.default_branch }}"
-        source_branch: "{{ artifacts.commit_feature_branch.branch_name }}"
-        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
-        timeout_seconds: 300
-
-    - id: verify_after_merge
-      uses: builtin:run_verify
-      phase: integrate
-      needs: [merge_to_main]
-      with:
-        cwd: "{{ project.repo_path }}"
-        timeout_seconds: 600
-
-    - id: deliver
-      uses: builtin:deliver
-      phase: integrate
-      needs: [verify_after_merge]
+        plan_id: "{{ project.plan_id }}"
+        spec_freeze_id: "{{ project.spec_freeze_id }}"
+        require_same_base_commit: true

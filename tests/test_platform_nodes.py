@@ -210,6 +210,123 @@ def test_diff_review_package_tolerates_missing_artifacts(tmp_path):
 
 
 
+def test_patch_set_node_emits_patch_set_artifact(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update(
+        {
+            "work_item_id": "wi-1",
+            "plan_id": "plan-1",
+            "work_package_id": "pkg-api",
+            "spec_freeze_id": "spec-plan-1-v1",
+            "spec_version": 1,
+        }
+    )
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "WORKTREE_CREATED",
+            "name": "Worktree",
+            "payload": {"base_commit": "abc123"},
+        },
+        {
+            "sequence": 2,
+            "type": "IMPLEMENT_RESULT",
+            "name": "Implementation",
+            "payload": {
+                "node_id": "implement",
+                "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+                "files_touched": ["app/api/routes.py", "tests/test_api_tasks.py"],
+            },
+        },
+        {
+            "sequence": 3,
+            "type": "VERIFY_RESULT",
+            "name": "Verify",
+            "payload": {"node_id": "verify", "command": "python -m pytest tests/test_api_tasks.py", "passed": True},
+        },
+    ]
+
+    result = platform.patch_set(
+        state,
+        platform.PatchSetConfig(source_node="implement", verify_node="verify"),
+        {},
+    )
+
+    artifact = result["artifacts"][-1]
+    patch = artifact["payload"]["patchSet"]
+    assert artifact["type"] == "PATCH_SET"
+    assert patch["workItemId"] == "wi-1"
+    assert patch["planId"] == "plan-1"
+    assert patch["workPackageId"] == "pkg-api"
+    assert patch["baseCommit"] == "abc123"
+    assert patch["affectedPaths"] == ["app/api/routes.py", "tests/test_api_tasks.py"]
+    assert patch["addedTests"] == ["tests/test_api_tasks.py"]
+    assert patch["verificationResult"]["passed"] is True
+
+
+def test_patch_set_node_rejects_missing_base_commit(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update({"work_item_id": "wi-1", "plan_id": "plan-1", "work_package_id": "pkg-api"})
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "IMPLEMENT_RESULT",
+            "name": "Implementation",
+            "payload": {"diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n", "files_touched": ["app/api/routes.py"]},
+        }
+    ]
+
+    with pytest.raises(ValueError, match="Invalid PatchSet"):
+        platform.patch_set(state, platform.PatchSetConfig(), {})
+
+
+def test_integration_arbiter_node_emits_report(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update({"work_item_id": "wi-1", "plan_id": "plan-1"})
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "PATCH_SET",
+            "name": "API PatchSet",
+            "payload": {
+                "schemaVersion": 1,
+                "artifactType": "PATCH_SET",
+                "patchSet": {
+                    "id": "patch-api",
+                    "workItemId": "wi-1",
+                    "planId": "plan-1",
+                    "workPackageId": "pkg-api",
+                    "producingTaskId": "task-api",
+                    "baseCommit": "abc123",
+                    "status": "pending",
+                    "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+                    "diffArtifactPath": None,
+                    "affectedPaths": ["app/api/routes.py"],
+                    "addedTests": ["tests/test_api_tasks.py"],
+                    "verificationCommands": ["python -m pytest tests/test_api_tasks.py"],
+                    "verificationResult": {"passed": True},
+                    "assumptions": [],
+                    "integrationNotes": "API route patch.",
+                    "riskLevel": "medium",
+                    "specFreezeId": "spec-plan-1-v1",
+                    "specVersion": 1,
+                    "declaredSpecDrift": False,
+                    "declaredSpecDriftReason": None,
+                },
+            },
+        }
+    ]
+
+    result = platform.integration_arbiter(state, platform.IntegrationArbiterConfig(), {})
+
+    artifact = result["artifacts"][-1]
+    assert artifact["type"] == "INTEGRATION_ARBITER_REPORT"
+    assert artifact["payload"]["recommendedApplyOrder"] == ["patch-api"]
+    assert artifact["payload"]["targetedVerification"] == [
+        {"afterPatchSetId": "patch-api", "commands": ["python -m pytest tests/test_api_tasks.py"]}
+    ]
+
+
 def test_delivery_report_aggregates_required_artifacts(tmp_path):
     state = make_state(tmp_path)
     state["project"]["human_gate_decisions"] = [
