@@ -137,7 +137,7 @@ def _complexity(size: str) -> ComplexityAssessment:
 
 
 def test_repository_persists_work_item_and_rule_only_plan_without_execution_side_effects(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")
 
     work_item = repository.create_work_item(
@@ -335,7 +335,7 @@ def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_pat
 
 
 def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(project_id=project.id, title="Plan twice")
 
@@ -419,7 +419,7 @@ def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlit
 
 
 def test_repository_default_materialization_creates_one_task_per_plan_step(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(project_id=project.id, title="Default multi task")
     detail = repository.generate_rule_only_work_item_plan(work_item.id)
@@ -438,7 +438,71 @@ def test_repository_default_materialization_creates_one_task_per_plan_step(sqlit
     assert repeat.task_ids == result.task_ids
 
 
-    repository = TaskRepository(sqlite_path)
+def test_repository_global_skip_human_gates_materializes_without_gate_approval(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Implement planning persistence API",
+        description="Save work items, plans, and plan steps with approval flow.",
+    )
+
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    assert detail.plan.human_gates == []
+    assert repository.list_planning_approval_records(work_item.id, detail.plan.id) == []
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    assert repository.list_planning_approval_records(work_item.id, detail.plan.id) == []
+
+    result = repository.materialize_work_item_plan(work_item.id, approved.plan.id)
+
+    assert result.created is True
+    assert len(result.task_ids) == len(approved.steps)
+
+
+def test_repository_policy_based_low_risk_plan_has_no_human_gates(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Low risk plan")
+    runtime = MockAgentRuntime(complexity=_complexity("S"), plan=_concrete_work_item_plan(_complexity("S")))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    assert detail.plan.human_gates == []
+    assert repository.list_planning_approval_records(work_item.id, detail.plan.id) == []
+
+
+def test_repository_always_require_adds_human_gates_to_low_risk_plan(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Low risk gated plan")
+    runtime = MockAgentRuntime(complexity=_complexity("S"), plan=_concrete_work_item_plan(_complexity("S")))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    stages = {gate["stage"] for gate in detail.plan.human_gates if gate.get("required")}
+
+    assert "before_plan_acceptance" in stages
+    assert "before_materialization" in stages
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    with pytest.raises(WorkItemPlanConflictError, match="Required human gate"):
+        repository.materialize_work_item_plan(work_item.id, approved.plan.id)
+
+
+def test_repository_global_skip_ignores_existing_pending_human_gate(sqlite_path):
+    gated_repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
+    project = gated_repository.create_project("Planning", "/repo/planning")
+    work_item = gated_repository.create_work_item(project_id=project.id, title="Existing gated plan")
+    detail = gated_repository.generate_rule_only_work_item_plan(work_item.id)
+    gated_repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+
+    skip_repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    result = skip_repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+
+    assert result.created is True
+
+
+def test_repository_multi_task_materialization_creates_dependencies_and_updates_status(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(
         project_id=project.id,

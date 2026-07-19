@@ -1039,6 +1039,28 @@ class RuntimeLimitsResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+class WorkItemPlanningHumanGateConfigValues(BaseModel):
+    human_gate_mode: Literal["always_skip", "policy_based", "always_require"] = "policy_based"
+
+
+class HumanGatePolicyConfigValues(BaseModel):
+    work_item_planning: WorkItemPlanningHumanGateConfigValues = Field(
+        default_factory=WorkItemPlanningHumanGateConfigValues
+    )
+
+
+class UpdateHumanGatePolicyConfigRequest(HumanGatePolicyConfigValues):
+    pass
+
+
+class HumanGatePolicyConfigResponse(BaseModel):
+    path: str
+    exists: bool
+    config: HumanGatePolicyConfigValues
+    yaml_text: str
+    errors: list[str] = Field(default_factory=list)
+
+
 class ValidateBackendProfilesResponse(BaseModel):
     valid: bool
     profiles: dict[str, Any] = Field(default_factory=dict)

@@ -94,11 +94,17 @@ def build_client(
     temporal_dependency=None,
     settings_override=None,
     plan_generation_service=None,
+    planning_human_gate_mode=None,
 ) -> TestClient:
     init_db(sqlite_path)
     app = create_app()
-    app.dependency_overrides[get_settings] = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
-    app.dependency_overrides[get_repository] = lambda: ApiTestRepository(sqlite_path)
+    settings_dependency = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
+    app.dependency_overrides[get_settings] = settings_dependency
+    app.dependency_overrides[get_repository] = lambda: ApiTestRepository(
+        sqlite_path,
+        settings=settings_dependency(),
+        planning_human_gate_mode=planning_human_gate_mode,
+    )
     if plan_generation_service is not None:
         app.dependency_overrides[get_work_item_plan_generation_service] = lambda: plan_generation_service
     if override_temporal:
@@ -162,6 +168,57 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
     assert update.status_code == 200
     assert update.json()["limits"] == payload
     assert "code_task_isolation" in runtime_limits_path.read_text(encoding="utf-8")
+
+
+def test_human_gate_policy_api_reads_defaults_and_saves(sqlite_path, tmp_path):
+    policy_path = tmp_path / "human_gate_policy.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            human_gate_policy_config_path=str(policy_path),
+        ),
+    )
+
+    response = client.get("/human-gate-policy")
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["exists"] is False
+    assert payload["path"] == str(policy_path)
+    assert payload["config"]["work_item_planning"]["human_gate_mode"] == "policy_based"
+    assert "human_gate_mode: policy_based" in payload["yaml_text"]
+    assert payload["errors"] == []
+
+    save_response = client.put(
+        "/human-gate-policy",
+        json={"work_item_planning": {"human_gate_mode": "always_skip"}},
+    )
+
+    assert save_response.status_code == 200
+    saved = save_response.json()
+    assert saved["exists"] is True
+    assert saved["config"]["work_item_planning"]["human_gate_mode"] == "always_skip"
+    assert client.get("/human-gate-policy").json()["config"] == saved["config"]
+    assert "human_gate_mode: always_skip" in policy_path.read_text(encoding="utf-8")
+
+
+def test_human_gate_policy_api_rejects_invalid_mode(sqlite_path, tmp_path):
+    policy_path = tmp_path / "human_gate_policy.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            human_gate_policy_config_path=str(policy_path),
+        ),
+    )
+
+    response = client.put(
+        "/human-gate-policy",
+        json={"work_item_planning": {"human_gate_mode": "sometimes"}},
+    )
+
+    assert response.status_code == 422
 
 
 def create_project_task(
@@ -263,7 +320,7 @@ def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
 
 
 def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_path):
-    client = build_client(sqlite_path)
+    client = build_client(sqlite_path, planning_human_gate_mode="always_require")
     project, work_item = create_project_work_item(client)
     assert work_item["status"] == "draft"
     assert work_item["project_id"] == project["id"]
@@ -390,7 +447,7 @@ def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_pa
 
 
 def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_path):
-    client = build_client(sqlite_path)
+    client = build_client(sqlite_path, planning_human_gate_mode="always_require")
     project = client.post(
         "/projects",
         json={"name": "Planning Project", "repo_path": "/repo/planning"},
@@ -1958,6 +2015,15 @@ def test_ui_prototype_renders(sqlite_path):
     assert "loadRuntimeLimits" in response.text
     assert "saveRuntimeLimits" in response.text
     assert "/runtime-limits" in response.text
+    assert "WorkItem Human Gate Policy" in response.text
+    assert "planning-human-gate-mode" in response.text
+    assert "loadHumanGatePolicy" in response.text
+    assert "saveHumanGatePolicy" in response.text
+    assert "/human-gate-policy" in response.text
+    assert "always_skip" in response.text
+    assert "policy_based" in response.text
+    assert "always_require" in response.text
+    assert "WorkItem planning gates only" in response.text
     assert "loadBackendProfiles" in response.text
     assert "validateBackendProfiles" in response.text
     assert "saveBackendProfiles" in response.text

@@ -1,8 +1,11 @@
 from dataclasses import replace
+from typing import Literal
 
 from .localization import planning_messages
 from .planning_policy import default_planning_policy
 from .types import HumanGateDraft, HumanGateStage, PlanDraft, PlanningPolicy, RequirementSize
+
+PlanningHumanGateMode = Literal["always_skip", "policy_based", "always_require"]
 
 _RISK_KEYWORDS_BY_STAGE: tuple[tuple[HumanGateStage, tuple[str, ...], str], ...] = (
     (
@@ -131,12 +134,16 @@ def apply_human_gate_policy(
     plan: PlanDraft,
     policy: PlanningPolicy | None = None,
     *,
+    human_gate_mode: PlanningHumanGateMode = "policy_based",
     materialization_requested: bool = False,
     fallback_used: str | None = None,
     fallback_reason_code: str | None = None,
     normalizer_auto_fixes: list[str] | None = None,
     language: str | None = None,
 ) -> PlanDraft:
+    if human_gate_mode == "always_skip":
+        return replace(plan, human_gates=[])
+
     resolved_policy = policy or default_planning_policy()
     messages = planning_messages(language)
     gates = list(plan.human_gates or [])
@@ -212,5 +219,17 @@ def apply_human_gate_policy(
     for stage, keywords, reason_key in _RISK_KEYWORDS_BY_STAGE:
         if any(keyword in risk_text for keyword in keywords):
             _append_gate(gates, stage=stage, reason=getattr(messages, reason_key))
+
+    if human_gate_mode == "always_require":
+        _append_gate(
+            gates,
+            stage="before_plan_acceptance",
+            reason=messages.human_gate_complexity_review,
+        )
+        _append_gate(
+            gates,
+            stage="before_materialization",
+            reason=messages.human_gate_materialization,
+        )
 
     return replace(plan, human_gates=merge_human_gates(gates))

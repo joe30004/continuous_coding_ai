@@ -32,6 +32,8 @@ from app.api.schemas import (
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
     FireAutomationRuleRequest,
+    HumanGatePolicyConfigResponse,
+    HumanGatePolicyConfigValues,
     HumanParticipationItemResponse,
     HumanParticipationResponse,
     MaterializeWorkItemPlanRequest,
@@ -64,6 +66,7 @@ from app.api.schemas import (
     TaskTemplateResponse,
     TemplateTaskStartResponse,
     UpdateBackendProfilesRequest,
+    UpdateHumanGatePolicyConfigRequest,
     UpdateProjectAgentRequest,
     UpdateRuntimeLimitsRequest,
     UpdateTaskTemplateRequest,
@@ -135,6 +138,12 @@ from app.platform_nodes.runtime_limits import (
     validate_runtime_limits_yaml,
     write_runtime_limits,
 )
+from app.work_item_human_gate_config import (
+    default_human_gate_policy_config,
+    read_human_gate_policy_config_text,
+    validate_human_gate_policy_config_yaml,
+    write_human_gate_policy_config,
+)
 from app.services.backlog_scheduler import run_backlog_scheduler_once
 from app.services.project_agent_starter import (
     ProjectAgentStartNotFoundError,
@@ -170,7 +179,7 @@ SettingsDep = Annotated[Settings, Depends(get_settings)]
 
 
 def get_repository(settings: SettingsDep) -> TaskRepository:
-    return TaskRepository(settings.sqlite_path)
+    return TaskRepository(settings.sqlite_path, settings=settings)
 
 
 RepositoryDep = Annotated[TaskRepository, Depends(get_repository)]
@@ -446,6 +455,19 @@ def runtime_limits_response(settings: Settings) -> RuntimeLimitsResponse:
         path=str(path),
         exists=exists,
         limits=RuntimeLimitsValues.model_validate(limits.model_dump(mode="json")),
+        yaml_text=yaml_text,
+        errors=errors,
+    )
+
+
+def human_gate_policy_config_response(settings: Settings) -> HumanGatePolicyConfigResponse:
+    path, exists, yaml_text = read_human_gate_policy_config_text(settings)
+    config, errors = validate_human_gate_policy_config_yaml(yaml_text)
+    resolved_config = config or default_human_gate_policy_config()
+    return HumanGatePolicyConfigResponse(
+        path=str(path),
+        exists=exists,
+        config=HumanGatePolicyConfigValues.model_validate(resolved_config.model_dump(mode="json")),
         yaml_text=yaml_text,
         errors=errors,
     )
@@ -2059,6 +2081,39 @@ def ui() -> str:
         <section class="panel stack">
           <div class="row">
             <div>
+              <h3>WorkItem Human Gate Policy</h3>
+              <p class="muted">
+                控制 WorkItem planning Human Gates；不会关闭运行时 Task / Temporal Human Gate。
+              </p>
+            </div>
+            <span id="human-gate-policy-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="human-gate-policy-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">作用范围</small>
+              <code>WorkItem planning gates only</code>
+            </div>
+          </div>
+          <label>Planning Human Gate 模式
+            <select id="planning-human-gate-mode">
+              <option value="policy_based">policy_based — 按风险策略判断</option>
+              <option value="always_skip">always_skip — 全局跳过 planning Human Gates</option>
+              <option value="always_require">always_require — 所有 Plan 都需要 planning Human Gates</option>
+            </select>
+          </label>
+          <div class="row">
+            <button id="save-human-gate-policy-button" type="button">保存 Human Gate 策略</button>
+            <button id="reload-human-gate-policy-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="human-gate-policy-result" class="validation-result"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <div>
               <h3>Local CLI Backend Profiles</h3>
               <p class="muted">
                 此配置文件属于本机信任边界；修改 profile 会影响所有通过该 profile 授权的 workflow 实际执行命令。
@@ -2529,6 +2584,7 @@ def ui() -> str:
       backends: [],
       backendProfiles: null,
       runtimeLimits: null,
+      humanGatePolicy: null,
       editableWorkflow: null,
       draftValidation: null,
       selectedWorkflowNodeId: null,
@@ -6050,6 +6106,63 @@ def ui() -> str:
       showMessage('Runtime limits 已保存。', 'ok');
     }
 
+    function humanGatePolicyModeLabel(mode) {
+      const labels = {
+        always_skip: '全局跳过 WorkItem planning Human Gates',
+        policy_based: '按风险策略判断',
+        always_require: '所有 WorkItem Plan 都需要 planning Human Gates',
+      };
+      return labels[mode] || mode || '-';
+    }
+
+    function humanGatePolicyResultHtml(result) {
+      if (!result) return '<p class="muted">加载后可保存 WorkItem planning Human Gate 策略。</p>';
+      const errors = result.errors || [];
+      if (errors.length) {
+        return `
+          <div class="message bad">Human Gate policy 配置无效，运行时将使用默认值。</div>
+          <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
+        `;
+      }
+      const mode = result.config?.work_item_planning?.human_gate_mode || 'policy_based';
+      return `
+        <div class="message ok">Human Gate policy 配置有效</div>
+        <p class="muted">当前模式：${escapeHtml(mode)} · ${escapeHtml(humanGatePolicyModeLabel(mode))}</p>
+      `;
+    }
+
+    function renderHumanGatePolicy() {
+      const data = state.humanGatePolicy;
+      const mode = data?.config?.work_item_planning?.human_gate_mode || 'policy_based';
+      document.querySelector('#human-gate-policy-path').textContent = data?.path || '-';
+      document.querySelector('#human-gate-policy-status').textContent = data
+        ? (data.exists ? '已保存' : '使用默认值')
+        : '未加载';
+      document.querySelector('#human-gate-policy-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
+      document.querySelector('#planning-human-gate-mode').value = mode;
+      document.querySelector('#human-gate-policy-result').innerHTML = humanGatePolicyResultHtml(data);
+    }
+
+    async function loadHumanGatePolicy() {
+      document.querySelector('#human-gate-policy-result').innerHTML = '<p class="muted">正在加载 Human Gate policy...</p>';
+      state.humanGatePolicy = await api('/human-gate-policy');
+      renderHumanGatePolicy();
+      renderWorkItemApprovals();
+    }
+
+    async function saveHumanGatePolicy() {
+      const mode = document.querySelector('#planning-human-gate-mode').value || 'policy_based';
+      state.humanGatePolicy = await api('/human-gate-policy', {
+        method: 'PUT',
+        body: JSON.stringify({
+          work_item_planning: { human_gate_mode: mode },
+        }),
+      });
+      renderHumanGatePolicy();
+      renderWorkItemApprovals();
+      showMessage('Human Gate policy 已保存。', 'ok');
+    }
+
     function backendProfilesResultHtml(result) {
       if (!result) return '<p class="muted">加载后可校验或保存配置。</p>';
       const errors = result.errors || [];
@@ -6653,13 +6766,18 @@ def ui() -> str:
         return;
       }
       const approvals = state.selectedWorkItemApprovals || [];
+      const planningGateMode = state.humanGatePolicy?.config?.work_item_planning?.human_gate_mode || null;
+      const planGates = state.selectedWorkItemPlanDetail?.plan?.human_gates || [];
+      const emptyApprovalMessage = planningGateMode === 'always_skip'
+        ? 'WorkItem planning Human Gates 已全局跳过；pending planning gate 不会阻塞物化。'
+        : (planGates.length ? '暂无审批记录。' : '当前 Plan 不需要 planning Human Gate。');
       target.innerHTML = `
         <section class="work-item-module">
           <div class="work-item-module-header">
             <div>
               <span class="work-item-module-kicker">Gate Review</span>
               <h3>审批记录 / Human Gates</h3>
-              <p class="muted">批准 pending gate 后才能继续物化。</p>
+              <p class="muted">${escapeHtml(planningGateMode === 'always_skip' ? emptyApprovalMessage : '批准 pending gate 后才能继续物化。')}</p>
             </div>
             <span class="badge neutral">${escapeHtml(approvals.length)} records</span>
           </div>
@@ -6682,7 +6800,7 @@ def ui() -> str:
                 ${(record.related_step_ids || []).length ? `<p class="muted">Related steps: ${escapeHtml(record.related_step_ids.join(', '))}</p>` : ''}
                 ${record.approval_status === 'PENDING' ? `<button type="button" data-work-item-gate-stage="${escapeHtml(record.gate_stage)}" ${state.workItemActionPending ? 'disabled' : ''}>批准 Gate</button>` : ''}
               </article>
-            `).join('') : '<p class="muted">暂无审批记录。</p>'}
+            `).join('') : `<p class="muted">${escapeHtml(emptyApprovalMessage)}</p>`}
           </div>
         </section>
       `;
@@ -8873,6 +8991,7 @@ def ui() -> str:
           await loadBackends();
         } else if (state.route === 'backend-profiles') {
           await loadRuntimeLimits();
+          await loadHumanGatePolicy();
           await loadBackendProfiles();
         } else if (state.route === 'tasks') {
           await loadProjects();
@@ -9097,6 +9216,8 @@ def ui() -> str:
       bindRequired('#reload-backend-profiles-button', 'click', loadBackendProfiles);
       bindRequired('#save-runtime-limits-button', 'click', saveRuntimeLimits);
       bindRequired('#reload-runtime-limits-button', 'click', loadRuntimeLimits);
+      bindRequired('#save-human-gate-policy-button', 'click', saveHumanGatePolicy);
+      bindRequired('#reload-human-gate-policy-button', 'click', loadHumanGatePolicy);
       bindRequired('#human-participation-refresh-button', 'click', () => loadHumanParticipation());
       bindRequired('#human-participation-filter', 'change', (event) => {
         state.humanParticipationFilter = event.target.value || 'ALL';
@@ -9185,6 +9306,26 @@ def update_runtime_limits(
             detail=str(exc),
         ) from exc
     return runtime_limits_response(settings)
+
+
+@router.get("/human-gate-policy", response_model=HumanGatePolicyConfigResponse)
+def get_human_gate_policy(settings: SettingsDep) -> HumanGatePolicyConfigResponse:
+    return human_gate_policy_config_response(settings)
+
+
+@router.put("/human-gate-policy", response_model=HumanGatePolicyConfigResponse)
+def update_human_gate_policy(
+    request: UpdateHumanGatePolicyConfigRequest,
+    settings: SettingsDep,
+) -> HumanGatePolicyConfigResponse:
+    try:
+        write_human_gate_policy_config(request.model_dump(mode="json"), settings)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return human_gate_policy_config_response(settings)
 
 
 @router.get("/backend-profiles", response_model=BackendProfilesResponse)
@@ -9625,7 +9766,11 @@ async def start_project_work_item_plan_generation_job(
         )
 
     def runner(progress_callback):
-        worker_repository = repository.__class__(repository.sqlite_path)
+        worker_repository = repository.__class__(
+            repository.sqlite_path,
+            settings=repository.settings,
+            planning_human_gate_mode=repository._planning_human_gate_mode_override,
+        )
         detail = worker_repository.generate_work_item_plan(work_item_id, progress_callback=progress_callback)
         return to_work_item_plan_detail_response(detail).model_dump(mode="json")
 

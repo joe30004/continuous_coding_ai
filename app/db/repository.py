@@ -12,7 +12,8 @@ from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from app.config import get_settings, resolve_app_path
+from app.config import Settings, get_settings, resolve_app_path
+from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.db.connection import open_connection
 from app.db.schema import (
     DEFAULT_PROJECT_BRANCH,
@@ -36,6 +37,7 @@ from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
     PlanStepDraft,
+    PlanningHumanGateMode,
     RequirementInput,
     apply_human_gate_policy,
     resolve_planning_language,
@@ -1929,8 +1931,21 @@ def _approval_request_from_row(row: Any) -> ApprovalRequestRecord:
 
 
 class TaskRepository:
-    def __init__(self, sqlite_path: str | None = None) -> None:
-        self.sqlite_path = resolve_app_path(sqlite_path or get_settings().sqlite_path)
+    def __init__(
+        self,
+        sqlite_path: str | None = None,
+        *,
+        settings: Settings | None = None,
+        planning_human_gate_mode: PlanningHumanGateMode | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.sqlite_path = resolve_app_path(sqlite_path or self.settings.sqlite_path)
+        self._planning_human_gate_mode_override = planning_human_gate_mode
+
+    def _planning_human_gate_mode(self) -> PlanningHumanGateMode:
+        if self._planning_human_gate_mode_override is not None:
+            return self._planning_human_gate_mode_override
+        return resolve_human_gate_policy_config(self.settings).work_item_planning.human_gate_mode
 
     def ensure_default_project(self) -> ProjectRecord:
         now = current_timestamp()
@@ -2249,10 +2264,12 @@ class TaskRepository:
                 final_plan = result.final_plan
                 traces = result.traces or []
             planning_language = resolve_planning_language(requirement.metadata, planning_context.metadata)
+            human_gate_mode = self._planning_human_gate_mode()
             draft_for_gates = replace(final_plan, validation=None)
             draft_for_gates = apply_human_gate_policy(
                 draft_for_gates,
-                materialization_requested=True,
+                human_gate_mode=human_gate_mode,
+                materialization_requested=human_gate_mode == "always_require",
                 language=planning_language,
             )
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
@@ -2910,6 +2927,10 @@ class TaskRepository:
             plan = _work_item_plan_from_row(plan_row)
             if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
                 raise WorkItemPlanConflictError("Only proposed work item plans can be approved")
+            has_acceptance_gate = any(
+                isinstance(gate, dict) and gate.get("required") and gate.get("stage") == "before_plan_acceptance"
+                for gate in plan.human_gates
+            )
             approval_cursor = connection.execute(
                 """
                 UPDATE planning_approval_records
@@ -2928,7 +2949,7 @@ class TaskRepository:
                     APPROVAL_STATUS_PENDING,
                 ),
             )
-            if approval_cursor.rowcount == 0:
+            if approval_cursor.rowcount == 0 and has_acceptance_gate:
                 connection.execute(
                     """
                     INSERT INTO planning_approval_records (
@@ -3291,6 +3312,8 @@ class TaskRepository:
         if detail.plan.open_questions:
             raise WorkItemPlanConflictError("Work item plan has unresolved open questions")
         _validate_persisted_work_item_plan_steps(detail.steps)
+        if self._planning_human_gate_mode() == "always_skip":
+            return
         required_gates = [gate for gate in detail.plan.human_gates if isinstance(gate, dict) and gate.get("required")]
         approval_rows = connection.execute(
             """

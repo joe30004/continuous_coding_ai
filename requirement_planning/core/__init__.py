@@ -2,7 +2,7 @@
 
 from .complexity_reconciler import reconcile_complexity
 from .complexity_scorer import score_complexity, size_for_score
-from .human_gate_policy import apply_human_gate_policy, merge_human_gates
+from .human_gate_policy import PlanningHumanGateMode, apply_human_gate_policy, merge_human_gates
 from .localization import (
     DEFAULT_PLANNING_LANGUAGE,
     SUPPORTED_PLANNING_LANGUAGES,
@@ -68,6 +68,7 @@ __all__ = [
     "PlanDecomposition",
     "PlanDraft",
     "PlanValidationError",
+    "PlanningHumanGateMode",
     "PlanningContext",
     "PlanningPolicy",
     "PlanStepDraft",
