@@ -11,7 +11,11 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from app.api import routes as api_routes
-from app.api.routes import get_repository, get_temporal_client, get_work_item_plan_generation_service
+from app.api.routes import (
+    get_repository,
+    get_temporal_client,
+    get_work_item_plan_generation_service,
+)
 from app.config import Settings, get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
@@ -319,7 +323,80 @@ def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
         assert status_response.json()["result"]["plan"]["id"] == completed["data"]["plan_id"]
 
 
-def test_project_work_item_plan_api_persists_approves_and_materializes(sqlite_path):
+def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Clarification Project", "repo_path": "/repo/clarification"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={
+            "title": "Build unclear game",
+            "description": "The platform and controls are tbd and unclear.",
+            "requester": "api-test",
+        },
+    ).json()
+    first_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert first_response.status_code == 200
+    first = first_response.json()
+    first_plan_id = first["plan"]["id"]
+    assert first["plan"]["open_questions"]
+
+    approve_first = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/approve",
+        json={"decided_by": "api-test"},
+    )
+    assert approve_first.status_code == 200
+    blocked_preview = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/preview-materialization"
+    )
+    assert blocked_preview.status_code == 409
+    assert "unresolved open questions" in blocked_preview.json()["detail"]
+
+    answers = [
+        {"question_index": index, "answer": f"Answer {index}: use desktop keyboard and Three.js."}
+        for index, _question in enumerate(first["plan"]["open_questions"])
+    ]
+    clarify_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/clarifications",
+        json={"answered_by": "api-test", "answers": answers},
+    )
+    assert clarify_response.status_code == 200
+    metadata = clarify_response.json()["metadata"]
+    assert metadata["planning"]["clarifications"]["answers"][0]["source_plan_id"] == first_plan_id
+
+    second_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert second_response.status_code == 200
+    second = second_response.json()
+    second_plan_id = second["plan"]["id"]
+    assert second_plan_id != first_plan_id
+    assert second["plan"]["version"] == first["plan"]["version"] + 1
+    assert second["plan"]["open_questions"] == []
+    assert second["work_item"]["current_plan_id"] == second_plan_id
+
+    stale_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/clarifications",
+        json={"answered_by": "api-test", "answers": answers},
+    )
+    assert stale_response.status_code == 409
+
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{second_plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{second_plan_id}/preview-materialization"
+    )
+    assert preview_response.status_code == 200
+    assert preview_response.json()["task_specs"]
+
+
+
     client = build_client(sqlite_path, planning_human_gate_mode="always_require")
     project, work_item = create_project_work_item(client)
     assert work_item["status"] == "draft"
@@ -2006,6 +2083,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/backends" in response.text
     assert "page-backend-profiles" in response.text
     assert "backend-profiles-text" in response.text
+    assert "page-human-gate-policy" in response.text
+    assert 'data-page="human-gate-policy"' in response.text
+    assert "WorkItem Human Gate 策略" in response.text
+    assert "Human Gate 策略" in response.text
     assert "runtime-limit-agent-backend-timeout" in response.text
     assert "runtime-limit-task-graph-timeout" in response.text
     assert "runtime-limit-max-code-tasks-per-project" in response.text
@@ -2037,6 +2118,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert 'data-route="builtins"' in response.text
     assert 'data-route="backends"' in response.text
     assert 'data-route="backend-profiles"' in response.text
+    assert 'data-route="human-gate-policy"' in response.text
     assert 'data-route="tasks"' in response.text
     assert 'data-route="human-participation"' in response.text
     assert 'data-route="logs"' in response.text
@@ -2051,6 +2133,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "work-item-title" in response.text
     assert "work-item-actions" in response.text
     assert "work-item-plan-detail" in response.text
+    assert "data-open-question-answer-index" in response.text
+    assert "data-work-item-plan-clarify-submit" in response.text
+    assert "/clarifications" in response.text
+    assert "submitWorkItemPlanClarifications" in response.text
     assert "work-item-plan-approvals" in response.text
     assert "work-item-materialization-preview" in response.text
     assert "work-item-materialized-tasks" in response.text
@@ -2156,6 +2242,7 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
         "builtins",
         "backends",
         "backend-profiles",
+        "human-gate-policy",
         "tasks",
         "work-items",
         "human-participation",

@@ -19,6 +19,7 @@ from app.api.schemas import (
     BackendProfilesResponse,
     BacklogItemResponse,
     BuiltinNodeResponse,
+    ClarifyWorkItemPlanRequest,
     CreateAutomationRuleRequest,
     CreateBacklogItemRequest,
     CreateProjectAgentRequest,
@@ -114,8 +115,8 @@ from app.db.repository import (
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
-    WorkItemNotFoundError,
     WorkItemMaterializationNotImplementedError,
+    WorkItemNotFoundError,
     WorkItemPlanConflictError,
     WorkItemPlanNotFoundError,
 )
@@ -137,12 +138,6 @@ from app.platform_nodes.runtime_limits import (
     read_runtime_limits_text,
     validate_runtime_limits_yaml,
     write_runtime_limits,
-)
-from app.work_item_human_gate_config import (
-    default_human_gate_policy_config,
-    read_human_gate_policy_config_text,
-    validate_human_gate_policy_config_yaml,
-    write_human_gate_policy_config,
 )
 from app.services.backlog_scheduler import run_backlog_scheduler_once
 from app.services.project_agent_starter import (
@@ -166,6 +161,12 @@ from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import TaskWorkflow
+from app.work_item_human_gate_config import (
+    default_human_gate_policy_config,
+    read_human_gate_policy_config_text,
+    validate_human_gate_policy_config_yaml,
+    write_human_gate_policy_config,
+)
 from app.workflows.loader import load_workflow_yaml_text, workflow_sha256
 from app.workflows.validator import WorkflowValidationError, validate_workflow
 
@@ -1619,6 +1620,9 @@ def ui() -> str:
         <a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">
           <span class="nav-icon">⌘</span><span class="nav-label">后端配置</span>
         </a>
+        <a class="nav-link" data-route="human-gate-policy" href="#/human-gate-policy">
+          <span class="nav-icon">✓</span><span class="nav-label">Human Gate 策略</span>
+        </a>
 
         <div class="nav-section-label">诊断</div>
         <a class="nav-link" data-route="logs" href="#/logs">
@@ -2081,39 +2085,6 @@ def ui() -> str:
         <section class="panel stack">
           <div class="row">
             <div>
-              <h3>WorkItem Human Gate Policy</h3>
-              <p class="muted">
-                控制 WorkItem planning Human Gates；不会关闭运行时 Task / Temporal Human Gate。
-              </p>
-            </div>
-            <span id="human-gate-policy-status" class="badge primary-soft">未加载</span>
-          </div>
-          <div class="detail-grid">
-            <div class="detail-item">
-              <small class="muted">配置文件路径</small>
-              <div id="human-gate-policy-path">-</div>
-            </div>
-            <div class="detail-item">
-              <small class="muted">作用范围</small>
-              <code>WorkItem planning gates only</code>
-            </div>
-          </div>
-          <label>Planning Human Gate 模式
-            <select id="planning-human-gate-mode">
-              <option value="policy_based">policy_based — 按风险策略判断</option>
-              <option value="always_skip">always_skip — 全局跳过 planning Human Gates</option>
-              <option value="always_require">always_require — 所有 Plan 都需要 planning Human Gates</option>
-            </select>
-          </label>
-          <div class="row">
-            <button id="save-human-gate-policy-button" type="button">保存 Human Gate 策略</button>
-            <button id="reload-human-gate-policy-button" type="button" class="secondary">Reload</button>
-          </div>
-          <div id="human-gate-policy-result" class="validation-result"></div>
-        </section>
-        <section class="panel stack">
-          <div class="row">
-            <div>
               <h3>Local CLI Backend Profiles</h3>
               <p class="muted">
                 此配置文件属于本机信任边界；修改 profile 会影响所有通过该 profile 授权的 workflow 实际执行命令。
@@ -2140,6 +2111,48 @@ def ui() -> str:
             <button id="reload-backend-profiles-button" type="button" class="secondary">Reload</button>
           </div>
           <div id="backend-profiles-result" class="validation-result"></div>
+        </section>
+      </section>
+
+      <section id="page-human-gate-policy" class="page" data-page="human-gate-policy" hidden>
+        <div class="page-header">
+          <div>
+            <h2>WorkItem Human Gate 策略</h2>
+            <p class="muted">控制当前项目 WorkItem planning 阶段是否需要人工确认；不影响运行时 Task / Temporal Human Gate。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>WorkItem Human Gate Policy</h3>
+              <p class="muted">
+                配置 WorkItem planning Human Gates 的全局模式。配置会写入当前项目的 human_gate_policy.yaml。
+              </p>
+            </div>
+            <span id="human-gate-policy-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="human-gate-policy-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">作用范围</small>
+              <code>WorkItem planning gates only</code>
+            </div>
+          </div>
+          <label>Planning Human Gate 模式
+            <select id="planning-human-gate-mode">
+              <option value="policy_based">policy_based — 按风险策略判断</option>
+              <option value="always_skip">always_skip — 全局跳过 planning Human Gates</option>
+              <option value="always_require">always_require — 所有 Plan 都需要 planning Human Gates</option>
+            </select>
+          </label>
+          <div class="row">
+            <button id="save-human-gate-policy-button" type="button">保存 Human Gate 策略</button>
+            <button id="reload-human-gate-policy-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="human-gate-policy-result" class="validation-result"></div>
         </section>
       </section>
 
@@ -2766,7 +2779,7 @@ def ui() -> str:
       const { route, parts } = routePartsFromHash();
       const allowedRoutes = [
         'overview', 'projects', 'project-agent', 'workflows', 'workflow-view', 'workflow-edit',
-        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'tasks', 'work-items', 'task-templates',
+        'builtins', 'builtin-detail', 'backends', 'backend-profiles', 'human-gate-policy', 'tasks', 'work-items', 'task-templates',
         'task-detail', 'task-delivery-report', 'human-participation', 'logs',
       ];
       if (!allowedRoutes.includes(route)) return 'overview';
@@ -6432,6 +6445,7 @@ def ui() -> str:
     function setWorkItemActionPending(isPending) {
       state.workItemActionPending = isPending;
       renderWorkItemActions();
+      renderWorkItemPlanDetail();
       renderWorkItemApprovals();
     }
 
@@ -6692,6 +6706,30 @@ def ui() -> str:
       `;
     }
 
+    function renderWorkItemOpenQuestions(plan) {
+      const openQuestions = plan.open_questions || [];
+      if (!openQuestions.length) return '';
+      const disabled = state.workItemActionPending ? 'disabled' : '';
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>Open questions / 待补全问题</strong>
+            <p class="muted">补全所有问题后会保存到当前 WorkItem，并在同一会话中重新生成新版 Plan。</p>
+          </div>
+          <div class="artifact-list">
+            ${openQuestions.map((question, index) => `
+              <label class="detail-item">
+                <small class="muted">Question ${escapeHtml(index + 1)}</small>
+                <div>${escapeHtml(typeof question === 'string' ? question : formatPayload(question))}</div>
+                <textarea data-open-question-answer-index="${escapeHtml(index)}" rows="3" placeholder="填写补充信息..." ${disabled}></textarea>
+              </label>
+            `).join('')}
+          </div>
+          <button type="button" data-work-item-plan-clarify-submit ${disabled}>提交补充信息并重新生成 Plan</button>
+        </div>
+      `;
+    }
+
     function renderWorkItemPlanDetail() {
       const target = document.querySelector('#work-item-plan-detail');
       if (!target) return;
@@ -6729,7 +6767,7 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">Steps</small><div>${escapeHtml((detail.steps || []).length)}</div></div>
           </div>
           <div class="callout"><strong>Requirement summary</strong><p>${escapeHtml(plan.requirement_summary)}</p></div>
-          ${(plan.open_questions || []).length ? `<div class="callout"><strong>Open questions</strong>${renderListItems(plan.open_questions)}</div>` : ''}
+          ${renderWorkItemOpenQuestions(plan)}
           ${(plan.risks || []).length ? `<div class="callout"><strong>Risks</strong>${renderListItems(plan.risks)}</div>` : ''}
           ${(plan.human_gates || []).length ? `<div class="callout"><strong>Human gates</strong>${renderListItems(plan.human_gates)}</div>` : ''}
           ${(plan.validation_errors || []).length ? `<div class="callout"><strong>Validation errors</strong>${renderListItems(plan.validation_errors)}</div>` : ''}
@@ -7357,6 +7395,53 @@ def ui() -> str:
       } finally {
         setWorkItemActionPending(false);
       }
+    }
+
+    async function submitWorkItemPlanClarifications() {
+      if (!state.selectedProjectId || !state.selectedWorkItemId) {
+        showMessage('请先选择 WorkItem。', 'warn');
+        return;
+      }
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      const openQuestions = state.selectedWorkItemPlanDetail?.plan?.open_questions || [];
+      if (!base || !planId || !openQuestions.length) {
+        showMessage('当前 Plan 没有待补全问题。', 'warn');
+        return;
+      }
+      const fields = [...document.querySelectorAll('[data-open-question-answer-index]')];
+      const answers = fields.map((field) => ({
+        question_index: Number.parseInt(field.dataset.openQuestionAnswerIndex, 10),
+        answer: field.value.trim(),
+      })).sort((left, right) => left.question_index - right.question_index);
+      if (answers.length !== openQuestions.length || answers.some((answer) => !answer.answer || Number.isNaN(answer.question_index))) {
+        showMessage('请补全所有 Open questions 后再提交。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      state.selectedWorkItemMaterializationPreview = null;
+      state.selectedWorkItemMaterializationPreviewError = null;
+      renderWorkItemMaterializationPreview();
+      try {
+        await api(`${base}/plans/${encodeURIComponent(planId)}/clarifications`, {
+          method: 'POST',
+          body: JSON.stringify({ answers, answered_by: 'ui' }),
+        });
+        showMessage('补充信息已保存，正在重新生成 Plan。', 'ok');
+        await startWorkItemPlanGenerationStream(base);
+      } catch (error) {
+        showMessage(`提交补充信息失败：${error.message}`, workItemMutationMessageKind(error));
+        setWorkItemActionPending(false);
+      }
+    }
+
+    function handleWorkItemPlanDetailClick(event) {
+      const button = event.target.closest('[data-work-item-plan-clarify-submit]');
+      if (!button) return;
+      event.preventDefault();
+      event.stopPropagation();
+      submitWorkItemPlanClarifications();
     }
 
     function handleWorkItemActionsClick(event) {
@@ -8991,8 +9076,9 @@ def ui() -> str:
           await loadBackends();
         } else if (state.route === 'backend-profiles') {
           await loadRuntimeLimits();
-          await loadHumanGatePolicy();
           await loadBackendProfiles();
+        } else if (state.route === 'human-gate-policy') {
+          await loadHumanGatePolicy();
         } else if (state.route === 'tasks') {
           await loadProjects();
           await loadWorkflows({ mode: 'list' });
@@ -9136,6 +9222,7 @@ def ui() -> str:
         renderWorkItemList();
       });
       bindRequired('#work-item-actions', 'click', handleWorkItemActionsClick);
+      bindRequired('#work-item-plan-detail', 'click', handleWorkItemPlanDetailClick);
       bindRequired('#work-item-plan-approvals', 'click', handleWorkItemApprovalsClick);
       bindRequired('#work-item-materialized-tasks', 'click', handleWorkItemMaterializedTasksClick);
       bindRequired('#refresh-work-items-button', 'click', () => loadWorkItems());
@@ -9878,6 +9965,34 @@ def get_project_work_item_plan_structure(
     if structure is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
     return WorkItemPlanStructureResponse(**structure)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/clarifications",
+    response_model=WorkItemResponse,
+)
+def clarify_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    request: ClarifyWorkItemPlanRequest,
+    repository: RepositoryDep,
+) -> WorkItemResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        work_item = repository.save_work_item_plan_clarifications(
+            work_item_id,
+            plan_id,
+            [answer.model_dump() for answer in request.answers],
+            answered_by=request.answered_by,
+        )
+    except (WorkItemNotFoundError, WorkItemPlanNotFoundError) as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_work_item_response(work_item)
 
 
 @router.post(

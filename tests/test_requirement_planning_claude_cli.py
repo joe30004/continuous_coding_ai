@@ -12,7 +12,10 @@ from requirement_planning.agents import (
     PlanningAgentTimeoutError,
     PlanningAgentUnavailableError,
 )
-from requirement_planning.agents.prompts import build_propose_plan_prompt
+from requirement_planning.agents.prompts import (
+    build_analyze_requirement_prompt,
+    build_propose_plan_prompt,
+)
 from requirement_planning.agents.runtime import ProposePlanInput
 from requirement_planning.agents.schemas import PLAN_DRAFT_SCHEMA
 from requirement_planning.core import (
@@ -91,6 +94,17 @@ def test_plan_generator_prompt_can_request_english_output():
     assert "English (en-US)" in prompt
     assert "Keep JSON keys" in prompt
 
+
+
+def test_planning_prompts_use_clarification_answers():
+    analyze_prompt = build_analyze_requirement_prompt()
+    propose_prompt = build_propose_plan_prompt()
+
+    assert "requirement.metadata.planning.clarifications.answers" in analyze_prompt
+    assert "previous plan open_questions" in analyze_prompt
+    assert "do not repeat" in analyze_prompt
+    assert "requirement.metadata.planning.clarifications.answers" in propose_prompt
+    assert "do not repeat an open_questions item" in propose_prompt
 
 
 def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):

@@ -125,6 +125,24 @@ class WorkItemPlanGenerationJobStatusResponse(BaseModel):
     error: str | None = None
 
 
+class WorkItemPlanClarificationAnswer(BaseModel):
+    question_index: int = Field(ge=0)
+    answer: str = Field(min_length=1, max_length=4000)
+
+    @field_validator("answer")
+    @classmethod
+    def strip_answer(cls, value: str) -> str:
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("answer must not be empty")
+        return stripped
+
+
+class ClarifyWorkItemPlanRequest(BaseModel):
+    answers: list[WorkItemPlanClarificationAnswer] = Field(min_length=1)
+    answered_by: str | None = Field(default=None, max_length=200)
+
+
 class RejectWorkItemPlanRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=1000)
     decided_by: str | None = Field(default=None, max_length=200)

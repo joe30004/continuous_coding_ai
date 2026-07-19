@@ -4,16 +4,15 @@ import hashlib
 import json
 import re
 import sqlite3
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from collections.abc import Callable
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from app.config import Settings, get_settings, resolve_app_path
-from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.db.connection import open_connection
 from app.db.schema import (
     DEFAULT_PROJECT_BRANCH,
@@ -23,6 +22,7 @@ from app.db.schema import (
 )
 from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
 from app.workflows.loader import (
     BUILTIN_WORKFLOW_PATHS,
@@ -32,16 +32,20 @@ from app.workflows.loader import (
 )
 from app.workflows.validator import validate_workflow
 from requirement_planning.adapters.claude_cli import ClaudeCliAgentRuntime
-from requirement_planning.agents import AgentRunTrace, PlanningAgentRuntime, plan_work_item_with_runtime
+from requirement_planning.agents import (
+    AgentRunTrace,
+    PlanningAgentRuntime,
+    plan_work_item_with_runtime,
+)
 from requirement_planning.agents.conversion import to_json_safe
 from requirement_planning.core import (
     FinalPlan,
-    PlanStepDraft,
     PlanningHumanGateMode,
+    PlanStepDraft,
     RequirementInput,
     apply_human_gate_policy,
-    resolve_planning_language,
     plan_requirement_rule_only,
+    resolve_planning_language,
     validate_plan,
 )
 
@@ -2201,6 +2205,103 @@ class TaskRepository:
             runtime=None,
             progress_callback=progress_callback,
         )
+
+    def save_work_item_plan_clarifications(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        answers: list[dict[str, Any]],
+        *,
+        answered_by: str | None = None,
+    ) -> WorkItemRecord:
+        if not answers:
+            raise ValueError("At least one clarification answer is required")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            work_item_row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if work_item_row is None:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            work_item = _work_item_from_row(work_item_row)
+            if work_item.status == WORK_ITEM_STATUS_PLANNING:
+                raise WorkItemPlanConflictError("Work item plan generation is already in progress")
+            plan_row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if plan_row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            if work_item.current_plan_id != plan_id:
+                raise WorkItemPlanConflictError("Clarifications can only be submitted for the current work item plan")
+            plan = _work_item_plan_from_row(plan_row)
+            open_questions = plan.open_questions or []
+            if not open_questions:
+                raise WorkItemPlanConflictError("Work item plan has no open questions to clarify")
+
+            answers_by_index: dict[int, str] = {}
+            for answer in answers:
+                try:
+                    question_index = int(answer.get("question_index"))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Clarification answer question_index must be an integer") from exc
+                if question_index < 0 or question_index >= len(open_questions):
+                    raise ValueError(f"Clarification answer question_index out of range: {question_index}")
+                if question_index in answers_by_index:
+                    raise ValueError(f"Duplicate clarification answer for question_index: {question_index}")
+                answer_text = str(answer.get("answer") or "").strip()
+                if not answer_text:
+                    raise ValueError("Clarification answer must not be empty")
+                answers_by_index[question_index] = answer_text
+            missing_indexes = sorted(set(range(len(open_questions))) - set(answers_by_index))
+            if missing_indexes:
+                missing = ", ".join(str(index) for index in missing_indexes)
+                raise ValueError(f"Clarification answers are required for every open question; missing: {missing}")
+
+            metadata = dict(work_item.metadata or {})
+            planning_metadata = metadata.get("planning")
+            if not isinstance(planning_metadata, dict):
+                planning_metadata = {}
+            clarifications = planning_metadata.get("clarifications")
+            if not isinstance(clarifications, dict):
+                clarifications = {}
+            existing_answers = clarifications.get("answers")
+            if not isinstance(existing_answers, list):
+                existing_answers = []
+            new_answers = [
+                {
+                    "source_plan_id": plan.id,
+                    "source_plan_version": plan.version,
+                    "question_index": question_index,
+                    "question": to_json_safe(open_questions[question_index]),
+                    "answer": answers_by_index[question_index],
+                    "answered_by": answered_by,
+                    "answered_at": now,
+                }
+                for question_index in sorted(answers_by_index)
+            ]
+            planning_metadata["clarifications"] = {
+                **clarifications,
+                "schema_version": 1,
+                "latest_source_plan_id": plan.id,
+                "answers": [*existing_answers, *new_answers],
+            }
+            metadata["planning"] = planning_metadata
+            connection.execute(
+                """
+                UPDATE work_items
+                SET metadata_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (_json_dumps(to_json_safe(metadata)), now, work_item_id),
+            )
+            updated_row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+        return _work_item_from_row(updated_row)
 
     def _generate_work_item_plan(
         self,

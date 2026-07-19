@@ -1,4 +1,9 @@
-from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY, RequirementInput, plan_requirement_rule_only, validate_plan
+from requirement_planning.core import (
+    AUTOMATION_IMPACT_HINTS_KEY,
+    RequirementInput,
+    plan_requirement_rule_only,
+    validate_plan,
+)
 
 
 def test_rule_only_planning_returns_valid_final_plan_without_agent_runtime():
@@ -29,6 +34,43 @@ def test_rule_only_metadata_can_request_english_output():
     assert plan.decomposition.steps[0].acceptance_criteria[0] == "The requested requirement is implemented and verified."
     assert plan.decomposition.steps[0].id == "step-1"
 
+
+
+def test_rule_only_clarification_metadata_resolves_unclear_points():
+    unclear = RequirementInput(title="Build unclear game", description="Controls are tbd and unclear.")
+    unclear_plan = plan_requirement_rule_only(unclear)
+    assert unclear_plan.open_questions
+
+    clarified = RequirementInput(
+        title="Build unclear game",
+        description="Controls are tbd and unclear.",
+        metadata={
+            "planning": {
+                "clarifications": {
+                    "schema_version": 1,
+                    "answers": [
+                        {
+                            "source_plan_id": "plan-1",
+                            "source_plan_version": 1,
+                            "question_index": 0,
+                            "question": unclear_plan.open_questions[0],
+                            "answer": "Use desktop keyboard controls and Three.js.",
+                            "answered_by": "tester",
+                            "answered_at": "2026-07-19T12:00:00+08:00",
+                        }
+                    ],
+                }
+            }
+        },
+    )
+    clarified_plan = plan_requirement_rule_only(clarified)
+
+    assert clarified_plan.open_questions == []
+    assert any(
+        "Previously answered clarification" in criterion
+        for step in clarified_plan.decomposition.steps
+        for criterion in step.acceptance_criteria
+    )
 
 
 def test_rule_only_generation_validates_representative_sizes():

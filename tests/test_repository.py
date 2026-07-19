@@ -334,6 +334,60 @@ def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_pat
         assert trace.final_score is not None
 
 
+def test_repository_work_item_plan_clarifications_drive_next_plan_version(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Build unclear game",
+        description="The platform and controls are tbd and unclear.",
+    )
+    first = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    assert first.plan.open_questions
+    with pytest.raises(ValueError, match="At least one"):
+        repository.save_work_item_plan_clarifications(work_item.id, first.plan.id, [])
+    with pytest.raises(ValueError, match="out of range"):
+        repository.save_work_item_plan_clarifications(
+            work_item.id,
+            first.plan.id,
+            [{"question_index": len(first.plan.open_questions), "answer": "Use desktop keyboard controls."}],
+        )
+
+    answers = [
+        {"question_index": index, "answer": f"Answer {index}: use desktop keyboard and Three.js."}
+        for index, _question in enumerate(first.plan.open_questions)
+    ]
+    clarified = repository.save_work_item_plan_clarifications(
+        work_item.id,
+        first.plan.id,
+        answers,
+        answered_by="tester",
+    )
+
+    stored_answers = clarified.metadata["planning"]["clarifications"]["answers"]
+    assert len(stored_answers) == len(first.plan.open_questions)
+    assert stored_answers[0]["source_plan_id"] == first.plan.id
+    assert stored_answers[0]["source_plan_version"] == 1
+    assert stored_answers[0]["answered_by"] == "tester"
+
+    second = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    assert second.plan.version == first.plan.version + 1
+    assert second.plan.id != first.plan.id
+    assert second.plan.open_questions == []
+    assert second.work_item.current_plan_id == second.plan.id
+    assert any(
+        "Previously answered clarification" in criterion
+        for step in second.steps
+        for criterion in step.acceptance_criteria
+    )
+    assert repository.get_work_item_plan(first.plan.id).open_questions == first.plan.open_questions
+
+    with pytest.raises(WorkItemPlanConflictError, match="current work item plan"):
+        repository.save_work_item_plan_clarifications(work_item.id, first.plan.id, answers, answered_by="tester")
+
+
 def test_repository_work_item_plan_versions_approve_reject_and_materialize(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
     project = repository.create_project("Planning", "/repo/planning")

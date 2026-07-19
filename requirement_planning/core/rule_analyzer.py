@@ -1,3 +1,5 @@
+from typing import Any
+
 from .localization import planning_messages, resolve_planning_language
 from .types import PlanningContext, RequirementAnalysis, RequirementInput
 
@@ -19,6 +21,32 @@ def _append_if_missing(values: list[str], value: str) -> None:
         values.append(value)
 
 
+def _clarification_answers_from_metadata(*metadata_values: dict[str, Any] | None) -> list[dict[str, Any]]:
+    answers: list[dict[str, Any]] = []
+    for metadata in metadata_values:
+        if not isinstance(metadata, dict):
+            continue
+        planning = metadata.get("planning")
+        if not isinstance(planning, dict):
+            continue
+        clarifications = planning.get("clarifications")
+        if not isinstance(clarifications, dict):
+            continue
+        raw_answers = clarifications.get("answers")
+        if not isinstance(raw_answers, list):
+            continue
+        for raw_answer in raw_answers:
+            if isinstance(raw_answer, dict) and str(raw_answer.get("answer") or "").strip():
+                answers.append(raw_answer)
+    return answers
+
+
+def _format_clarification_assumption(answer: dict[str, Any]) -> str:
+    question = answer.get("question")
+    question_text = question if isinstance(question, str) else "previous open question"
+    return f"Clarification: {question_text} -> {str(answer.get('answer') or '').strip()}"
+
+
 def analyze_requirement(
     input: RequirementInput,
     context: PlanningContext | None = None,
@@ -31,6 +59,10 @@ def analyze_requirement(
     )
     messages = planning_messages(resolved_language)
     text = "\n".join(part for part in (input.title, input.description) if part)
+    clarification_answers = _clarification_answers_from_metadata(
+        input.metadata,
+        context.metadata if context is not None else None,
+    )
     in_scope = [input.title]
     out_of_scope: list[str] = []
     assumptions: list[str] = []
@@ -45,6 +77,11 @@ def analyze_requirement(
         assumptions.append(messages.title_only_assumption)
         _append_if_missing(suggested_context_needs, messages.detailed_requirement_description)
 
+    if clarification_answers:
+        for clarification_answer in clarification_answers:
+            _append_if_missing(assumptions, _format_clarification_assumption(clarification_answer))
+        acceptance_criteria.append("Previously answered clarification questions are incorporated into the plan.")
+
     if _contains_any(text, _LOW_SCOPE_TERMS):
         _append_if_missing(risk_signals, "low_scope_change")
     if _contains_any(text, _STATE_RISK_TERMS):
@@ -58,7 +95,7 @@ def analyze_requirement(
     if _contains_any(text, _VERIFICATION_TERMS):
         _append_if_missing(risk_signals, "advanced_verification_needed")
         _append_if_missing(suggested_context_needs, messages.verification_context)
-    if _contains_any(text, _UNCLEAR_TERMS):
+    if _contains_any(text, _UNCLEAR_TERMS) and not clarification_answers:
         unclear_points.append(messages.unclear_requirement)
         acceptance_criteria.append(messages.unresolved_acceptance)
 
