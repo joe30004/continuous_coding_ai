@@ -43,8 +43,14 @@ from app.graph.task_graph import (
 )
 from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
 from app.workflows.compiler import next_node_after
-from app.workflows.isolation import extract_path_tokens, path_lock_specs_for_paths
+from app.workflows.isolation import (
+    extract_path_tokens,
+    materialized_hints_to_isolation_plan,
+    normalize_materialized_execution_hints,
+    resource_locks_for_isolation_plan,
+)
 from app.workflows.loader import load_workflow_yaml_text
 
 logger = get_logger(__name__)
@@ -248,40 +254,16 @@ def _resource_locks_for_isolation(
 ) -> list[dict[str, Any]]:
     isolation_config = getattr(runtime_limits, "code_task_isolation", None)
     lock_config = getattr(isolation_config, "locks", None)
-    configured = set(
-        getattr(lock_config, "exclusive_capabilities", [])
-        or _DEFAULT_EXCLUSIVE_CAPABILITIES
+    return resource_locks_for_isolation_plan(
+        project_id,
+        isolation,
+        module_lock_roots=getattr(lock_config, "module_lock_roots", ["app"]),
+        exact_path_locks=getattr(lock_config, "exact_path_locks", []),
+        case_sensitive=bool(getattr(lock_config, "path_case_sensitive", False)),
+        exclusive_capabilities=getattr(lock_config, "exclusive_capabilities", []) or _DEFAULT_EXCLUSIVE_CAPABILITIES,
+        predicted_paths=predicted_paths or [],
+        path_module_locks_enabled=bool(getattr(lock_config, "path_module_locks_enabled", True)),
     )
-    resource_locks = []
-    for capability in sorted(set(isolation.get("capability_locks") or [])):
-        if capability not in configured:
-            continue
-        resource_locks.append(
-            {
-                "resource_key": f"capability:{project_id}:{capability}",
-                "mode": RESOURCE_LOCK_EXCLUSIVE,
-                "reason": f"capability:{capability}",
-                "capability": capability,
-            }
-        )
-    if bool(isolation.get("code_modification")) and bool(
-        getattr(lock_config, "path_module_locks_enabled", True)
-    ):
-        case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
-        declared_paths = list(isolation.get("affected_paths") or [])
-        path_locks = path_lock_specs_for_paths(
-            [*declared_paths, *(predicted_paths or [])],
-            project_id=project_id,
-            module_lock_roots=getattr(lock_config, "module_lock_roots", ["app"]),
-            exact_path_locks=getattr(lock_config, "exact_path_locks", []),
-            case_sensitive=case_sensitive,
-        )
-        resource_locks.extend(path_locks)
-    deduped: dict[str, dict[str, Any]] = {}
-    for lock in resource_locks:
-        deduped.setdefault(str(lock.get("resource_key") or ""), lock)
-    deduped.pop("", None)
-    return [deduped[key] for key in sorted(deduped)]
 
 
 def _workflow_record_isolation_plan(
@@ -790,6 +772,9 @@ async def plan_task_execution(task_id: str) -> dict:
             raise ValueError(f"Task not found: {task_id}")
         runtime_limits = resolve_runtime_limits()
         graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
+        materialized_hints = normalize_materialized_execution_hints(
+            repository.get_materialized_task_execution_hints(task_id)
+        )
         steps = repository.list_task_pipeline_steps(task_id)
         if steps:
             step_plans = []
@@ -812,6 +797,10 @@ async def plan_task_execution(task_id: str) -> dict:
                     }
                 )
             task_isolation = _merge_isolation_plans([step["task_isolation"] for step in step_plans])
+            task_isolation = materialized_hints_to_isolation_plan(
+                materialized_hints,
+                fallback=task_isolation,
+            )
             is_code_modification = bool(task_isolation["code_modification"])
             result = {
                 "mode": "pipeline",
@@ -826,6 +815,10 @@ async def plan_task_execution(task_id: str) -> dict:
                 repository,
                 task.workflow_definition_id,
                 task.workflow_definition_version,
+            )
+            task_isolation = materialized_hints_to_isolation_plan(
+                materialized_hints,
+                fallback=task_isolation,
             )
             is_code_modification = bool(task_isolation["code_modification"])
             result = {
@@ -1708,6 +1701,60 @@ async def resolve_human_gate_decision(task_id: str, human_gate: dict, decision: 
     return {**result, "continue": False, "status": TASK_STATUS_NEEDS_HUMAN}
 
 
+async def _enqueue_materialized_plan_continuations_for_task(
+    repository: TaskRepository,
+    task_id: str,
+) -> dict[str, Any]:
+    links = repository.list_materialized_task_links_for_task(task_id)
+    plan_keys: list[tuple[str, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for link in links:
+        work_item = repository.get_work_item(link.work_item_id)
+        if work_item is None:
+            continue
+        key = (work_item.project_id, link.work_item_id, link.plan_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        plan_keys.append(key)
+    if not plan_keys:
+        return {"plan_count": 0, "enqueued_task_ids": [], "errors": []}
+
+    settings = get_settings()
+    enqueued_task_ids: list[str] = []
+    errors: list[str] = []
+    for project_id, work_item_id, plan_id in plan_keys:
+        try:
+            result = await start_ready_materialized_work_item_tasks(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                requested_by="auto_continuation",
+                repository=repository,
+                settings=settings,
+                temporal_client=None,
+                start_mode="enqueue",
+            )
+        except Exception as exc:  # noqa: BLE001 - continuation must not undo task finalization.
+            errors.append(f"{work_item_id}:{plan_id}:{exc}")
+            continue
+        enqueued_task_ids.extend(started.task_id for started in result.started)
+    payload = {
+        "plan_count": len(plan_keys),
+        "enqueued_task_ids": enqueued_task_ids,
+        "errors": errors,
+    }
+    if enqueued_task_ids or errors:
+        repository.append_event(
+            task_id,
+            "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED",
+            "Materialized plan continuation evaluated after task success",
+            payload,
+            idempotency_key=f"materialized-continuation:{task_id}:{','.join(enqueued_task_ids) or 'none'}",
+        )
+    return payload
+
+
 @activity.defn
 async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
     started_at = time.monotonic()
@@ -1737,11 +1784,13 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
             "Pipeline task completed successfully",
             event_payload,
         )
+        continuation = await _enqueue_materialized_plan_continuations_for_task(repository, task_id)
         finalized = {
             "task_id": task_id,
             "status": TASK_STATUS_SUCCEEDED,
             "artifact_count": artifact_count,
             "workflow_run_ids": workflow_run_ids,
+            "continuation": continuation,
             **(
                 {"delivery_report_artifact_id": latest_delivery_report.id}
                 if latest_delivery_report is not None
@@ -1841,7 +1890,8 @@ async def finalize_task(result: dict) -> dict:
                 "Task workflow completed successfully",
                 {"artifact_count": result.get("artifact_count", 0)},
             )
-            finalized_result = result
+            continuation = await _enqueue_materialized_plan_continuations_for_task(repository, task_id)
+            finalized_result = {**result, "continuation": continuation}
         else:
             repository.update_task_status(task_id, TASK_STATUS_FAILED)
             if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:

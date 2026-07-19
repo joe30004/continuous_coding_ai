@@ -532,6 +532,7 @@ CREATE TABLE IF NOT EXISTS work_item_task_links (
   link_type TEXT NOT NULL,
   source_plan_step_ids_json TEXT,
   materialization_key TEXT,
+  metadata_json TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
   FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
@@ -1496,6 +1497,9 @@ def _migrate_work_item_tables(connection) -> None:
           task_id TEXT NOT NULL,
           pipeline_step_id TEXT,
           link_type TEXT NOT NULL,
+          source_plan_step_ids_json TEXT,
+          materialization_key TEXT,
+          metadata_json TEXT,
           created_at TEXT NOT NULL,
           FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
           FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
@@ -1531,6 +1535,8 @@ def _migrate_work_item_tables(connection) -> None:
         connection.execute("ALTER TABLE work_item_task_links ADD COLUMN source_plan_step_ids_json TEXT")
     if not _table_has_column(connection, "work_item_task_links", "materialization_key"):
         connection.execute("ALTER TABLE work_item_task_links ADD COLUMN materialization_key TEXT")
+    if not _table_has_column(connection, "work_item_task_links", "metadata_json"):
+        connection.execute("ALTER TABLE work_item_task_links ADD COLUMN metadata_json TEXT")
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item "
         "ON work_item_task_links(work_item_id)"

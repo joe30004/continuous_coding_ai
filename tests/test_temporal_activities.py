@@ -12,6 +12,7 @@ from app.db.repository import (
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
+    TASK_STATUS_QUEUED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
@@ -216,6 +217,66 @@ async def test_plan_task_execution_returns_capability_lock_for_dependency_workfl
     ]
 
 
+async def test_plan_task_execution_prefers_materialized_structured_hints(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: fallback-path-workflow
+  version: 1
+  name: Fallback Path Workflow
+spec:
+  entrypoint: implement
+  isolation:
+    task_type: code
+    code_modification: true
+    affected_paths:
+      - app/api/routes.py
+  nodes:
+    - id: implement
+      uses: builtin:intake
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Structured package",
+        "Use persisted package hints.",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "fallback-path-workflow",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "executionPlan": {"workPackageId": "pkg-db"},
+                        "isolationHints": {
+                            "affectedPaths": ["app/db/repository.py"],
+                            "requiredCapabilities": ["database_schema"],
+                            "resourceLockHints": [
+                                {"capability": "release", "reason": "Release coordination"}
+                            ],
+                        },
+                        "humanGateRequired": False,
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["task_isolation"]["source"] == "materialized_work_package"
+    assert result["task_isolation"]["affected_paths"] == ["app/db/repository.py"]
+    keys = {lock["resource_key"] for lock in result["resource_locks"]}
+    assert f"path:{task.project_id}:app/db/**" in keys
+    assert f"path:{task.project_id}:app/api/**" not in keys
+    assert f"capability:{task.project_id}:database_schema" in keys
+    assert f"capability:{task.project_id}:release" in keys
+
+
 async def test_acquire_code_write_lock_rolls_back_acquired_locks_on_conflict(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     first_task = repository.create_task("First", "Implement first")
@@ -307,6 +368,65 @@ async def test_finalize_task_marks_succeeded_and_records_artifact_count(
     assert detail.task.status == TASK_STATUS_SUCCEEDED
     assert detail.events[-1].type == "TASK_SUCCEEDED"
     assert detail.events[-1].payload == {"artifact_count": 3}
+
+
+async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Implement scheduler continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.finalize_task(
+        {"task_id": upstream.task_id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 1}
+    )
+
+    assert result["continuation"]["enqueued_task_ids"] == [downstream.task_id]
+    assert repository.get_task(downstream.task_id).status == TASK_STATUS_QUEUED
+    assert repository.get_workflow_start_outbox(downstream.task_id) is not None
+    events = repository.get_task_detail(upstream.task_id).events
+    assert events[-1].type == "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED"
+
+
+async def test_finalize_task_does_not_continue_when_waiting_for_approval(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Human gated continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    linked = next(link for link in materialized.links if link.plan_step_id == approved.steps[0].id)
+    workflow_run = repository.create_workflow_run(task_id=linked.task_id, status=WORKFLOW_RUN_RUNNING)
+    patch_activity_repository(monkeypatch, sqlite_path)
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="Confirm",
+        stage="PLAN",
+        payload={"gate_type": "requirement_confirmation", "node_id": "confirm"},
+    )
+    activities.GraphProgressRecorder(repository, linked.task_id, workflow_run.id).record_artifact_completed(artifact)
+
+    await activities.finalize_task(
+        {
+            "task_id": linked.task_id,
+            "workflow_run_id": workflow_run.id,
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+
+    assert not any(repository.get_workflow_start_outbox(link.task_id) for link in materialized.links)
 
 
 async def test_finalize_task_marks_linked_backlog_item_succeeded(sqlite_path, monkeypatch):

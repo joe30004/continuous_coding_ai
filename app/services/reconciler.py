@@ -24,6 +24,7 @@ from app.db.repository import (
     WorkflowStartOutboxRecord,
 )
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
 from app.temporal_app.workflows import TaskWorkflow
 
 
@@ -36,6 +37,8 @@ class ReconcilerResult:
     resource_locks_expired: int = 0
     resource_lock_backlog_requeued: int = 0
     terminal_reconciled: int = 0
+    continuation_plans_scanned: int = 0
+    continuations_enqueued: int = 0
     errors: list[str] = field(default_factory=list)
 
 
@@ -264,6 +267,9 @@ async def reconcile_once(
                 status=backlog_status,
             )
 
+    continuation_plans_scanned = 0
+    continuations_enqueued = 0
+
     for workflow_run in repository.list_active_temporal_workflow_runs():
         try:
             description, described_run_id = await _describe_workflow(
@@ -287,6 +293,25 @@ async def reconcile_once(
             reason = f"Terminal workflow reconciliation failed for {workflow_run.id}: {exc}"
             errors.append(reason)
 
+    for candidate in repository.list_materialized_plans_with_ready_continuations(limit=50):
+        continuation_plans_scanned += 1
+        try:
+            result = await start_ready_materialized_work_item_tasks(
+                project_id=candidate.project_id,
+                work_item_id=candidate.work_item_id,
+                plan_id=candidate.plan_id,
+                requested_by="reconciler",
+                repository=repository,
+                settings=settings,
+                temporal_client=temporal_client,
+                start_mode="enqueue",
+            )
+            continuations_enqueued += len(result.started)
+        except Exception as exc:  # noqa: BLE001 - missed-trigger recovery must isolate per-plan failures.
+            errors.append(
+                f"Continuation reconciliation failed for {candidate.work_item_id}:{candidate.plan_id}: {exc}"
+            )
+
     return ReconcilerResult(
         started=started,
         acked=acked,
@@ -295,5 +320,7 @@ async def reconcile_once(
         resource_locks_expired=resource_locks_expired,
         resource_lock_backlog_requeued=resource_lock_backlog_requeued,
         terminal_reconciled=terminal_reconciled,
+        continuation_plans_scanned=continuation_plans_scanned,
+        continuations_enqueued=continuations_enqueued,
         errors=errors,
     )

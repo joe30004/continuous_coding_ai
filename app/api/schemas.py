@@ -275,12 +275,24 @@ class BlockedMaterializedTaskResponse(BaseModel):
     reason: str
     upstream_task_ids: list[str] | None = Field(default=None, alias="upstreamTaskIds")
     gate_stages: list[str] | None = Field(default=None, alias="gateStages")
+    resource_key: str | None = Field(default=None, alias="resourceKey")
+    conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
+    conflict_reason: str | None = Field(default=None, alias="conflictReason")
 
 
 class SkippedMaterializedTaskResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     task_id: str = Field(alias="taskId")
+    reason: str
+
+
+class PredictedMaterializedTaskConflictResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
+    resource_key: str = Field(alias="resourceKey")
     reason: str
 
 
@@ -295,6 +307,13 @@ class StartReadyMaterializedPlanResponse(BaseModel):
     skipped: list[SkippedMaterializedTaskResponse] = Field(default_factory=list)
     remaining_ready_count: int = Field(alias="remainingReadyCount")
     max_parallel: int | None = Field(default=None, alias="maxParallel")
+    effective_max_parallel: int | None = Field(default=None, alias="effectiveMaxParallel")
+    active_count: int = Field(default=0, alias="activeCount")
+    capacity: int | None = None
+    predicted_conflicts: list[PredictedMaterializedTaskConflictResponse] = Field(
+        default_factory=list,
+        alias="predictedConflicts",
+    )
     dry_run: bool = Field(default=False, alias="dryRun")
 
 

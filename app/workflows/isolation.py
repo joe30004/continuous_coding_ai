@@ -5,9 +5,22 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 RESOURCE_LOCK_EXCLUSIVE = "exclusive"
+RESOURCE_LOCK_SHARED = "shared"
+_DEFAULT_EXCLUSIVE_CAPABILITIES = {
+    "dependencies",
+    "database_schema",
+    "auth",
+    "ci_config",
+    "release",
+    "deployment",
+    "filesystem_write",
+    "package_install",
+    "database_migration",
+    "api_contract",
+}
 
 _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_@.\\/:-]+")
-_TRIM_CHARS = " \t\r\n`'\",;:!?)\]}>([{<"
+_TRIM_CHARS = " \t\r\n`'\",;:?)]}>([{<"
 _PATH_EXTENSIONS = {
     ".cfg",
     ".css",
@@ -255,3 +268,184 @@ def path_resource_keys_overlap(
     if left.project_id != right.project_id:
         return False
     return _patterns_overlap(left, right)
+
+
+def _list_from_payload(payload: dict[str, Any], *keys: str) -> list[Any]:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return value
+    return []
+
+
+def _bool_from_payload(payload: dict[str, Any], *keys: str) -> bool:
+    for key in keys:
+        if key in payload:
+            return bool(payload.get(key))
+    return False
+
+
+def normalize_materialized_execution_hints(payload: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(payload, dict):
+        return None
+    materialized = payload.get("materializedExecutionHints")
+    if isinstance(materialized, dict):
+        payload = materialized
+    isolation_payload = payload.get("isolationHints") if isinstance(payload.get("isolationHints"), dict) else {}
+    execution_plan = payload.get("executionPlan") if isinstance(payload.get("executionPlan"), dict) else {}
+    affected_paths = _list_from_payload(isolation_payload, "affectedPaths", "affected_paths")
+    required_capabilities = _list_from_payload(
+        isolation_payload,
+        "requiredCapabilities",
+        "required_capabilities",
+        "capabilityLocks",
+        "capability_locks",
+    )
+    resource_lock_hints = _list_from_payload(
+        isolation_payload,
+        "resourceLockHints",
+        "resource_lock_hints",
+    )
+    normalized: dict[str, Any] = {
+        "executionPlan": dict(execution_plan),
+        "isolationHints": {
+            "affectedPaths": list(affected_paths),
+            "requiredCapabilities": [str(item) for item in required_capabilities],
+            "resourceLockHints": list(resource_lock_hints),
+            "worktreeRequired": _bool_from_payload(isolation_payload, "worktreeRequired", "worktree_required"),
+            "branchRecommended": _bool_from_payload(isolation_payload, "branchRecommended", "branch_recommended"),
+        },
+        "humanGateRequired": _bool_from_payload(payload, "humanGateRequired", "human_gate_required"),
+    }
+    for key in ("workPackageId", "executionWaveId", "workPackageRole", "parallelGroup", "integrationRequired"):
+        if key in payload:
+            normalized[key] = payload.get(key)
+    return normalized
+
+
+def materialized_hints_to_isolation_plan(
+    hints: dict[str, Any] | None,
+    *,
+    fallback: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    base = dict(fallback or {})
+    base.setdefault("task_type", "analysis")
+    base.setdefault("code_modification", False)
+    base.setdefault("capability_locks", [])
+    base.setdefault("affected_paths", [])
+    base.setdefault("resource_lock_hints", [])
+    base.setdefault("human_gate_required", False)
+    if not hints:
+        base["source"] = base.get("source") or "workflow_yaml"
+        return base
+    isolation_hints = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
+    affected_paths = _list_from_payload(isolation_hints, "affectedPaths", "affected_paths")
+    capabilities = _list_from_payload(
+        isolation_hints,
+        "requiredCapabilities",
+        "required_capabilities",
+        "capabilityLocks",
+        "capability_locks",
+    )
+    resource_lock_hints = _list_from_payload(isolation_hints, "resourceLockHints", "resource_lock_hints")
+    if affected_paths:
+        base["affected_paths"] = list(affected_paths)
+    if capabilities:
+        base["capability_locks"] = [str(item) for item in capabilities]
+    if resource_lock_hints:
+        base["resource_lock_hints"] = list(resource_lock_hints)
+    if affected_paths or resource_lock_hints or capabilities:
+        base["code_modification"] = True
+        base["task_type"] = "code"
+    if bool(hints.get("humanGateRequired")):
+        base["human_gate_required"] = True
+    base["execution_plan"] = hints.get("executionPlan") if isinstance(hints.get("executionPlan"), dict) else None
+    base["materialized_hints"] = hints
+    base["source"] = "materialized_work_package"
+    return base
+
+
+def resource_locks_for_isolation_plan(
+    project_id: str,
+    isolation: dict[str, Any],
+    *,
+    module_lock_roots: Iterable[str] = ("app",),
+    exact_path_locks: Iterable[str] = (),
+    case_sensitive: bool = False,
+    exclusive_capabilities: Iterable[str] | None = None,
+    predicted_paths: Iterable[str] = (),
+    path_module_locks_enabled: bool = True,
+) -> list[dict[str, Any]]:
+    configured = set(exclusive_capabilities or _DEFAULT_EXCLUSIVE_CAPABILITIES)
+    resource_locks: list[dict[str, Any]] = []
+    for capability in sorted(set(str(item) for item in isolation.get("capability_locks") or [])):
+        if capability not in configured:
+            continue
+        resource_locks.append(
+            {
+                "resource_key": f"capability:{project_id}:{capability}",
+                "mode": RESOURCE_LOCK_EXCLUSIVE,
+                "reason": f"capability:{capability}",
+                "capability": capability,
+            }
+        )
+    for hint in isolation.get("resource_lock_hints") or []:
+        if not isinstance(hint, dict):
+            continue
+        resource_key = str(hint.get("resourceKey") or hint.get("resource_key") or "").strip()
+        capability = str(hint.get("capability") or "").strip()
+        if not resource_key and capability:
+            resource_key = f"capability:{project_id}:{capability}"
+        if not resource_key:
+            continue
+        if resource_key.startswith("path:") and resource_key.count(":") == 1:
+            resource_key = f"path:{project_id}:{resource_key.split(':', 1)[1]}"
+        mode = str(hint.get("mode") or RESOURCE_LOCK_EXCLUSIVE)
+        if mode not in {RESOURCE_LOCK_EXCLUSIVE, RESOURCE_LOCK_SHARED}:
+            mode = RESOURCE_LOCK_EXCLUSIVE
+        lock = {
+            "resource_key": resource_key,
+            "mode": mode,
+            "reason": hint.get("reason") or "structured_resource_lock_hint",
+            "lock_type": hint.get("lockType") or hint.get("lock_type"),
+        }
+        if capability:
+            lock["capability"] = capability
+        resource_locks.append(lock)
+    if bool(isolation.get("code_modification")) and path_module_locks_enabled:
+        resource_locks.extend(
+            path_lock_specs_for_paths(
+                [*(isolation.get("affected_paths") or []), *list(predicted_paths)],
+                project_id=project_id,
+                module_lock_roots=module_lock_roots,
+                exact_path_locks=exact_path_locks,
+                case_sensitive=case_sensitive,
+            )
+        )
+    deduped: dict[str, dict[str, Any]] = {}
+    for lock in resource_locks:
+        resource_key = str(lock.get("resource_key") or "")
+        if resource_key:
+            deduped.setdefault(resource_key, lock)
+    return [deduped[key] for key in sorted(deduped)]
+
+
+def resource_lock_specs_conflict(
+    left: dict[str, Any],
+    right: dict[str, Any],
+    *,
+    case_sensitive: bool = False,
+) -> bool:
+    left_key = str(left.get("resource_key") or "")
+    right_key = str(right.get("resource_key") or "")
+    if not left_key or not right_key:
+        return False
+    left_mode = str(left.get("mode") or RESOURCE_LOCK_EXCLUSIVE)
+    right_mode = str(right.get("mode") or RESOURCE_LOCK_EXCLUSIVE)
+    if left_mode != RESOURCE_LOCK_EXCLUSIVE and right_mode != RESOURCE_LOCK_EXCLUSIVE:
+        return False
+    if left_key == right_key:
+        return True
+    if left_key.startswith("path:") and right_key.startswith("path:"):
+        return path_resource_keys_overlap(left_key, right_key, case_sensitive=case_sensitive)
+    return False

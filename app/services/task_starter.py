@@ -64,12 +64,11 @@ class StartExistingTaskResult:
     status: str
 
 
-async def start_existing_task_workflow(
+async def enqueue_existing_task_workflow_start(
     *,
     task_id: str,
     repository: TaskRepository,
     settings: Settings,
-    temporal_client: object,
 ) -> StartExistingTaskResult:
     task = repository.get_task(task_id)
     if task is None:
@@ -87,6 +86,27 @@ async def start_existing_task_workflow(
     )
     if prepared is None:
         raise TaskStartConflictError("Task is already started")
+    return StartExistingTaskResult(
+        task_id=task_id,
+        workflow_id=workflow_id,
+        workflow_run_id=None,
+        status=prepared.status,
+    )
+
+
+async def start_existing_task_workflow(
+    *,
+    task_id: str,
+    repository: TaskRepository,
+    settings: Settings,
+    temporal_client: object,
+) -> StartExistingTaskResult:
+    result = await enqueue_existing_task_workflow_start(
+        task_id=task_id,
+        repository=repository,
+        settings=settings,
+    )
+    workflow_id = result.workflow_id
 
     try:
         handle = await temporal_client.start_workflow(

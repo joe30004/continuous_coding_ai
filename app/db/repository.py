@@ -402,6 +402,13 @@ class MaterializedPlanTaskReadinessRecord:
 
 
 @dataclass(frozen=True)
+class MaterializedPlanReadyCandidate:
+    project_id: str
+    work_item_id: str
+    plan_id: str
+
+
+@dataclass(frozen=True)
 class WorkItemRecord:
     id: str
     project_id: str
@@ -486,6 +493,7 @@ class WorkItemTaskLinkRecord:
     link_type: str
     source_plan_step_ids: list[str] | None
     materialization_key: str | None
+    metadata: dict[str, Any] | None
     created_at: str
 
 
@@ -1113,6 +1121,16 @@ def _json_dumps_any(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
+def _positive_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
 def _bounded_json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(_bound_json(value), ensure_ascii=False) if value is not None else None
 
@@ -1473,6 +1491,11 @@ def _work_item_task_link_from_row(row: Any) -> WorkItemTaskLinkRecord:
         source_plan_step_ids=source_plan_step_ids,
         materialization_key=(
             row["materialization_key"] if _row_has_column(row, "materialization_key") else None
+        ),
+        metadata=(
+            _decode_json(row["metadata_json"])
+            if _row_has_column(row, "metadata_json")
+            else None
         ),
         created_at=_format_timestamp(row["created_at"]),
     )
@@ -3054,6 +3077,180 @@ class TaskRepository:
             )
         return records
 
+    def list_materialized_task_links_for_task(self, task_id: str) -> list[WorkItemTaskLinkRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_task_links
+                WHERE task_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (task_id,),
+            ).fetchall()
+        return [_work_item_task_link_from_row(row) for row in rows]
+
+    def get_materialized_task_execution_hints(self, task_id: str) -> dict[str, Any] | None:
+        with open_connection(self.sqlite_path) as connection:
+            link_rows = connection.execute(
+                """
+                SELECT * FROM work_item_task_links
+                WHERE task_id = ? AND metadata_json IS NOT NULL
+                ORDER BY created_at ASC, id ASC
+                """,
+                (task_id,),
+            ).fetchall()
+            for row in link_rows:
+                metadata = _work_item_task_link_from_row(row).metadata
+                if metadata:
+                    return metadata
+            step_rows = connection.execute(
+                """
+                SELECT * FROM task_pipeline_steps
+                WHERE task_id = ? AND metadata_json IS NOT NULL
+                ORDER BY step_order ASC, id ASC
+                """,
+                (task_id,),
+            ).fetchall()
+        for row in step_rows:
+            metadata = _task_pipeline_step_from_row(row).metadata or {}
+            materialized = metadata.get("materializedExecutionHints")
+            if isinstance(materialized, dict):
+                return materialized
+        return None
+
+    def resolve_materialized_plan_max_parallel(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        requested_max_parallel: int | None = None,
+    ) -> int | None:
+        values: list[int] = []
+        requested = _positive_int(requested_max_parallel)
+        if requested is not None:
+            values.append(requested)
+        context = self.get_work_item_execution_context(work_item_id, plan_id)
+        execution_plan = None
+        if context is not None and context.current_plan is not None:
+            raw_plan = context.current_plan.raw_plan or {}
+            if isinstance(raw_plan.get("executionPlan"), dict):
+                execution_plan = raw_plan["executionPlan"]
+        if execution_plan is not None:
+            plan_max = _positive_int(execution_plan.get("maxParallelism"))
+            if plan_max is not None:
+                values.append(plan_max)
+        return min(values) if values else None
+
+    def count_active_materialized_plan_tasks(self, work_item_id: str, plan_id: str) -> int:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(DISTINCT tasks.id) AS active_count
+                FROM work_item_task_links AS link
+                JOIN tasks ON tasks.id = link.task_id
+                LEFT JOIN workflow_start_outbox AS outbox ON outbox.task_id = tasks.id
+                WHERE link.work_item_id = ?
+                  AND link.plan_id = ?
+                  AND (
+                    tasks.status IN (?, ?)
+                    OR (
+                      outbox.status IN (?, ?, ?)
+                      AND tasks.status NOT IN (?, ?, ?, ?)
+                    )
+                  )
+                """,
+                (
+                    work_item_id,
+                    plan_id,
+                    TASK_STATUS_QUEUED,
+                    TASK_STATUS_RUNNING,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    WORKFLOW_START_OUTBOX_ACKED,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                    TASK_STATUS_FAILED,
+                ),
+            ).fetchone()
+        return int(row["active_count"] or 0) if row else 0
+
+    def list_pending_workflow_start_outbox_task_ids_for_plan(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> list[str]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT tasks.id
+                FROM work_item_task_links AS link
+                JOIN tasks ON tasks.id = link.task_id
+                JOIN workflow_start_outbox AS outbox ON outbox.task_id = tasks.id
+                WHERE link.work_item_id = ?
+                  AND link.plan_id = ?
+                  AND outbox.status IN (?, ?)
+                ORDER BY tasks.created_at ASC, tasks.id ASC
+                """,
+                (
+                    work_item_id,
+                    plan_id,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                ),
+            ).fetchall()
+        return [str(row["id"]) for row in rows]
+
+    def list_materialized_plans_with_ready_continuations(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[MaterializedPlanReadyCandidate]:
+        limit = max(1, min(int(limit), 200))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT work_items.project_id, link.work_item_id, link.plan_id
+                FROM work_item_task_links AS link
+                JOIN work_item_plans AS plans ON plans.id = link.plan_id
+                JOIN work_items ON work_items.id = link.work_item_id
+                JOIN tasks ON tasks.id = link.task_id
+                WHERE plans.status = ?
+                  AND tasks.status IN (?, ?, ?)
+                ORDER BY plans.updated_at ASC, link.created_at ASC
+                LIMIT ?
+                """,
+                (
+                    WORK_ITEM_PLAN_STATUS_MATERIALIZED,
+                    TASK_STATUS_CREATED,
+                    TASK_STATUS_FAILED,
+                    TASK_STATUS_RETRY_LATER,
+                    limit,
+                ),
+            ).fetchall()
+        candidates: list[MaterializedPlanReadyCandidate] = []
+        for row in rows:
+            work_item_id = str(row["work_item_id"])
+            plan_id = str(row["plan_id"])
+            if self.list_pending_workflow_start_outbox_task_ids_for_plan(work_item_id, plan_id):
+                continue
+            if self.list_pending_required_work_item_plan_human_gates(work_item_id, plan_id):
+                continue
+            readiness = self.list_materialized_plan_task_readiness(work_item_id, plan_id)
+            if any(
+                not record.unsatisfied_dependencies
+                and record.task.status in STARTABLE_STATUSES
+                and not record.task.workflow_id
+                for record in readiness
+            ):
+                candidates.append(
+                    MaterializedPlanReadyCandidate(
+                        project_id=str(row["project_id"]),
+                        work_item_id=work_item_id,
+                        plan_id=plan_id,
+                    )
+                )
+        return candidates
+
     def list_pending_required_work_item_plan_human_gates(
         self,
         work_item_id: str,
@@ -3473,6 +3670,7 @@ class TaskRepository:
         now: str,
         source_plan_step_ids: list[str] | None = None,
         materialization_key: str | None = None,
+        metadata: dict[str, Any] | None = None,
     ) -> WorkItemTaskLinkRecord:
         link_id = str(uuid4())
         connection.execute(
@@ -3487,9 +3685,10 @@ class TaskRepository:
               link_type,
               source_plan_step_ids_json,
               materialization_key,
+              metadata_json,
               created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 link_id,
@@ -3501,6 +3700,7 @@ class TaskRepository:
                 link_type,
                 _json_dumps_any(source_plan_step_ids) if source_plan_step_ids is not None else None,
                 materialization_key,
+                _json_dumps(metadata),
                 now,
             ),
         )
@@ -3795,6 +3995,94 @@ class TaskRepository:
                     wave_by_package_id[str(package_id)] = wave_id
         return wave_by_package_id
 
+    def _materialized_task_metadata(
+        self,
+        detail: WorkItemPlanDetail,
+        spec: TaskMaterializationSpec,
+        *,
+        execution_plan: dict[str, Any] | None,
+        mode: str,
+    ) -> dict[str, Any]:
+        execution_hints = dict(spec.isolation_hints or {})
+        execution_plan_hints = dict(execution_hints.get("executionPlan") or {})
+        if spec.work_package_id and not execution_plan_hints.get("workPackageId"):
+            execution_plan_hints["workPackageId"] = spec.work_package_id
+        if spec.execution_wave_id and not execution_plan_hints.get("waveId"):
+            execution_plan_hints["waveId"] = spec.execution_wave_id
+        if spec.parallel_group and not execution_plan_hints.get("parallelGroup"):
+            execution_plan_hints["parallelGroup"] = spec.parallel_group
+        if spec.work_package_role and not execution_plan_hints.get("role"):
+            execution_plan_hints["role"] = spec.work_package_role
+        if spec.source_plan_step_ids and not execution_plan_hints.get("sourceStepIds"):
+            execution_plan_hints["sourceStepIds"] = list(spec.source_plan_step_ids)
+        if execution_plan is not None:
+            if not execution_plan_hints.get("schemaVersion"):
+                execution_plan_hints["schemaVersion"] = execution_plan.get("schemaVersion")
+            if not execution_plan_hints.get("planId"):
+                execution_plan_hints["planId"] = execution_plan.get("planId") or detail.plan.id
+            max_parallel = _positive_int(execution_plan.get("maxParallelism"))
+            if max_parallel is not None and not execution_plan_hints.get("maxParallelism"):
+                execution_plan_hints["maxParallelism"] = max_parallel
+        elif not execution_plan_hints.get("planId"):
+            execution_plan_hints["planId"] = detail.plan.id
+        if execution_plan_hints:
+            execution_hints["executionPlan"] = execution_plan_hints
+        isolation_hints = dict(execution_hints.get("isolationHints") or {})
+        if spec.affected_paths is not None:
+            isolation_hints["affectedPaths"] = list(spec.affected_paths)
+        if spec.required_capabilities is not None:
+            isolation_hints["requiredCapabilities"] = list(spec.required_capabilities)
+        if spec.resource_lock_hints is not None:
+            isolation_hints["resourceLockHints"] = list(spec.resource_lock_hints)
+        execution_hints["isolationHints"] = isolation_hints
+        execution_hints["humanGateRequired"] = bool(spec.human_gate_required)
+        execution_hints["workPackageId"] = spec.work_package_id
+        execution_hints["executionWaveId"] = spec.execution_wave_id
+        execution_hints["workPackageRole"] = spec.work_package_role
+        execution_hints["parallelGroup"] = spec.parallel_group
+        execution_hints["integrationRequired"] = bool(spec.integration_required)
+        execution_hints["verificationStrategy"] = spec.verification_strategy or []
+        execution_hints["materialization"] = {"mode": mode, "source": "work_item_plan"}
+        return execution_hints
+
+    def _execution_plan_package_hint_payload(
+        self,
+        detail: WorkItemPlanDetail,
+        package: dict[str, Any],
+    ) -> dict[str, Any]:
+        package_id = str(package.get("id") or "").strip() or None
+        execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan) or {}
+        wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
+        metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+        max_parallel = _positive_int(execution_plan.get("maxParallelism"))
+        execution_plan_payload = {
+            "schemaVersion": execution_plan.get("schemaVersion"),
+            "planId": execution_plan.get("planId") or detail.plan.id,
+            "workPackageId": package_id,
+            "waveId": wave_by_package_id.get(package_id or ""),
+            "role": package.get("role"),
+            "sourceStepIds": list(package.get("sourceStepIds") or []),
+            "parallelGroup": package.get("parallelGroup"),
+            "isolationMode": package.get("isolationMode"),
+        }
+        if max_parallel is not None:
+            execution_plan_payload["maxParallelism"] = max_parallel
+        if metadata:
+            execution_plan_payload["metadata"] = metadata
+        return {
+            "executionPlan": execution_plan_payload,
+            "isolationHints": {
+                "affectedPaths": list(package.get("affectedPaths") or []),
+                "requiredCapabilities": [str(item) for item in package.get("requiredCapabilities") or []],
+                "resourceLockHints": list(package.get("resourceLockHints") or []),
+                "worktreeRequired": bool(package.get("worktreeRequired", False)),
+                "branchRecommended": bool(package.get("branchRecommended", False)),
+            },
+            "humanGateRequired": bool(package.get("humanGateRequired", False)),
+            "workPackageId": package_id,
+            "parallelGroup": package.get("parallelGroup"),
+        }
+
     def _execution_plan_package_link_type(self, package: dict[str, Any]) -> str:
         role = str(package.get("role") or "").strip().lower()
         if role == "integration":
@@ -3874,6 +4162,7 @@ class TaskRepository:
                 "createdAt": created_at,
                 "mode": "execution_plan",
             },
+            "materializedExecutionHints": self._execution_plan_package_hint_payload(detail, package),
         }
         package_metadata = package.get("metadata")
         if isinstance(package_metadata, dict):
@@ -4124,7 +4413,7 @@ class TaskRepository:
                 link_type=self._execution_plan_package_link_type(package),
                 affected_paths=list(package.get("affectedPaths") or []),
                 required_capabilities=[str(item) for item in package.get("requiredCapabilities") or []],
-                resource_lock_hints=[],
+                resource_lock_hints=list(package.get("resourceLockHints") or []),
                 isolation_hints=isolation_hints,
                 human_gate_required=bool(package.get("humanGateRequired", False)),
                 verification_strategy=verification_strategy,
@@ -4522,6 +4811,12 @@ class TaskRepository:
                     raise WorkItemPlanNotFoundError(f"Work item plan not found: {detail.plan.id}")
                 task_ids_by_key[spec.materialization_key] = existing.task_id
                 continue
+            task_metadata = self._materialized_task_metadata(
+                detail,
+                spec,
+                execution_plan=plan.execution_plan,
+                mode=mode,
+            )
             task = self._create_task_in_connection(
                 connection,
                 title=spec.title,
@@ -4551,6 +4846,7 @@ class TaskRepository:
                 now=now,
                 source_plan_step_ids=spec.source_plan_step_ids,
                 materialization_key=spec.materialization_key,
+                metadata=task_metadata,
             )
             task_ids_by_key[spec.materialization_key] = task.id
         for dependency in plan.task_dependencies:
@@ -4725,8 +5021,12 @@ class TaskRepository:
             ).fetchall()
             if not link_rows:
                 raise WorkItemPlanConflictError("Task is not linked to this work item")
-            if task.status not in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER}:
-                raise WorkItemPlanConflictError("Only failed materialized tasks can be retried")
+            if task.status not in {
+                TASK_STATUS_FAILED,
+                TASK_STATUS_RETRY_LATER,
+                TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+            }:
+                raise WorkItemPlanConflictError("Only failed or blocked materialized tasks can be retried")
             unsatisfied = self._unsatisfied_task_dependencies_in_connection(connection, task_id)
             if unsatisfied:
                 raise WorkItemPlanConflictError("Task dependencies are not satisfied")
@@ -5178,6 +5478,25 @@ class TaskRepository:
                     requested_mode=requested_mode,
                 ):
                     continue
+                task_id = row["task_id"]
+                if task_id:
+                    connection.execute(
+                        """
+                        UPDATE tasks
+                        SET status = ?, workflow_id = NULL, workflow_run_id = NULL, updated_at = ?
+                        WHERE id = ? AND status = ?
+                        """,
+                        (TASK_STATUS_CREATED, now, task_id, TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK),
+                    )
+                    connection.execute("DELETE FROM workflow_start_outbox WHERE task_id = ?", (task_id,))
+                    self._append_event_in_connection(
+                        connection,
+                        task_id,
+                        "TASK_RETRY_REQUESTED",
+                        "Resource lock cleared; task retry requested",
+                        {"source": "resource_lock_reconciler", "backlog_item_id": row["id"]},
+                        idempotency_key=f"resource-lock-retry:{row['id']}:{task_id}",
+                    )
                 cursor = connection.execute(
                     """
                     UPDATE backlog_items
@@ -5185,7 +5504,7 @@ class TaskRepository:
                         claimed_at = NULL,
                         claimed_by = NULL,
                         claim_expires_at = NULL,
-                        task_id = NULL,
+                        task_id = CASE WHEN task_id IS NULL THEN NULL ELSE task_id END,
                         workflow_id = NULL,
                         workflow_run_id = NULL,
                         error_json = NULL,

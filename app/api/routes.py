@@ -364,6 +364,10 @@ def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedP
         skipped=[task.__dict__ for task in result.skipped],
         remaining_ready_count=result.remaining_ready_count,
         max_parallel=result.max_parallel,
+        effective_max_parallel=result.effective_max_parallel,
+        active_count=result.active_count,
+        capacity=result.capacity,
+        predicted_conflicts=[conflict.__dict__ for conflict in result.predicted_conflicts],
         dry_run=result.dry_run,
     )
 

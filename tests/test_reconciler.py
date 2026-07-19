@@ -1,6 +1,8 @@
 import pytest
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
+from app.db.connection import open_connection
+
 from app.config import Settings
 from app.db.repository import (
     BACKLOG_STATUS_DEAD_LETTER,
@@ -9,6 +11,7 @@ from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_SUCCEEDED,
+    WORKFLOW_START_OUTBOX_PENDING,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_QUEUED,
     WORKFLOW_RUN_SUCCEEDED,
@@ -275,3 +278,72 @@ async def test_reconciler_marks_succeeded_when_temporal_workflow_completed(sqlit
     assert result.terminal_reconciled == 1
     assert repository.get_task(task.id).status == TASK_STATUS_SUCCEEDED
     assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_SUCCEEDED
+
+
+@pytest.mark.asyncio
+async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Implement scheduler missed continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.continuation_plans_scanned == 1
+    assert result.continuations_enqueued == 1
+    outbox = repository.get_workflow_start_outbox(downstream.task_id)
+    assert outbox is not None
+    assert outbox.status == WORKFLOW_START_OUTBOX_PENDING
+    assert repository.get_task(downstream.task_id).status == TASK_STATUS_QUEUED
+
+
+@pytest.mark.asyncio
+async def test_reconciler_skips_continuation_when_plan_outbox_pending(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Implement scheduler pending continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
+    repository.prepare_task_start(
+        downstream.task_id,
+        workflow_id=f"task-{downstream.task_id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.continuation_plans_scanned == 0
+    assert result.continuations_enqueued == 0

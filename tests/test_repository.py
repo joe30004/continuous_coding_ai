@@ -775,6 +775,7 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
             "workflowId": None,
             "affectedPaths": ["app/game/**"],
             "requiredCapabilities": ["frontend"],
+            "resourceLockHints": [{"capability": "database_schema", "reason": "Schema migration"}],
             "humanGateRequired": False,
             "dependencies": [],
             "parallelGroup": "wave-1",
@@ -862,6 +863,19 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
     assert combined.plan_step_id is None
     assert integration.link_type == "integration_task"
     assert verification.link_type == "verification_task"
+    assert combined.metadata is not None
+    assert combined.metadata["workPackageId"] == "pkg-combined"
+    assert combined.metadata["isolationHints"]["affectedPaths"] == ["app/game/**"]
+    assert combined.metadata["isolationHints"]["resourceLockHints"] == [
+        {"capability": "database_schema", "reason": "Schema migration"}
+    ]
+    assert repository.get_materialized_task_execution_hints(combined.task_id) == combined.metadata
+    assert repository.resolve_materialized_plan_max_parallel(
+        work_item.id,
+        detail.plan.id,
+        requested_max_parallel=3,
+    ) == 2
+    assert repository.resolve_materialized_plan_max_parallel(work_item.id, detail.plan.id) == 2
     dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
     assert len(dependencies) == 2
     assert any(
