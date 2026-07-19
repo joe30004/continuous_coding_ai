@@ -39,6 +39,8 @@ from app.api.schemas import (
     HumanParticipationResponse,
     MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
+    StartReadyMaterializedPlanRequest,
+    StartReadyMaterializedPlanResponse,
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
@@ -140,6 +142,11 @@ from app.platform_nodes.runtime_limits import (
     write_runtime_limits,
 )
 from app.services.backlog_scheduler import run_backlog_scheduler_once
+from app.services.materialized_dag_scheduler import (
+    StartMaterializedPlanConflictError,
+    StartMaterializedPlanNotFoundError,
+    start_ready_materialized_work_item_tasks,
+)
 from app.services.project_agent_starter import (
     ProjectAgentStartNotFoundError,
     ProjectAgentStartTemporalError,
@@ -344,6 +351,20 @@ def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanRes
             }
             for dependency in result.task_dependencies
         ],
+    )
+
+
+def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedPlanResponse:
+    return StartReadyMaterializedPlanResponse(
+        work_item_id=result.work_item_id,
+        plan_id=result.plan_id,
+        started_task_ids=[task.task_id for task in result.started],
+        started=[task.__dict__ for task in result.started],
+        blocked=[task.__dict__ for task in result.blocked],
+        skipped=[task.__dict__ for task in result.skipped],
+        remaining_ready_count=result.remaining_ready_count,
+        max_parallel=result.max_parallel,
+        dry_run=result.dry_run,
     )
 
 
@@ -10346,6 +10367,44 @@ def materialize_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_materialize_work_item_plan_response(result)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/start-ready",
+    response_model=StartReadyMaterializedPlanResponse,
+)
+async def start_ready_project_work_item_plan_execution(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: StartReadyMaterializedPlanRequest | None = Body(default=None),
+) -> StartReadyMaterializedPlanResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or StartReadyMaterializedPlanRequest()
+    try:
+        result = await start_ready_materialized_work_item_tasks(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            requested_by="api",
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            max_parallel=request.max_parallel,
+            dry_run=request.dry_run,
+        )
+    except StartMaterializedPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except StartMaterializedPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return to_start_ready_materialized_plan_response(result)
 
 
 @router.post(

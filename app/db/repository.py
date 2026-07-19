@@ -395,6 +395,13 @@ class WorkItemExecutionContext:
 
 
 @dataclass(frozen=True)
+class MaterializedPlanTaskReadinessRecord:
+    link: WorkItemTaskLinkRecord
+    task: TaskRecord
+    unsatisfied_dependencies: list[TaskDependencyRecord]
+
+
+@dataclass(frozen=True)
 class WorkItemRecord:
     id: str
     project_id: str
@@ -3006,6 +3013,76 @@ class TaskRepository:
             active_resource_locks=active_resource_locks,
             planning_traces=planning_traces,
         )
+
+    def list_materialized_plan_task_readiness(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> list[MaterializedPlanTaskReadinessRecord]:
+        context = self.get_work_item_execution_context(work_item_id, plan_id)
+        if context is None:
+            return []
+        tasks_by_id = {task.id: task for task in context.tasks}
+        dependencies_by_downstream: dict[str, list[TaskDependencyRecord]] = {}
+        upstream_status_by_dependency = {
+            dependency.id: tasks_by_id.get(dependency.upstream_task_id).status
+            for dependency in context.task_dependencies
+            if tasks_by_id.get(dependency.upstream_task_id) is not None
+        }
+        for dependency in context.task_dependencies:
+            if upstream_status_by_dependency.get(dependency.id) == TASK_STATUS_SUCCEEDED:
+                continue
+            dependencies_by_downstream.setdefault(dependency.downstream_task_id, []).append(dependency)
+
+        records: list[MaterializedPlanTaskReadinessRecord] = []
+        seen_task_ids: set[str] = set()
+        for link in context.task_links:
+            if link.work_item_id != work_item_id or link.plan_id != plan_id:
+                continue
+            if link.task_id in seen_task_ids:
+                continue
+            task = tasks_by_id.get(link.task_id)
+            if task is None:
+                continue
+            seen_task_ids.add(link.task_id)
+            records.append(
+                MaterializedPlanTaskReadinessRecord(
+                    link=link,
+                    task=task,
+                    unsatisfied_dependencies=dependencies_by_downstream.get(link.task_id, []),
+                )
+            )
+        return records
+
+    def list_pending_required_work_item_plan_human_gates(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        stages: set[str] | None = None,
+    ) -> list[str]:
+        if self._planning_human_gate_mode() == "always_skip":
+            return []
+        context = self.get_work_item_execution_context(work_item_id, plan_id)
+        if context is None or context.current_plan is None:
+            return []
+        approved_stages = {
+            record.gate_stage
+            for record in context.planning_approvals
+            if record.approval_status == APPROVAL_STATUS_APPROVED
+        }
+        pending: list[str] = []
+        for gate in context.current_plan.human_gates:
+            if not isinstance(gate, dict) or not gate.get("required"):
+                continue
+            stage = str(gate.get("stage") or "")
+            if not stage:
+                continue
+            if stages is not None and stage not in stages:
+                continue
+            if stage not in approved_stages:
+                pending.append(stage)
+        return pending
 
     def _get_work_item_plan_detail_in_connection(
         self,

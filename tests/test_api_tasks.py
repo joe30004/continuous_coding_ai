@@ -22,6 +22,7 @@ from app.db.repository import (
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_PENDING,
     APPROVAL_STATUS_REJECTED,
+    TASK_STATUS_CREATED,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_RETRY_LATER,
@@ -634,6 +635,125 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     repeat = repeat_response.json()
     assert repeat["status"] == "already_materialized"
     assert repeat["task_ids"] == materialized["task_ids"]
+
+
+def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Start Ready Project", "repo_path": "/repo/start-ready"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={
+            "title": "Implement scheduler",
+            "description": "Start ready tasks.",
+        },
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+
+    dry_run = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready",
+        json={"maxParallel": 1, "dryRun": True},
+    )
+
+    assert dry_run.status_code == 200
+    dry_body = dry_run.json()
+    assert dry_body["workItemId"] == work_item["id"]
+    assert dry_body["planId"] == plan_id
+    assert dry_body["startedTaskIds"] == []
+    assert dry_body["maxParallel"] == 1
+    assert dry_body["dryRun"] is True
+    assert any(item["reason"] == "dry_run" for item in dry_body["skipped"])
+    assert len(temporal.calls) == 0
+    repository = TaskRepository(sqlite_path)
+    for task_id in materialized["task_ids"]:
+        task = repository.get_task(task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert task.workflow_id is None
+
+    start = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready",
+        json={"maxParallel": 1},
+    )
+
+    assert start.status_code == 200
+    body = start.json()
+    assert len(body["startedTaskIds"]) == 1
+    assert len(temporal.calls) == 1
+    assert body["remainingReadyCount"] == dry_body["remainingReadyCount"]
+    assert [item["reason"] for item in body["blocked"]].count("parallelism_limit_reached") == dry_body["remainingReadyCount"]
+
+
+def test_project_work_item_plan_start_ready_requires_materialized_plan(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Start Ready Project", "repo_path": "/repo/start-ready"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement planning"},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready"
+    )
+
+    assert response.status_code == 409
+    assert "not materialized" in response.json()["detail"]
+
+
+def test_project_work_item_plan_start_ready_human_gate_pending_blocks(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_require")
+    project = client.post(
+        "/projects",
+        json={"name": "Start Ready Gated", "repo_path": "/repo/start-ready"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Gated execution"},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip").materialize_work_item_plan(
+        work_item["id"],
+        plan_id,
+    )
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["startedTaskIds"] == []
+    assert len(temporal.calls) == 0
+    assert {item["taskId"] for item in body["blocked"]} == set(materialized.task_ids)
+    assert {item["reason"] for item in body["blocked"]} == {"human_gate_pending"}
 
 
 def test_project_work_item_plan_api_accepts_explicit_single_pipeline_materialize(sqlite_path):

@@ -252,6 +252,52 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     dependencies: list[MaterializedDependencyResponse] = Field(default_factory=list)
 
 
+class StartReadyMaterializedPlanRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
+    dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class StartedMaterializedTaskResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    workflow_id: str = Field(alias="workflowId")
+    workflow_run_id: str | None = Field(default=None, alias="workflowRunId")
+    status: str
+
+
+class BlockedMaterializedTaskResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    reason: str
+    upstream_task_ids: list[str] | None = Field(default=None, alias="upstreamTaskIds")
+    gate_stages: list[str] | None = Field(default=None, alias="gateStages")
+
+
+class SkippedMaterializedTaskResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    reason: str
+
+
+class StartReadyMaterializedPlanResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    started_task_ids: list[str] = Field(alias="startedTaskIds")
+    started: list[StartedMaterializedTaskResponse] = Field(default_factory=list)
+    blocked: list[BlockedMaterializedTaskResponse] = Field(default_factory=list)
+    skipped: list[SkippedMaterializedTaskResponse] = Field(default_factory=list)
+    remaining_ready_count: int = Field(alias="remainingReadyCount")
+    max_parallel: int | None = Field(default=None, alias="maxParallel")
+    dry_run: bool = Field(default=False, alias="dryRun")
+
+
 class ResourceLockResponse(BaseModel):
     id: str
     project_id: str
