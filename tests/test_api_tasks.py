@@ -1038,6 +1038,30 @@ def test_task_template_api_accepts_pipeline_template(sqlite_path):
     assert [step["step_key"] for step in body["pipeline_steps"]] == ["workflow_a", "workflow_b"]
 
 
+def test_work_item_phase08_execution_plan_and_spec_freeze_endpoints(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="policy_based")
+    project = client.post("/projects", json={"name": "Phase 08", "repo_path": "/repo/phase08"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Persist execution plan", "description": "Large database schema work"},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+
+    execution_response = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/execution-plan")
+    spec_response = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/spec-freezes")
+
+    assert execution_response.status_code == 200
+    execution_body = execution_response.json()
+    assert execution_body["source"] in {"db", "raw_plan", "legacy"}
+    assert execution_body["planId"] == plan_id
+    assert execution_body["packages"]
+    assert spec_response.status_code == 200
+    spec_body = spec_response.json()
+    assert spec_body["source"] in {"db", "none"}
+    assert spec_body["planId"] == plan_id
+
+
 def test_work_item_patch_queue_endpoint_returns_empty_queue(sqlite_path):
     client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
     project = client.post("/projects", json={"name": "Patch Queue", "repo_path": "/repo/patch"}).json()

@@ -561,6 +561,123 @@ CREATE TABLE IF NOT EXISTS task_dependencies (
   FOREIGN KEY(source_downstream_plan_step_id) REFERENCES work_item_plan_steps(id) ON DELETE SET NULL
 );
 
+CREATE TABLE IF NOT EXISTS work_item_execution_packages (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  package_id TEXT NOT NULL,
+  wave_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  description TEXT NOT NULL,
+  role TEXT NOT NULL,
+  task_type TEXT NOT NULL,
+  source_plan_step_ids_json TEXT NOT NULL,
+  affected_paths_json TEXT NOT NULL,
+  required_capabilities_json TEXT NOT NULL,
+  human_gate_required INTEGER NOT NULL DEFAULT 0,
+  isolation_hints_json TEXT NOT NULL,
+  status TEXT NOT NULL,
+  materialized_task_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  FOREIGN KEY(materialized_task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+  UNIQUE(plan_id, package_id)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_execution_dependencies (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  upstream_package_id TEXT NOT NULL,
+  downstream_package_id TEXT NOT NULL,
+  dependency_type TEXT NOT NULL,
+  metadata_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_item_execution_conflicts (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  left_package_id TEXT NOT NULL,
+  right_package_id TEXT NOT NULL,
+  severity TEXT NOT NULL,
+  reason TEXT NOT NULL,
+  metadata_json TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_item_spec_freezes (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  status TEXT NOT NULL,
+  api_contract_json TEXT NOT NULL,
+  db_contract_json TEXT NOT NULL,
+  state_transitions_json TEXT NOT NULL,
+  acceptance_criteria_json TEXT NOT NULL,
+  shared_types_json TEXT NOT NULL,
+  module_ownership_json TEXT NOT NULL,
+  human_gate_required INTEGER NOT NULL DEFAULT 0,
+  approved_at TEXT,
+  approved_by TEXT,
+  rejection_reason TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  UNIQUE(plan_id, version)
+);
+
+CREATE TABLE IF NOT EXISTS work_item_patch_sets (
+  id TEXT PRIMARY KEY,
+  work_item_id TEXT NOT NULL,
+  plan_id TEXT NOT NULL,
+  work_package_id TEXT NOT NULL,
+  producing_task_id TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  status TEXT NOT NULL,
+  diff_artifact_path TEXT,
+  affected_paths_json TEXT NOT NULL,
+  added_tests_json TEXT NOT NULL,
+  verification_commands_json TEXT NOT NULL,
+  verification_result_json TEXT NOT NULL,
+  assumptions_json TEXT NOT NULL,
+  integration_notes TEXT NOT NULL,
+  risk_level TEXT NOT NULL,
+  spec_freeze_id TEXT,
+  declared_spec_drift INTEGER NOT NULL DEFAULT 0,
+  superseded_by_patch_set_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+  FOREIGN KEY(producing_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS work_item_patch_apply_attempts (
+  id TEXT PRIMARY KEY,
+  patch_set_id TEXT NOT NULL,
+  integration_task_id TEXT NOT NULL,
+  target_commit_before TEXT NOT NULL,
+  target_commit_after TEXT,
+  status TEXT NOT NULL,
+  conflict_files_json TEXT NOT NULL,
+  test_commands_json TEXT NOT NULL,
+  test_result_json TEXT NOT NULL,
+  error_json TEXT,
+  created_at TEXT NOT NULL,
+  FOREIGN KEY(patch_set_id) REFERENCES work_item_patch_sets(id) ON DELETE CASCADE,
+  FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+);
+
 CREATE TABLE IF NOT EXISTS planning_agent_run_traces (
   id TEXT PRIMARY KEY,
   work_item_id TEXT,
@@ -711,6 +828,32 @@ CREATE INDEX IF NOT EXISTS idx_work_item_task_links_work_item
   ON work_item_task_links(work_item_id);
 CREATE INDEX IF NOT EXISTS idx_work_item_task_links_task
   ON work_item_task_links(task_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_plan_package
+  ON work_item_execution_packages(plan_id, package_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_work_item_plan_status
+  ON work_item_execution_packages(work_item_id, plan_id, status);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_materialized_task
+  ON work_item_execution_packages(materialized_task_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_dependencies_plan
+  ON work_item_execution_dependencies(work_item_id, plan_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_dependencies_downstream
+  ON work_item_execution_dependencies(plan_id, downstream_package_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_execution_conflicts_plan
+  ON work_item_execution_conflicts(work_item_id, plan_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_spec_freezes_plan_version
+  ON work_item_spec_freezes(work_item_id, plan_id, version);
+CREATE INDEX IF NOT EXISTS idx_work_item_spec_freezes_plan_status
+  ON work_item_spec_freezes(work_item_id, plan_id, status);
+CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_work_item_plan_status
+  ON work_item_patch_sets(work_item_id, plan_id, status);
+CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_work_package
+  ON work_item_patch_sets(work_item_id, plan_id, work_package_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_producing_task
+  ON work_item_patch_sets(producing_task_id);
+CREATE INDEX IF NOT EXISTS idx_work_item_patch_apply_attempts_patch_created
+  ON work_item_patch_apply_attempts(patch_set_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_work_item_patch_apply_attempts_task_status
+  ON work_item_patch_apply_attempts(integration_task_id, status);
 CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_work_item
   ON planning_agent_run_traces(work_item_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_planning_agent_run_traces_plan
@@ -1697,6 +1840,207 @@ def _migrate_work_item_tables(connection) -> None:
     )
 
 
+def _migrate_work_item_execution_tables(connection) -> None:
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_execution_packages (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          package_id TEXT NOT NULL,
+          wave_id TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT NOT NULL,
+          role TEXT NOT NULL,
+          task_type TEXT NOT NULL,
+          source_plan_step_ids_json TEXT NOT NULL,
+          affected_paths_json TEXT NOT NULL,
+          required_capabilities_json TEXT NOT NULL,
+          human_gate_required INTEGER NOT NULL DEFAULT 0,
+          isolation_hints_json TEXT NOT NULL,
+          status TEXT NOT NULL,
+          materialized_task_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(materialized_task_id) REFERENCES tasks(id) ON DELETE SET NULL,
+          UNIQUE(plan_id, package_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_execution_dependencies (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          upstream_package_id TEXT NOT NULL,
+          downstream_package_id TEXT NOT NULL,
+          dependency_type TEXT NOT NULL,
+          metadata_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_execution_conflicts (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          left_package_id TEXT NOT NULL,
+          right_package_id TEXT NOT NULL,
+          severity TEXT NOT NULL,
+          reason TEXT NOT NULL,
+          metadata_json TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_spec_freezes (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          version INTEGER NOT NULL,
+          status TEXT NOT NULL,
+          api_contract_json TEXT NOT NULL,
+          db_contract_json TEXT NOT NULL,
+          state_transitions_json TEXT NOT NULL,
+          acceptance_criteria_json TEXT NOT NULL,
+          shared_types_json TEXT NOT NULL,
+          module_ownership_json TEXT NOT NULL,
+          human_gate_required INTEGER NOT NULL DEFAULT 0,
+          approved_at TEXT,
+          approved_by TEXT,
+          rejection_reason TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          UNIQUE(plan_id, version)
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_patch_sets (
+          id TEXT PRIMARY KEY,
+          work_item_id TEXT NOT NULL,
+          plan_id TEXT NOT NULL,
+          work_package_id TEXT NOT NULL,
+          producing_task_id TEXT NOT NULL,
+          base_commit TEXT NOT NULL,
+          status TEXT NOT NULL,
+          diff_artifact_path TEXT,
+          affected_paths_json TEXT NOT NULL,
+          added_tests_json TEXT NOT NULL,
+          verification_commands_json TEXT NOT NULL,
+          verification_result_json TEXT NOT NULL,
+          assumptions_json TEXT NOT NULL,
+          integration_notes TEXT NOT NULL,
+          risk_level TEXT NOT NULL,
+          spec_freeze_id TEXT,
+          declared_spec_drift INTEGER NOT NULL DEFAULT 0,
+          superseded_by_patch_set_id TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+          FOREIGN KEY(producing_task_id) REFERENCES tasks(id) ON DELETE CASCADE,
+          FOREIGN KEY(spec_freeze_id) REFERENCES work_item_spec_freezes(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        """
+        CREATE TABLE IF NOT EXISTS work_item_patch_apply_attempts (
+          id TEXT PRIMARY KEY,
+          patch_set_id TEXT NOT NULL,
+          integration_task_id TEXT NOT NULL,
+          target_commit_before TEXT NOT NULL,
+          target_commit_after TEXT,
+          status TEXT NOT NULL,
+          conflict_files_json TEXT NOT NULL,
+          test_commands_json TEXT NOT NULL,
+          test_result_json TEXT NOT NULL,
+          error_json TEXT,
+          created_at TEXT NOT NULL,
+          FOREIGN KEY(patch_set_id) REFERENCES work_item_patch_sets(id) ON DELETE CASCADE,
+          FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+        )
+        """
+    )
+    for table_name, columns in {
+        "work_item_spec_freezes": (
+            ("approved_by", "TEXT"),
+            ("rejection_reason", "TEXT"),
+        ),
+        "work_item_patch_sets": (("superseded_by_patch_set_id", "TEXT"),),
+    }.items():
+        for column_name, column_type in columns:
+            if not _table_has_column(connection, table_name, column_name):
+                connection.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_plan_package "
+        "ON work_item_execution_packages(plan_id, package_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_work_item_plan_status "
+        "ON work_item_execution_packages(work_item_id, plan_id, status)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_materialized_task "
+        "ON work_item_execution_packages(materialized_task_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_dependencies_plan "
+        "ON work_item_execution_dependencies(work_item_id, plan_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_dependencies_downstream "
+        "ON work_item_execution_dependencies(plan_id, downstream_package_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_execution_conflicts_plan "
+        "ON work_item_execution_conflicts(work_item_id, plan_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_spec_freezes_plan_version "
+        "ON work_item_spec_freezes(work_item_id, plan_id, version)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_spec_freezes_plan_status "
+        "ON work_item_spec_freezes(work_item_id, plan_id, status)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_work_item_plan_status "
+        "ON work_item_patch_sets(work_item_id, plan_id, status)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_work_package "
+        "ON work_item_patch_sets(work_item_id, plan_id, work_package_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_patch_sets_producing_task "
+        "ON work_item_patch_sets(producing_task_id)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_patch_apply_attempts_patch_created "
+        "ON work_item_patch_apply_attempts(patch_set_id, created_at)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_patch_apply_attempts_task_status "
+        "ON work_item_patch_apply_attempts(integration_task_id, status)"
+    )
+
+
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:
     foreign_keys = connection.execute("PRAGMA foreign_key_list(workflow_runs)").fetchall()
     return any(foreign_key["table"] == "workflow_definitions" for foreign_key in foreign_keys)
@@ -1817,4 +2161,5 @@ def init_db(sqlite_path: str | None = None) -> None:
         _migrate_automation_decisions_table(connection)
         _migrate_automation_decision_execution_columns(connection)
         _migrate_work_item_tables(connection)
+        _migrate_work_item_execution_tables(connection)
         _migrate_workflow_runs_definition_foreign_key(connection)

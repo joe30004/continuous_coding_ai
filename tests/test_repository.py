@@ -692,6 +692,41 @@ def test_repository_parallelization_policy_recommends_execution_plan_for_large_p
     assert "materialization_only_phase_00" in policy.downgrade_reasons
 
 
+def test_repository_phase08_projects_execution_plan_and_spec_freeze(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="XL persistent plan")
+    runtime = MockAgentRuntime(complexity=_complexity("XL"), plan=_concrete_work_item_plan(_complexity("XL")))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    execution_plan = repository.get_work_item_execution_plan(work_item.id, detail.plan.id)
+    assert execution_plan is not None
+    assert execution_plan.source == "db"
+    assert execution_plan.packages
+    assert {package.package_id for package in execution_plan.packages} == {
+        package["id"] for package in detail.plan.raw_plan["executionPlan"]["packages"]
+    }
+    assert repository.list_execution_dependencies(work_item.id, detail.plan.id)
+    spec_freezes = repository.get_work_item_spec_freezes(work_item.id, detail.plan.id)
+    assert spec_freezes is not None
+    assert spec_freezes.source == "db"
+    assert [item.status for item in spec_freezes.items] == ["draft"]
+
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+    materialized_ids = {link.task_id for link in result.links}
+    materialized_packages = repository.list_execution_packages(work_item.id, detail.plan.id)
+    assert any(package.materialized_task_id in materialized_ids for package in materialized_packages)
+    assert all(
+        package.status == "materialized" for package in materialized_packages if package.materialized_task_id
+    )
+    assert approved.plan.id == detail.plan.id
+
+
 def test_repository_preview_allows_legacy_large_plan_without_execution_plan(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")

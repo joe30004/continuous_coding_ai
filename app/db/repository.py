@@ -264,6 +264,74 @@ WORK_ITEM_PLAN_EXECUTION_TERMINAL_STATUSES = {
     WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
 }
 
+EXECUTION_PACKAGE_STATUS_PLANNED = "planned"
+EXECUTION_PACKAGE_STATUS_READY = "ready"
+EXECUTION_PACKAGE_STATUS_BLOCKED = "blocked"
+EXECUTION_PACKAGE_STATUS_MATERIALIZING = "materializing"
+EXECUTION_PACKAGE_STATUS_MATERIALIZED = "materialized"
+EXECUTION_PACKAGE_STATUS_RUNNING = "running"
+EXECUTION_PACKAGE_STATUS_SUCCEEDED = "succeeded"
+EXECUTION_PACKAGE_STATUS_FAILED = "failed"
+EXECUTION_PACKAGE_STATUS_CANCELLED = "cancelled"
+EXECUTION_PACKAGE_STATUSES = {
+    EXECUTION_PACKAGE_STATUS_PLANNED,
+    EXECUTION_PACKAGE_STATUS_READY,
+    EXECUTION_PACKAGE_STATUS_BLOCKED,
+    EXECUTION_PACKAGE_STATUS_MATERIALIZING,
+    EXECUTION_PACKAGE_STATUS_MATERIALIZED,
+    EXECUTION_PACKAGE_STATUS_RUNNING,
+    EXECUTION_PACKAGE_STATUS_SUCCEEDED,
+    EXECUTION_PACKAGE_STATUS_FAILED,
+    EXECUTION_PACKAGE_STATUS_CANCELLED,
+}
+
+SPEC_FREEZE_STATUS_DRAFT = "draft"
+SPEC_FREEZE_STATUS_APPROVED = "approved"
+SPEC_FREEZE_STATUS_REJECTED = "rejected"
+SPEC_FREEZE_STATUS_SUPERSEDED = "superseded"
+SPEC_FREEZE_STATUSES = {
+    SPEC_FREEZE_STATUS_DRAFT,
+    SPEC_FREEZE_STATUS_APPROVED,
+    SPEC_FREEZE_STATUS_REJECTED,
+    SPEC_FREEZE_STATUS_SUPERSEDED,
+}
+
+PATCH_SET_STATUS_PENDING = "pending"
+PATCH_SET_STATUS_APPLYING = "applying"
+PATCH_SET_STATUS_APPLIED = "applied"
+PATCH_SET_STATUS_REJECTED = "rejected"
+PATCH_SET_STATUS_NEEDS_REPAIR = "needs_repair"
+PATCH_SET_STATUS_SUPERSEDED = "superseded"
+PATCH_SET_STATUSES = {
+    PATCH_SET_STATUS_PENDING,
+    PATCH_SET_STATUS_APPLYING,
+    PATCH_SET_STATUS_APPLIED,
+    PATCH_SET_STATUS_REJECTED,
+    PATCH_SET_STATUS_NEEDS_REPAIR,
+    PATCH_SET_STATUS_SUPERSEDED,
+}
+PATCH_SET_RETRYABLE_STATUSES = {PATCH_SET_STATUS_REJECTED, PATCH_SET_STATUS_NEEDS_REPAIR}
+PATCH_SET_SUPERSEDABLE_STATUSES = {
+    PATCH_SET_STATUS_PENDING,
+    PATCH_SET_STATUS_REJECTED,
+    PATCH_SET_STATUS_NEEDS_REPAIR,
+}
+
+PATCH_APPLY_ATTEMPT_STATUS_STARTED = "started"
+PATCH_APPLY_ATTEMPT_STATUS_APPLIED = "applied"
+PATCH_APPLY_ATTEMPT_STATUS_CONFLICT = "conflict"
+PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED = "test_failed"
+PATCH_APPLY_ATTEMPT_STATUS_REJECTED = "rejected"
+PATCH_APPLY_ATTEMPT_STATUS_ROLLED_BACK = "rolled_back"
+PATCH_APPLY_ATTEMPT_STATUSES = {
+    PATCH_APPLY_ATTEMPT_STATUS_STARTED,
+    PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
+    PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+    PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED,
+    PATCH_APPLY_ATTEMPT_STATUS_REJECTED,
+    PATCH_APPLY_ATTEMPT_STATUS_ROLLED_BACK,
+}
+
 RESOURCE_LOCK_ACTIVE = "ACTIVE"
 RESOURCE_LOCK_RELEASED = "RELEASED"
 RESOURCE_LOCK_EXPIRED = "EXPIRED"
@@ -563,6 +631,131 @@ class TaskDependencyRecord:
     source_plan_step_dependency: str | None
     metadata: dict[str, Any] | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemExecutionPackageRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    package_id: str
+    wave_id: str
+    title: str
+    description: str
+    role: str
+    task_type: str
+    source_plan_step_ids: list[str]
+    affected_paths: list[Any]
+    required_capabilities: list[str]
+    human_gate_required: bool
+    isolation_hints: dict[str, Any]
+    status: str
+    materialized_task_id: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemExecutionDependencyRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    upstream_package_id: str
+    downstream_package_id: str
+    dependency_type: str
+    metadata: dict[str, Any]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemExecutionConflictRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    left_package_id: str
+    right_package_id: str
+    severity: str
+    reason: str
+    metadata: dict[str, Any]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemSpecFreezeRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    version: int
+    status: str
+    api_contract: dict[str, Any]
+    db_contract: dict[str, Any]
+    state_transitions: dict[str, Any]
+    acceptance_criteria: list[Any]
+    shared_types: dict[str, Any]
+    module_ownership: dict[str, Any]
+    human_gate_required: bool
+    approved_at: str | None
+    approved_by: str | None
+    rejection_reason: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemPatchSetRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    work_package_id: str
+    producing_task_id: str
+    base_commit: str
+    status: str
+    diff_artifact_path: str | None
+    affected_paths: list[str]
+    added_tests: list[str]
+    verification_commands: list[str]
+    verification_result: dict[str, Any]
+    assumptions: list[str]
+    integration_notes: str
+    risk_level: str
+    spec_freeze_id: str | None
+    declared_spec_drift: bool
+    superseded_by_patch_set_id: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemPatchApplyAttemptRecord:
+    id: str
+    patch_set_id: str
+    integration_task_id: str
+    target_commit_before: str
+    target_commit_after: str | None
+    status: str
+    conflict_files: list[str]
+    test_commands: list[str]
+    test_result: dict[str, Any]
+    error: dict[str, Any] | None
+    created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemExecutionPlanRead:
+    work_item_id: str
+    plan_id: str
+    source: str
+    packages: list[WorkItemExecutionPackageRecord]
+    dependencies: list[WorkItemExecutionDependencyRecord]
+    conflicts: list[WorkItemExecutionConflictRecord]
+
+
+@dataclass(frozen=True)
+class WorkItemSpecFreezeListRead:
+    work_item_id: str
+    plan_id: str
+    source: str
+    items: list[WorkItemSpecFreezeRecord]
 
 
 @dataclass(frozen=True)
@@ -1632,6 +1825,121 @@ def _task_dependency_from_row(row: Any) -> TaskDependencyRecord:
     )
 
 
+def _work_item_execution_package_from_row(row: Any) -> WorkItemExecutionPackageRecord:
+    return WorkItemExecutionPackageRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        package_id=row["package_id"],
+        wave_id=row["wave_id"],
+        title=row["title"],
+        description=row["description"],
+        role=row["role"],
+        task_type=row["task_type"],
+        source_plan_step_ids=[str(item) for item in (_decode_json_any(row["source_plan_step_ids_json"]) or [])],
+        affected_paths=_decode_json_any(row["affected_paths_json"]) or [],
+        required_capabilities=[str(item) for item in (_decode_json_any(row["required_capabilities_json"]) or [])],
+        human_gate_required=bool(row["human_gate_required"]),
+        isolation_hints=_decode_json(row["isolation_hints_json"]) or {},
+        status=row["status"],
+        materialized_task_id=row["materialized_task_id"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_execution_dependency_from_row(row: Any) -> WorkItemExecutionDependencyRecord:
+    return WorkItemExecutionDependencyRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        upstream_package_id=row["upstream_package_id"],
+        downstream_package_id=row["downstream_package_id"],
+        dependency_type=row["dependency_type"],
+        metadata=_decode_json(row["metadata_json"]) or {},
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _work_item_execution_conflict_from_row(row: Any) -> WorkItemExecutionConflictRecord:
+    return WorkItemExecutionConflictRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        left_package_id=row["left_package_id"],
+        right_package_id=row["right_package_id"],
+        severity=row["severity"],
+        reason=row["reason"],
+        metadata=_decode_json(row["metadata_json"]) or {},
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _work_item_spec_freeze_from_row(row: Any) -> WorkItemSpecFreezeRecord:
+    return WorkItemSpecFreezeRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        version=int(row["version"]),
+        status=row["status"],
+        api_contract=_decode_json(row["api_contract_json"]) or {},
+        db_contract=_decode_json(row["db_contract_json"]) or {},
+        state_transitions=_decode_json(row["state_transitions_json"]) or {},
+        acceptance_criteria=_decode_json_any(row["acceptance_criteria_json"]) or [],
+        shared_types=_decode_json(row["shared_types_json"]) or {},
+        module_ownership=_decode_json(row["module_ownership_json"]) or {},
+        human_gate_required=bool(row["human_gate_required"]),
+        approved_at=_format_optional_timestamp(row["approved_at"]),
+        approved_by=row["approved_by"] if _row_has_column(row, "approved_by") else None,
+        rejection_reason=row["rejection_reason"] if _row_has_column(row, "rejection_reason") else None,
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_patch_set_from_row(row: Any) -> WorkItemPatchSetRecord:
+    return WorkItemPatchSetRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        work_package_id=row["work_package_id"],
+        producing_task_id=row["producing_task_id"],
+        base_commit=row["base_commit"],
+        status=row["status"],
+        diff_artifact_path=row["diff_artifact_path"],
+        affected_paths=[str(item) for item in (_decode_json_any(row["affected_paths_json"]) or [])],
+        added_tests=[str(item) for item in (_decode_json_any(row["added_tests_json"]) or [])],
+        verification_commands=[str(item) for item in (_decode_json_any(row["verification_commands_json"]) or [])],
+        verification_result=_decode_json(row["verification_result_json"]) or {},
+        assumptions=[str(item) for item in (_decode_json_any(row["assumptions_json"]) or [])],
+        integration_notes=row["integration_notes"],
+        risk_level=row["risk_level"],
+        spec_freeze_id=row["spec_freeze_id"],
+        declared_spec_drift=bool(row["declared_spec_drift"]),
+        superseded_by_patch_set_id=(
+            row["superseded_by_patch_set_id"] if _row_has_column(row, "superseded_by_patch_set_id") else None
+        ),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_patch_apply_attempt_from_row(row: Any) -> WorkItemPatchApplyAttemptRecord:
+    return WorkItemPatchApplyAttemptRecord(
+        id=row["id"],
+        patch_set_id=row["patch_set_id"],
+        integration_task_id=row["integration_task_id"],
+        target_commit_before=row["target_commit_before"],
+        target_commit_after=row["target_commit_after"],
+        status=row["status"],
+        conflict_files=[str(item) for item in (_decode_json_any(row["conflict_files_json"]) or [])],
+        test_commands=[str(item) for item in (_decode_json_any(row["test_commands_json"]) or [])],
+        test_result=_decode_json(row["test_result_json"]) or {},
+        error=_decode_json(row["error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
 def _planning_approval_record_from_row(row: Any) -> PlanningApprovalRecord:
     return PlanningApprovalRecord(
         id=row["id"],
@@ -2688,6 +2996,855 @@ class TaskRepository:
                 now,
             ),
         )
+        execution_plan_payload = raw_plan.get("executionPlan") if isinstance(raw_plan, dict) else None
+        if isinstance(execution_plan_payload, dict):
+            self._create_execution_plan_records_in_connection(
+                connection,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                execution_plan=execution_plan_payload,
+                now=now,
+            )
+        spec_freeze_payload = raw_plan.get("specFreeze") if isinstance(raw_plan, dict) else None
+        if isinstance(spec_freeze_payload, dict):
+            self._upsert_spec_freeze_in_connection(
+                connection,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                payload=spec_freeze_payload,
+                now=now,
+            )
+
+    def _phase08_stable_id(self, *parts: object) -> str:
+        raw = ":".join(str(part) for part in parts)
+        if len(raw) <= 180:
+            return raw
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+        return f"{raw[:150]}:{digest}"
+
+    def _create_execution_plan_records_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        execution_plan: dict[str, Any],
+        now: str,
+    ) -> None:
+        validate_execution_plan_wire(execution_plan)
+        wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
+        packages = [package for package in execution_plan.get("packages") or [] if isinstance(package, dict)]
+        for package in packages:
+            package_id = str(package.get("id") or "").strip()
+            if not package_id:
+                continue
+            package_metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+            isolation_hints = {
+                "executionPlan": {
+                    "schemaVersion": execution_plan.get("schemaVersion"),
+                    "planId": execution_plan.get("planId") or plan_id,
+                    "workPackageId": package_id,
+                    "waveId": wave_by_package_id.get(package_id),
+                    "role": package.get("role"),
+                    "sourceStepIds": list(package.get("sourceStepIds") or []),
+                    "parallelGroup": package.get("parallelGroup"),
+                    "isolationMode": package.get("isolationMode"),
+                }
+            }
+            if package_metadata:
+                isolation_hints["executionPlan"]["metadata"] = package_metadata
+            connection.execute(
+                """
+                INSERT INTO work_item_execution_packages (
+                  id, work_item_id, plan_id, package_id, wave_id, title, description,
+                  role, task_type, source_plan_step_ids_json, affected_paths_json,
+                  required_capabilities_json, human_gate_required, isolation_hints_json,
+                  status, materialized_task_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(plan_id, package_id) DO UPDATE SET
+                  wave_id = excluded.wave_id,
+                  title = excluded.title,
+                  description = excluded.description,
+                  role = excluded.role,
+                  task_type = excluded.task_type,
+                  source_plan_step_ids_json = excluded.source_plan_step_ids_json,
+                  affected_paths_json = excluded.affected_paths_json,
+                  required_capabilities_json = excluded.required_capabilities_json,
+                  human_gate_required = excluded.human_gate_required,
+                  isolation_hints_json = excluded.isolation_hints_json,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    self._phase08_stable_id(plan_id, "package", package_id),
+                    work_item_id,
+                    plan_id,
+                    package_id,
+                    str(wave_by_package_id.get(package_id) or ""),
+                    str(package.get("title") or package_id),
+                    str(package.get("description") or ""),
+                    str(package.get("role") or "implementation"),
+                    str(package.get("taskType") or package.get("role") or "implementation"),
+                    _json_dumps_any(list(package.get("sourceStepIds") or [])),
+                    _json_dumps_any(list(package.get("affectedPaths") or [])),
+                    _json_dumps_any(list(package.get("requiredCapabilities") or [])),
+                    1 if package.get("humanGateRequired") else 0,
+                    _json_dumps(isolation_hints),
+                    EXECUTION_PACKAGE_STATUS_PLANNED,
+                    now,
+                    now,
+                ),
+            )
+        connection.execute("DELETE FROM work_item_execution_dependencies WHERE plan_id = ?", (plan_id,))
+        for edge in execution_plan.get("dependencyEdges") or []:
+            if not isinstance(edge, dict):
+                continue
+            upstream = str(edge.get("upstreamPackageId") or "")
+            downstream = str(edge.get("downstreamPackageId") or "")
+            dependency_type = str(edge.get("type") or "finish_to_start")
+            metadata = {
+                "sourceStepDependency": edge.get("sourceStepDependency"),
+                "reason": edge.get("reason"),
+            }
+            connection.execute(
+                """
+                INSERT INTO work_item_execution_dependencies (
+                  id, work_item_id, plan_id, upstream_package_id, downstream_package_id,
+                  dependency_type, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self._phase08_stable_id(plan_id, "dependency", upstream, downstream, dependency_type),
+                    work_item_id,
+                    plan_id,
+                    upstream,
+                    downstream,
+                    dependency_type,
+                    _json_dumps(metadata),
+                    now,
+                ),
+            )
+        connection.execute("DELETE FROM work_item_execution_conflicts WHERE plan_id = ?", (plan_id,))
+        for edge in execution_plan.get("conflictEdges") or []:
+            if not isinstance(edge, dict):
+                continue
+            left = str(edge.get("leftPackageId") or "")
+            right = str(edge.get("rightPackageId") or "")
+            severity = str(edge.get("severity") or "warning")
+            reason = str(edge.get("reason") or "")
+            conflict_hash = hashlib.sha256(
+                _json_dumps_any([left, right, severity, reason]).encode("utf-8")
+            ).hexdigest()[:16]
+            connection.execute(
+                """
+                INSERT INTO work_item_execution_conflicts (
+                  id, work_item_id, plan_id, left_package_id, right_package_id,
+                  severity, reason, metadata_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    self._phase08_stable_id(plan_id, "conflict", conflict_hash),
+                    work_item_id,
+                    plan_id,
+                    left,
+                    right,
+                    severity,
+                    reason,
+                    _json_dumps({}),
+                    now,
+                ),
+            )
+
+    def create_execution_plan_records(self, plan_id: str, execution_plan: dict[str, Any]) -> list[WorkItemExecutionPackageRecord]:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT work_item_id FROM work_item_plans WHERE id = ?",
+                (plan_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            connection.execute("BEGIN IMMEDIATE")
+            self._create_execution_plan_records_in_connection(
+                connection,
+                work_item_id=row["work_item_id"],
+                plan_id=plan_id,
+                execution_plan=execution_plan,
+                now=now,
+            )
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_execution_packages
+                WHERE plan_id = ?
+                ORDER BY wave_id ASC, package_id ASC
+                """,
+                (plan_id,),
+            ).fetchall()
+        return [_work_item_execution_package_from_row(row) for row in rows]
+
+    def _upsert_spec_freeze_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        payload: dict[str, Any],
+        now: str,
+    ) -> WorkItemSpecFreezeRecord:
+        version = int(payload.get("version") or 1)
+        spec_freeze_id = str(payload.get("id") or self._phase08_stable_id(plan_id, "spec-freeze", version))
+        status = str(payload.get("status") or SPEC_FREEZE_STATUS_DRAFT)
+        if status not in SPEC_FREEZE_STATUSES:
+            raise ValueError(f"Unsupported Spec Freeze status: {status}")
+        connection.execute(
+            """
+            INSERT INTO work_item_spec_freezes (
+              id, work_item_id, plan_id, version, status, api_contract_json, db_contract_json,
+              state_transitions_json, acceptance_criteria_json, shared_types_json,
+              module_ownership_json, human_gate_required, approved_at, approved_by,
+              rejection_reason, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?)
+            ON CONFLICT(plan_id, version) DO UPDATE SET
+              id = excluded.id,
+              status = excluded.status,
+              api_contract_json = excluded.api_contract_json,
+              db_contract_json = excluded.db_contract_json,
+              state_transitions_json = excluded.state_transitions_json,
+              acceptance_criteria_json = excluded.acceptance_criteria_json,
+              shared_types_json = excluded.shared_types_json,
+              module_ownership_json = excluded.module_ownership_json,
+              human_gate_required = excluded.human_gate_required,
+              approved_at = excluded.approved_at,
+              updated_at = excluded.updated_at
+            """,
+            (
+                spec_freeze_id,
+                work_item_id,
+                plan_id,
+                version,
+                status,
+                _json_dumps(payload.get("apiContract") if isinstance(payload.get("apiContract"), dict) else {}),
+                _json_dumps(payload.get("dbContract") if isinstance(payload.get("dbContract"), dict) else {}),
+                _json_dumps(payload.get("stateTransitions") if isinstance(payload.get("stateTransitions"), dict) else {}),
+                _json_dumps_any(payload.get("acceptanceCriteria") or []),
+                _json_dumps(payload.get("sharedTypes") if isinstance(payload.get("sharedTypes"), dict) else {}),
+                _json_dumps(payload.get("moduleOwnership") if isinstance(payload.get("moduleOwnership"), dict) else {}),
+                1 if payload.get("humanGateRequired") else 0,
+                payload.get("approvedAt") if isinstance(payload.get("approvedAt"), str) else None,
+                now,
+                now,
+            ),
+        )
+        row = connection.execute("SELECT * FROM work_item_spec_freezes WHERE id = ?", (spec_freeze_id,)).fetchone()
+        return _work_item_spec_freeze_from_row(row)
+
+    def create_spec_freeze(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        payload: dict[str, Any],
+    ) -> WorkItemSpecFreezeRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            if self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id) is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            connection.execute("BEGIN IMMEDIATE")
+            return self._upsert_spec_freeze_in_connection(
+                connection,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                payload=payload,
+                now=now,
+            )
+
+    def list_execution_packages(self, work_item_id: str, plan_id: str) -> list[WorkItemExecutionPackageRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_execution_packages
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY wave_id ASC, package_id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_execution_package_from_row(row) for row in rows]
+
+    def list_execution_dependencies(self, work_item_id: str, plan_id: str) -> list[WorkItemExecutionDependencyRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_execution_dependencies
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_execution_dependency_from_row(row) for row in rows]
+
+    def list_execution_conflicts(self, work_item_id: str, plan_id: str) -> list[WorkItemExecutionConflictRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_execution_conflicts
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_execution_conflict_from_row(row) for row in rows]
+
+    def update_execution_package_status(
+        self,
+        package_id: str,
+        status: str,
+        *,
+        materialized_task_id: str | None = None,
+    ) -> WorkItemExecutionPackageRecord:
+        if status not in EXECUTION_PACKAGE_STATUSES:
+            raise ValueError(f"Unsupported execution package status: {status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_item_execution_packages
+                SET status = ?,
+                    materialized_task_id = COALESCE(?, materialized_task_id),
+                    updated_at = ?
+                WHERE id = ? OR package_id = ?
+                """,
+                (status, materialized_task_id, now, package_id, package_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Execution package not found: {package_id}")
+            row = connection.execute(
+                "SELECT * FROM work_item_execution_packages WHERE id = ? OR package_id = ? LIMIT 1",
+                (package_id, package_id),
+            ).fetchone()
+        return _work_item_execution_package_from_row(row)
+
+    def list_spec_freezes(self, work_item_id: str, plan_id: str) -> list[WorkItemSpecFreezeRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_spec_freezes
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY version ASC, created_at ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_spec_freeze_from_row(row) for row in rows]
+
+    def _update_spec_freeze_status(
+        self,
+        spec_freeze_id: str,
+        status: str,
+        *,
+        approved_by: str | None = None,
+        rejection_reason: str | None = None,
+    ) -> WorkItemSpecFreezeRecord:
+        if status not in SPEC_FREEZE_STATUSES:
+            raise ValueError(f"Unsupported Spec Freeze status: {status}")
+        now = current_timestamp()
+        approved_at = now if status == SPEC_FREEZE_STATUS_APPROVED else None
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_item_spec_freezes
+                SET status = ?, approved_at = ?, approved_by = ?, rejection_reason = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (status, approved_at, approved_by, rejection_reason, now, spec_freeze_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Spec Freeze not found: {spec_freeze_id}")
+            row = connection.execute("SELECT * FROM work_item_spec_freezes WHERE id = ?", (spec_freeze_id,)).fetchone()
+        return _work_item_spec_freeze_from_row(row)
+
+    def approve_spec_freeze(self, spec_freeze_id: str, approved_by: str | None = None) -> WorkItemSpecFreezeRecord:
+        return self._update_spec_freeze_status(
+            spec_freeze_id,
+            SPEC_FREEZE_STATUS_APPROVED,
+            approved_by=approved_by,
+        )
+
+    def reject_spec_freeze(
+        self,
+        spec_freeze_id: str,
+        reason: str | None = None,
+    ) -> WorkItemSpecFreezeRecord:
+        return self._update_spec_freeze_status(
+            spec_freeze_id,
+            SPEC_FREEZE_STATUS_REJECTED,
+            rejection_reason=reason,
+        )
+
+    def _patch_set_body_from_payload(self, payload: dict[str, Any]) -> dict[str, Any]:
+        patch_set = payload.get("patchSet") if isinstance(payload.get("patchSet"), dict) else payload
+        if not isinstance(patch_set, dict):
+            raise ValueError("PatchSet payload must be an object")
+        return patch_set
+
+    def create_patch_set(self, payload: dict[str, Any]) -> WorkItemPatchSetRecord:
+        patch_set = self._patch_set_body_from_payload(payload)
+        patch_set_id = str(patch_set.get("id") or "").strip()
+        work_item_id = str(patch_set.get("workItemId") or "").strip()
+        plan_id = str(patch_set.get("planId") or "").strip()
+        work_package_id = str(patch_set.get("workPackageId") or "").strip()
+        producing_task_id = str(patch_set.get("producingTaskId") or "").strip()
+        base_commit = str(patch_set.get("baseCommit") or "").strip()
+        if not all((patch_set_id, work_item_id, plan_id, work_package_id, producing_task_id, base_commit)):
+            raise ValueError("PatchSet id, workItemId, planId, workPackageId, producingTaskId, and baseCommit are required")
+        status = str(patch_set.get("status") or PATCH_SET_STATUS_PENDING)
+        if status == "ready_to_apply":
+            status = PATCH_SET_STATUS_PENDING
+        if status not in PATCH_SET_STATUSES:
+            raise ValueError(f"Unsupported PatchSet status: {status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id) is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            connection.execute(
+                """
+                INSERT INTO work_item_patch_sets (
+                  id, work_item_id, plan_id, work_package_id, producing_task_id, base_commit,
+                  status, diff_artifact_path, affected_paths_json, added_tests_json,
+                  verification_commands_json, verification_result_json, assumptions_json,
+                  integration_notes, risk_level, spec_freeze_id, declared_spec_drift,
+                  superseded_by_patch_set_id, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  work_item_id = excluded.work_item_id,
+                  plan_id = excluded.plan_id,
+                  work_package_id = excluded.work_package_id,
+                  producing_task_id = excluded.producing_task_id,
+                  base_commit = excluded.base_commit,
+                  status = excluded.status,
+                  diff_artifact_path = excluded.diff_artifact_path,
+                  affected_paths_json = excluded.affected_paths_json,
+                  added_tests_json = excluded.added_tests_json,
+                  verification_commands_json = excluded.verification_commands_json,
+                  verification_result_json = excluded.verification_result_json,
+                  assumptions_json = excluded.assumptions_json,
+                  integration_notes = excluded.integration_notes,
+                  risk_level = excluded.risk_level,
+                  spec_freeze_id = excluded.spec_freeze_id,
+                  declared_spec_drift = excluded.declared_spec_drift,
+                  updated_at = excluded.updated_at
+                """,
+                (
+                    patch_set_id,
+                    work_item_id,
+                    plan_id,
+                    work_package_id,
+                    producing_task_id,
+                    base_commit,
+                    status,
+                    patch_set.get("diffArtifactPath"),
+                    _json_dumps_any(patch_set.get("affectedPaths") or []),
+                    _json_dumps_any(patch_set.get("addedTests") or []),
+                    _json_dumps_any(patch_set.get("verificationCommands") or []),
+                    _json_dumps(patch_set.get("verificationResult") if isinstance(patch_set.get("verificationResult"), dict) else {}),
+                    _json_dumps_any(patch_set.get("assumptions") or []),
+                    str(patch_set.get("integrationNotes") or ""),
+                    str(patch_set.get("riskLevel") or "medium"),
+                    patch_set.get("specFreezeId") if isinstance(patch_set.get("specFreezeId"), str) else None,
+                    1 if patch_set.get("declaredSpecDrift") else 0,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+        return _work_item_patch_set_from_row(row)
+
+    def list_patch_sets(self, work_item_id: str, plan_id: str) -> list[WorkItemPatchSetRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_patch_sets
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_patch_set_from_row(row) for row in rows]
+
+    def update_patch_set_status(self, patch_set_id: str, status: str) -> WorkItemPatchSetRecord:
+        if status == "ready_to_apply":
+            status = PATCH_SET_STATUS_PENDING
+        if status not in PATCH_SET_STATUSES:
+            raise ValueError(f"Unsupported PatchSet status: {status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                "UPDATE work_item_patch_sets SET status = ?, updated_at = ? WHERE id = ?",
+                (status, now, patch_set_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"PatchSet not found: {patch_set_id}")
+            row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+        return _work_item_patch_set_from_row(row)
+
+    def supersede_patch_set(
+        self,
+        old_patch_set_id: str,
+        new_patch_set_id: str | None = None,
+    ) -> WorkItemPatchSetRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            old = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (old_patch_set_id,)).fetchone()
+            if old is None:
+                raise WorkItemPlanNotFoundError(f"PatchSet not found: {old_patch_set_id}")
+            old_record = _work_item_patch_set_from_row(old)
+            if old_record.status not in PATCH_SET_SUPERSEDABLE_STATUSES:
+                raise WorkItemPlanConflictError(f"PatchSet cannot be superseded from status: {old_record.status}")
+            if new_patch_set_id:
+                new = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (new_patch_set_id,)).fetchone()
+                if new is None:
+                    raise WorkItemPlanNotFoundError(f"PatchSet not found: {new_patch_set_id}")
+                new_record = _work_item_patch_set_from_row(new)
+                if new_record.work_item_id != old_record.work_item_id or new_record.plan_id != old_record.plan_id:
+                    raise WorkItemPlanConflictError("Superseding PatchSet must belong to the same work item plan")
+            connection.execute(
+                """
+                UPDATE work_item_patch_sets
+                SET status = ?, superseded_by_patch_set_id = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (PATCH_SET_STATUS_SUPERSEDED, new_patch_set_id, now, old_patch_set_id),
+            )
+            row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (old_patch_set_id,)).fetchone()
+        return _work_item_patch_set_from_row(row)
+
+    def retry_patch_set(self, patch_set_id: str) -> WorkItemPatchSetRecord:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"PatchSet not found: {patch_set_id}")
+            record = _work_item_patch_set_from_row(row)
+            if record.status not in PATCH_SET_RETRYABLE_STATUSES:
+                raise WorkItemPlanConflictError(f"PatchSet cannot be retried from status: {record.status}")
+        return self.update_patch_set_status(patch_set_id, PATCH_SET_STATUS_PENDING)
+
+    def record_patch_apply_attempt(self, payload: dict[str, Any]) -> WorkItemPatchApplyAttemptRecord:
+        patch_set_id = str(payload.get("patch_set_id") or payload.get("patchSetId") or "").strip()
+        integration_task_id = str(payload.get("integration_task_id") or payload.get("integrationTaskId") or "").strip()
+        target_commit_before = str(payload.get("target_commit_before") or payload.get("targetCommitBefore") or "").strip()
+        if not all((patch_set_id, integration_task_id, target_commit_before)):
+            raise ValueError("patchSetId, integrationTaskId, and targetCommitBefore are required")
+        status = str(payload.get("status") or PATCH_APPLY_ATTEMPT_STATUS_STARTED)
+        if status not in PATCH_APPLY_ATTEMPT_STATUSES:
+            raise ValueError(f"Unsupported PatchApplyAttempt status: {status}")
+        attempt_id = str(payload.get("id") or uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            patch = connection.execute("SELECT id FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+            if patch is None:
+                raise WorkItemPlanNotFoundError(f"PatchSet not found: {patch_set_id}")
+            connection.execute(
+                """
+                INSERT INTO work_item_patch_apply_attempts (
+                  id, patch_set_id, integration_task_id, target_commit_before, target_commit_after,
+                  status, conflict_files_json, test_commands_json, test_result_json, error_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    attempt_id,
+                    patch_set_id,
+                    integration_task_id,
+                    target_commit_before,
+                    payload.get("target_commit_after") or payload.get("targetCommitAfter"),
+                    status,
+                    _json_dumps_any(payload.get("conflict_files") or payload.get("conflictFiles") or []),
+                    _json_dumps_any(payload.get("test_commands") or payload.get("testCommands") or []),
+                    _json_dumps(payload.get("test_result") if isinstance(payload.get("test_result"), dict) else payload.get("testResult") if isinstance(payload.get("testResult"), dict) else {}),
+                    _json_dumps(payload.get("error") if isinstance(payload.get("error"), dict) else None),
+                    now,
+                ),
+            )
+            row = connection.execute("SELECT * FROM work_item_patch_apply_attempts WHERE id = ?", (attempt_id,)).fetchone()
+        return _work_item_patch_apply_attempt_from_row(row)
+
+    def list_patch_apply_attempts(self, patch_set_id: str) -> list[WorkItemPatchApplyAttemptRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_patch_apply_attempts
+                WHERE patch_set_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (patch_set_id,),
+            ).fetchall()
+        return [_work_item_patch_apply_attempt_from_row(row) for row in rows]
+
+    def get_patch_set(self, patch_set_id: str) -> WorkItemPatchSetRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+        return _work_item_patch_set_from_row(row) if row is not None else None
+
+    def _execution_plan_read_from_raw_plan(
+        self,
+        detail: WorkItemPlanDetail,
+        execution_plan: dict[str, Any],
+        *,
+        source: str,
+    ) -> WorkItemExecutionPlanRead:
+        validate_execution_plan_wire(execution_plan)
+        wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
+        created_at = detail.plan.created_at
+        updated_at = detail.plan.updated_at
+        packages: list[WorkItemExecutionPackageRecord] = []
+        for package in execution_plan.get("packages") or []:
+            if not isinstance(package, dict):
+                continue
+            package_id = str(package.get("id") or "").strip()
+            if not package_id:
+                continue
+            metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+            isolation_hints = {
+                "executionPlan": {
+                    "schemaVersion": execution_plan.get("schemaVersion"),
+                    "planId": execution_plan.get("planId") or detail.plan.id,
+                    "workPackageId": package_id,
+                    "waveId": wave_by_package_id.get(package_id),
+                    "role": package.get("role"),
+                    "sourceStepIds": list(package.get("sourceStepIds") or []),
+                    "parallelGroup": package.get("parallelGroup"),
+                    "isolationMode": package.get("isolationMode"),
+                    "metadata": metadata,
+                }
+            }
+            packages.append(
+                WorkItemExecutionPackageRecord(
+                    id=self._phase08_stable_id(detail.plan.id, source, "package", package_id),
+                    work_item_id=detail.work_item.id,
+                    plan_id=detail.plan.id,
+                    package_id=package_id,
+                    wave_id=str(wave_by_package_id.get(package_id) or ""),
+                    title=str(package.get("title") or package_id),
+                    description=str(package.get("description") or ""),
+                    role=str(package.get("role") or "implementation"),
+                    task_type=str(package.get("taskType") or package.get("role") or "implementation"),
+                    source_plan_step_ids=[str(item) for item in (package.get("sourceStepIds") or [])],
+                    affected_paths=list(package.get("affectedPaths") or []),
+                    required_capabilities=[str(item) for item in (package.get("requiredCapabilities") or [])],
+                    human_gate_required=bool(package.get("humanGateRequired")),
+                    isolation_hints=isolation_hints,
+                    status=EXECUTION_PACKAGE_STATUS_PLANNED,
+                    materialized_task_id=None,
+                    created_at=created_at,
+                    updated_at=updated_at,
+                )
+            )
+        dependencies = [
+            WorkItemExecutionDependencyRecord(
+                id=self._phase08_stable_id(
+                    detail.plan.id,
+                    source,
+                    "dependency",
+                    edge.get("upstreamPackageId"),
+                    edge.get("downstreamPackageId"),
+                    edge.get("type") or "finish_to_start",
+                ),
+                work_item_id=detail.work_item.id,
+                plan_id=detail.plan.id,
+                upstream_package_id=str(edge.get("upstreamPackageId") or ""),
+                downstream_package_id=str(edge.get("downstreamPackageId") or ""),
+                dependency_type=str(edge.get("type") or "finish_to_start"),
+                metadata={"sourceStepDependency": edge.get("sourceStepDependency"), "reason": edge.get("reason")},
+                created_at=created_at,
+            )
+            for edge in execution_plan.get("dependencyEdges") or []
+            if isinstance(edge, dict)
+        ]
+        conflicts = [
+            WorkItemExecutionConflictRecord(
+                id=self._phase08_stable_id(
+                    detail.plan.id,
+                    source,
+                    "conflict",
+                    edge.get("leftPackageId"),
+                    edge.get("rightPackageId"),
+                    edge.get("severity") or "warning",
+                ),
+                work_item_id=detail.work_item.id,
+                plan_id=detail.plan.id,
+                left_package_id=str(edge.get("leftPackageId") or ""),
+                right_package_id=str(edge.get("rightPackageId") or ""),
+                severity=str(edge.get("severity") or "warning"),
+                reason=str(edge.get("reason") or ""),
+                metadata={},
+                created_at=created_at,
+            )
+            for edge in execution_plan.get("conflictEdges") or []
+            if isinstance(edge, dict)
+        ]
+        return WorkItemExecutionPlanRead(
+            work_item_id=detail.work_item.id,
+            plan_id=detail.plan.id,
+            source=source,
+            packages=packages,
+            dependencies=dependencies,
+            conflicts=conflicts,
+        )
+
+    def _execution_plan_read_from_legacy_plan(self, detail: WorkItemPlanDetail) -> WorkItemExecutionPlanRead:
+        packages = [
+            WorkItemExecutionPackageRecord(
+                id=self._phase08_stable_id(detail.plan.id, "legacy", "package", step.step_key),
+                work_item_id=detail.work_item.id,
+                plan_id=detail.plan.id,
+                package_id=step.step_key,
+                wave_id="legacy",
+                title=step.title,
+                description=step.description,
+                role="implementation",
+                task_type=step.suggested_task_type or "implementation",
+                source_plan_step_ids=[step.step_key],
+                affected_paths=step.affected_areas or [],
+                required_capabilities=[],
+                human_gate_required=step.human_gate_required,
+                isolation_hints={"legacyPlanStepId": step.id, "stepKey": step.step_key},
+                status=EXECUTION_PACKAGE_STATUS_PLANNED,
+                materialized_task_id=None,
+                created_at=step.created_at,
+                updated_at=step.updated_at,
+            )
+            for step in detail.steps
+        ]
+        dependencies: list[WorkItemExecutionDependencyRecord] = []
+        for step in detail.steps:
+            for upstream in step.dependencies:
+                dependencies.append(
+                    WorkItemExecutionDependencyRecord(
+                        id=self._phase08_stable_id(detail.plan.id, "legacy", "dependency", upstream, step.step_key),
+                        work_item_id=detail.work_item.id,
+                        plan_id=detail.plan.id,
+                        upstream_package_id=str(upstream),
+                        downstream_package_id=step.step_key,
+                        dependency_type="finish_to_start",
+                        metadata={"source": "legacy_plan_step"},
+                        created_at=step.created_at,
+                    )
+                )
+        return WorkItemExecutionPlanRead(
+            work_item_id=detail.work_item.id,
+            plan_id=detail.plan.id,
+            source="legacy",
+            packages=packages,
+            dependencies=dependencies,
+            conflicts=[],
+        )
+
+    def get_work_item_execution_plan(
+        self,
+        work_item_id: str,
+        plan_id: str | None = None,
+    ) -> WorkItemExecutionPlanRead | None:
+        with open_connection(self.sqlite_path) as connection:
+            resolved_plan_id = plan_id
+            if resolved_plan_id is None:
+                work_item = connection.execute("SELECT current_plan_id FROM work_items WHERE id = ?", (work_item_id,)).fetchone()
+                if work_item is None or work_item["current_plan_id"] is None:
+                    return None
+                resolved_plan_id = work_item["current_plan_id"]
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, resolved_plan_id)
+            if detail is None:
+                return None
+            package_rows = connection.execute(
+                """
+                SELECT * FROM work_item_execution_packages
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY wave_id ASC, package_id ASC
+                """,
+                (work_item_id, resolved_plan_id),
+            ).fetchall()
+            if package_rows:
+                dependencies = self.list_execution_dependencies(work_item_id, resolved_plan_id)
+                conflicts = self.list_execution_conflicts(work_item_id, resolved_plan_id)
+                return WorkItemExecutionPlanRead(
+                    work_item_id=work_item_id,
+                    plan_id=resolved_plan_id,
+                    source="db",
+                    packages=[_work_item_execution_package_from_row(row) for row in package_rows],
+                    dependencies=dependencies,
+                    conflicts=conflicts,
+                )
+            execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+            if execution_plan is not None:
+                return self._execution_plan_read_from_raw_plan(detail, execution_plan, source="raw_plan")
+            return self._execution_plan_read_from_legacy_plan(detail)
+
+    def get_work_item_spec_freezes(
+        self,
+        work_item_id: str,
+        plan_id: str | None = None,
+    ) -> WorkItemSpecFreezeListRead | None:
+        with open_connection(self.sqlite_path) as connection:
+            resolved_plan_id = plan_id
+            if resolved_plan_id is None:
+                work_item = connection.execute("SELECT current_plan_id FROM work_items WHERE id = ?", (work_item_id,)).fetchone()
+                if work_item is None or work_item["current_plan_id"] is None:
+                    return None
+                resolved_plan_id = work_item["current_plan_id"]
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, resolved_plan_id)
+            if detail is None:
+                return None
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_spec_freezes
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY version ASC, created_at ASC
+                """,
+                (work_item_id, resolved_plan_id),
+            ).fetchall()
+            if rows:
+                return WorkItemSpecFreezeListRead(
+                    work_item_id=work_item_id,
+                    plan_id=resolved_plan_id,
+                    source="db",
+                    items=[_work_item_spec_freeze_from_row(row) for row in rows],
+                )
+            raw_spec = self._spec_freeze_from_raw_plan(detail.plan.raw_plan)
+            if raw_spec is None:
+                return WorkItemSpecFreezeListRead(
+                    work_item_id=work_item_id,
+                    plan_id=resolved_plan_id,
+                    source="none",
+                    items=[],
+                )
+            item = WorkItemSpecFreezeRecord(
+                id=str(raw_spec.get("id") or self._phase08_stable_id(resolved_plan_id, "raw", "spec-freeze")),
+                work_item_id=work_item_id,
+                plan_id=resolved_plan_id,
+                version=int(raw_spec.get("version") or 1),
+                status=str(raw_spec.get("status") or SPEC_FREEZE_STATUS_DRAFT),
+                api_contract=raw_spec.get("apiContract") if isinstance(raw_spec.get("apiContract"), dict) else {},
+                db_contract=raw_spec.get("dbContract") if isinstance(raw_spec.get("dbContract"), dict) else {},
+                state_transitions=raw_spec.get("stateTransitions") if isinstance(raw_spec.get("stateTransitions"), dict) else {},
+                acceptance_criteria=list(raw_spec.get("acceptanceCriteria") or []),
+                shared_types=raw_spec.get("sharedTypes") if isinstance(raw_spec.get("sharedTypes"), dict) else {},
+                module_ownership=raw_spec.get("moduleOwnership") if isinstance(raw_spec.get("moduleOwnership"), dict) else {},
+                human_gate_required=bool(raw_spec.get("humanGateRequired")),
+                approved_at=raw_spec.get("approvedAt") if isinstance(raw_spec.get("approvedAt"), str) else None,
+                approved_by=None,
+                rejection_reason=None,
+                created_at=detail.plan.created_at,
+                updated_at=detail.plan.updated_at,
+            )
+            return WorkItemSpecFreezeListRead(
+                work_item_id=work_item_id,
+                plan_id=resolved_plan_id,
+                source="raw_plan",
+                items=[item],
+            )
 
     def _insert_work_item_plan_steps_in_connection(
         self,
@@ -2989,6 +4146,31 @@ class TaskRepository:
             spec_freeze["status"] = spec_status
             spec_freeze["approvedAt"] = now if approval_status == APPROVAL_STATUS_APPROVED else None
             raw_plan["specFreeze"] = spec_freeze
+            spec_freeze_row = connection.execute(
+                """
+                SELECT id FROM work_item_spec_freezes
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY version DESC, created_at DESC
+                LIMIT 1
+                """,
+                (work_item_id, plan_id),
+            ).fetchone()
+            if spec_freeze_row is not None:
+                connection.execute(
+                    """
+                    UPDATE work_item_spec_freezes
+                    SET status = ?, approved_at = ?, approved_by = ?, rejection_reason = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        spec_status,
+                        now if approval_status == APPROVAL_STATUS_APPROVED else None,
+                        approver if approval_status == APPROVAL_STATUS_APPROVED else None,
+                        comment if approval_status == APPROVAL_STATUS_REJECTED else None,
+                        now,
+                        spec_freeze_row["id"],
+                    ),
+                )
             connection.execute(
                 """
                 UPDATE work_item_plans
@@ -4317,6 +5499,24 @@ class TaskRepository:
         ).fetchone()
         return _work_item_task_link_from_row(row)
 
+    def _update_execution_package_materialized_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        plan_id: str,
+        package_id: str,
+        task_id: str,
+        now: str,
+    ) -> None:
+        connection.execute(
+            """
+            UPDATE work_item_execution_packages
+            SET status = ?, materialized_task_id = ?, updated_at = ?
+            WHERE plan_id = ? AND package_id = ?
+            """,
+            (EXECUTION_PACKAGE_STATUS_MATERIALIZED, task_id, now, plan_id, package_id),
+        )
+
     def _precheck_work_item_plan_materialization(
         self,
         connection: sqlite3.Connection,
@@ -5513,6 +6713,14 @@ class TaskRepository:
                 if existing.work_item_id != detail.work_item.id:
                     raise WorkItemPlanNotFoundError(f"Work item plan not found: {detail.plan.id}")
                 task_ids_by_key[spec.materialization_key] = existing.task_id
+                if spec.work_package_id:
+                    self._update_execution_package_materialized_in_connection(
+                        connection,
+                        plan_id=detail.plan.id,
+                        package_id=spec.work_package_id,
+                        task_id=existing.task_id,
+                        now=now,
+                    )
                 continue
             task_metadata = self._materialized_task_metadata(
                 detail,
@@ -5551,6 +6759,14 @@ class TaskRepository:
                 materialization_key=spec.materialization_key,
                 metadata=task_metadata,
             )
+            if spec.work_package_id:
+                self._update_execution_package_materialized_in_connection(
+                    connection,
+                    plan_id=detail.plan.id,
+                    package_id=spec.work_package_id,
+                    task_id=task.id,
+                    now=now,
+                )
             task_ids_by_key[spec.materialization_key] = task.id
         for dependency in plan.task_dependencies:
             upstream_task_id = task_ids_by_key.get(dependency.upstream_task_key)

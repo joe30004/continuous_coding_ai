@@ -624,6 +624,45 @@ class GraphProgressRecorder:
         self.workflow_run_id = workflow_run_id
         self.node_runs: dict[str, str] = {}
 
+    def _project_phase08_artifact(self, artifact_type: str, payload: dict[str, Any]) -> None:
+        payload_type = payload.get("artifactType") if isinstance(payload, dict) else None
+        if artifact_type == "PATCH_SET" or payload_type == "PATCH_SET":
+            try:
+                self.repository.create_patch_set(payload)
+            except Exception as exc:
+                log_exception(
+                    logger,
+                    "graph.persistence.phase08_patch_set_projection_failed",
+                    task_id=self.task_id,
+                    workflow_run_id=self.workflow_run_id,
+                    artifact_type=artifact_type,
+                    error_type=type(exc).__name__,
+                )
+        elif artifact_type == "INTEGRATION_ARBITER_REPORT" or payload_type == "INTEGRATION_ARBITER_REPORT":
+            patch_sets = payload.get("patchSets") if isinstance(payload, dict) else None
+            if not isinstance(patch_sets, list):
+                return
+            for patch in patch_sets:
+                if not isinstance(patch, dict):
+                    continue
+                patch_set_id = patch.get("patchSetId")
+                patch_status = patch.get("status")
+                if not isinstance(patch_set_id, str) or not isinstance(patch_status, str):
+                    continue
+                try:
+                    if patch_status in {"rejected", "needs_repair", "applied"}:
+                        self.repository.update_patch_set_status(patch_set_id, patch_status)
+                except Exception as exc:
+                    log_exception(
+                        logger,
+                        "graph.persistence.phase08_arbiter_projection_failed",
+                        task_id=self.task_id,
+                        workflow_run_id=self.workflow_run_id,
+                        artifact_type=artifact_type,
+                        patch_set_id=patch_set_id,
+                        error_type=type(exc).__name__,
+                    )
+
     def record_step_started(self, event: GraphStepEvent) -> None:
         node_run_id = None
         if self.workflow_run_id and event.node_id and event.node_type:
@@ -717,6 +756,7 @@ class GraphProgressRecorder:
             artifact_sequence=artifact.sequence,
             idempotency_key=artifact_key,
         )
+        self._project_phase08_artifact(persisted_artifact.type, persisted_artifact.payload)
         _record_artifact_budget_usage(
             self.repository,
             task_id=self.task_id,

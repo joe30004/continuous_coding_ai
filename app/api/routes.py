@@ -40,6 +40,8 @@ from app.api.schemas import (
     MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
     PatchQueueResponse,
+    PatchSetRetryRequest,
+    PatchSetSupersedeRequest,
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
@@ -87,7 +89,10 @@ from app.api.schemas import (
     WorkflowRunResponse,
     WorkItemDeliveryReportResponse,
     WorkItemExecutionMapResponse,
+    WorkItemExecutionPlanResponse,
     WorkItemOverviewResponse,
+    WorkItemPatchApplyAttemptResponse,
+    WorkItemPatchSetResponse,
     WorkItemPlanDetailResponse,
     WorkItemPlanExecutionRetryRequest,
     WorkItemPlanExecutionRunResponse,
@@ -99,6 +104,7 @@ from app.api.schemas import (
     WorkItemPlanStructureResponse,
     WorkItemPlanSummaryResponse,
     WorkItemRecoveryActionsResponse,
+    WorkItemSpecFreezeListResponse,
     WorkItemResponse,
     WorkItemTaskLinkResponse,
 )
@@ -265,6 +271,34 @@ def ensure_project_work_item(repository: TaskRepository, project_id: str, work_i
     if work_item is None or work_item.project_id != project_id:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found")
     return work_item
+
+
+def to_work_item_execution_plan_response(execution_plan) -> WorkItemExecutionPlanResponse:
+    return WorkItemExecutionPlanResponse(
+        work_item_id=execution_plan.work_item_id,
+        plan_id=execution_plan.plan_id,
+        source=execution_plan.source,
+        packages=[package.__dict__ for package in execution_plan.packages],
+        dependencies=[dependency.__dict__ for dependency in execution_plan.dependencies],
+        conflicts=[conflict.__dict__ for conflict in execution_plan.conflicts],
+    )
+
+
+def to_work_item_spec_freeze_list_response(spec_freezes) -> WorkItemSpecFreezeListResponse:
+    return WorkItemSpecFreezeListResponse(
+        work_item_id=spec_freezes.work_item_id,
+        plan_id=spec_freezes.plan_id,
+        source=spec_freezes.source,
+        items=[item.__dict__ for item in spec_freezes.items],
+    )
+
+
+def to_work_item_patch_set_response(patch_set) -> WorkItemPatchSetResponse:
+    return WorkItemPatchSetResponse(**patch_set.__dict__)
+
+
+def to_work_item_patch_apply_attempt_response(attempt) -> WorkItemPatchApplyAttemptResponse:
+    return WorkItemPatchApplyAttemptResponse(**attempt.__dict__)
 
 
 def to_task_response(task) -> TaskResponse:
@@ -9960,11 +9994,113 @@ def get_project_work_item_execution_map(
     return WorkItemExecutionMapResponse(**execution_map)
 
 
+def _patch_set_record_payload(record) -> dict[str, Any]:
+    return {
+        "id": record.id,
+        "type": "PATCH_SET",
+        "name": f"PatchSet {record.id}",
+        "payload": {
+            "schemaVersion": 1,
+            "artifactType": "PATCH_SET",
+            "patchSet": {
+                "id": record.id,
+                "workItemId": record.work_item_id,
+                "planId": record.plan_id,
+                "workPackageId": record.work_package_id,
+                "producingTaskId": record.producing_task_id,
+                "baseCommit": record.base_commit,
+                "status": record.status,
+                "diffArtifactPath": record.diff_artifact_path,
+                "affectedPaths": record.affected_paths,
+                "addedTests": record.added_tests,
+                "verificationCommands": record.verification_commands,
+                "verificationResult": record.verification_result,
+                "assumptions": record.assumptions,
+                "integrationNotes": record.integration_notes,
+                "riskLevel": record.risk_level,
+                "specFreezeId": record.spec_freeze_id,
+                "declaredSpecDrift": record.declared_spec_drift,
+            },
+        },
+        "created_at": record.created_at,
+    }
+
+
+def _patch_queue_from_records(repository: TaskRepository, work_item_id: str, plan_id: str) -> PatchQueueResponse | None:
+    records = repository.list_patch_sets(work_item_id, plan_id)
+    if not records:
+        return None
+    patch_sets = [_patch_set_record_payload(record) for record in records]
+    pending: list[dict[str, Any]] = []
+    ready: list[dict[str, Any]] = []
+    needs_repair: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    for record, payload in zip(records, patch_sets, strict=False):
+        if record.status == "needs_repair" or record.declared_spec_drift:
+            needs_repair.append(payload)
+        elif record.status == "rejected":
+            rejected.append(payload)
+        elif record.status == "pending":
+            ready.append(payload)
+        elif record.status in {"applying", "applied"}:
+            pending.append(payload)
+    return PatchQueueResponse(
+        patchSets=patch_sets,
+        pending=pending,
+        readyToApply=ready,
+        needsRepair=needs_repair,
+        rejected=rejected,
+        latestArbiterReport=None,
+        validationIssues=[],
+        source="db",
+    )
+
+
 def _patch_queue_response(repository: TaskRepository, work_item_id: str, plan_id: str | None) -> PatchQueueResponse:
+    if plan_id is not None:
+        db_response = _patch_queue_from_records(repository, work_item_id, plan_id)
+        if db_response is not None:
+            return db_response
     context = repository.get_work_item_execution_context(work_item_id, plan_id)
     if context is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
-    return PatchQueueResponse(**build_patch_queue(context, plan_id))
+    response = build_patch_queue(context, plan_id)
+    response.setdefault("source", "artifacts")
+    return PatchQueueResponse(**response)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/execution-plan",
+    response_model=WorkItemExecutionPlanResponse,
+)
+def get_project_work_item_execution_plan(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> WorkItemExecutionPlanResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    execution_plan = repository.get_work_item_execution_plan(work_item_id, plan_id or work_item.current_plan_id)
+    if execution_plan is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return to_work_item_execution_plan_response(execution_plan)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/spec-freezes",
+    response_model=WorkItemSpecFreezeListResponse,
+)
+def list_project_work_item_spec_freezes(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> WorkItemSpecFreezeListResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    spec_freezes = repository.get_work_item_spec_freezes(work_item_id, plan_id or work_item.current_plan_id)
+    if spec_freezes is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return to_work_item_spec_freeze_list_response(spec_freezes)
 
 
 @router.get(
@@ -9979,6 +10115,74 @@ def get_project_work_item_patch_queue(
 ) -> PatchQueueResponse:
     work_item = ensure_project_work_item(repository, project_id, work_item_id)
     return _patch_queue_response(repository, work_item_id, plan_id or work_item.current_plan_id)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/patch-sets/{patch_set_id}/apply-attempts",
+    response_model=list[WorkItemPatchApplyAttemptResponse],
+)
+def list_project_work_item_patch_apply_attempts(
+    project_id: str,
+    work_item_id: str,
+    patch_set_id: str,
+    repository: RepositoryDep,
+) -> list[WorkItemPatchApplyAttemptResponse]:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    patch_set = repository.get_patch_set(patch_set_id)
+    if patch_set is None or patch_set.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PatchSet not found")
+    return [
+        to_work_item_patch_apply_attempt_response(attempt)
+        for attempt in repository.list_patch_apply_attempts(patch_set_id)
+    ]
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/patch-sets/{patch_set_id}/supersede",
+    response_model=WorkItemPatchSetResponse,
+)
+def supersede_project_work_item_patch_set(
+    project_id: str,
+    work_item_id: str,
+    patch_set_id: str,
+    request: PatchSetSupersedeRequest,
+    repository: RepositoryDep,
+) -> WorkItemPatchSetResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    patch_set = repository.get_patch_set(patch_set_id)
+    if patch_set is None or patch_set.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PatchSet not found")
+    try:
+        updated = repository.supersede_patch_set(patch_set_id, request.new_patch_set_id)
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_work_item_patch_set_response(updated)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/patch-sets/{patch_set_id}/retry",
+    response_model=WorkItemPatchSetResponse,
+)
+def retry_project_work_item_patch_set(
+    project_id: str,
+    work_item_id: str,
+    patch_set_id: str,
+    repository: RepositoryDep,
+    request: Annotated[PatchSetRetryRequest | None, Body()] = None,
+) -> WorkItemPatchSetResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    patch_set = repository.get_patch_set(patch_set_id)
+    if patch_set is None or patch_set.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PatchSet not found")
+    try:
+        updated = repository.retry_patch_set(patch_set_id)
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_work_item_patch_set_response(updated)
 
 
 @router.get(

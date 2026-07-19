@@ -114,6 +114,150 @@ class WorkItemPlanDetailResponse(BaseModel):
     execution_plan: dict[str, Any] | None = Field(default=None, alias="executionPlan")
 
 
+class WorkItemExecutionPackageResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    package_id: str = Field(alias="packageId")
+    wave_id: str = Field(alias="waveId")
+    title: str
+    description: str
+    role: str
+    task_type: str = Field(alias="taskType")
+    source_plan_step_ids: list[str] = Field(default_factory=list, alias="sourcePlanStepIds")
+    affected_paths: list[Any] = Field(default_factory=list, alias="affectedPaths")
+    required_capabilities: list[str] = Field(default_factory=list, alias="requiredCapabilities")
+    human_gate_required: bool = Field(alias="humanGateRequired")
+    isolation_hints: dict[str, Any] = Field(default_factory=dict, alias="isolationHints")
+    status: str
+    materialized_task_id: str | None = Field(default=None, alias="materializedTaskId")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class WorkItemExecutionDependencyResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    upstream_package_id: str = Field(alias="upstreamPackageId")
+    downstream_package_id: str = Field(alias="downstreamPackageId")
+    dependency_type: str = Field(alias="dependencyType")
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(alias="createdAt")
+
+
+class WorkItemExecutionConflictResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    left_package_id: str = Field(alias="leftPackageId")
+    right_package_id: str = Field(alias="rightPackageId")
+    severity: str
+    reason: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(alias="createdAt")
+
+
+class WorkItemExecutionPlanResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    source: str
+    packages: list[WorkItemExecutionPackageResponse] = Field(default_factory=list)
+    dependencies: list[WorkItemExecutionDependencyResponse] = Field(default_factory=list)
+    conflicts: list[WorkItemExecutionConflictResponse] = Field(default_factory=list)
+
+
+class WorkItemSpecFreezeResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    version: int
+    status: str
+    api_contract: dict[str, Any] = Field(default_factory=dict, alias="apiContract")
+    db_contract: dict[str, Any] = Field(default_factory=dict, alias="dbContract")
+    state_transitions: dict[str, Any] = Field(default_factory=dict, alias="stateTransitions")
+    acceptance_criteria: list[Any] = Field(default_factory=list, alias="acceptanceCriteria")
+    shared_types: dict[str, Any] = Field(default_factory=dict, alias="sharedTypes")
+    module_ownership: dict[str, Any] = Field(default_factory=dict, alias="moduleOwnership")
+    human_gate_required: bool = Field(alias="humanGateRequired")
+    approved_at: str | None = Field(default=None, alias="approvedAt")
+    approved_by: str | None = Field(default=None, alias="approvedBy")
+    rejection_reason: str | None = Field(default=None, alias="rejectionReason")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class WorkItemSpecFreezeListResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    source: str
+    items: list[WorkItemSpecFreezeResponse] = Field(default_factory=list)
+
+
+class WorkItemPatchSetResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    work_package_id: str = Field(alias="workPackageId")
+    producing_task_id: str = Field(alias="producingTaskId")
+    base_commit: str = Field(alias="baseCommit")
+    status: str
+    diff_artifact_path: str | None = Field(default=None, alias="diffArtifactPath")
+    affected_paths: list[str] = Field(default_factory=list, alias="affectedPaths")
+    added_tests: list[str] = Field(default_factory=list, alias="addedTests")
+    verification_commands: list[str] = Field(default_factory=list, alias="verificationCommands")
+    verification_result: dict[str, Any] = Field(default_factory=dict, alias="verificationResult")
+    assumptions: list[str] = Field(default_factory=list)
+    integration_notes: str = Field(alias="integrationNotes")
+    risk_level: str = Field(alias="riskLevel")
+    spec_freeze_id: str | None = Field(default=None, alias="specFreezeId")
+    declared_spec_drift: bool = Field(alias="declaredSpecDrift")
+    superseded_by_patch_set_id: str | None = Field(default=None, alias="supersededByPatchSetId")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class WorkItemPatchApplyAttemptResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    patch_set_id: str = Field(alias="patchSetId")
+    integration_task_id: str = Field(alias="integrationTaskId")
+    target_commit_before: str = Field(alias="targetCommitBefore")
+    target_commit_after: str | None = Field(default=None, alias="targetCommitAfter")
+    status: str
+    conflict_files: list[str] = Field(default_factory=list, alias="conflictFiles")
+    test_commands: list[str] = Field(default_factory=list, alias="testCommands")
+    test_result: dict[str, Any] = Field(default_factory=dict, alias="testResult")
+    error: dict[str, Any] | None = None
+    created_at: str = Field(alias="createdAt")
+
+
+class PatchSetSupersedeRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    new_patch_set_id: str | None = Field(default=None, alias="newPatchSetId")
+    reason: str | None = None
+
+
+class PatchSetRetryRequest(BaseModel):
+    reason: str | None = None
+
+
 class WorkItemPlanGenerationJobResponse(BaseModel):
     job_id: str
     status: str
@@ -724,13 +868,14 @@ class TaskDetailResponse(BaseModel):
 
 
 class PatchQueueResponse(BaseModel):
-    patchSets: list[ArtifactResponse] = Field(default_factory=list)
-    pending: list[ArtifactResponse] = Field(default_factory=list)
-    readyToApply: list[ArtifactResponse] = Field(default_factory=list)
-    needsRepair: list[ArtifactResponse] = Field(default_factory=list)
-    rejected: list[ArtifactResponse] = Field(default_factory=list)
-    latestArbiterReport: ArtifactResponse | None = None
+    patchSets: list[dict[str, Any]] = Field(default_factory=list)
+    pending: list[dict[str, Any]] = Field(default_factory=list)
+    readyToApply: list[dict[str, Any]] = Field(default_factory=list)
+    needsRepair: list[dict[str, Any]] = Field(default_factory=list)
+    rejected: list[dict[str, Any]] = Field(default_factory=list)
+    latestArbiterReport: dict[str, Any] | None = None
     validationIssues: list[dict[str, Any]] = Field(default_factory=list)
+    source: str | None = None
 
 
 class StartTaskResponse(BaseModel):
