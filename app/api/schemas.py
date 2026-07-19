@@ -174,6 +174,8 @@ class PlanningApprovalRecordResponse(BaseModel):
 
 
 class WorkItemTaskLinkResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     id: str
     work_item_id: str
     plan_id: str
@@ -183,12 +185,35 @@ class WorkItemTaskLinkResponse(BaseModel):
     link_type: str
     source_plan_step_ids: list[str] | None = None
     materialization_key: str | None = None
+    work_package_id: str | None = Field(default=None, alias="workPackageId")
+    role: str | None = None
     created_at: str
 
 
 class MaterializeWorkItemPlanRequest(BaseModel):
-    mode: Literal["single_pipeline_task", "multi_task"] = "multi_task"
-    require_preview_accepted: bool = False
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: Literal["single_pipeline_task", "multi_task", "execution_plan"] = "multi_task"
+    require_preview_accepted: bool = Field(default=False, alias="requirePreviewAccepted")
+
+
+class MaterializedTaskResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    work_package_id: str | None = Field(default=None, alias="workPackageId")
+    source_plan_step_ids: list[str] | None = Field(default=None, alias="sourcePlanStepIds")
+    role: str | None = None
+    link_type: str = Field(alias="linkType")
+
+
+class MaterializedDependencyResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    upstream_task_id: str = Field(alias="upstreamTaskId")
+    downstream_task_id: str = Field(alias="downstreamTaskId")
+    type: str
+    metadata: dict[str, Any] | None = None
 
 
 class PreviewWorkItemPlanMaterializationResponse(BaseModel):
@@ -213,6 +238,8 @@ class PreviewWorkItemPlanMaterializationResponse(BaseModel):
 
 
 class MaterializeWorkItemPlanResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     status: str
     message: str
     work_item_id: str
@@ -221,6 +248,8 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     pipeline_step_ids: list[str]
     created: bool
     links: list[WorkItemTaskLinkResponse]
+    created_tasks: list[MaterializedTaskResponse] = Field(default_factory=list, alias="createdTasks")
+    dependencies: list[MaterializedDependencyResponse] = Field(default_factory=list)
 
 
 class ResourceLockResponse(BaseModel):

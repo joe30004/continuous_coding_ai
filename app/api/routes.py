@@ -284,8 +284,30 @@ def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepRes
     return TaskTemplatePipelineStepResponse(**step.__dict__)
 
 
+def _work_package_id_from_materialization_key(materialization_key: str | None) -> str | None:
+    if not materialization_key or ":package:" not in materialization_key:
+        return None
+    return materialization_key.split(":package:", 1)[1].rsplit(":", 1)[0]
+
+
+def _role_from_link_type(link_type: str) -> str | None:
+    if link_type == "integration_task":
+        return "integration"
+    if link_type == "verification_task":
+        return "verification"
+    if link_type == "repair_task":
+        return "repair"
+    if link_type == "work_package_task":
+        return "implementation"
+    return None
+
+
 def to_work_item_task_link_response(link) -> WorkItemTaskLinkResponse:
-    return WorkItemTaskLinkResponse(**link.__dict__)
+    return WorkItemTaskLinkResponse(
+        **link.__dict__,
+        work_package_id=_work_package_id_from_materialization_key(link.materialization_key),
+        role=_role_from_link_type(link.link_type),
+    )
 
 
 def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanResponse:
@@ -302,6 +324,26 @@ def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanRes
         pipeline_step_ids=result.pipeline_step_ids,
         created=result.created,
         links=[to_work_item_task_link_response(link) for link in result.links],
+        created_tasks=[
+            {
+                "taskId": link.task_id,
+                "workPackageId": _work_package_id_from_materialization_key(link.materialization_key),
+                "sourcePlanStepIds": link.source_plan_step_ids,
+                "role": _role_from_link_type(link.link_type),
+                "linkType": link.link_type,
+            }
+            for link in result.links
+            if link.link_type in {"work_package_task", "integration_task", "verification_task", "repair_task"}
+        ],
+        dependencies=[
+            {
+                "upstreamTaskId": dependency.upstream_task_id,
+                "downstreamTaskId": dependency.downstream_task_id,
+                "type": dependency.dependency_type,
+                "metadata": dependency.metadata,
+            }
+            for dependency in result.task_dependencies
+        ],
     )
 
 
@@ -10247,6 +10289,11 @@ def preview_project_work_item_plan_materialization(
                 "isolationHints": spec.isolation_hints or {},
                 "humanGateRequired": spec.human_gate_required,
                 "verificationStrategy": spec.verification_strategy or [],
+                "workPackageId": spec.work_package_id,
+                "executionWaveId": spec.execution_wave_id,
+                "role": spec.work_package_role,
+                "parallelGroup": spec.parallel_group,
+                "integrationRequired": spec.integration_required,
             }
             for spec in plan.task_specs
         ],
@@ -10294,6 +10341,8 @@ def materialize_project_work_item_plan(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except WorkflowDefinitionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemMaterializationNotImplementedError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_materialize_work_item_plan_response(result)

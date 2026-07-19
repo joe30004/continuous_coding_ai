@@ -512,6 +512,11 @@ class TaskMaterializationSpec:
     isolation_hints: dict[str, Any] | None = None
     human_gate_required: bool = False
     verification_strategy: list[Any] | None = None
+    work_package_id: str | None = None
+    execution_wave_id: str | None = None
+    work_package_role: str | None = None
+    parallel_group: str | None = None
+    integration_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -522,6 +527,7 @@ class TaskDependencySpec:
     source_upstream_plan_step_id: str | None
     source_downstream_plan_step_id: str | None
     source_plan_step_dependency: str | None
+    metadata: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -559,6 +565,7 @@ class MaterializedWorkItemPlanResult:
     task_ids: list[str]
     pipeline_step_ids: list[str]
     links: list[WorkItemTaskLinkRecord]
+    task_dependencies: list[TaskDependencyRecord]
     created: bool
 
 
@@ -3483,6 +3490,7 @@ class TaskRepository:
                 tuple(task_ids),
             ).fetchall()
             pipeline_step_ids = [row["id"] for row in rows]
+        task_dependencies = self._task_dependencies_for_plan_in_connection(connection, plan_id)
         return MaterializedWorkItemPlanResult(
             work_item_id=work_item_id,
             plan_id=plan_id,
@@ -3490,6 +3498,7 @@ class TaskRepository:
             task_ids=task_ids,
             pipeline_step_ids=pipeline_step_ids,
             links=links,
+            task_dependencies=task_dependencies,
             created=created,
         )
 
@@ -3698,20 +3707,224 @@ class TaskRepository:
         validate_execution_plan_wire(execution_plan)
         return execution_plan
 
-    def _build_task_materialization_plan_in_connection(
+    def _execution_plan_wave_by_package_id(self, execution_plan: dict[str, Any]) -> dict[str, str]:
+        wave_by_package_id: dict[str, str] = {}
+        for wave in execution_plan.get("waves") or []:
+            if not isinstance(wave, dict):
+                continue
+            wave_id = str(wave.get("id") or "")
+            for package_id in wave.get("packageIds") or []:
+                if wave_id:
+                    wave_by_package_id[str(package_id)] = wave_id
+        return wave_by_package_id
+
+    def _execution_plan_package_link_type(self, package: dict[str, Any]) -> str:
+        role = str(package.get("role") or "").strip().lower()
+        if role == "integration":
+            return "integration_task"
+        if role == "verification":
+            return "verification_task"
+        if role == "repair":
+            return "repair_task"
+        return "work_package_task"
+
+    def _execution_plan_package_workflow_id(self, package: dict[str, Any]) -> str:
+        workflow_id = str(package.get("workflowId") or "").strip()
+        if workflow_id and self.get_active_workflow_definition(workflow_id) is not None:
+            return workflow_id
+        role = str(package.get("role") or "").strip().lower()
+        task_type = str(package.get("taskType") or "").strip()
+        if task_type and self.get_active_workflow_definition(task_type) is not None:
+            return task_type
+        if role == "verification":
+            return "verification_autofix"
+        if role == "integration":
+            return "development_implementation"
+        if role in {"spec", "planning"}:
+            return "implementation_planning"
+        return "development_implementation"
+
+    def _execution_plan_package_description(
         self,
-        connection: sqlite3.Connection,
+        detail: WorkItemPlanDetail,
+        package: dict[str, Any],
+        source_steps: list[WorkItemPlanStepRecord],
+    ) -> str:
+        parts = [
+            detail.work_item.description,
+            f"Approved plan {detail.plan.id} v{detail.plan.version}: {detail.plan.requirement_summary}",
+            f"Work package {package.get('id')}: {package.get('title') or 'Untitled package'}",
+            str(package.get("description") or "").strip() or None,
+        ]
+        if source_steps:
+            parts.append(
+                "Source plan steps:\n"
+                + "\n".join(f"- {step.step_key}: {step.title}" for step in source_steps)
+            )
+        if package.get("affectedPaths"):
+            parts.append("Affected paths: " + ", ".join(str(path) for path in package.get("affectedPaths") or []))
+        if package.get("requiredCapabilities"):
+            parts.append(
+                "Required capabilities: "
+                + ", ".join(str(capability) for capability in package.get("requiredCapabilities") or [])
+            )
+        return "\n\n".join(part for part in parts if part)
+
+    def _execution_plan_package_metadata(
+        self,
+        detail: WorkItemPlanDetail,
+        package: dict[str, Any],
+        *,
+        node_type: str,
+        source: str,
+        actor: str | None,
+        created_at: str,
+        extra: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        metadata: dict[str, Any] = {
+            "workItemId": detail.work_item.id,
+            "planId": detail.plan.id,
+            "planVersion": detail.plan.version,
+            "workPackageId": package.get("id"),
+            "workPackageRole": package.get("role"),
+            "sourceStepIds": list(package.get("sourceStepIds") or []),
+            "parallelGroup": package.get("parallelGroup"),
+            "isolationMode": package.get("isolationMode"),
+            "nodeType": node_type,
+            "materialization": {
+                "source": source,
+                "actor": actor,
+                "createdAt": created_at,
+                "mode": "execution_plan",
+            },
+        }
+        package_metadata = package.get("metadata")
+        if isinstance(package_metadata, dict):
+            metadata["workPackageMetadata"] = package_metadata
+        if extra:
+            metadata.update(extra)
+        return metadata
+
+    def _build_execution_plan_package_pipeline_steps(
+        self,
+        detail: WorkItemPlanDetail,
+        package: dict[str, Any],
+        source_steps: list[WorkItemPlanStepRecord],
+        *,
+        source: str,
+        actor: str | None,
+        created_at: str,
+    ) -> list[dict[str, Any]]:
+        package_id = str(package.get("id") or "package")
+        package_step_key = _normalize_pipeline_step_key(package_id)
+        if not source_steps:
+            role = str(package.get("role") or "").strip().lower()
+            node_type = "verification_step" if role == "verification" else "agent_step"
+            return [
+                {
+                    "step_key": package_step_key,
+                    "step_name": str(package.get("title") or package_id),
+                    "workflow_id": self._execution_plan_package_workflow_id(package),
+                    "plan_step_id": None,
+                    "instructions": str(package.get("description") or package.get("title") or package_id),
+                    "expected_output": "Complete the work package.",
+                    "needs": [],
+                    "metadata": self._execution_plan_package_metadata(
+                        detail,
+                        package,
+                        node_type=node_type,
+                        source=source,
+                        actor=actor,
+                        created_at=created_at,
+                    ),
+                }
+            ]
+        source_step_keys = {step.step_key for step in source_steps}
+        normalized_by_key = {
+            step.step_key: _normalize_pipeline_step_key(f"{package_id}_{step.step_key}")
+            for step in source_steps
+        }
+        pipeline_steps: list[dict[str, Any]] = []
+        for step in sorted(source_steps, key=lambda item: item.step_order):
+            dependency_needs = [
+                normalized_by_key[dependency]
+                for dependency in step.dependencies
+                if dependency in source_step_keys
+            ]
+            workflow_id = self._workflow_id_for_materialized_step(step)
+            phase_text = f"{step.process_phase_id or ''} {step.process_phase_name or ''}".lower()
+            if "verification" in phase_text or "verify" in phase_text or "test" in phase_text:
+                node_type = "verification_step"
+            elif "delivery" in phase_text or "deliver" in phase_text or "report" in phase_text:
+                node_type = "deliver"
+            else:
+                node_type = "agent_step"
+            step_key = normalized_by_key[step.step_key]
+            package_extra = {
+                "workPackageId": package.get("id"),
+                "workPackageRole": package.get("role"),
+                "parallelGroup": package.get("parallelGroup"),
+                "executionPlanMaterialization": True,
+            }
+            if step.human_gate_required:
+                gate_key = f"gate_before_{step_key}"
+                pipeline_steps.append(
+                    {
+                        "step_key": gate_key,
+                        "step_name": f"Human gate: {step.title}",
+                        "workflow_id": "diff_review_with_human_gate",
+                        "plan_step_id": None,
+                        "instructions": f"Review and approve before continuing: {step.title}",
+                        "expected_output": "Human approval to continue.",
+                        "needs": dependency_needs,
+                        "metadata": self._materialized_step_metadata(
+                            detail,
+                            step,
+                            node_type="human_gate",
+                            source=source,
+                            actor=actor,
+                            created_at=created_at,
+                            extra={
+                                **package_extra,
+                                "gatedPlanStepId": step.id,
+                                "gatedPlanStepKey": step.step_key,
+                            },
+                        ),
+                    }
+                )
+                dependency_needs = [gate_key]
+            pipeline_steps.append(
+                {
+                    "step_key": step_key,
+                    "step_name": step.title,
+                    "workflow_id": workflow_id,
+                    "plan_step_id": step.id,
+                    "instructions": step.description,
+                    "expected_output": step.expected_output,
+                    "needs": dependency_needs,
+                    "metadata": self._materialized_step_metadata(
+                        detail,
+                        step,
+                        node_type=node_type,
+                        source=source,
+                        actor=actor,
+                        created_at=created_at,
+                        extra=package_extra,
+                    ),
+                }
+            )
+        return pipeline_steps
+
+    def _build_legacy_task_materialization_plan(
+        self,
         detail: WorkItemPlanDetail,
         *,
         mode: str,
+        execution_plan: dict[str, Any] | None,
         source: str,
         actor: str | None,
         created_at: str,
     ) -> TaskMaterializationPlan:
-        if mode != "multi_task":
-            raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
-        _validate_persisted_work_item_plan_steps(detail.steps)
-        execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
         ordered_steps = _topologically_order_plan_steps(detail.steps)
         task_specs: list[TaskMaterializationSpec] = []
         for step in ordered_steps:
@@ -3766,6 +3979,166 @@ class TaskRepository:
                 execution_plan=execution_plan,
             ),
             execution_plan=execution_plan,
+        )
+
+    def _build_execution_plan_task_materialization_plan(
+        self,
+        detail: WorkItemPlanDetail,
+        *,
+        mode: str,
+        execution_plan: dict[str, Any],
+        source: str,
+        actor: str | None,
+        created_at: str,
+    ) -> TaskMaterializationPlan:
+        packages = [package for package in execution_plan.get("packages") or [] if isinstance(package, dict)]
+        if not packages:
+            raise WorkItemPlanConflictError("executionPlan must define at least one work package")
+        step_by_key = {step.step_key: step for step in detail.steps}
+        wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
+        integration = execution_plan.get("integration") if isinstance(execution_plan.get("integration"), dict) else {}
+        integration_package_id = integration.get("integrationPackageId")
+        verification_package_id = integration.get("verificationPackageId")
+        package_specs_by_id: dict[str, TaskMaterializationSpec] = {}
+        for package in packages:
+            package_id = str(package.get("id") or "").strip()
+            if not package_id:
+                continue
+            source_step_keys = [str(step_key) for step_key in package.get("sourceStepIds") or []]
+            source_steps = [step_by_key[step_key] for step_key in source_step_keys if step_key in step_by_key]
+            source_plan_step_ids = [step.id for step in source_steps]
+            role = str(package.get("role") or "").strip() or None
+            package_metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+            isolation_hints = {
+                "executionPlan": {
+                    "schemaVersion": execution_plan.get("schemaVersion"),
+                    "planId": execution_plan.get("planId"),
+                    "workPackageId": package_id,
+                    "waveId": wave_by_package_id.get(package_id),
+                    "role": role,
+                    "sourceStepIds": source_step_keys,
+                    "parallelGroup": package.get("parallelGroup"),
+                    "isolationMode": package.get("isolationMode"),
+                }
+            }
+            if package_metadata:
+                isolation_hints["executionPlan"]["metadata"] = package_metadata
+            verification_strategy = package_metadata.get("verificationStrategy")
+            if not isinstance(verification_strategy, list):
+                verification_strategy = [
+                    item
+                    for step in source_steps
+                    for item in (step.verification_strategy or [])
+                ]
+            spec = TaskMaterializationSpec(
+                materialization_key=f"{detail.plan.id}:package:{package_id}:v1",
+                source_plan_step_ids=source_plan_step_ids,
+                title=f"{detail.work_item.title}: {package.get('title') or package_id}",
+                description=self._execution_plan_package_description(detail, package, source_steps),
+                pipeline_steps=self._build_execution_plan_package_pipeline_steps(
+                    detail,
+                    package,
+                    source_steps,
+                    source=source,
+                    actor=actor,
+                    created_at=created_at,
+                ),
+                plan_step_id=source_steps[0].id if len(source_steps) == 1 else None,
+                link_type=self._execution_plan_package_link_type(package),
+                affected_paths=list(package.get("affectedPaths") or []),
+                required_capabilities=[str(item) for item in package.get("requiredCapabilities") or []],
+                resource_lock_hints=[],
+                isolation_hints=isolation_hints,
+                human_gate_required=bool(package.get("humanGateRequired", False)),
+                verification_strategy=verification_strategy,
+                work_package_id=package_id,
+                execution_wave_id=wave_by_package_id.get(package_id),
+                work_package_role=role,
+                parallel_group=package.get("parallelGroup"),
+                integration_required=package_id in {integration_package_id, verification_package_id},
+            )
+            package_specs_by_id[package_id] = spec
+        task_dependencies: list[TaskDependencySpec] = []
+        for edge in execution_plan.get("dependencyEdges") or []:
+            if not isinstance(edge, dict):
+                continue
+            upstream_package_id = str(edge.get("upstreamPackageId") or "")
+            downstream_package_id = str(edge.get("downstreamPackageId") or "")
+            upstream_spec = package_specs_by_id.get(upstream_package_id)
+            downstream_spec = package_specs_by_id.get(downstream_package_id)
+            if upstream_spec is None or downstream_spec is None:
+                continue
+            source_dependency = edge.get("sourceStepDependency")
+            source_dependency_key = str(source_dependency) if source_dependency is not None else None
+            upstream_source_step_id = None
+            downstream_source_step_id = None
+            if source_dependency_key and source_dependency_key in step_by_key:
+                upstream_source_step_id = step_by_key[source_dependency_key].id
+            if downstream_spec.source_plan_step_ids:
+                downstream_source_step_id = downstream_spec.source_plan_step_ids[0]
+            task_dependencies.append(
+                TaskDependencySpec(
+                    upstream_task_key=upstream_spec.materialization_key,
+                    downstream_task_key=downstream_spec.materialization_key,
+                    dependency_type=str(edge.get("type") or "finish_to_start"),
+                    source_upstream_plan_step_id=upstream_source_step_id,
+                    source_downstream_plan_step_id=downstream_source_step_id,
+                    source_plan_step_dependency=source_dependency_key,
+                    metadata={
+                        "materializationMode": "execution_plan",
+                        "upstreamPackageId": upstream_package_id,
+                        "downstreamPackageId": downstream_package_id,
+                        "reason": edge.get("reason"),
+                        "sourceStepDependency": source_dependency_key,
+                    },
+                )
+            )
+        return TaskMaterializationPlan(
+            work_item_id=detail.work_item.id,
+            plan_id=detail.plan.id,
+            task_specs=list(package_specs_by_id.values()),
+            task_dependencies=task_dependencies,
+            warnings=[],
+            parallelization_policy=self._build_parallelization_policy_snapshot(
+                detail,
+                mode=mode,
+                execution_plan=execution_plan,
+            ),
+            execution_plan=execution_plan,
+        )
+
+    def _build_task_materialization_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        detail: WorkItemPlanDetail,
+        *,
+        mode: str,
+        source: str,
+        actor: str | None,
+        created_at: str,
+    ) -> TaskMaterializationPlan:
+        if mode not in {"multi_task", "execution_plan"}:
+            raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
+        _validate_persisted_work_item_plan_steps(detail.steps)
+        execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        if execution_plan is None:
+            if mode == "execution_plan":
+                raise WorkItemPlanConflictError("executionPlan is required for execution_plan materialization")
+            return self._build_legacy_task_materialization_plan(
+                detail,
+                mode=mode,
+                execution_plan=None,
+                source=source,
+                actor=actor,
+                created_at=created_at,
+            )
+        return self._build_execution_plan_task_materialization_plan(
+            detail,
+            mode=mode,
+            execution_plan=execution_plan,
+            source=source,
+            actor=actor,
+            created_at=created_at,
         )
 
     def _insert_task_dependency_in_connection(
@@ -4032,6 +4405,7 @@ class TaskRepository:
         connection: sqlite3.Connection,
         detail: WorkItemPlanDetail,
         *,
+        mode: str,
         source: str,
         actor: str | None,
         now: str,
@@ -4039,7 +4413,7 @@ class TaskRepository:
         plan = self._build_task_materialization_plan_in_connection(
             connection,
             detail,
-            mode="multi_task",
+            mode=mode,
             source=source,
             actor=actor,
             created_at=now,
@@ -4077,7 +4451,7 @@ class TaskRepository:
                 description=spec.description,
                 project_id=detail.work_item.project_id,
                 pipeline_steps=spec.pipeline_steps,
-                max_pipeline_steps=4,
+                max_pipeline_steps=max(4, len(spec.pipeline_steps)),
             )
             created_any = True
             created_step = connection.execute(
@@ -4117,7 +4491,7 @@ class TaskRepository:
                 source_upstream_plan_step_id=dependency.source_upstream_plan_step_id,
                 source_downstream_plan_step_id=dependency.source_downstream_plan_step_id,
                 source_plan_step_dependency=dependency.source_plan_step_dependency,
-                metadata={"materializationMode": "multi_task"},
+                metadata=dependency.metadata or {"materializationMode": mode},
                 now=now,
             )
         connection.execute(
@@ -4173,11 +4547,11 @@ class TaskRepository:
                     if existing.work_item_id != work_item_id:
                         raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
                     return self._materialization_result_from_existing_link(connection, existing)
-            elif mode == "multi_task":
+            elif mode in {"multi_task", "execution_plan"}:
                 pass
             else:
                 raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
-            if not (mode == "multi_task" and detail.plan.status == WORK_ITEM_PLAN_STATUS_MATERIALIZED):
+            if not (mode in {"multi_task", "execution_plan"} and detail.plan.status == WORK_ITEM_PLAN_STATUS_MATERIALIZED):
                 self._precheck_work_item_plan_materialization(connection, detail)
             elif detail.plan.validation_status not in {"ok", "success"} or detail.plan.validation_errors:
                 raise WorkItemPlanConflictError("Only valid work item plans can be materialized")
@@ -4192,6 +4566,7 @@ class TaskRepository:
             return self._materialize_work_item_plan_as_multi_task(
                 connection,
                 detail,
+                mode=mode,
                 source=source,
                 actor=actor,
                 now=now,

@@ -675,8 +675,10 @@ def test_repository_parallelization_policy_recommends_execution_plan_for_large_p
 
     assert preview.execution_plan is not None
     assert preview.execution_plan["schemaVersion"] == 1
-    assert len(preview.task_specs) == len(approved.steps)
-    assert all(spec.link_type == "step_task" for spec in preview.task_specs)
+    assert len(preview.task_specs) == len(preview.execution_plan["packages"])
+    assert all(spec.link_type == "work_package_task" for spec in preview.task_specs)
+    assert all(spec.work_package_id for spec in preview.task_specs)
+    assert all(":package:" in spec.materialization_key for spec in preview.task_specs)
     policy = preview.parallelization_policy
     assert policy.schema_version == 1
     assert policy.strategy == "execution_plan"
@@ -714,6 +716,170 @@ def test_repository_preview_allows_legacy_large_plan_without_execution_plan(sqli
     assert preview.parallelization_policy.requires_execution_plan is True
     assert preview.parallelization_policy.strategy == "multi_task"
     assert "execution_plan_missing_legacy_plan" in preview.parallelization_policy.downgrade_reasons
+
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="multi_task")
+    assert result.created is True
+    assert len(result.task_ids) == len(detail.steps)
+    assert all(link.link_type == "step_task" for link in result.links)
+    assert all(":step:" in (link.materialization_key or "") for link in result.links)
+
+
+
+def test_repository_execution_plan_mode_requires_execution_plan(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Missing execution plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    raw_plan = dict(detail.plan.raw_plan)
+    raw_plan.pop("executionPlan", None)
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    with pytest.raises(WorkItemPlanConflictError, match="executionPlan is required"):
+        repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id, mode="execution_plan")
+    with pytest.raises(WorkItemPlanConflictError, match="executionPlan is required"):
+        repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+    assert repository.list_tasks(project_id=project.id) == []
+
+
+
+def test_repository_execution_plan_materialization_creates_package_tasks_and_dependencies(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Package materialization")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    refreshed = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    assert refreshed is not None
+    execution_plan = dict(refreshed.plan.raw_plan["executionPlan"])
+    execution_plan["packages"] = [
+        {
+            "id": "pkg-combined",
+            "title": "Combined implementation",
+            "description": "Implement scene and movement together.",
+            "sourceStepIds": ["scene", "movement"],
+            "role": "implementation",
+            "taskType": "code",
+            "workflowId": None,
+            "affectedPaths": ["app/game/**"],
+            "requiredCapabilities": ["frontend"],
+            "humanGateRequired": False,
+            "dependencies": [],
+            "parallelGroup": "wave-1",
+            "isolationMode": "worktree",
+            "metadata": {"verificationStrategy": ["Run gameplay tests"]},
+        },
+        {
+            "id": "pkg-integration",
+            "title": "Integrate packages",
+            "description": "Integrate implementation outputs.",
+            "sourceStepIds": [],
+            "role": "integration",
+            "taskType": "code",
+            "workflowId": None,
+            "affectedPaths": [],
+            "requiredCapabilities": [],
+            "humanGateRequired": False,
+            "dependencies": ["pkg-combined"],
+            "parallelGroup": "wave-2",
+            "isolationMode": "none",
+            "metadata": {},
+        },
+        {
+            "id": "pkg-verification",
+            "title": "Verify integration",
+            "description": "Verify integrated behavior.",
+            "sourceStepIds": [],
+            "role": "verification",
+            "taskType": "test",
+            "workflowId": None,
+            "affectedPaths": [],
+            "requiredCapabilities": [],
+            "humanGateRequired": False,
+            "dependencies": ["pkg-integration"],
+            "parallelGroup": "wave-3",
+            "isolationMode": "none",
+            "metadata": {},
+        },
+    ]
+    execution_plan["waves"] = [
+        {"id": "wave-1", "index": 1, "packageIds": ["pkg-combined"], "maxParallelism": 1},
+        {"id": "wave-2", "index": 2, "packageIds": ["pkg-integration"], "maxParallelism": 1},
+        {"id": "wave-3", "index": 3, "packageIds": ["pkg-verification"], "maxParallelism": 1},
+    ]
+    execution_plan["dependencyEdges"] = [
+        {
+            "upstreamPackageId": "pkg-combined",
+            "downstreamPackageId": "pkg-integration",
+            "type": "finish_to_start",
+            "sourceStepDependency": "movement",
+            "reason": "Integrate after implementation",
+        },
+        {
+            "upstreamPackageId": "pkg-integration",
+            "downstreamPackageId": "pkg-verification",
+            "type": "finish_to_start",
+            "sourceStepDependency": None,
+            "reason": "Verify after integration",
+        },
+    ]
+    execution_plan["conflictEdges"] = []
+    execution_plan["integration"] = {
+        "required": True,
+        "integrationPackageId": "pkg-integration",
+        "verificationPackageId": "pkg-verification",
+    }
+    raw_plan = dict(refreshed.plan.raw_plan)
+    raw_plan["executionPlan"] = execution_plan
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+
+    assert result.created is True
+    assert len(result.task_ids) == 3
+    links_by_key = {link.materialization_key: link for link in result.links}
+    combined = links_by_key[f"{detail.plan.id}:package:pkg-combined:v1"]
+    integration = links_by_key[f"{detail.plan.id}:package:pkg-integration:v1"]
+    verification = links_by_key[f"{detail.plan.id}:package:pkg-verification:v1"]
+    assert combined.link_type == "work_package_task"
+    assert combined.source_plan_step_ids == [step.id for step in approved.steps]
+    assert combined.plan_step_id is None
+    assert integration.link_type == "integration_task"
+    assert verification.link_type == "verification_task"
+    dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
+    assert len(dependencies) == 2
+    assert any(
+        dependency.upstream_task_id == combined.task_id
+        and dependency.downstream_task_id == integration.task_id
+        and dependency.metadata["upstreamPackageId"] == "pkg-combined"
+        and dependency.metadata["downstreamPackageId"] == "pkg-integration"
+        for dependency in dependencies
+    )
+    assert any(
+        dependency.upstream_task_id == integration.task_id
+        and dependency.downstream_task_id == verification.task_id
+        for dependency in dependencies
+    )
+    repeat = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+    assert repeat.created is False
+    assert repeat.task_ids == result.task_ids
+    assert len(repository.list_task_dependencies_for_plan(detail.plan.id)) == 2
 
 
 
@@ -775,8 +941,8 @@ def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(
     assert policy.requires_spec_freeze is True
     assert policy.requires_patch_queue is True
     assert "patch_queue_not_implemented_phase_00" in policy.downgrade_reasons
-    assert len(preview.task_specs) == len(approved.steps)
-    assert all(spec.link_type == "step_task" for spec in preview.task_specs)
+    assert len(preview.task_specs) == len(preview.execution_plan["packages"])
+    assert all(spec.link_type in {"work_package_task", "integration_task", "verification_task"} for spec in preview.task_specs)
     with open_connection(sqlite_path) as connection:
         assert connection.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
         assert connection.execute("SELECT COUNT(*) FROM task_dependencies").fetchone()[0] == 0

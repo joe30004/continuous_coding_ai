@@ -570,7 +570,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert isinstance(preview["executionPlan"]["conflictEdges"], list)
     assert preview["executionPlan"]["maxParallelism"] >= 1
     assert "integration" in preview["executionPlan"]
-    assert len(preview["task_specs"]) == len(detail["steps"])
+    assert len(preview["task_specs"]) == len(preview["executionPlan"]["packages"])
     first_spec = preview["task_specs"][0]
     assert {
         "affectedPaths",
@@ -579,7 +579,14 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
         "isolationHints",
         "humanGateRequired",
         "verificationStrategy",
+        "workPackageId",
+        "executionWaveId",
+        "role",
+        "parallelGroup",
+        "integrationRequired",
     }.issubset(first_spec)
+    assert ":package:" in first_spec["idempotencyKey"]
+    assert first_spec["linkType"] in {"work_package_task", "integration_task", "verification_task"}
     assert isinstance(first_spec["affectedPaths"], list)
     assert isinstance(first_spec["requiredCapabilities"], list)
     assert isinstance(first_spec["resourceLockHints"], list)
@@ -609,11 +616,16 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert materialize_response.status_code == 200
     materialized = materialize_response.json()
     assert materialized["status"] == "materialized"
-    assert len(materialized["task_ids"]) == len(detail["steps"])
-    step_links = [link for link in materialized["links"] if link["link_type"] == "step_task"]
-    assert len(step_links) == len(detail["steps"])
-    assert all(link["materialization_key"] for link in step_links)
-    assert all(link["source_plan_step_ids"] == [link["plan_step_id"]] for link in step_links)
+    assert len(materialized["task_ids"]) == len(preview["executionPlan"]["packages"])
+    package_links = [
+        link
+        for link in materialized["links"]
+        if link["link_type"] in {"work_package_task", "integration_task", "verification_task"}
+    ]
+    assert len(package_links) == len(preview["executionPlan"]["packages"])
+    assert all(link["materialization_key"] and ":package:" in link["materialization_key"] for link in package_links)
+    assert all(link["workPackageId"] for link in package_links)
+    assert materialized["createdTasks"]
 
     repeat_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
