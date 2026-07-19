@@ -1,0 +1,3 @@
+version: 1
+work_item_planning:
+  human_gate_mode: always_skip
