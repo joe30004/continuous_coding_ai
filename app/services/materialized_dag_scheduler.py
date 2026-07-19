@@ -86,6 +86,21 @@ class SkippedMaterializedTask:
 
 
 @dataclass(frozen=True)
+class MaterializedPlanReadySelection:
+    work_item_id: str
+    plan_id: str
+    selected_task_ids: list[str] = field(default_factory=list)
+    blocked: list[BlockedMaterializedTask] = field(default_factory=list)
+    skipped: list[SkippedMaterializedTask] = field(default_factory=list)
+    max_parallel: int | None = None
+    effective_max_parallel: int | None = None
+    active_count: int = 0
+    capacity: int | None = None
+    predicted_conflicts: list[PredictedConflict] = field(default_factory=list)
+    remaining_ready_count: int = 0
+
+
+@dataclass(frozen=True)
 class StartMaterializedPlanResult:
     work_item_id: str
     plan_id: str
@@ -168,24 +183,17 @@ def _selected_lock_conflict(
     return None
 
 
-async def start_ready_materialized_work_item_tasks(
+def select_ready_materialized_work_item_tasks(
     *,
     project_id: str,
     work_item_id: str,
     plan_id: str,
-    requested_by: str | None,
     repository: TaskRepository,
     settings: Settings,
-    temporal_client: object,
     max_parallel: int | None = None,
-    dry_run: bool = False,
-    start_mode: str = "direct",
-) -> StartMaterializedPlanResult:
-    del requested_by
+) -> MaterializedPlanReadySelection:
     if max_parallel is not None and max_parallel < 1:
         raise StartMaterializedPlanConflictError("max_parallel must be at least 1")
-    if start_mode not in {"direct", "enqueue"}:
-        raise StartMaterializedPlanConflictError("start_mode must be 'direct' or 'enqueue'")
 
     work_item = repository.get_work_item(work_item_id)
     if work_item is None or work_item.project_id != project_id:
@@ -209,7 +217,7 @@ async def start_ready_materialized_work_item_tasks(
         plan_id,
     )
     if pending_gate_stages:
-        return StartMaterializedPlanResult(
+        return MaterializedPlanReadySelection(
             work_item_id=work_item_id,
             plan_id=plan_id,
             blocked=[
@@ -224,13 +232,12 @@ async def start_ready_materialized_work_item_tasks(
             effective_max_parallel=effective_max_parallel,
             active_count=active_count,
             capacity=capacity,
-            dry_run=dry_run,
         )
 
     active_resource_locks = repository.list_active_resource_locks(project_id=project_id)
     blocked: list[BlockedMaterializedTask] = []
     skipped: list[SkippedMaterializedTask] = []
-    selected_ready_tasks: list[TaskRecord] = []
+    selected_task_ids: list[str] = []
     selected_locks: list[tuple[str, list[dict[str, Any]]]] = []
     predicted_conflicts: list[PredictedConflict] = []
     deferred_ready_count = 0
@@ -247,7 +254,7 @@ async def start_ready_materialized_work_item_tasks(
         if hints and bool(hints.get("humanGateRequired")):
             blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
             continue
-        if capacity is not None and len(selected_ready_tasks) >= capacity:
+        if capacity is not None and len(selected_task_ids) >= capacity:
             deferred_ready_count += 1
             blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_PARALLELISM_LIMIT_REACHED))
             continue
@@ -294,57 +301,103 @@ async def start_ready_materialized_work_item_tasks(
                 )
             )
             continue
-        selected_ready_tasks.append(task)
+        selected_task_ids.append(task.id)
         selected_locks.append((task.id, locks))
 
+    return MaterializedPlanReadySelection(
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        selected_task_ids=selected_task_ids,
+        blocked=blocked,
+        skipped=skipped,
+        max_parallel=max_parallel,
+        effective_max_parallel=effective_max_parallel,
+        active_count=active_count,
+        capacity=capacity,
+        predicted_conflicts=predicted_conflicts,
+        remaining_ready_count=deferred_ready_count,
+    )
+
+
+async def start_ready_materialized_work_item_tasks(
+    *,
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    requested_by: str | None,
+    repository: TaskRepository,
+    settings: Settings,
+    temporal_client: object,
+    max_parallel: int | None = None,
+    dry_run: bool = False,
+    start_mode: str = "direct",
+) -> StartMaterializedPlanResult:
+    del requested_by
+    if start_mode not in {"direct", "enqueue"}:
+        raise StartMaterializedPlanConflictError("start_mode must be 'direct' or 'enqueue'")
+    if not dry_run and repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
+        raise StartMaterializedPlanConflictError("Work item plan is controlled by a parent execution workflow")
+
+    selection = select_ready_materialized_work_item_tasks(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=settings,
+        max_parallel=max_parallel,
+    )
+
     if dry_run:
+        skipped = [*selection.skipped]
         skipped.extend(
-            SkippedMaterializedTask(task_id=task.id, reason=REASON_DRY_RUN)
-            for task in selected_ready_tasks
+            SkippedMaterializedTask(task_id=task_id, reason=REASON_DRY_RUN)
+            for task_id in selection.selected_task_ids
         )
         return StartMaterializedPlanResult(
             work_item_id=work_item_id,
             plan_id=plan_id,
-            blocked=blocked,
+            blocked=selection.blocked,
             skipped=skipped,
-            max_parallel=max_parallel,
-            effective_max_parallel=effective_max_parallel,
-            active_count=active_count,
-            capacity=capacity,
-            predicted_conflicts=predicted_conflicts,
-            remaining_ready_count=deferred_ready_count,
+            max_parallel=selection.max_parallel,
+            effective_max_parallel=selection.effective_max_parallel,
+            active_count=selection.active_count,
+            capacity=selection.capacity,
+            predicted_conflicts=selection.predicted_conflicts,
+            remaining_ready_count=selection.remaining_ready_count,
             dry_run=True,
         )
 
     started: list[StartedMaterializedTask] = []
-    for task in selected_ready_tasks:
+    blocked = [*selection.blocked]
+    skipped = [*selection.skipped]
+    for task_id in selection.selected_task_ids:
         try:
             if start_mode == "enqueue":
                 result = await enqueue_existing_task_workflow_start(
-                    task_id=task.id,
+                    task_id=task_id,
                     repository=repository,
                     settings=settings,
                 )
             else:
                 result = await start_existing_task_workflow(
-                    task_id=task.id,
+                    task_id=task_id,
                     repository=repository,
                     settings=settings,
                     temporal_client=temporal_client,
                 )
         except TaskStartNotFoundError:
-            skipped.append(SkippedMaterializedTask(task_id=task.id, reason=REASON_NOT_STARTABLE_STATUS))
+            skipped.append(SkippedMaterializedTask(task_id=task_id, reason=REASON_NOT_STARTABLE_STATUS))
         except TaskStartConflictError:
-            current_task = repository.get_task(task.id)
-            unsatisfied = repository.list_unsatisfied_task_dependencies(task.id)
+            current_task = repository.get_task(task_id)
+            unsatisfied = repository.list_unsatisfied_task_dependencies(task_id)
             if unsatisfied:
-                blocked.append(_blocked_by_dependencies(task.id, unsatisfied))
+                blocked.append(_blocked_by_dependencies(task_id, unsatisfied))
             elif current_task is None:
-                skipped.append(SkippedMaterializedTask(task_id=task.id, reason=REASON_NOT_STARTABLE_STATUS))
+                skipped.append(SkippedMaterializedTask(task_id=task_id, reason=REASON_NOT_STARTABLE_STATUS))
             else:
                 skipped.append(
                     SkippedMaterializedTask(
-                        task_id=task.id,
+                        task_id=task_id,
                         reason=_skip_reason_for_task(current_task),
                     )
                 )
@@ -366,11 +419,11 @@ async def start_ready_materialized_work_item_tasks(
         started=started,
         blocked=blocked,
         skipped=skipped,
-        max_parallel=max_parallel,
-        effective_max_parallel=effective_max_parallel,
-        active_count=active_count,
-        capacity=capacity,
-        predicted_conflicts=predicted_conflicts,
-        remaining_ready_count=deferred_ready_count,
+        max_parallel=selection.max_parallel,
+        effective_max_parallel=selection.effective_max_parallel,
+        active_count=selection.active_count,
+        capacity=selection.capacity,
+        predicted_conflicts=selection.predicted_conflicts,
+        remaining_ready_count=selection.remaining_ready_count,
         dry_run=False,
     )

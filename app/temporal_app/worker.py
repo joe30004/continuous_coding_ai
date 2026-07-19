@@ -16,7 +16,12 @@ from app.observability.logging import configure_logging, get_logger, log_event, 
 from app.services.reconciler import reconcile_once
 from app.temporal_app.activities import (
     acquire_code_write_lock,
+    begin_work_item_plan_execution,
+    block_work_item_plan_execution,
+    cancel_work_item_plan_execution,
     complete_pipeline_step,
+    complete_work_item_plan_execution,
+    fail_work_item_plan_execution,
     finalize_pipeline_task,
     finalize_task,
     heartbeat_code_write_lock,
@@ -24,11 +29,15 @@ from app.temporal_app.activities import (
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
+    prepare_work_item_plan_child_task_start,
+    record_work_item_plan_child_completed,
+    record_work_item_plan_child_started,
     release_code_write_lock,
     resolve_human_gate_decision,
     resume_task_graph_after_human_gate,
     run_task_graph,
     run_task_graph_for_workflow_run,
+    select_work_item_plan_ready_batch,
     start_pipeline_step,
 )
 from app.temporal_app.client import get_temporal_client
@@ -46,7 +55,7 @@ from app.temporal_app.project_agent_activities import (
     record_project_child_completed,
     select_runnable_project_backlog,
 )
-from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
+from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
 
 logger = get_logger(__name__)
 
@@ -165,7 +174,7 @@ async def main() -> None:
     worker = Worker(
         client,
         task_queue=settings.temporal_task_queue,
-        workflows=[TaskWorkflow, ProjectAgentWorkflow],
+        workflows=[TaskWorkflow, ProjectAgentWorkflow, WorkItemPlanExecutionWorkflow],
         activities=[
             mark_task_running,
             plan_task_execution,
@@ -182,6 +191,15 @@ async def main() -> None:
             mark_task_failed,
             resolve_human_gate_decision,
             resume_task_graph_after_human_gate,
+            begin_work_item_plan_execution,
+            select_work_item_plan_ready_batch,
+            prepare_work_item_plan_child_task_start,
+            record_work_item_plan_child_started,
+            record_work_item_plan_child_completed,
+            complete_work_item_plan_execution,
+            fail_work_item_plan_execution,
+            block_work_item_plan_execution,
+            cancel_work_item_plan_execution,
             apply_project_agent_enabled,
             load_project_agent_context,
             observe_project,
@@ -200,8 +218,8 @@ async def main() -> None:
         logger,
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
-        workflow_count=2,
-        activity_count=27,
+        workflow_count=3,
+        activity_count=36,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

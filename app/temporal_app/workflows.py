@@ -9,6 +9,7 @@ from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, cl
 SHORT_ACTIVITY_TIMEOUT = timedelta(seconds=30)
 GRAPH_ACTIVITY_TIMEOUT = timedelta(minutes=12)
 PROJECT_AGENT_ACTIVITY_TIMEOUT = timedelta(minutes=2)
+PLAN_EXECUTION_ACTIVITY_TIMEOUT = timedelta(minutes=2)
 PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)
 GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
@@ -237,6 +238,146 @@ class TaskWorkflow:
                     start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )
+
+
+@workflow.defn
+class WorkItemPlanExecutionWorkflow:
+    def __init__(self) -> None:
+        self._cancel_requested = False
+
+    @workflow.signal
+    async def cancel(self, reason: dict | None = None) -> None:
+        del reason
+        self._cancel_requested = True
+
+    @workflow.run
+    async def run(
+        self,
+        project_id: str,
+        work_item_id: str,
+        plan_id: str,
+        options: dict | None = None,
+    ) -> dict:
+        options = options or {}
+        workflow_id = str(options.get("workflow_id") or workflow.info().workflow_id)
+        base_payload = {
+            "project_id": project_id,
+            "work_item_id": work_item_id,
+            "plan_id": plan_id,
+            "workflow_id": workflow_id,
+            "workflow_run_id": getattr(workflow.info(), "run_id", None),
+            "mode": options.get("mode") or "temporal_parent_workflow",
+            "failure_policy": options.get("failure_policy") or "fail_fast",
+            "max_parallel": options.get("max_parallel"),
+            "force_new_attempt": bool(options.get("force_new_attempt")),
+        }
+        execution = await workflow.execute_activity(
+            "begin_work_item_plan_execution",
+            base_payload,
+            start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+            retry_policy=SHORT_RETRY,
+        )
+
+        async def run_child(task_id: str) -> dict:
+            child = await workflow.execute_activity(
+                "prepare_work_item_plan_child_task_start",
+                args=[{**base_payload, "task_id": task_id, "workflow_id": f"task-{task_id}"}],
+                start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                retry_policy=SHORT_RETRY,
+            )
+            workflow_run_id = None
+            try:
+                handle = await workflow.start_child_workflow(
+                    TaskWorkflow.run,
+                    child["task_id"],
+                    id=child["workflow_id"],
+                )
+                workflow_run_id = getattr(handle, "run_id", None) or getattr(handle, "first_execution_run_id", None)
+                await workflow.execute_activity(
+                    "record_work_item_plan_child_started",
+                    args=[{**base_payload, **child, "workflow_run_id": workflow_run_id}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                result = await handle
+                return await workflow.execute_activity(
+                    "record_work_item_plan_child_completed",
+                    args=[{**base_payload, **child, "workflow_run_id": workflow_run_id, "result": result, "error": None}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            except Exception as child_exc:
+                return await workflow.execute_activity(
+                    "record_work_item_plan_child_completed",
+                    args=[
+                        {
+                            **base_payload,
+                            **child,
+                            "workflow_run_id": workflow_run_id,
+                            "result": None,
+                            "error": {"reason": str(child_exc)},
+                        }
+                    ],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
+        while True:
+            if self._cancel_requested:
+                return await workflow.execute_activity(
+                    "cancel_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "cancelled by signal"}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
+            batch = await workflow.execute_activity(
+                "select_work_item_plan_ready_batch",
+                base_payload,
+                start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                retry_policy=SHORT_RETRY,
+            )
+            selected = batch.get("selected_task_ids") or []
+            if not selected:
+                execution = batch.get("execution") or execution
+                counts = execution.get("counts") if isinstance(execution, dict) else {}
+                if counts.get("total", 0) and counts.get("succeeded", 0) >= counts.get("total", 0):
+                    return await workflow.execute_activity(
+                        "complete_work_item_plan_execution",
+                        base_payload,
+                        start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                        retry_policy=SHORT_RETRY,
+                    )
+                if counts.get("failed", 0):
+                    return await workflow.execute_activity(
+                        "fail_work_item_plan_execution",
+                        args=[{**base_payload, "error": {"reason": "failed materialized task"}}],
+                        start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                        retry_policy=SHORT_RETRY,
+                    )
+                return await workflow.execute_activity(
+                    "block_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "no ready materialized tasks"}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+
+            child_results = await asyncio.gather(*(run_child(task_id) for task_id in selected))
+            if any(result.get("normalized_status") == "failed" for result in child_results):
+                return await workflow.execute_activity(
+                    "fail_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "child task failed", "child_results": child_results}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            if any(result.get("normalized_status") == "blocked" for result in child_results):
+                return await workflow.execute_activity(
+                    "block_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "child task blocked", "child_results": child_results}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            execution = child_results[-1].get("execution") if child_results else execution
 
 
 @workflow.defn

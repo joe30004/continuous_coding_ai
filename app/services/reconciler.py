@@ -295,6 +295,8 @@ async def reconcile_once(
 
     for candidate in repository.list_materialized_plans_with_ready_continuations(limit=50):
         continuation_plans_scanned += 1
+        if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
+            continue
         try:
             result = await start_ready_materialized_work_item_tasks(
                 project_id=candidate.project_id,

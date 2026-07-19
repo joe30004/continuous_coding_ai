@@ -259,6 +259,47 @@ class StartReadyMaterializedPlanRequest(BaseModel):
     dry_run: bool = Field(default=False, alias="dryRun")
 
 
+class WorkItemPlanExecutionStartRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    mode: Literal["temporal_parent_workflow"] = "temporal_parent_workflow"
+    max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
+    failure_policy: Literal["fail_fast"] = Field(default="fail_fast", alias="failurePolicy")
+    force_restart: bool = Field(default=False, alias="forceRestart")
+
+
+class WorkItemPlanExecutionRetryRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    failed_only: bool = Field(default=True, alias="failedOnly")
+    max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
+    failure_policy: Literal["fail_fast"] = Field(default="fail_fast", alias="failurePolicy")
+
+
+class WorkItemPlanExecutionRunResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    mode: str
+    workflow_id: str | None = Field(default=None, alias="workflowId")
+    workflow_run_id: str | None = Field(default=None, alias="workflowRunId")
+    status: str
+    failure_policy: str = Field(alias="failurePolicy")
+    max_parallel: int | None = Field(default=None, alias="maxParallel")
+    started_at: str | None = Field(default=None, alias="startedAt")
+    completed_at: str | None = Field(default=None, alias="completedAt")
+    running_task_ids: list[str] = Field(default_factory=list, alias="runningTaskIds")
+    succeeded_task_ids: list[str] = Field(default_factory=list, alias="succeededTaskIds")
+    failed_task_ids: list[str] = Field(default_factory=list, alias="failedTaskIds")
+    blocked_task_ids: list[str] = Field(default_factory=list, alias="blockedTaskIds")
+    skipped_task_ids: list[str] = Field(default_factory=list, alias="skippedTaskIds")
+    last_batch_task_ids: list[str] = Field(default_factory=list, alias="lastBatchTaskIds")
+    counts: dict[str, int] = Field(default_factory=dict)
+    last_error: dict[str, Any] | None = Field(default=None, alias="lastError")
+    attempt: int = 1
+
+
 class StartedMaterializedTaskResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

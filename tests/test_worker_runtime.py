@@ -13,7 +13,12 @@ from app.db.repository import (
 from app.temporal_app import worker as worker_module
 from app.temporal_app.activities import (
     acquire_code_write_lock,
+    begin_work_item_plan_execution,
+    block_work_item_plan_execution,
+    cancel_work_item_plan_execution,
     complete_pipeline_step,
+    complete_work_item_plan_execution,
+    fail_work_item_plan_execution,
     finalize_pipeline_task,
     finalize_task,
     heartbeat_code_write_lock,
@@ -21,11 +26,15 @@ from app.temporal_app.activities import (
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
+    prepare_work_item_plan_child_task_start,
+    record_work_item_plan_child_completed,
+    record_work_item_plan_child_started,
     release_code_write_lock,
     resolve_human_gate_decision,
     resume_task_graph_after_human_gate,
     run_task_graph,
     run_task_graph_for_workflow_run,
+    select_work_item_plan_ready_batch,
     start_pipeline_step,
 )
 from app.temporal_app.project_agent_activities import (
@@ -47,6 +56,7 @@ from app.temporal_app.workflows import (
     GRAPH_ACTIVITY_TIMEOUT,
     ProjectAgentWorkflow,
     TaskWorkflow,
+    WorkItemPlanExecutionWorkflow,
     _graph_activity_timeout_from_plan,
 )
 
@@ -164,7 +174,7 @@ async def test_worker_main_registers_workflow_and_activities_and_records_stopped
     assert captured == {
         "client": fake_client,
         "task_queue": settings.temporal_task_queue,
-        "workflows": [TaskWorkflow, ProjectAgentWorkflow],
+        "workflows": [TaskWorkflow, ProjectAgentWorkflow, WorkItemPlanExecutionWorkflow],
         "activities": [
             mark_task_running,
             plan_task_execution,
@@ -181,6 +191,15 @@ async def test_worker_main_registers_workflow_and_activities_and_records_stopped
             mark_task_failed,
             resolve_human_gate_decision,
             resume_task_graph_after_human_gate,
+            begin_work_item_plan_execution,
+            select_work_item_plan_ready_batch,
+            prepare_work_item_plan_child_task_start,
+            record_work_item_plan_child_started,
+            record_work_item_plan_child_completed,
+            complete_work_item_plan_execution,
+            fail_work_item_plan_execution,
+            block_work_item_plan_execution,
+            cancel_work_item_plan_execution,
             apply_project_agent_enabled,
             load_project_agent_context,
             observe_project,

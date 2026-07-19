@@ -12,11 +12,19 @@ from app.db.repository import (
     RESOURCE_LOCK_EXCLUSIVE,
     ResourceLockConflictError,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_CANCELLED,
+    TASK_STATUS_DEAD_LETTER,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
+    TASK_STATUS_QUEUED,
+    TASK_STATUS_RETRY_LATER,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
+    WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
+    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
     WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_RUNNING,
@@ -43,7 +51,7 @@ from app.graph.task_graph import (
 )
 from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
-from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
+from app.services.materialized_dag_scheduler import select_ready_materialized_work_item_tasks, start_ready_materialized_work_item_tasks
 from app.workflows.compiler import next_node_after
 from app.workflows.isolation import (
     extract_path_tokens,
@@ -147,6 +155,221 @@ def _previous_workflow_run_ids(workflow_run_input: dict | None) -> list[str]:
         if result.get("status") == TASK_STATUS_SUCCEEDED and isinstance(workflow_run_id, str):
             workflow_run_ids.append(workflow_run_id)
     return workflow_run_ids
+
+
+def _plan_execution_payload(record) -> dict[str, Any] | None:
+    if record is None:
+        return None
+    return {
+        "work_item_id": record.work_item_id,
+        "plan_id": record.plan_id,
+        "schema_version": record.schema_version,
+        "mode": record.mode,
+        "workflow_id": record.workflow_id,
+        "workflow_run_id": record.workflow_run_id,
+        "status": record.status,
+        "failure_policy": record.failure_policy,
+        "max_parallel": record.max_parallel,
+        "started_at": record.started_at,
+        "completed_at": record.completed_at,
+        "running_task_ids": record.running_task_ids,
+        "succeeded_task_ids": record.succeeded_task_ids,
+        "failed_task_ids": record.failed_task_ids,
+        "blocked_task_ids": record.blocked_task_ids,
+        "skipped_task_ids": record.skipped_task_ids,
+        "last_batch_task_ids": record.last_batch_task_ids,
+        "last_error": record.last_error,
+        "attempt": record.attempt,
+        "counts": record.counts,
+    }
+
+
+def _plan_task_snapshot(repository: TaskRepository, work_item_id: str, plan_id: str) -> dict[str, list[str]]:
+    context = repository.get_work_item_execution_context(work_item_id, plan_id)
+    tasks = context.tasks if context else []
+    running: list[str] = []
+    succeeded: list[str] = []
+    failed: list[str] = []
+    blocked: list[str] = []
+    skipped: list[str] = []
+    for task in tasks:
+        if task.status in {TASK_STATUS_RUNNING, TASK_STATUS_QUEUED}:
+            running.append(task.id)
+        elif task.status == TASK_STATUS_SUCCEEDED:
+            succeeded.append(task.id)
+        elif task.status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
+            failed.append(task.id)
+        elif task.status in {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL, TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK}:
+            blocked.append(task.id)
+        else:
+            skipped.append(task.id)
+    return {
+        "running_task_ids": running,
+        "succeeded_task_ids": succeeded,
+        "failed_task_ids": failed,
+        "blocked_task_ids": blocked,
+        "skipped_task_ids": skipped,
+    }
+
+
+def _refresh_plan_execution_snapshot(
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+    **overrides: Any,
+) -> dict[str, Any] | None:
+    snapshot = _plan_task_snapshot(repository, work_item_id, plan_id)
+    snapshot.update(overrides)
+    return _plan_execution_payload(
+        repository.update_work_item_plan_execution_snapshot(
+            work_item_id,
+            plan_id,
+            **snapshot,
+        )
+    )
+
+
+@activity.defn
+async def begin_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    record = repository.start_work_item_plan_execution_run(
+        work_item_id=str(payload["work_item_id"]),
+        plan_id=str(payload["plan_id"]),
+        mode=str(payload.get("mode") or WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT),
+        workflow_id=str(payload["workflow_id"]),
+        workflow_run_id=payload.get("workflow_run_id") if isinstance(payload.get("workflow_run_id"), str) else None,
+        failure_policy=str(payload.get("failure_policy") or WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST),
+        max_parallel=payload.get("max_parallel"),
+        force_new_attempt=bool(payload.get("force_new_attempt")),
+    )
+    refreshed = _refresh_plan_execution_snapshot(repository, record.work_item_id, record.plan_id)
+    return refreshed or _plan_execution_payload(record) or {}
+
+
+@activity.defn
+async def select_work_item_plan_ready_batch(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    settings = get_settings()
+    selection = select_ready_materialized_work_item_tasks(
+        project_id=str(payload["project_id"]),
+        work_item_id=str(payload["work_item_id"]),
+        plan_id=str(payload["plan_id"]),
+        repository=repository,
+        settings=settings,
+        max_parallel=payload.get("max_parallel"),
+    )
+    _refresh_plan_execution_snapshot(
+        repository,
+        selection.work_item_id,
+        selection.plan_id,
+        last_batch_task_ids=selection.selected_task_ids,
+    )
+    return {
+        "work_item_id": selection.work_item_id,
+        "plan_id": selection.plan_id,
+        "selected_task_ids": selection.selected_task_ids,
+        "blocked": [asdict(item) for item in selection.blocked],
+        "skipped": [asdict(item) for item in selection.skipped],
+        "remaining_ready_count": selection.remaining_ready_count,
+        "max_parallel": selection.max_parallel,
+        "effective_max_parallel": selection.effective_max_parallel,
+        "active_count": selection.active_count,
+        "capacity": selection.capacity,
+        "predicted_conflicts": [asdict(item) for item in selection.predicted_conflicts],
+        "execution": _plan_execution_payload(repository.get_work_item_plan_execution_run(selection.work_item_id, selection.plan_id)),
+    }
+
+
+@activity.defn
+async def prepare_work_item_plan_child_task_start(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    task_id = str(payload["task_id"])
+    workflow_id = str(payload.get("workflow_id") or f"task-{task_id}")
+    task = repository.prepare_work_item_plan_child_task_start(
+        work_item_id=str(payload["work_item_id"]),
+        plan_id=str(payload["plan_id"]),
+        task_id=task_id,
+        workflow_id=workflow_id,
+    )
+    if task is None:
+        raise ValueError(f"Task is not ready for parent child start: {task_id}")
+    _refresh_plan_execution_snapshot(repository, str(payload["work_item_id"]), str(payload["plan_id"]))
+    return {"task_id": task.id, "workflow_id": workflow_id, "status": task.status}
+
+
+@activity.defn
+async def record_work_item_plan_child_started(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    task = repository.ack_workflow_start_outbox(
+        task_id=str(payload["task_id"]),
+        workflow_id=str(payload["workflow_id"]),
+        workflow_run_id=payload.get("workflow_run_id") if isinstance(payload.get("workflow_run_id"), str) else None,
+    )
+    execution = _refresh_plan_execution_snapshot(repository, str(payload["work_item_id"]), str(payload["plan_id"]))
+    return {"task_id": payload["task_id"], "status": task.status if task else None, "execution": execution}
+
+
+@activity.defn
+async def record_work_item_plan_child_completed(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    task_id = str(payload["task_id"])
+    error = payload.get("error") if isinstance(payload.get("error"), dict) else None
+    task = repository.get_task(task_id)
+    status = task.status if task else TASK_STATUS_FAILED
+    normalized = "succeeded"
+    if error or status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
+        normalized = "failed"
+    elif status in {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL, TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK}:
+        normalized = "blocked"
+    execution = _refresh_plan_execution_snapshot(
+        repository,
+        str(payload["work_item_id"]),
+        str(payload["plan_id"]),
+        last_error=error,
+    )
+    repository.recalculate_work_item_status(str(payload["work_item_id"]), str(payload["plan_id"]))
+    return {"task_id": task_id, "status": status, "normalized_status": normalized, "error": error, "execution": execution}
+
+
+@activity.defn
+async def complete_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    record = repository.complete_work_item_plan_execution_run(str(payload["work_item_id"]), str(payload["plan_id"]))
+    return _plan_execution_payload(record) or {}
+
+
+@activity.defn
+async def fail_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    record = repository.fail_work_item_plan_execution_run(
+        str(payload["work_item_id"]),
+        str(payload["plan_id"]),
+        error=payload.get("error") if isinstance(payload.get("error"), dict) else None,
+    )
+    return _plan_execution_payload(record) or {}
+
+
+@activity.defn
+async def block_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    record = repository.block_work_item_plan_execution_run(
+        str(payload["work_item_id"]),
+        str(payload["plan_id"]),
+        error=payload.get("error") if isinstance(payload.get("error"), dict) else None,
+    )
+    return _plan_execution_payload(record) or {}
+
+
+@activity.defn
+async def cancel_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
+    repository = TaskRepository(get_settings().sqlite_path)
+    record = repository.cancel_work_item_plan_execution_run(
+        str(payload["work_item_id"]),
+        str(payload["plan_id"]),
+        cancelling=bool(payload.get("cancelling")),
+        error=payload.get("error") if isinstance(payload.get("error"), dict) else None,
+    )
+    return _plan_execution_payload(record) or {}
 
 
 def _artifact_record_to_graph_artifact(record, sequence: int) -> dict:
@@ -1724,6 +1947,8 @@ async def _enqueue_materialized_plan_continuations_for_task(
     enqueued_task_ids: list[str] = []
     errors: list[str] = []
     for project_id, work_item_id, plan_id in plan_keys:
+        if repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
+            continue
         try:
             result = await start_ready_materialized_work_item_tasks(
                 project_id=project_id,

@@ -235,6 +235,26 @@ WORK_ITEM_PLAN_STATUSES = {
     WORK_ITEM_PLAN_STATUS_MATERIALIZED,
 }
 
+WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT = "temporal_parent_workflow"
+WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER = "service_scheduler"
+WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST = "fail_fast"
+WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING = "running"
+WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED = "completed"
+WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED = "failed"
+WORK_ITEM_PLAN_EXECUTION_STATUS_BLOCKED = "blocked"
+WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING = "cancelling"
+WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED = "cancelled"
+WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES = {
+    WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_BLOCKED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING,
+}
+WORK_ITEM_PLAN_EXECUTION_TERMINAL_STATUSES = {
+    WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
+}
+
 RESOURCE_LOCK_ACTIVE = "ACTIVE"
 RESOURCE_LOCK_RELEASED = "RELEASED"
 RESOURCE_LOCK_EXPIRED = "EXPIRED"
@@ -406,6 +426,30 @@ class MaterializedPlanReadyCandidate:
     project_id: str
     work_item_id: str
     plan_id: str
+
+
+@dataclass(frozen=True)
+class WorkItemPlanExecutionRunRecord:
+    work_item_id: str
+    plan_id: str
+    schema_version: int
+    mode: str
+    workflow_id: str | None
+    workflow_run_id: str | None
+    status: str
+    failure_policy: str
+    max_parallel: int | None
+    started_at: str | None
+    completed_at: str | None
+    running_task_ids: list[str]
+    succeeded_task_ids: list[str]
+    failed_task_ids: list[str]
+    blocked_task_ids: list[str]
+    skipped_task_ids: list[str]
+    last_batch_task_ids: list[str]
+    last_error: dict[str, Any] | None
+    attempt: int
+    counts: dict[str, int]
 
 
 @dataclass(frozen=True)
@@ -1131,6 +1175,12 @@ def _positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
+def _string_list(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        return []
+    return [item for item in value if isinstance(item, str)]
+
+
 def _bounded_json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(_bound_json(value), ensure_ascii=False) if value is not None else None
 
@@ -1446,6 +1496,60 @@ def _work_item_from_row(row: Any) -> WorkItemRecord:
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
     )
+
+
+def _work_item_plan_execution_run_from_payload(
+    work_item_id: str,
+    plan_id: str,
+    payload: dict[str, Any] | None,
+) -> WorkItemPlanExecutionRunRecord | None:
+    if not isinstance(payload, dict):
+        return None
+    return WorkItemPlanExecutionRunRecord(
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        schema_version=int(payload.get("schemaVersion") or 1),
+        mode=str(payload.get("mode") or WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT),
+        workflow_id=payload.get("workflowId") if isinstance(payload.get("workflowId"), str) else None,
+        workflow_run_id=payload.get("workflowRunId") if isinstance(payload.get("workflowRunId"), str) else None,
+        status=str(payload.get("status") or WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING),
+        failure_policy=str(payload.get("failurePolicy") or WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST),
+        max_parallel=_positive_int(payload.get("maxParallel")),
+        started_at=payload.get("startedAt") if isinstance(payload.get("startedAt"), str) else None,
+        completed_at=payload.get("completedAt") if isinstance(payload.get("completedAt"), str) else None,
+        running_task_ids=_string_list(payload.get("runningTaskIds")),
+        succeeded_task_ids=_string_list(payload.get("succeededTaskIds")),
+        failed_task_ids=_string_list(payload.get("failedTaskIds")),
+        blocked_task_ids=_string_list(payload.get("blockedTaskIds")),
+        skipped_task_ids=_string_list(payload.get("skippedTaskIds")),
+        last_batch_task_ids=_string_list(payload.get("lastBatchTaskIds")),
+        last_error=payload.get("lastError") if isinstance(payload.get("lastError"), dict) else None,
+        attempt=int(payload.get("attempt") or 1),
+        counts=payload.get("counts") if isinstance(payload.get("counts"), dict) else {},
+    )
+
+
+def _work_item_plan_execution_run_to_payload(record: WorkItemPlanExecutionRunRecord) -> dict[str, Any]:
+    return {
+        "schemaVersion": record.schema_version,
+        "mode": record.mode,
+        "workflowId": record.workflow_id,
+        "workflowRunId": record.workflow_run_id,
+        "status": record.status,
+        "failurePolicy": record.failure_policy,
+        "maxParallel": record.max_parallel,
+        "startedAt": record.started_at,
+        "completedAt": record.completed_at,
+        "runningTaskIds": record.running_task_ids,
+        "succeededTaskIds": record.succeeded_task_ids,
+        "failedTaskIds": record.failed_task_ids,
+        "blockedTaskIds": record.blocked_task_ids,
+        "skippedTaskIds": record.skipped_task_ids,
+        "lastBatchTaskIds": record.last_batch_task_ids,
+        "lastError": record.last_error,
+        "attempt": record.attempt,
+        "counts": record.counts,
+    }
 
 
 def _work_item_plan_from_row(row: Any) -> WorkItemPlanRecord:
@@ -2876,6 +2980,291 @@ class TaskRepository:
                 (work_item_id,),
             ).fetchall()
         return [_work_item_plan_from_row(row) for row in rows]
+
+    def get_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+        if row is None:
+            return None
+        raw_plan = _decode_json(row["raw_plan_json"]) or {}
+        return _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
+
+    def is_work_item_plan_parent_execution_active(self, work_item_id: str, plan_id: str) -> bool:
+        execution = self.get_work_item_plan_execution_run(work_item_id, plan_id)
+        return bool(
+            execution
+            and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT
+            and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+        )
+
+    def start_work_item_plan_execution_run(
+        self,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        mode: str,
+        workflow_id: str,
+        workflow_run_id: str | None = None,
+        failure_policy: str = WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
+        max_parallel: int | None = None,
+        force_new_attempt: bool = False,
+    ) -> WorkItemPlanExecutionRunRecord:
+        if mode not in {WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT, WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER}:
+            raise WorkItemPlanConflictError(f"Unsupported plan execution mode: {mode}")
+        if failure_policy != WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST:
+            raise WorkItemPlanConflictError(f"Unsupported plan execution failure policy: {failure_policy}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            if row["status"] != WORK_ITEM_PLAN_STATUS_MATERIALIZED:
+                raise WorkItemPlanConflictError("Work item plan is not materialized")
+            raw_plan = _decode_json(row["raw_plan_json"]) or {}
+            existing = _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
+            if existing and existing.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+                if existing.mode == mode and existing.workflow_id == workflow_id and not force_new_attempt:
+                    return existing
+                raise WorkItemPlanConflictError("Work item plan execution is already active")
+            attempt = (existing.attempt + 1) if existing and force_new_attempt else (existing.attempt if existing else 1)
+            record = WorkItemPlanExecutionRunRecord(
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                schema_version=1,
+                mode=mode,
+                workflow_id=workflow_id,
+                workflow_run_id=workflow_run_id,
+                status=WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING,
+                failure_policy=failure_policy,
+                max_parallel=_positive_int(max_parallel),
+                started_at=now,
+                completed_at=None,
+                running_task_ids=[],
+                succeeded_task_ids=[],
+                failed_task_ids=[],
+                blocked_task_ids=[],
+                skipped_task_ids=[],
+                last_batch_task_ids=[],
+                last_error=None,
+                attempt=attempt,
+                counts={},
+            )
+            raw_plan["executionRun"] = _work_item_plan_execution_run_to_payload(record)
+            connection.execute(
+                "UPDATE work_item_plans SET raw_plan_json = ?, updated_at = ? WHERE id = ? AND work_item_id = ?",
+                (_json_dumps_any(raw_plan), now, plan_id, work_item_id),
+            )
+        return record
+
+    def mark_work_item_plan_execution_running(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING,
+            workflow_id=workflow_id,
+            workflow_run_id=workflow_run_id,
+            completed_at=None,
+        )
+
+    def update_work_item_plan_execution_snapshot(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        running_task_ids: list[str] | None = None,
+        succeeded_task_ids: list[str] | None = None,
+        failed_task_ids: list[str] | None = None,
+        blocked_task_ids: list[str] | None = None,
+        skipped_task_ids: list[str] | None = None,
+        last_batch_task_ids: list[str] | None = None,
+        last_error: dict[str, Any] | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            running_task_ids=running_task_ids,
+            succeeded_task_ids=succeeded_task_ids,
+            failed_task_ids=failed_task_ids,
+            blocked_task_ids=blocked_task_ids,
+            skipped_task_ids=skipped_task_ids,
+            last_batch_task_ids=last_batch_task_ids,
+            last_error=last_error,
+            refresh_counts=True,
+        )
+
+    def complete_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
+            completed_at=current_timestamp(),
+            refresh_counts=True,
+        )
+
+    def fail_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
+            completed_at=current_timestamp(),
+            last_error=error,
+            refresh_counts=True,
+        )
+
+    def block_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_BLOCKED,
+            completed_at=current_timestamp(),
+            last_error=error,
+            refresh_counts=True,
+        )
+
+    def cancel_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        cancelling: bool = False,
+        error: dict[str, Any] | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING if cancelling else WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
+            completed_at=None if cancelling else current_timestamp(),
+            last_error=error,
+            refresh_counts=True,
+        )
+
+    def _update_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        status: str | None = None,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        completed_at: str | None = None,
+        running_task_ids: list[str] | None = None,
+        succeeded_task_ids: list[str] | None = None,
+        failed_task_ids: list[str] | None = None,
+        blocked_task_ids: list[str] | None = None,
+        skipped_task_ids: list[str] | None = None,
+        last_batch_task_ids: list[str] | None = None,
+        last_error: dict[str, Any] | None = None,
+        refresh_counts: bool = False,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM work_item_plans WHERE id = ? AND work_item_id = ?",
+                (plan_id, work_item_id),
+            ).fetchone()
+            if row is None:
+                return None
+            raw_plan = _decode_json(row["raw_plan_json"]) or {}
+            existing = _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
+            if existing is None:
+                return None
+            record = replace(
+                existing,
+                status=status or existing.status,
+                workflow_id=workflow_id or existing.workflow_id,
+                workflow_run_id=workflow_run_id or existing.workflow_run_id,
+                completed_at=completed_at if completed_at is not None else existing.completed_at,
+                running_task_ids=_string_list(running_task_ids) if running_task_ids is not None else existing.running_task_ids,
+                succeeded_task_ids=_string_list(succeeded_task_ids) if succeeded_task_ids is not None else existing.succeeded_task_ids,
+                failed_task_ids=_string_list(failed_task_ids) if failed_task_ids is not None else existing.failed_task_ids,
+                blocked_task_ids=_string_list(blocked_task_ids) if blocked_task_ids is not None else existing.blocked_task_ids,
+                skipped_task_ids=_string_list(skipped_task_ids) if skipped_task_ids is not None else existing.skipped_task_ids,
+                last_batch_task_ids=_string_list(last_batch_task_ids) if last_batch_task_ids is not None else existing.last_batch_task_ids,
+                last_error=last_error if last_error is not None else existing.last_error,
+            )
+            if refresh_counts:
+                record = replace(record, counts=self._work_item_plan_execution_counts_in_connection(connection, work_item_id, plan_id))
+            raw_plan["executionRun"] = _work_item_plan_execution_run_to_payload(record)
+            connection.execute(
+                "UPDATE work_item_plans SET raw_plan_json = ?, updated_at = ? WHERE id = ? AND work_item_id = ?",
+                (_json_dumps_any(raw_plan), now, plan_id, work_item_id),
+            )
+        return record
+
+    def _work_item_plan_execution_counts_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        work_item_id: str,
+        plan_id: str,
+    ) -> dict[str, int]:
+        rows = connection.execute(
+            """
+            SELECT tasks.status, COUNT(DISTINCT tasks.id) AS task_count
+            FROM work_item_task_links AS link
+            JOIN tasks ON tasks.id = link.task_id
+            WHERE link.work_item_id = ? AND link.plan_id = ?
+            GROUP BY tasks.status
+            """,
+            (work_item_id, plan_id),
+        ).fetchall()
+        counts = {
+            "total": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "blocked": 0,
+            "pending": 0,
+        }
+        for row in rows:
+            count = int(row["task_count"] or 0)
+            status = row["status"]
+            counts["total"] += count
+            if status in {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING}:
+                counts["running"] += count
+            elif status == TASK_STATUS_SUCCEEDED:
+                counts["succeeded"] += count
+            elif status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
+                counts["failed"] += count
+            elif status in TASK_BLOCKED_STATUSES:
+                counts["blocked"] += count
+            else:
+                counts["pending"] += count
+        return counts
 
     def get_work_item_plan_detail(
         self,
@@ -9112,6 +9501,134 @@ class TaskRepository:
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
+
+    def prepare_work_item_plan_child_task_start(
+        self,
+        *,
+        work_item_id: str,
+        plan_id: str,
+        task_id: str,
+        workflow_id: str,
+    ) -> TaskRecord | None:
+        task = self.get_task(task_id)
+        if task is None:
+            return None
+        if not self.is_pipeline_task(task_id):
+            task = self.ensure_task_workflow_definition(task_id)
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            link = connection.execute(
+                """
+                SELECT id FROM work_item_task_links
+                WHERE work_item_id = ? AND plan_id = ? AND task_id = ?
+                LIMIT 1
+                """,
+                (work_item_id, plan_id, task_id),
+            ).fetchone()
+            if link is None:
+                return None
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return None
+            current = _task_from_row(row)
+            if current.workflow_id is not None and current.workflow_id != workflow_id:
+                return None
+            if current.status in {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING, TASK_STATUS_SUCCEEDED} and current.workflow_id == workflow_id:
+                return current
+            if current.status not in STARTABLE_STATUSES:
+                return None
+            if self._unsatisfied_task_dependencies_in_connection(connection, task_id):
+                return None
+            connection.execute(
+                """
+                UPDATE tasks
+                SET workflow_id = ?, workflow_run_id = NULL, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (workflow_id, TASK_STATUS_QUEUED, now, task_id),
+            )
+            pipeline_step = connection.execute(
+                "SELECT id FROM task_pipeline_steps WHERE task_id = ? LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            if pipeline_step is None:
+                latest_run = connection.execute(
+                    """
+                    SELECT * FROM workflow_runs
+                    WHERE task_id = ?
+                    ORDER BY created_at DESC
+                    LIMIT 1
+                    """,
+                    (task_id,),
+                ).fetchone()
+                if latest_run and latest_run["status"] not in {WORKFLOW_RUN_SUCCEEDED, WORKFLOW_RUN_FAILED}:
+                    connection.execute(
+                        """
+                        UPDATE workflow_runs
+                        SET temporal_workflow_id = ?, status = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (workflow_id, WORKFLOW_RUN_QUEUED, now, latest_run["id"]),
+                    )
+                else:
+                    prepared_task = connection.execute(
+                        "SELECT * FROM tasks WHERE id = ?",
+                        (task_id,),
+                    ).fetchone()
+                    connection.execute(
+                        """
+                        INSERT INTO workflow_runs (
+                          id,
+                          task_id,
+                          workflow_id,
+                          workflow_version,
+                          workflow_sha256,
+                          temporal_workflow_id,
+                          status,
+                          input_json,
+                          created_at,
+                          updated_at
+                        )
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            str(uuid4()),
+                            task_id,
+                            prepared_task["workflow_definition_id"],
+                            prepared_task["workflow_definition_version"],
+                            prepared_task["workflow_definition_sha256"],
+                            workflow_id,
+                            WORKFLOW_RUN_QUEUED,
+                            _json_dumps(
+                                {
+                                    "title": prepared_task["title"],
+                                    "description": prepared_task["description"],
+                                    "project_id": prepared_task["project_id"],
+                                    "work_item_id": work_item_id,
+                                    "plan_id": plan_id,
+                                }
+                            ),
+                            now,
+                            now,
+                        ),
+                    )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "WORK_ITEM_PLAN_CHILD_START_PREPARED",
+                "Work item plan child workflow start prepared",
+                {"work_item_id": work_item_id, "plan_id": plan_id, "workflow_id": workflow_id},
+                idempotency_key=f"work-item-plan-child-prepared:{plan_id}:{task_id}:{workflow_id}",
+            )
+            self._recalculate_work_item_status_for_plan_in_connection(
+                connection,
+                work_item_id,
+                plan_id,
+                now=now,
+            )
+            updated = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(updated) if updated else None
 
     def prepare_task_start(
         self,

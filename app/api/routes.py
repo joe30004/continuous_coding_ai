@@ -41,6 +41,9 @@ from app.api.schemas import (
     MaterializeWorkItemPlanResponse,
     StartReadyMaterializedPlanRequest,
     StartReadyMaterializedPlanResponse,
+    WorkItemPlanExecutionRetryRequest,
+    WorkItemPlanExecutionRunResponse,
+    WorkItemPlanExecutionStartRequest,
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
@@ -107,6 +110,9 @@ from app.db.repository import (
     APPROVAL_STATUS_PENDING,
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
+    WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
+    WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
+    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     RuntimeComponentHealth,
     TaskDeleteConflictError,
     TaskNotFoundError,
@@ -167,7 +173,7 @@ from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
-from app.temporal_app.workflows import TaskWorkflow
+from app.temporal_app.workflows import TaskWorkflow, WorkItemPlanExecutionWorkflow
 from app.work_item_human_gate_config import (
     default_human_gate_policy_config,
     read_human_gate_policy_config_text,
@@ -352,6 +358,40 @@ def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanRes
             for dependency in result.task_dependencies
         ],
     )
+
+
+def to_work_item_plan_execution_response(execution) -> WorkItemPlanExecutionRunResponse:
+    return WorkItemPlanExecutionRunResponse(
+        work_item_id=execution.work_item_id,
+        plan_id=execution.plan_id,
+        mode=execution.mode,
+        workflow_id=execution.workflow_id,
+        workflow_run_id=execution.workflow_run_id,
+        status=execution.status,
+        failure_policy=execution.failure_policy,
+        max_parallel=execution.max_parallel,
+        started_at=execution.started_at,
+        completed_at=execution.completed_at,
+        running_task_ids=execution.running_task_ids,
+        succeeded_task_ids=execution.succeeded_task_ids,
+        failed_task_ids=execution.failed_task_ids,
+        blocked_task_ids=execution.blocked_task_ids,
+        skipped_task_ids=execution.skipped_task_ids,
+        last_batch_task_ids=execution.last_batch_task_ids,
+        counts=execution.counts,
+        last_error=execution.last_error,
+        attempt=execution.attempt,
+    )
+
+
+def _workflow_run_id_from_handle(handle: object) -> str | None:
+    for attribute in ("result_run_id", "run_id", "first_execution_run_id"):
+        value = getattr(handle, attribute, None)
+        if isinstance(value, str) and value:
+            return value
+    execution = getattr(handle, "execution", None)
+    value = getattr(execution, "run_id", None)
+    return value if isinstance(value, str) and value else None
 
 
 def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedPlanResponse:
@@ -10371,6 +10411,189 @@ def materialize_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return to_materialize_work_item_plan_response(result)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/start",
+    response_model=WorkItemPlanExecutionRunResponse,
+)
+async def start_project_work_item_plan_execution(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: WorkItemPlanExecutionStartRequest | None = Body(default=None),
+) -> WorkItemPlanExecutionRunResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or WorkItemPlanExecutionStartRequest()
+    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}"
+    try:
+        execution = repository.start_work_item_plan_execution_run(
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            mode=request.mode,
+            workflow_id=workflow_id,
+            failure_policy=request.failure_policy,
+            max_parallel=request.max_parallel,
+            force_new_attempt=request.force_restart,
+        )
+        options = {
+            "workflow_id": workflow_id,
+            "mode": request.mode,
+            "failure_policy": request.failure_policy,
+            "max_parallel": request.max_parallel,
+            "force_new_attempt": request.force_restart,
+        }
+        try:
+            handle = await temporal_client.start_workflow(
+                WorkItemPlanExecutionWorkflow.run,
+                project_id,
+                work_item_id,
+                plan_id,
+                options,
+                id=workflow_id,
+                task_queue=settings.temporal_task_queue,
+            )
+        except Exception as exc:  # noqa: BLE001 - support fake clients and Temporal already-started variants.
+            if exc.__class__.__name__ != "WorkflowAlreadyStartedError":
+                repository.fail_work_item_plan_execution_run(
+                    work_item_id,
+                    plan_id,
+                    error={"reason": str(exc)},
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Failed to start plan execution workflow: {exc}",
+                ) from exc
+        else:
+            execution = repository.mark_work_item_plan_execution_running(
+                work_item_id,
+                plan_id,
+                workflow_id=workflow_id,
+                workflow_run_id=_workflow_run_id_from_handle(handle),
+            ) or execution
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_work_item_plan_execution_response(execution)
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/status",
+    response_model=WorkItemPlanExecutionRunResponse,
+)
+def get_project_work_item_plan_execution_status(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanExecutionRunResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    execution = repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    if execution is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    return to_work_item_plan_execution_response(execution)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/cancel",
+    response_model=WorkItemPlanExecutionRunResponse,
+)
+async def cancel_project_work_item_plan_execution(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+) -> WorkItemPlanExecutionRunResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
+    if execution is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    if execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES and execution.workflow_id:
+        handle = temporal_client.get_workflow_handle(execution.workflow_id)
+        cancel = getattr(handle, "cancel", None)
+        if cancel is not None:
+            result = cancel()
+            if isawaitable(result):
+                await result
+    execution = repository.cancel_work_item_plan_execution_run(
+        work_item_id,
+        plan_id,
+        error={"reason": "cancelled by api"},
+    ) or execution
+    return to_work_item_plan_execution_response(execution)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/retry",
+    response_model=WorkItemPlanExecutionRunResponse,
+)
+async def retry_project_work_item_plan_execution(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: WorkItemPlanExecutionRetryRequest | None = Body(default=None),
+) -> WorkItemPlanExecutionRunResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or WorkItemPlanExecutionRetryRequest()
+    execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
+    if execution is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    if execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Plan execution is still active")
+    for task_id in [*execution.failed_task_ids, *execution.blocked_task_ids]:
+        try:
+            repository.reset_materialized_work_item_task_for_retry(work_item_id, task_id, actor="api")
+        except WorkItemPlanConflictError:
+            continue
+        except TaskNotFoundError:
+            continue
+    next_attempt = execution.attempt + 1
+    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}-attempt-{next_attempt}"
+    try:
+        execution = repository.start_work_item_plan_execution_run(
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+            workflow_id=workflow_id,
+            failure_policy=request.failure_policy,
+            max_parallel=request.max_parallel,
+            force_new_attempt=True,
+        )
+        handle = await temporal_client.start_workflow(
+            WorkItemPlanExecutionWorkflow.run,
+            project_id,
+            work_item_id,
+            plan_id,
+            {
+                "workflow_id": workflow_id,
+                "mode": WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+                "failure_policy": request.failure_policy,
+                "max_parallel": request.max_parallel,
+                "force_new_attempt": True,
+            },
+            id=workflow_id,
+            task_queue=settings.temporal_task_queue,
+        )
+        execution = repository.mark_work_item_plan_execution_running(
+            work_item_id,
+            plan_id,
+            workflow_id=workflow_id,
+            workflow_run_id=_workflow_run_id_from_handle(handle),
+        ) or execution
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001
+        repository.fail_work_item_plan_execution_run(work_item_id, plan_id, error={"reason": str(exc)})
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return to_work_item_plan_execution_response(execution)
 
 
 @router.post(
