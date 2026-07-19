@@ -1,0 +1,133 @@
+import pytest
+
+from requirement_planning.core import (
+    AUTOMATION_IMPACT_HINTS_KEY,
+    ComplexityAssessment,
+    FinalPlan,
+    PlanDecomposition,
+    PlanStepDraft,
+    compile_execution_plan,
+    execution_plan_from_wire,
+    execution_plan_to_wire,
+    validate_execution_plan_wire,
+)
+from requirement_planning.core.execution_plan_compiler import ExecutionPlanSchemaError
+from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
+
+
+def _complexity(size: str = "L") -> ComplexityAssessment:
+    score_by_size = {"XS": 0, "S": 3, "M": 6, "L": 10, "XL": 15}
+    return ComplexityAssessment(
+        size=size,
+        score=score_by_size[size],
+        dimension_scores={dimension: 0 for dimension in COMPLEXITY_DIMENSIONS},
+    )
+
+
+def _step(
+    step_id: str,
+    *,
+    order: int,
+    title: str | None = None,
+    dependencies: list[str] | None = None,
+    affected_paths: list[str] | None = None,
+    capabilities: list[str] | None = None,
+) -> PlanStepDraft:
+    metadata = {}
+    if affected_paths is not None or capabilities is not None:
+        metadata[AUTOMATION_IMPACT_HINTS_KEY] = {
+            "schemaVersion": 1,
+            "affectedPaths": [{"path": path} for path in affected_paths or []],
+            "requiredCapabilities": capabilities or [],
+            "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
+        }
+    return PlanStepDraft(
+        id=step_id,
+        title=title or step_id,
+        description=f"Do {step_id}",
+        order=order,
+        expected_output=f"{step_id} done",
+        acceptance_criteria=["Accepted"],
+        dependencies=dependencies or [],
+        verification_strategy=["Run tests"],
+        metadata=metadata,
+    )
+
+
+def _plan(steps: list[PlanStepDraft], size: str = "L") -> FinalPlan:
+    return FinalPlan(
+        requirement_summary="Compile execution plan",
+        complexity=_complexity(size),
+        decomposition=PlanDecomposition(strategy="delivery_then_process_phase", steps=steps),
+    )
+
+
+def test_compile_execution_plan_topologically_layers_step_dag():
+    plan = _plan(
+        [
+            _step("contract", order=1, title="Design API contract"),
+            _step("api", order=2, title="Implement API", dependencies=["contract"], affected_paths=["app/api/**"]),
+            _step("ui", order=3, title="Implement UI", dependencies=["contract"], affected_paths=["app/ui/**"]),
+            _step("verify", order=4, title="Verify delivery", dependencies=["api", "ui"]),
+        ]
+    )
+
+    execution_plan = compile_execution_plan(plan, plan_id="plan-1")
+    wire = execution_plan_to_wire(execution_plan)
+
+    assert wire["schemaVersion"] == 1
+    assert wire["planId"] == "plan-1"
+    assert wire["waves"][0]["packageIds"] == ["pkg-contract"]
+    assert set(wire["waves"][1]["packageIds"]) == {"pkg-api", "pkg-ui"}
+    assert any(edge["upstreamPackageId"] == "pkg-contract" and edge["downstreamPackageId"] == "pkg-api" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_injects_integration_and_verification_for_parallel_implementation():
+    plan = _plan(
+        [
+            _step("contract", order=1, title="Design contract"),
+            _step("api", order=2, title="Implement API", dependencies=["contract"], affected_paths=["app/api/**"]),
+            _step("worker", order=3, title="Implement worker", dependencies=["contract"], affected_paths=["app/worker/**"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert wire["integration"] == {
+        "required": True,
+        "integrationPackageId": "pkg-integration",
+        "verificationPackageId": "pkg-verification",
+    }
+    package_ids = {package["id"] for package in wire["packages"]}
+    assert {"pkg-integration", "pkg-verification"}.issubset(package_ids)
+    assert any(edge["upstreamPackageId"] == "pkg-integration" and edge["downstreamPackageId"] == "pkg-verification" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_detects_path_and_capability_conflicts():
+    plan = _plan(
+        [
+            _step("migration-a", order=1, title="Implement migration A", affected_paths=["db/migrations/**"], capabilities=["database_schema"]),
+            _step("migration-b", order=2, title="Implement migration B", affected_paths=["db/migrations/**"], capabilities=["database_schema"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert wire["conflictEdges"]
+    assert wire["conflictEdges"][0]["severity"] == "blocking"
+    assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+
+
+def test_execution_plan_wire_schema_rejects_missing_or_wrong_schema_version():
+    with pytest.raises(ExecutionPlanSchemaError):
+        validate_execution_plan_wire({})
+    with pytest.raises(ExecutionPlanSchemaError):
+        validate_execution_plan_wire({"schemaVersion": 2})
+
+
+def test_execution_plan_wire_round_trips():
+    wire = execution_plan_to_wire(compile_execution_plan(_plan([_step("one", order=1)]), plan_id="plan-1"))
+
+    round_tripped = execution_plan_from_wire(wire)
+
+    assert execution_plan_to_wire(round_tripped) == wire

@@ -531,26 +531,45 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     ).json()
     work_item = client.post(
         f"/projects/{project['id']}/work-items",
-        json={"title": "Implement multi-task materialization"},
+        json={
+            "title": "Implement multi-task materialization",
+            "description": "database migration lock recovery workflow api",
+        },
     ).json()
     detail = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
     ).json()
     plan_id = detail["plan"]["id"]
+    detail_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}"
+    )
+    assert detail_response.status_code == 200
+    assert detail_response.json()["executionPlan"]["schemaVersion"] == 1
     assert client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
         json={"decided_by": "api-test"},
     ).status_code == 200
-    assert client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/before_materialization/approve",
-        json={"decided_by": "api-test"},
-    ).status_code == 200
+    for record in client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
+    ).json():
+        if record["approval_status"] == APPROVAL_STATUS_PENDING:
+            assert client.post(
+                f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/{record['gate_stage']}/approve",
+                json={"decided_by": "api-test"},
+            ).status_code == 200
 
     preview_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization"
     )
     assert preview_response.status_code == 200
     preview = preview_response.json()
+    assert preview["executionPlan"]["schemaVersion"] == 1
+    assert preview["executionPlan"]["waves"]
+    assert preview["executionPlan"]["packages"]
+    assert isinstance(preview["executionPlan"]["dependencyEdges"], list)
+    assert isinstance(preview["executionPlan"]["conflictEdges"], list)
+    assert preview["executionPlan"]["maxParallelism"] >= 1
+    assert "integration" in preview["executionPlan"]
     assert len(preview["task_specs"]) == len(detail["steps"])
     first_spec = preview["task_specs"][0]
     assert {
@@ -567,7 +586,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert isinstance(first_spec["isolationHints"], dict)
     assert isinstance(first_spec["humanGateRequired"], bool)
     assert isinstance(first_spec["verificationStrategy"], list)
-    assert preview["strategy"] == "multi_task"
+    assert preview["strategy"] == "execution_plan"
     assert preview["fallback_strategy"] == "multi_task"
     assert isinstance(preview["parallelization_eligible"], bool)
     assert isinstance(preview["downgrade_reasons"], list)
@@ -576,6 +595,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     policy = preview["parallelization_policy"]
     assert policy["schemaVersion"] == 1
     assert policy["strategy"] == preview["strategy"]
+    assert policy["maxRecommendedParallelism"] == preview["executionPlan"]["maxParallelism"]
     assert policy["fallbackStrategy"] == preview["fallback_strategy"]
     assert policy["eligible"] == preview["parallelization_eligible"]
     assert policy["downgradeReasons"] == preview["downgrade_reasons"]

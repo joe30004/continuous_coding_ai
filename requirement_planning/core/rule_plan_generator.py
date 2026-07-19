@@ -131,8 +131,8 @@ def _l_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) 
         _step(1, messages.l_analyze_mvp_title, messages.l_analyze_mvp_description, messages.l_analyze_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-1"),
         _step(2, messages.l_implement_mvp_title, messages.l_implement_mvp_description, messages.l_implement_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-3", dependencies=["step-1"], risk_level="medium"),
         _step(3, messages.l_verify_mvp_title, messages.l_verify_mvp_description, messages.l_verify_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-4", dependencies=["step-2"]),
-        _step(4, messages.l_enhance_title, messages.l_enhance_description, messages.l_enhance_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-7", dependencies=["step-3"], risk_level="medium"),
-        _step(5, messages.l_verify_delivery_title, messages.l_verify_delivery_description, messages.l_verify_delivery_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-8", dependencies=["step-4"]),
+        _step(4, messages.l_enhance_title, messages.l_enhance_description, messages.l_enhance_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-7", dependencies=["step-2"], risk_level="medium"),
+        _step(5, messages.l_verify_delivery_title, messages.l_verify_delivery_description, messages.l_verify_delivery_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-8", dependencies=["step-3", "step-4"]),
     ]
     return PlanDecomposition(
         strategy="delivery_then_process_phase",
@@ -154,9 +154,14 @@ def _xl_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages)
         for index, name in enumerate(messages.xl_delivery_names)
     ]
     steps: list[PlanStepDraft] = []
-    previous: list[str] = []
+    final_index = len(delivery)
     for index, phase in enumerate(delivery, start=1):
-        step_id = f"step-{index}"
+        if index == 1:
+            dependencies: list[str] = []
+        elif index == final_index:
+            dependencies = [f"step-{dependency_index}" for dependency_index in range(2, final_index)] or ["step-1"]
+        else:
+            dependencies = ["step-1"]
         steps.append(
             _step(
                 index,
@@ -166,12 +171,11 @@ def _xl_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages)
                 analysis,
                 messages,
                 delivery_phase_id=phase.id,
-                dependencies=previous,
+                dependencies=dependencies,
                 risk_level="high" if index >= 3 else "medium",
                 human_gate_required=index in (1, 3),
             )
         )
-        previous = [step_id]
     return PlanDecomposition(strategy="multi_delivery_phase", delivery_phases=delivery, steps=steps)
 
 

@@ -44,8 +44,12 @@ from requirement_planning.core import (
     PlanStepDraft,
     RequirementInput,
     apply_human_gate_policy,
+    compile_execution_plan,
+    execution_plan_to_wire,
     plan_requirement_rule_only,
     resolve_planning_language,
+    should_compile_execution_plan,
+    validate_execution_plan_wire,
     validate_plan,
 )
 
@@ -544,6 +548,7 @@ class TaskMaterializationPlan:
     task_dependencies: list[TaskDependencySpec]
     warnings: list[str]
     parallelization_policy: ParallelizationPolicySnapshot
+    execution_plan: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -2468,6 +2473,11 @@ class TaskRepository:
         now: str,
     ) -> None:
         raw_plan = to_json_safe(final_plan)
+        raw_plan.pop("execution_plan", None)
+        if should_compile_execution_plan(final_plan):
+            raw_plan["executionPlan"] = execution_plan_to_wire(
+                compile_execution_plan(final_plan, plan_id=plan_id)
+            )
         validation = final_plan.validation or validate_plan(final_plan)
         validation_errors = to_json_safe(validation.errors) if validation.errors else None
         connection.execute(
@@ -3602,6 +3612,7 @@ class TaskRepository:
         detail: WorkItemPlanDetail,
         *,
         mode: str,
+        execution_plan: dict[str, Any] | None = None,
     ) -> ParallelizationPolicySnapshot:
         complexity_size = (detail.plan.complexity_size or "").upper()
         impact_hints_by_step = [_automation_impact_hints_from_step(step) for step in detail.steps]
@@ -3615,6 +3626,8 @@ class TaskRepository:
             for hint in task_split_hints
             if hint.get("max_parallel_tasks") is not None
         ]
+        if execution_plan is not None and execution_plan.get("maxParallelism") is not None:
+            max_parallel_values.append(int(execution_plan["maxParallelism"]))
         max_recommended_parallelism = max(max_parallel_values) if max_parallel_values else None
         if max_recommended_parallelism is None:
             if complexity_size == "XL":
@@ -3656,14 +3669,14 @@ class TaskRepository:
         )
         eligible = complexity_size in {"M", "L", "XL"} or split_recommended or len(detail.steps) > 1
         downgrade_reasons: list[str] = []
-        if requires_execution_plan:
-            downgrade_reasons.append("execution_plan_not_implemented_phase_00")
+        if requires_execution_plan and execution_plan is None:
+            downgrade_reasons.append("execution_plan_missing_legacy_plan")
         if requires_patch_queue:
             downgrade_reasons.append("patch_queue_not_implemented_phase_00")
         downgrade_reasons.append("materialization_only_phase_00")
         return ParallelizationPolicySnapshot(
             schema_version=1,
-            strategy=mode,
+            strategy="execution_plan" if execution_plan is not None else mode,
             fallback_strategy="multi_task",
             eligible=eligible,
             downgrade_reasons=downgrade_reasons,
@@ -3675,6 +3688,15 @@ class TaskRepository:
             materialization_only=True,
             auto_execution=False,
         )
+
+    def _execution_plan_from_raw_plan(self, raw_plan: dict[str, Any]) -> dict[str, Any] | None:
+        execution_plan = raw_plan.get("executionPlan")
+        if execution_plan is None:
+            return None
+        if not isinstance(execution_plan, dict):
+            raise ValueError("Stored executionPlan must be an object")
+        validate_execution_plan_wire(execution_plan)
+        return execution_plan
 
     def _build_task_materialization_plan_in_connection(
         self,
@@ -3689,6 +3711,7 @@ class TaskRepository:
         if mode != "multi_task":
             raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
         _validate_persisted_work_item_plan_steps(detail.steps)
+        execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
         ordered_steps = _topologically_order_plan_steps(detail.steps)
         task_specs: list[TaskMaterializationSpec] = []
         for step in ordered_steps:
@@ -3737,7 +3760,12 @@ class TaskRepository:
             task_specs=task_specs,
             task_dependencies=task_dependencies,
             warnings=[],
-            parallelization_policy=self._build_parallelization_policy_snapshot(detail, mode=mode),
+            parallelization_policy=self._build_parallelization_policy_snapshot(
+                detail,
+                mode=mode,
+                execution_plan=execution_plan,
+            ),
+            execution_plan=execution_plan,
         )
 
     def _insert_task_dependency_in_connection(

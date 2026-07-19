@@ -242,6 +242,7 @@ def to_work_item_plan_detail_response(detail) -> WorkItemPlanDetailResponse:
         plan=to_work_item_plan_summary_response(detail.plan),
         steps=steps,
         grouped_steps=grouped_steps,
+        execution_plan=detail.plan.raw_plan.get("executionPlan"),
     )
 
 
@@ -10251,6 +10252,7 @@ def preview_project_work_item_plan_materialization(
         ],
         dependencies=[dependency.__dict__ for dependency in plan.task_dependencies],
         warnings=plan.warnings,
+        execution_plan=plan.execution_plan,
         strategy=policy.strategy,
         fallback_strategy=policy.fallback_strategy,
         parallelization_eligible=policy.eligible,

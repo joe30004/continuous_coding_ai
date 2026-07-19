@@ -32,6 +32,11 @@ HumanGateStage = Literal[
     "before_execution",
     "before_external_side_effect",
 ]
+ExecutionPlanStrategy = Literal["execution_plan"]
+WorkPackageRole = Literal["spec", "contract", "implementation", "integration", "verification"]
+WorkPackageIsolationMode = Literal["none", "branch_recommended", "worktree_recommended", "worktree_required"]
+ExecutionDependencyType = Literal["finish_to_start", "conflict_serialization"]
+ConflictSeverity = Literal["info", "warning", "blocking"]
 
 HUMAN_GATE_STAGES: tuple[HumanGateStage, ...] = (
     "before_plan_acceptance",
@@ -96,6 +101,9 @@ class PlanningPolicy:
     compress_small_task_threshold: int = 3
     requires_agent_sizes: tuple[RequirementSize, ...] = ("M", "L", "XL")
     human_review_sizes: tuple[RequirementSize, ...] = ("L", "XL")
+    execution_plan_sizes: tuple[RequirementSize, ...] = ("L", "XL")
+    enable_execution_plan_compiler: bool = True
+    default_execution_plan_parallelism: tuple[tuple[RequirementSize, int], ...] = (("L", 2), ("XL", 4))
     complexity_policy: ComplexityPolicy = field(default_factory=ComplexityPolicy)
 
 
@@ -173,6 +181,70 @@ class AgentPlanMetadata:
     model: str | None = None
     raw_output_reference: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ExecutionPlanDependencyEdge:
+    upstream_package_id: str
+    downstream_package_id: str
+    type: ExecutionDependencyType = "finish_to_start"
+    source_step_dependency: str | None = None
+    reason: str = ""
+
+
+@dataclass(frozen=True)
+class ExecutionPlanConflictEdge:
+    left_package_id: str
+    right_package_id: str
+    reason: str
+    severity: ConflictSeverity = "warning"
+
+
+@dataclass(frozen=True)
+class WorkPackageDraft:
+    id: str
+    title: str
+    description: str
+    source_step_ids: list[str]
+    role: WorkPackageRole
+    task_type: str | None
+    workflow_id: str | None = None
+    affected_paths: list[str] = field(default_factory=list)
+    required_capabilities: list[str] = field(default_factory=list)
+    human_gate_required: bool = False
+    dependencies: list[str] = field(default_factory=list)
+    parallel_group: str | None = None
+    isolation_mode: WorkPackageIsolationMode = "none"
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ExecutionWaveDraft:
+    id: str
+    index: int
+    package_ids: list[str]
+    max_parallelism: int
+
+
+@dataclass(frozen=True)
+class ExecutionPlanIntegrationDraft:
+    required: bool
+    integration_package_id: str | None = None
+    verification_package_id: str | None = None
+
+
+@dataclass(frozen=True)
+class ExecutionPlanDraft:
+    schema_version: int
+    strategy: ExecutionPlanStrategy
+    plan_id: str | None
+    max_parallelism: int
+    waves: list[ExecutionWaveDraft]
+    packages: list[WorkPackageDraft]
+    dependency_edges: list[ExecutionPlanDependencyEdge]
+    conflict_edges: list[ExecutionPlanConflictEdge]
+    integration: ExecutionPlanIntegrationDraft
+    downgrade_reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

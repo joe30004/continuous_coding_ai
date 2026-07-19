@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CreateProjectRequest(BaseModel):
@@ -105,10 +105,13 @@ class WorkItemPlanStepGroupResponse(BaseModel):
 
 
 class WorkItemPlanDetailResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     work_item: WorkItemResponse
     plan: WorkItemPlanSummaryResponse
     steps: list[WorkItemPlanStepResponse]
     grouped_steps: list[WorkItemPlanStepGroupResponse]
+    execution_plan: dict[str, Any] | None = Field(default=None, alias="executionPlan")
 
 
 class WorkItemPlanGenerationJobResponse(BaseModel):
@@ -189,9 +192,12 @@ class MaterializeWorkItemPlanRequest(BaseModel):
 
 
 class PreviewWorkItemPlanMaterializationResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     task_specs: list[dict[str, Any]]
     dependencies: list[dict[str, Any]]
     warnings: list[str]
+    execution_plan: dict[str, Any] | None = Field(default=None, alias="executionPlan")
     strategy: str
     fallback_strategy: str
     parallelization_eligible: bool

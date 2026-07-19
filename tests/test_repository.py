@@ -667,20 +667,54 @@ def test_repository_parallelization_policy_recommends_execution_plan_for_large_p
         if record.approval_status == "PENDING":
             repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
 
+    refreshed = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    assert refreshed is not None
+    assert refreshed.plan.raw_plan["executionPlan"]["schemaVersion"] == 1
+
     preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
 
+    assert preview.execution_plan is not None
+    assert preview.execution_plan["schemaVersion"] == 1
     assert len(preview.task_specs) == len(approved.steps)
     assert all(spec.link_type == "step_task" for spec in preview.task_specs)
     policy = preview.parallelization_policy
     assert policy.schema_version == 1
-    assert policy.strategy == "multi_task"
+    assert policy.strategy == "execution_plan"
     assert policy.fallback_strategy == "multi_task"
     assert policy.eligible is True
-    assert policy.max_recommended_parallelism == 2
+    assert policy.max_recommended_parallelism == preview.execution_plan["maxParallelism"]
     assert policy.requires_execution_plan is True
     assert policy.materialization_only is True
     assert policy.auto_execution is False
-    assert "execution_plan_not_implemented_phase_00" in policy.downgrade_reasons
+    assert "execution_plan_not_implemented_phase_00" not in policy.downgrade_reasons
+    assert "materialization_only_phase_00" in policy.downgrade_reasons
+
+
+def test_repository_preview_allows_legacy_large_plan_without_execution_plan(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Legacy large plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    raw_plan = dict(detail.plan.raw_plan)
+    raw_plan.pop("executionPlan", None)
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
+
+    assert preview.execution_plan is None
+    assert preview.parallelization_policy.requires_execution_plan is True
+    assert preview.parallelization_policy.strategy == "multi_task"
+    assert "execution_plan_missing_legacy_plan" in preview.parallelization_policy.downgrade_reasons
+
 
 
 def test_repository_parallelization_policy_recommends_spec_freeze_for_high_risk_capability(sqlite_path):
@@ -733,9 +767,10 @@ def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(
 
     preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
 
+    assert preview.execution_plan is not None
     policy = preview.parallelization_policy
-    assert policy.strategy == "multi_task"
-    assert policy.max_recommended_parallelism == 4
+    assert policy.strategy == "execution_plan"
+    assert policy.max_recommended_parallelism == preview.execution_plan["maxParallelism"]
     assert policy.requires_execution_plan is True
     assert policy.requires_spec_freeze is True
     assert policy.requires_patch_queue is True
