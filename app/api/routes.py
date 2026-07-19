@@ -970,15 +970,28 @@ def ui() -> str:
     .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
     .task-meta-line span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .work-item-page-layout {
+      align-items: start;
       display: grid;
-      gap: 0.85rem;
+      gap: 0.95rem;
+      grid-template-columns: minmax(360px, 0.42fr) minmax(0, 1fr);
     }
+    .work-item-page-actions {
+      align-items: end;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      justify-content: flex-end;
+    }
+    .work-item-page-actions label { min-width: 220px; }
+    .work-item-list-panel,
+    .work-item-detail-panel { align-self: start; }
     .work-item-toolbar {
       align-items: end;
       display: grid;
       gap: 0.65rem;
-      grid-template-columns: minmax(220px, 1.2fr) repeat(2, minmax(160px, 0.6fr)) auto;
+      grid-template-columns: 1fr;
     }
+    .work-item-toolbar button { justify-self: start; }
     .work-item-filter-summary {
       align-items: center;
       display: flex;
@@ -986,7 +999,7 @@ def ui() -> str:
       gap: 0.45rem;
       justify-content: space-between;
     }
-    .workflow-definition-table--work-items { min-width: 960px; }
+    .workflow-definition-table--work-items { min-width: 720px; }
     .work-item-title-cell { min-width: 0; }
     .work-item-title-cell strong { margin-bottom: 0.18rem; }
     .work-item-row { cursor: pointer; }
@@ -994,6 +1007,46 @@ def ui() -> str:
     .work-item-status-cell { width: 12%; }
     .work-item-time-cell { width: 15%; }
     .work-item-id-cell { width: 16%; }
+    .work-item-card-list {
+      display: grid;
+      gap: 0.6rem;
+    }
+    .work-item-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 0.78rem;
+      cursor: pointer;
+      display: grid;
+      gap: 0.45rem;
+      padding: 0.75rem;
+      text-align: left;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease, transform 0.15s ease;
+      width: 100%;
+    }
+    .work-item-card:hover,
+    .work-item-card.selected {
+      border-color: var(--primary);
+      box-shadow: 0 12px 28px rgb(37 99 235 / 0.12);
+      transform: translateY(-1px);
+    }
+    .work-item-card.selected { background: #eff6ff; }
+    .work-item-card-title {
+      display: grid;
+      gap: 0.18rem;
+      min-width: 0;
+    }
+    .work-item-card-title strong,
+    .work-item-card-description {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .work-item-card-meta {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
     .work-item-action-bar {
       align-items: end;
       display: flex;
@@ -1009,6 +1062,30 @@ def ui() -> str:
       padding: 0.68rem;
     }
     .work-item-action-group h4 { margin: 0; }
+    .work-item-module {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 0.9rem;
+      display: grid;
+      gap: 0.7rem;
+      padding: 0.85rem;
+    }
+    .work-item-module--soft { background: #fbfdff; }
+    .work-item-module-header {
+      align-items: start;
+      display: flex;
+      gap: 0.65rem;
+      justify-content: space-between;
+    }
+    .work-item-module-header h3 { margin: 0; }
+    .work-item-module-kicker {
+      color: var(--primary);
+      display: block;
+      font-size: 0.72rem;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
     .work-item-plan-progress {
       border-left: 3px solid var(--primary);
       margin-top: 0.65rem;
@@ -1033,7 +1110,7 @@ def ui() -> str:
     .work-item-section-grid {
       display: grid;
       gap: 0.7rem;
-      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
     }
     .work-item-detail-shell details { border-top: 1px solid var(--border); padding-top: 0.65rem; }
     .work-item-detail-shell details:first-of-type { border-top: 0; }
@@ -1441,14 +1518,20 @@ def ui() -> str:
       .app-shell { grid-template-columns: 216px minmax(0, 1fr); }
       .app-shell.sidebar-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
       .grid,
-      .workflow-dag-editor { grid-template-columns: 1fr; }
+      .workflow-dag-editor,
+      .work-item-page-layout { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .task-board { grid-template-columns: repeat(5, minmax(190px, 1fr)); }
       .workflow-dag-canvas { min-height: 30rem; }
     }
     @media (max-width: 900px) {
       .app-shell { display: block; }
+      .work-item-page-actions { justify-content: stretch; }
+      .work-item-page-actions label,
+      .work-item-page-actions button { width: 100%; }
       .work-item-toolbar { grid-template-columns: 1fr; }
+      .work-item-toolbar button { width: 100%; }
+      .work-item-module-header { display: grid; }
       .sidebar {
         min-height: auto;
         position: static;
@@ -2060,28 +2143,32 @@ def ui() -> str:
         <div class="page-header">
           <div>
             <h2>WorkItems</h2>
-            <p class="muted">查看需求级工作单元的计划、进度、阻塞点和执行映射。</p>
+            <p class="muted">从需求到 Plan、审批、物化和执行跟踪的工作台。</p>
           </div>
-          <div class="stack">
+          <div class="work-item-page-actions">
             <label>当前项目
               <select id="work-item-project-select"></select>
             </label>
             <span id="work-item-project-scope" class="badge primary-soft">未选择项目</span>
+            <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
+            <button id="open-work-item-create-dialog" type="button">创建 WorkItem</button>
           </div>
         </div>
+        <section class="panel stack">
+          <div>
+            <span class="work-item-module-kicker">Project health</span>
+            <h3>工作总览</h3>
+            <p class="muted">先看当前项目的 WorkItem 分布，再进入左侧定位和右侧处理流程。</p>
+          </div>
+          <div id="work-item-summary" class="summary-grid"></div>
+        </section>
         <section class="work-item-page-layout">
-          <div class="panel stack">
-            <div class="row">
-              <div>
-                <h3>WorkItem 列表</h3>
-                <p class="muted">用搜索和筛选快速定位需求级工作单元。</p>
-              </div>
-              <div class="row">
-                <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
-                <button id="open-work-item-create-dialog" type="button">创建 WorkItem</button>
-              </div>
+          <div class="panel stack work-item-list-panel">
+            <div>
+              <span class="work-item-module-kicker">Locator</span>
+              <h3>1. 定位 WorkItem</h3>
+              <p class="muted">用搜索、状态和 Plan 筛选快速找到要推进的需求级工作单元。</p>
             </div>
-            <div id="work-item-summary" class="summary-grid"></div>
             <div class="work-item-toolbar">
               <label>搜索
                 <input id="work-item-search" placeholder="搜索标题、描述、ID 或状态">
@@ -2101,28 +2188,49 @@ def ui() -> str:
             <div id="work-item-filter-summary" class="work-item-filter-summary"></div>
             <div id="work-item-list" class="workflow-definition-list"></div>
           </div>
-          <div class="panel stack work-item-detail-shell">
-            <div id="work-item-overview">
-              <h3>Overview</h3>
-              <p class="muted">请选择 WorkItem。</p>
+          <div class="panel stack work-item-detail-shell work-item-detail-panel">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">Workspace</span>
+                <h3>选中项工作区</h3>
+                <p class="muted">按 Overview → Plan Pipeline → Gates → Execution 的顺序推进当前 WorkItem。</p>
+              </div>
+            </div>
+            <div id="work-item-overview" class="work-item-module">
+              <div class="work-item-module-header">
+                <div>
+                  <span class="work-item-module-kicker">Step 1</span>
+                  <h3>Overview / 当前状态</h3>
+                  <p class="muted">请从左侧选择 WorkItem。</p>
+                </div>
+              </div>
             </div>
             <div id="work-item-actions"></div>
             <div id="work-item-plan-detail"></div>
             <div id="work-item-plan-approvals"></div>
             <div id="work-item-materialization-preview"></div>
             <div id="work-item-materialized-tasks"></div>
-            <details>
-              <summary>Plan Structure</summary>
-              <div id="work-item-plan-structure" class="artifact-list"></div>
-            </details>
-            <details>
-              <summary>Execution Map</summary>
-              <div id="work-item-execution-map" class="artifact-list"></div>
-            </details>
-            <details>
-              <summary>Delivery Report</summary>
-              <div id="work-item-delivery-report"></div>
-            </details>
+            <section class="work-item-module work-item-module--soft">
+              <div class="work-item-module-header">
+                <div>
+                  <span class="work-item-module-kicker">Diagnostics</span>
+                  <h3>诊断信息</h3>
+                  <p class="muted">按需展开查看 Plan 结构、执行映射和交付报告原始信息。</p>
+                </div>
+              </div>
+              <details>
+                <summary>Plan Structure</summary>
+                <div id="work-item-plan-structure" class="artifact-list"></div>
+              </details>
+              <details>
+                <summary>Execution Map</summary>
+                <div id="work-item-execution-map" class="artifact-list"></div>
+              </details>
+              <details>
+                <summary>Delivery Report</summary>
+                <div id="work-item-delivery-report"></div>
+              </details>
+            </section>
           </div>
         </section>
       </section>
@@ -6289,31 +6397,24 @@ def ui() -> str:
         return;
       }
       target.innerHTML = `
-        <table class="workflow-definition-table workflow-definition-table--work-items">
-          <thead>
-            <tr>
-              <th class="workflow-table-main">WorkItem</th>
-              <th class="work-item-status-cell">状态</th>
-              <th class="work-item-plan-cell">Plan</th>
-              <th class="work-item-time-cell">更新时间</th>
-              <th class="work-item-id-cell">ID</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${items.map((item) => `
-              <tr class="work-item-row ${item.id === state.selectedWorkItemId ? 'selected' : ''}" data-work-item-id="${escapeHtml(item.id)}">
-                <td class="work-item-title-cell">
-                  <strong class="workflow-table-title">${escapeHtml(item.title)}</strong>
-                  <span class="workflow-table-clamp muted">${escapeHtml(item.description || '无描述')}</span>
-                </td>
-                <td><span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span></td>
-                <td><span class="badge ${item.current_plan_id ? 'primary-soft' : 'neutral'}">${escapeHtml(item.current_plan_id ? '已生成' : '未生成')}</span></td>
-                <td class="workflow-table-time">${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</td>
-                <td class="workflow-table-mono" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
+        <div class="work-item-card-list">
+          ${items.map((item) => `
+            <button class="work-item-card ${item.id === state.selectedWorkItemId ? 'selected' : ''}" type="button" data-work-item-id="${escapeHtml(item.id)}">
+              <span class="work-item-card-meta">
+                <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
+                <span class="badge ${item.current_plan_id ? 'primary-soft' : 'neutral'}">${escapeHtml(item.current_plan_id ? '已生成 Plan' : '未生成 Plan')}</span>
+                <span class="badge neutral" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</span>
+              </span>
+              <span class="work-item-card-title">
+                <strong>${escapeHtml(item.title)}</strong>
+                <span class="work-item-card-description muted">${escapeHtml(item.description || '无描述')}</span>
+              </span>
+              <span class="work-item-card-meta muted">
+                <span>更新时间 ${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</span>
+              </span>
+            </button>
+          `).join('')}
+        </div>
       `;
       target.querySelectorAll('[data-work-item-id]').forEach((card) => {
         card.addEventListener('click', () => selectWorkItem(card.dataset.workItemId));
@@ -6330,7 +6431,15 @@ def ui() -> str:
       const structure = document.querySelector('#work-item-plan-structure');
       const executionMap = document.querySelector('#work-item-execution-map');
       const report = document.querySelector('#work-item-delivery-report');
-      if (overview) overview.innerHTML = `<h3>Overview</h3><p class="muted">${escapeHtml(message)}</p>`;
+      if (overview) overview.innerHTML = `
+        <div class="work-item-module-header">
+          <div>
+            <span class="work-item-module-kicker">Step 1</span>
+            <h3>Overview / 当前状态</h3>
+            <p class="muted">${escapeHtml(message)} 从左侧选择 WorkItem 后，这里会展示 Plan、审批、物化和执行信息。</p>
+          </div>
+        </div>
+      `;
       if (actions) actions.innerHTML = '';
       if (planDetail) planDetail.innerHTML = '';
       if (approvals) approvals.innerHTML = '';
@@ -6347,12 +6456,17 @@ def ui() -> str:
       const progress = overview.progress || {};
       const signal = overview.scheduling_signal || {};
       document.querySelector('#work-item-overview').innerHTML = `
-        <div class="row">
+        <div class="work-item-module-header">
           <div>
-            <h3>${escapeHtml(overview.work_item.title)}</h3>
+            <span class="work-item-module-kicker">Step 1</span>
+            <h3>Overview / 当前状态</h3>
             <p class="muted">${escapeHtml(overview.work_item.id)} · ${escapeHtml(overview.current_plan?.id || '未生成 Plan')}</p>
           </div>
           <span class="badge ${badgeClass(overview.work_item.status)}">${escapeHtml(overview.work_item.status)}</span>
+        </div>
+        <div>
+          <strong>${escapeHtml(overview.work_item.title)}</strong>
+          <p class="muted">下一步：${escapeHtml(overview.next_action)}</p>
         </div>
         <div class="summary-grid">
           <article class="panel summary-card"><span class="muted">Progress</span><strong>${escapeHtml(progress.progress_percent || 0)}%</strong><small class="muted">${escapeHtml(progress.completed_steps || 0)} / ${escapeHtml(progress.total_steps || 0)} steps</small></article>
@@ -6409,11 +6523,12 @@ def ui() -> str:
         </section>
       ` : '';
       target.innerHTML = `
-        <section class="callout stack">
-          <div class="row">
+        <section class="work-item-module work-item-module--soft">
+          <div class="work-item-module-header">
             <div>
-              <h3>需求拆分操作</h3>
-              <p class="muted">按阶段生成 Plan、审批，并物化为 Task。</p>
+              <span class="work-item-module-kicker">Step 2</span>
+              <h3>Plan Pipeline / 拆分 → 审批 → 物化</h3>
+              <p class="muted">按阶段生成 Plan、完成审批，并物化为可执行 Task。</p>
             </div>
             <div class="row">
               <span class="badge ${badgeClass(item.status)}">WorkItem ${escapeHtml(item.status)}</span>
@@ -6469,17 +6584,28 @@ def ui() -> str:
       if (!target) return;
       const detail = state.selectedWorkItemPlanDetail;
       if (!detail) {
-        target.innerHTML = '<p class="muted">暂无 Plan 详情。</p>';
+        target.innerHTML = `
+          <section class="work-item-module">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">Step 3</span>
+                <h3>Plan & Human Gates / Plan 详情与审批</h3>
+                <p class="muted">暂无 Plan 详情。先在 Plan Pipeline 中生成拆分 Plan。</p>
+              </div>
+            </div>
+          </section>
+        `;
         return;
       }
       const plan = detail.plan || {};
       const groups = detail.grouped_steps || [];
       target.innerHTML = `
-        <section class="stack">
-          <div class="row">
+        <section class="work-item-module">
+          <div class="work-item-module-header">
             <div>
-              <h3>Plan 详情</h3>
-              <p class="muted">v${escapeHtml(plan.version)} · ${escapeHtml(plan.id)}</p>
+              <span class="work-item-module-kicker">Step 3</span>
+              <h3>Plan & Human Gates / Plan 详情与审批</h3>
+              <p class="muted">Plan v${escapeHtml(plan.version)} · ${escapeHtml(plan.id)}</p>
             </div>
             <span class="badge ${badgeClass(plan.status)}">${escapeHtml(plan.status)}</span>
           </div>
@@ -6528,10 +6654,11 @@ def ui() -> str:
       }
       const approvals = state.selectedWorkItemApprovals || [];
       target.innerHTML = `
-        <section class="stack">
-          <div class="row">
+        <section class="work-item-module">
+          <div class="work-item-module-header">
             <div>
-              <h3>Plan 审批 / Human Gates</h3>
+              <span class="work-item-module-kicker">Gate Review</span>
+              <h3>审批记录 / Human Gates</h3>
               <p class="muted">批准 pending gate 后才能继续物化。</p>
             </div>
             <span class="badge neutral">${escapeHtml(approvals.length)} records</span>
@@ -6568,10 +6695,13 @@ def ui() -> str:
       const previewError = state.selectedWorkItemMaterializationPreviewError;
       if (previewError) {
         target.innerHTML = `
-          <section class="callout stack danger">
-            <div>
-              <h3>物化预览失败</h3>
-              <p class="muted">预览未写入任何任务。请处理以下问题后重试。</p>
+          <section class="work-item-module danger">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">Step 4</span>
+                <h3>Execution & Delivery / 物化与执行</h3>
+                <p class="muted">物化预览未写入任何任务。请处理以下问题后重试。</p>
+              </div>
             </div>
             <p>${escapeHtml(previewError)}</p>
           </section>
@@ -6586,10 +6716,11 @@ def ui() -> str:
       const dependencies = preview.dependencies || [];
       const warnings = preview.warnings || [];
       target.innerHTML = `
-        <section class="callout stack">
-          <div class="row">
+        <section class="work-item-module work-item-module--soft">
+          <div class="work-item-module-header">
             <div>
-              <h3>物化预览</h3>
+              <span class="work-item-module-kicker">Step 4</span>
+              <h3>Execution & Delivery / 物化预览</h3>
               <p class="muted">仅预览即将创建的任务规格和依赖关系，不会写入 Task 或关联记录。</p>
             </div>
             <span class="badge neutral">${escapeHtml(taskSpecs.length)} tasks</span>
@@ -6642,13 +6773,24 @@ def ui() -> str:
       }
       const materializedEntries = entries.filter((entry) => entry.task || (entry.pipeline_steps || []).length);
       if (!materializedEntries.length) {
-        target.innerHTML = '<p class="muted">Plan 尚未物化为 Task。物化后这里会显示拆分任务详情。</p>';
+        target.innerHTML = `
+          <section class="work-item-module">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">Execution</span>
+                <h3>分拆任务详情</h3>
+                <p class="muted">Plan 尚未物化为 Task。物化后这里会显示拆分任务详情。</p>
+              </div>
+            </div>
+          </section>
+        `;
         return;
       }
       target.innerHTML = `
-        <section class="stack">
-          <div class="row">
+        <section class="work-item-module">
+          <div class="work-item-module-header">
             <div>
+              <span class="work-item-module-kicker">Execution</span>
               <h3>分拆任务详情</h3>
               <p class="muted">直接查看当前 WorkItem 物化出的 Task、Pipeline Step、指令和执行状态。</p>
             </div>
