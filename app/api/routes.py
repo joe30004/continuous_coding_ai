@@ -1060,9 +1060,31 @@ def ui() -> str:
     }
     .work-item-card-title strong,
     .work-item-card-description {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      display: block;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      white-space: normal;
+    }
+    .work-item-rich-text {
+      overflow-wrap: anywhere;
+      word-break: break-word;
+      line-height: 1.55;
+    }
+    .work-item-rich-text > :first-child { margin-top: 0; }
+    .work-item-rich-text > :last-child { margin-bottom: 0; }
+    .work-item-rich-text p,
+    .work-item-rich-text ul,
+    .work-item-rich-text ol,
+    .work-item-rich-text blockquote {
+      margin-top: 0.35rem;
+      margin-bottom: 0;
+    }
+    .work-item-rich-text ul,
+    .work-item-rich-text ol {
+      padding-left: 1.25rem;
+    }
+    .work-item-rich-text pre {
+      white-space: pre-wrap;
     }
     .work-item-card-meta {
       align-items: center;
@@ -2672,6 +2694,76 @@ def ui() -> str:
         '"': '&quot;',
         "'": '&#39;',
       }[char]));
+    }
+
+    function sanitizeUrl(url) {
+      const value = String(url ?? '').trim();
+      if (!value) return null;
+      try {
+        const parsed = new URL(value, window.location.origin);
+        if (['http:', 'https:', 'mailto:'].includes(parsed.protocol)) return parsed.href;
+      } catch (error) {
+        if (value.startsWith('/') || value.startsWith('#') || value.startsWith('./') || value.startsWith('../')) return value;
+      }
+      return null;
+    }
+
+    function renderMarkdownInline(text) {
+      const tokens = [];
+      const store = (html) => {
+        const token = `%%WORK_ITEM_INLINE_${tokens.length}%%`;
+        tokens.push(html);
+        return token;
+      };
+      let html = escapeHtml(text);
+      html = html.replace(/`([^`]+)`/g, (_, code) => store(`<code>${code}</code>`));
+      html = html.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_, label, url) => {
+        const safeUrl = sanitizeUrl(url);
+        if (!safeUrl) return label;
+        return store(`<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noreferrer noopener">${label}</a>`);
+      });
+      html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      html = html.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+      html = html.replace(/\\n/g, '<br>');
+      return html.replace(/%%WORK_ITEM_INLINE_(\d+)%%/g, (_, index) => tokens[Number(index)] || '');
+    }
+
+    function renderRichText(value) {
+      if (value === null || value === undefined || value === '') return '<span class="muted">-</span>';
+      const text = String(value).replace(/\\r\\n?/g, '\\n');
+      const blocks = text.split(/\\n{2,}/);
+      const html = blocks.map((block) => {
+        const trimmed = block.trim();
+        const lines = block.split('\\n').filter((line) => line.trim() !== '');
+        if (!trimmed) return '';
+        if (/^#{1,6}\s+/.test(trimmed) && lines.length === 1) {
+          const level = Math.min(trimmed.match(/^#{1,6}/)[0].length, 4);
+          return `<h${level}>${renderMarkdownInline(trimmed.replace(/^#{1,6}\s+/, ''))}</h${level}>`;
+        }
+        if (lines.length && lines.every((line) => /^\s*[-*+]\s+/.test(line))) {
+          return `<ul>${lines.map((line) => `<li>${renderMarkdownInline(line.replace(/^\s*[-*+]\s+/, ''))}</li>`).join('')}</ul>`;
+        }
+        if (lines.length && lines.every((line) => /^\s*\d+\.\s+/.test(line))) {
+          return `<ol>${lines.map((line) => `<li>${renderMarkdownInline(line.replace(/^\s*\d+\.\s+/, ''))}</li>`).join('')}</ol>`;
+        }
+        if (/^>\s?/.test(trimmed)) {
+          return `<blockquote>${renderMarkdownInline(lines.map((line) => line.replace(/^>\s?/, '')).join('\\n'))}</blockquote>`;
+        }
+        return `<p>${renderMarkdownInline(block)}</p>`;
+      }).filter(Boolean);
+      return html.join('') || '<span class="muted">-</span>';
+    }
+
+    function renderDisplayText(value) {
+      if (value === null || value === undefined || value === '') return '<span class="muted">-</span>';
+      if (typeof value === 'string') return renderRichText(value);
+      if (typeof value === 'number' || typeof value === 'boolean') return escapeHtml(value);
+      return `<pre class="log-content">${escapeHtml(formatPayload(value))}</pre>`;
+    }
+
+    function renderRichListItems(items) {
+      if (!Array.isArray(items) || !items.length) return '<p class="muted">无。</p>';
+      return `<ul>${items.map((item) => `<li><div class="work-item-rich-text">${renderDisplayText(item)}</div></li>`).join('')}</ul>`;
     }
 
     function badgeClass(status) {
@@ -6534,7 +6626,7 @@ def ui() -> str:
               </span>
               <span class="work-item-card-title">
                 <strong>${escapeHtml(item.title)}</strong>
-                <span class="work-item-card-description muted">${escapeHtml(item.description || '无描述')}</span>
+                <div class="work-item-card-description muted work-item-rich-text">${renderDisplayText(item.description || '无描述')}</div>
               </span>
               <span class="work-item-card-meta muted">
                 <span>更新时间 ${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</span>
@@ -6593,6 +6685,7 @@ def ui() -> str:
         </div>
         <div>
           <strong>${escapeHtml(overview.work_item.title)}</strong>
+          <div class="work-item-rich-text muted">${renderRichText(overview.work_item.description || '无描述')}</div>
           <p class="muted">下一步：${escapeHtml(overview.next_action)}</p>
         </div>
         <div class="summary-grid">
@@ -6720,7 +6813,7 @@ def ui() -> str:
             ${openQuestions.map((question, index) => `
               <label class="detail-item">
                 <small class="muted">Question ${escapeHtml(index + 1)}</small>
-                <div>${escapeHtml(typeof question === 'string' ? question : formatPayload(question))}</div>
+                <div class="work-item-rich-text">${renderDisplayText(question)}</div>
                 <textarea data-open-question-answer-index="${escapeHtml(index)}" rows="3" placeholder="填写补充信息..." ${disabled}></textarea>
               </label>
             `).join('')}
@@ -6766,11 +6859,11 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">Validation</small><div>${escapeHtml(plan.validation_status)}</div></div>
             <div class="detail-item"><small class="muted">Steps</small><div>${escapeHtml((detail.steps || []).length)}</div></div>
           </div>
-          <div class="callout"><strong>Requirement summary</strong><p>${escapeHtml(plan.requirement_summary)}</p></div>
+          <div class="callout"><strong>Requirement summary</strong><div class="work-item-rich-text">${renderRichText(plan.requirement_summary)}</div></div>
           ${renderWorkItemOpenQuestions(plan)}
-          ${(plan.risks || []).length ? `<div class="callout"><strong>Risks</strong>${renderListItems(plan.risks)}</div>` : ''}
-          ${(plan.human_gates || []).length ? `<div class="callout"><strong>Human gates</strong>${renderListItems(plan.human_gates)}</div>` : ''}
-          ${(plan.validation_errors || []).length ? `<div class="callout"><strong>Validation errors</strong>${renderListItems(plan.validation_errors)}</div>` : ''}
+          ${(plan.risks || []).length ? `<div class="callout"><strong>Risks</strong>${renderRichListItems(plan.risks)}</div>` : ''}
+          ${(plan.human_gates || []).length ? `<div class="callout"><strong>Human gates</strong>${renderRichListItems(plan.human_gates)}</div>` : ''}
+          ${(plan.validation_errors || []).length ? `<div class="callout"><strong>Validation errors</strong>${renderRichListItems(plan.validation_errors)}</div>` : ''}
           <div class="artifact-list">
             ${groups.length ? groups.map((group) => `
               <article class="artifact stage-card">
@@ -6782,7 +6875,7 @@ def ui() -> str:
                   <div class="detail-item">
                     <small class="muted">${escapeHtml(step.step_key)} · ${escapeHtml(step.risk_level)}${step.human_gate_required ? ' · Human gate' : ''}</small>
                     <div>${escapeHtml(step.title)}</div>
-                    <p class="muted">${escapeHtml(step.description)}</p>
+                    <div class="work-item-rich-text">${renderDisplayText(step.description)}</div>
                   </div>
                 `).join('')}
               </article>
@@ -6825,17 +6918,17 @@ def ui() -> str:
                 <div class="row">
                   <div>
                     <strong>${escapeHtml(record.gate_stage)}</strong>
-                    <p class="muted">${escapeHtml(record.required_reason)}</p>
+                    <div class="work-item-rich-text muted">${renderDisplayText(record.required_reason)}</div>
                   </div>
                   <span class="badge ${badgeClass(record.approval_status)}">${escapeHtml(record.approval_status)}</span>
                 </div>
                 <div class="detail-grid">
                   <div class="detail-item"><small class="muted">Approver</small><div>${escapeHtml(record.approver || '-')}</div></div>
-                  <div class="detail-item"><small class="muted">Comment</small><div>${escapeHtml(record.comment || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Comment</small><div class="work-item-rich-text">${renderDisplayText(record.comment || '-')}</div></div>
                   <div class="detail-item"><small class="muted">Requested</small><div>${escapeHtml(formatDateTime(record.requested_at))}</div></div>
                   <div class="detail-item"><small class="muted">Decided</small><div>${escapeHtml(formatDateTime(record.decided_at))}</div></div>
                 </div>
-                ${(record.related_step_ids || []).length ? `<p class="muted">Related steps: ${escapeHtml(record.related_step_ids.join(', '))}</p>` : ''}
+              ${(record.related_step_ids || []).length ? `<div class="work-item-rich-text muted">Related steps: ${escapeHtml(record.related_step_ids.join(', '))}</div>` : ''}
                 ${record.approval_status === 'PENDING' ? `<button type="button" data-work-item-gate-stage="${escapeHtml(record.gate_stage)}" ${state.workItemActionPending ? 'disabled' : ''}>批准 Gate</button>` : ''}
               </article>
             `).join('') : `<p class="muted">${escapeHtml(emptyApprovalMessage)}</p>`}
@@ -6896,7 +6989,7 @@ def ui() -> str:
                   </div>
                   <span class="badge ${spec.humanGateRequired ? 'warn' : 'neutral'}">${spec.humanGateRequired ? 'Human gate' : 'No gate'}</span>
                 </div>
-                <p>${escapeHtml(spec.description || '')}</p>
+                <div class="work-item-rich-text">${renderDisplayText(spec.description || '')}</div>
                 <div class="detail-grid">
                   <div class="detail-item"><small class="muted">Affected Paths</small><div>${escapeHtml((spec.affectedPaths || []).join(', ') || '-')}</div></div>
                   <div class="detail-item"><small class="muted">Required Capabilities</small><div>${escapeHtml((spec.requiredCapabilities || []).join(', ') || '-')}</div></div>
@@ -6909,7 +7002,7 @@ def ui() -> str:
           ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
             <li>${escapeHtml(dependency.upstream_task_key || dependency.source_upstream_plan_step_id || '-')} → ${escapeHtml(dependency.downstream_task_key || dependency.source_downstream_plan_step_id || '-')} <span class="muted">${escapeHtml(dependency.dependency_type || '')}</span></li>
           `).join('')}</ul></div>` : '<p class="muted">无任务依赖。</p>'}
-          ${warnings.length ? `<div><strong>Warnings</strong>${renderListItems(warnings)}</div>` : ''}
+          ${warnings.length ? `<div><strong>Warnings</strong>${renderRichListItems(warnings)}</div>` : ''}
           <details>
             <summary>Preview JSON</summary>
             <pre class="log-content">${escapeHtml(formatPayload(preview))}</pre>
@@ -6965,7 +7058,7 @@ def ui() -> str:
                     </div>
                     <span class="badge ${badgeClass(task.status || entry.step_status)}">${escapeHtml(task.status || entry.step_status)}</span>
                   </div>
-                  <p>${escapeHtml(entry.plan_step?.description || '')}</p>
+                  <div class="work-item-rich-text muted">${renderDisplayText(entry.plan_step?.description || '')}</div>
                   <div class="detail-grid">
                     <div class="detail-item"><small class="muted">Step status</small><div>${escapeHtml(entry.step_status || '-')}</div></div>
                     <div class="detail-item"><small class="muted">Task status</small><div>${escapeHtml(task.status || '未创建')}</div></div>
@@ -6988,14 +7081,14 @@ def ui() -> str:
                               <span class="badge ${badgeClass(step.status || 'PENDING')}">${escapeHtml(step.status || 'PENDING')}</span>
                             </div>
                             <div class="detail-grid">
-                              <div class="detail-item"><small class="muted">Expected output</small><div>${escapeHtml(step.expected_output || '-')}</div></div>
+                              <div class="detail-item"><small class="muted">Expected output</small><div class="work-item-rich-text">${renderDisplayText(step.expected_output || '-')}</div></div>
                               <div class="detail-item"><small class="muted">Needs</small><div>${escapeHtml((step.needs || []).join(', ') || '无')}</div></div>
                               <div class="detail-item"><small class="muted">Risk</small><div>${escapeHtml(step.metadata?.riskLevel || '-')}</div></div>
                               <div class="detail-item"><small class="muted">Affected areas</small><div>${escapeHtml((step.metadata?.affectedAreas || []).join(', ') || '-')}</div></div>
                             </div>
-                            ${step.instructions ? `<div class="callout"><strong>Instructions</strong><p>${escapeHtml(step.instructions)}</p></div>` : ''}
-                            ${(step.metadata?.acceptanceCriteria || []).length ? `<div class="callout"><strong>Acceptance criteria</strong>${renderListItems(step.metadata.acceptanceCriteria)}</div>` : ''}
-                            ${(step.metadata?.verificationStrategy || []).length ? `<div class="callout"><strong>Verification strategy</strong>${renderListItems(step.metadata.verificationStrategy)}</div>` : ''}
+                            ${step.instructions ? `<div class="callout"><strong>Instructions</strong><div class="work-item-rich-text">${renderDisplayText(step.instructions)}</div></div>` : ''}
+                            ${(step.metadata?.acceptanceCriteria || []).length ? `<div class="callout"><strong>Acceptance criteria</strong>${renderRichListItems(step.metadata.acceptanceCriteria)}</div>` : ''}
+                            ${(step.metadata?.verificationStrategy || []).length ? `<div class="callout"><strong>Verification strategy</strong>${renderRichListItems(step.metadata.verificationStrategy)}</div>` : ''}
                           </article>
                         `).join('')}
                       </div>
@@ -7068,7 +7161,7 @@ def ui() -> str:
               <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((entry.artifacts || []).length)}</div></div>
               <div class="detail-item"><small class="muted">Locks</small><div>${escapeHtml((entry.locks || []).length)}</div></div>
             </div>
-            ${(entry.blocking_reasons || []).length ? `<p class="muted">${escapeHtml(entry.blocking_reasons.join('；'))}</p>` : ''}
+            ${(entry.blocking_reasons || []).length ? `<div class="work-item-rich-text">${renderRichListItems(entry.blocking_reasons)}</div>` : ''}
           </article>
         `).join('')
         : '<p class="muted">暂无执行映射。</p>';

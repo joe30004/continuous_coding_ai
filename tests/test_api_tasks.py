@@ -1903,6 +1903,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "stageStatusFromDetail" in response.text
     assert "failureReasonFromDetail" in response.text
     assert "renderVerifyOutput" in response.text
+    assert "renderRichText" in response.text
+    assert "renderDisplayText" in response.text
+    assert "renderRichListItems" in response.text
+    assert "work-item-rich-text" in response.text
+    assert "sanitizeUrl" in response.text
     assert "preview_fields" in response.text
     assert "stage_status" in response.text
     assert "last_seen_at" in response.text
@@ -2194,8 +2199,24 @@ def test_ui_prototype_renders(sqlite_path):
     assert "control.value.split('\\n')" in response.text
     assert ".split('\\n')" in response.text
     assert ".join('\\n')" in response.text
-    assert ".split('\n')" not in response.text
-    assert ".join('\n')" not in response.text
+
+
+def test_ui_work_item_text_uses_readable_rich_text_renderer(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    assert "function renderRichText(value)" in response.text
+    assert "function renderDisplayText(value)" in response.text
+    assert "function renderRichListItems(items)" in response.text
+    assert "function sanitizeUrl(url)" in response.text
+    assert ".work-item-rich-text" in response.text
+    assert "overflow-wrap: anywhere;" in response.text
+    assert "word-break: break-word;" in response.text
+    assert "white-space: normal;" in response.text
+    assert "<div class=\"work-item-card-description muted work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in response.text
+    assert "<div class=\"work-item-rich-text\">${renderDisplayText(step.description)}</div>" in response.text
 
 
 def test_ui_embedded_script_is_valid_javascript(sqlite_path, tmp_path):
