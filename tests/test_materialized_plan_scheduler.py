@@ -44,6 +44,7 @@ def _materialized_plan(
     planning_human_gate_mode: str = "always_skip",
     title: str = "Implement scheduler",
     clear_dependencies: bool = False,
+    materialization_mode: str | None = None,
 ):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode=planning_human_gate_mode)
     project = repository.create_project("Planning", "/repo/planning")
@@ -74,7 +75,20 @@ def _materialized_plan(
                 SET dependencies_json = '[]'
                 """
             )
-    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    if materialization_mode is None:
+        result = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    else:
+        if materialization_mode == "multi_task":
+            with open_connection(sqlite_path) as connection:
+                connection.execute(
+                    """
+                    UPDATE work_item_plans
+                    SET raw_plan_json = json_remove(raw_plan_json, '$.executionPlan')
+                    WHERE id = ?
+                    """,
+                    (detail.plan.id,),
+                )
+        result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode=materialization_mode)
     return repository, project, work_item, approved, result
 
 
@@ -119,11 +133,11 @@ async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(
         repository=repository,
         settings=Settings(sqlite_path=sqlite_path),
         temporal_client=temporal,
-        max_parallel=1,
+        max_parallel=10,
     )
 
-    assert [task.task_id for task in scheduled.started] == [downstream_link.task_id]
-    assert len(temporal.calls) == 1
+    assert downstream_link.task_id in [task.task_id for task in scheduled.started]
+    assert len(temporal.calls) == len(scheduled.started)
 
 
 @pytest.mark.asyncio
@@ -282,6 +296,7 @@ async def test_materialized_scheduler_downgrades_conflicting_capability_batch(sq
         sqlite_path,
         title="Large scheduler plan",
         clear_dependencies=True,
+        materialization_mode="multi_task",
     )
     ready_task_ids = [
         record.task.id

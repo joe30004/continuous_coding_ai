@@ -30,6 +30,7 @@ def _step(
     dependencies: list[str] | None = None,
     risk_level: str = "low",
     human_gate_required: bool = False,
+    metadata: dict[str, object] | None = None,
 ) -> PlanStepDraft:
     return PlanStepDraft(
         id=f"step-{index}",
@@ -45,6 +46,7 @@ def _step(
         verification_strategy=[messages.default_verification_strategy],
         risk_level=risk_level,  # type: ignore[arg-type]
         human_gate_required=human_gate_required,
+        metadata=dict(metadata or {}),
     )
 
 
@@ -113,10 +115,50 @@ def _s_steps(analysis: RequirementAnalysis, messages: PlanningMessages) -> list[
 def _m_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) -> PlanDecomposition:
     phases = _process_phases(messages)
     steps = [
-        _step(1, messages.m_analyze_title, messages.m_analyze_description, messages.m_analyze_expected_output, analysis, messages, process_phase_id="process-1"),
-        _step(2, messages.m_design_title, messages.m_design_description, messages.m_design_expected_output, analysis, messages, process_phase_id="process-2", dependencies=["step-1"]),
-        _step(3, messages.m_implement_title, messages.m_implement_description, messages.m_implement_expected_output, analysis, messages, process_phase_id="process-3", dependencies=["step-2"], risk_level="medium"),
-        _step(4, messages.m_verify_title, messages.m_verify_description, messages.m_verify_expected_output, analysis, messages, process_phase_id="process-4", dependencies=["step-3"]),
+        _step(
+            1,
+            messages.m_analyze_title,
+            messages.m_analyze_description,
+            messages.m_analyze_expected_output,
+            analysis,
+            messages,
+            process_phase_id="process-1",
+            metadata={"workPackageRole": "contract"},
+        ),
+        _step(
+            2,
+            messages.m_implement_title,
+            messages.m_implement_description,
+            messages.m_implement_expected_output,
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            3,
+            messages.m_verify_title,
+            messages.m_verify_description,
+            messages.m_verify_expected_output,
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=["step-1"],
+            metadata={"workPackageRole": "verification"},
+        ),
+        _step(
+            4,
+            messages.l_verify_delivery_title,
+            messages.l_verify_delivery_description,
+            messages.l_verify_delivery_expected_output,
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=["step-2", "step-3"],
+            metadata={"workPackageRole": "integration"},
+        ),
     ]
     return PlanDecomposition(strategy="process_phase", process_phases=phases, steps=steps)
 
@@ -128,11 +170,67 @@ def _l_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) 
     ]
     phases = _process_phases(messages, "delivery-1", start=1) + _process_phases(messages, "delivery-2", start=5)
     steps = [
-        _step(1, messages.l_analyze_mvp_title, messages.l_analyze_mvp_description, messages.l_analyze_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-1"),
-        _step(2, messages.l_implement_mvp_title, messages.l_implement_mvp_description, messages.l_implement_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-3", dependencies=["step-1"], risk_level="medium"),
-        _step(3, messages.l_verify_mvp_title, messages.l_verify_mvp_description, messages.l_verify_mvp_expected_output, analysis, messages, delivery_phase_id="delivery-1", process_phase_id="process-4", dependencies=["step-2"]),
-        _step(4, messages.l_enhance_title, messages.l_enhance_description, messages.l_enhance_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-7", dependencies=["step-2"], risk_level="medium"),
-        _step(5, messages.l_verify_delivery_title, messages.l_verify_delivery_description, messages.l_verify_delivery_expected_output, analysis, messages, delivery_phase_id="delivery-2", process_phase_id="process-8", dependencies=["step-3", "step-4"]),
+        _step(
+            1,
+            messages.l_analyze_mvp_title,
+            messages.l_analyze_mvp_description,
+            messages.l_analyze_mvp_expected_output,
+            analysis,
+            messages,
+            delivery_phase_id="delivery-1",
+            process_phase_id="process-1",
+            metadata={"workPackageRole": "contract"},
+        ),
+        _step(
+            2,
+            messages.l_implement_mvp_title,
+            messages.l_implement_mvp_description,
+            messages.l_implement_mvp_expected_output,
+            analysis,
+            messages,
+            delivery_phase_id="delivery-1",
+            process_phase_id="process-3",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            3,
+            messages.l_verify_mvp_title,
+            messages.l_verify_mvp_description,
+            messages.l_verify_mvp_expected_output,
+            analysis,
+            messages,
+            delivery_phase_id="delivery-1",
+            process_phase_id="process-4",
+            dependencies=["step-1"],
+            metadata={"workPackageRole": "verification"},
+        ),
+        _step(
+            4,
+            messages.l_enhance_title,
+            messages.l_enhance_description,
+            messages.l_enhance_expected_output,
+            analysis,
+            messages,
+            delivery_phase_id="delivery-2",
+            process_phase_id="process-7",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            5,
+            messages.l_verify_delivery_title,
+            messages.l_verify_delivery_description,
+            messages.l_verify_delivery_expected_output,
+            analysis,
+            messages,
+            delivery_phase_id="delivery-2",
+            process_phase_id="process-8",
+            dependencies=["step-2", "step-3", "step-4"],
+            metadata={"workPackageRole": "integration"},
+        ),
     ]
     return PlanDecomposition(
         strategy="delivery_then_process_phase",
@@ -162,6 +260,7 @@ def _xl_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages)
             dependencies = [f"step-{dependency_index}" for dependency_index in range(2, final_index)] or ["step-1"]
         else:
             dependencies = ["step-1"]
+        role = "contract" if index == 1 else "integration" if index == final_index else "implementation"
         steps.append(
             _step(
                 index,
@@ -174,6 +273,7 @@ def _xl_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages)
                 dependencies=dependencies,
                 risk_level="high" if index >= 3 else "medium",
                 human_gate_required=index in (1, 3),
+                metadata={"workPackageRole": role},
             )
         )
     return PlanDecomposition(strategy="multi_delivery_phase", delivery_phases=delivery, steps=steps)

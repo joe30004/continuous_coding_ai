@@ -104,8 +104,10 @@ def test_rule_only_large_plans_use_dag_dependencies_and_compile_execution_plan()
     l_steps = {step.id: step for step in l_plan.decomposition.steps}
 
     assert l_plan.complexity.size == "L"
-    assert l_steps["step-4"].dependencies == ["step-2"]
-    assert l_steps["step-5"].dependencies == ["step-3", "step-4"]
+    assert l_steps["step-2"].dependencies == ["step-1"]
+    assert l_steps["step-3"].dependencies == ["step-1"]
+    assert l_steps["step-4"].dependencies == ["step-1"]
+    assert l_steps["step-5"].dependencies == ["step-2", "step-3", "step-4"]
     l_execution_plan = execution_plan_to_wire(compile_execution_plan(l_plan, plan_id="plan-l"))
     assert l_execution_plan["schemaVersion"] == 1
     assert l_execution_plan["packages"]

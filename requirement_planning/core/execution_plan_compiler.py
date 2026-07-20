@@ -38,7 +38,7 @@ SPEC_FREEZE_MUST_NOT_MODIFY = (
     "approved status names",
     "approved repository method signatures",
 )
-_HIGH_RISK_CAPABILITIES = {"database_schema", "auth", "release", "deployment"}
+_HIGH_RISK_CAPABILITIES = {"database_schema", "auth", "ci_config", "release", "deployment"}
 _SHARED_CONTRACT_TERMS = ("api", "contract", "schema", "migration", "migrations", "models", "database", "db")
 _SHARED_CONTRACT_AREAS = {"db", "database", "api", "ui", "shared_api_contract"}
 _VERIFICATION_TERMS = ("verify", "verification", "test", "tests", "validation", "验收", "验证", "测试")
@@ -628,6 +628,10 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
 
 
 def _role_for_step(step: PlanStepDraft) -> WorkPackageRole:
+    metadata = step.metadata or {}
+    explicit_role = metadata.get("workPackageRole") or metadata.get("role")
+    if explicit_role in {"spec", "contract", "implementation", "integration", "verification"}:
+        return cast(WorkPackageRole, explicit_role)
     text = " ".join([step.title, step.description, step.process_phase_id or ""]).lower()
     if any(term in text for term in _VERIFICATION_TERMS):
         return "verification"
@@ -779,15 +783,15 @@ def _conflict_for_pair(left: WorkPackageDraft, right: WorkPackageDraft) -> Execu
         return ExecutionPlanConflictEdge(
             left_package_id=left.id,
             right_package_id=right.id,
-            reason="Both packages require human gates and should be reviewed conservatively.",
-            severity="blocking",
+            reason="Both packages require human gates and should be reviewed before execution.",
+            severity="warning",
         )
     if left.metadata.get("riskLevel") == "high" and right.metadata.get("riskLevel") == "high":
         return ExecutionPlanConflictEdge(
             left_package_id=left.id,
             right_package_id=right.id,
-            reason="Both packages are high risk and should be serialized.",
-            severity="blocking",
+            reason="Both packages are high risk; review for resource overlap before parallel execution.",
+            severity="warning",
         )
     return None
 
@@ -974,7 +978,14 @@ def _normalize_path(path: str) -> str:
     return normalized
 
 
+def _broad_path(path: str) -> bool:
+    normalized = path.replace("\\", "/").strip().strip("/").lower()
+    return normalized.endswith("/**") or normalized.endswith("/*")
+
+
 def _contract_path(path: str) -> bool:
+    if _broad_path(path):
+        return False
     normalized = _normalize_path(path)
     return any(term in normalized for term in _SHARED_CONTRACT_TERMS)
 

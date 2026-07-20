@@ -37,6 +37,7 @@ from app.db.repository import (
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
+    WORK_ITEM_PLAN_STATUS_MATERIALIZED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
     WORK_ITEM_PLAN_STATUS_SUPERSEDED,
@@ -575,12 +576,9 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
         "before_materialization",
         approver="tester",
     )
-    repository.approve_work_item_plan_gate(
-        work_item.id,
-        detail.plan.id,
-        "before_execution",
-        approver="tester",
-    )
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
     downstream_step = approved.steps[1]
     with open_connection(sqlite_path) as connection:
         connection.execute(
@@ -590,6 +588,16 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
             WHERE id = ?
             """,
             ('["step-1"]', downstream_step.id),
+        )
+
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE work_item_plans
+            SET raw_plan_json = json_remove(raw_plan_json, '$.executionPlan'), status = ?
+            WHERE id = ?
+            """,
+            (WORK_ITEM_PLAN_STATUS_APPROVED, detail.plan.id),
         )
 
     result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="multi_task")
@@ -993,7 +1001,7 @@ def test_repository_parallelization_policy_recommends_spec_freeze_for_high_risk_
     preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id)
 
     policy = preview.parallelization_policy
-    assert policy.strategy == "multi_task"
+    assert policy.strategy == "execution_plan"
     assert policy.requires_spec_freeze is True
     assert policy.materialization_only is True
     assert policy.auto_execution is False

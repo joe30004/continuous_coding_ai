@@ -38,6 +38,7 @@ def _step(
     dependencies: list[str] | None = None,
     affected_paths: list[str] | None = None,
     capabilities: list[str] | None = None,
+    role: str | None = None,
 ) -> PlanStepDraft:
     metadata = {}
     if affected_paths is not None or capabilities is not None:
@@ -47,6 +48,8 @@ def _step(
             "requiredCapabilities": capabilities or [],
             "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
         }
+    if role is not None:
+        metadata["workPackageRole"] = role
     return PlanStepDraft(
         id=step_id,
         title=title or step_id,
@@ -183,6 +186,36 @@ def test_compile_execution_plan_skips_spec_freeze_for_low_risk_l_plan():
     )
 
     assert SPEC_FREEZE_PACKAGE_ID not in {package["id"] for package in wire["packages"]}
+
+
+
+def test_compile_execution_plan_keeps_broad_path_conflicts_advisory():
+    plan = _plan(
+        [
+            _step("ui-a", order=1, title="Implement UI panel", affected_paths=["frontend/src/**"]),
+            _step("ui-b", order=2, title="Implement UI controls", affected_paths=["frontend/src/**"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert wire["conflictEdges"]
+    assert {edge["severity"] for edge in wire["conflictEdges"]} == {"warning"}
+    assert not any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+    assert {"pkg-ui-a", "pkg-ui-b"}.issubset(set(wire["waves"][0]["packageIds"]))
+
+
+
+def test_compile_execution_plan_honors_metadata_role_before_text_heuristics():
+    plan = _plan(
+        [
+            _step("test-prep", order=1, title="Verify fixture builder", role="implementation"),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert wire["packages"][0]["role"] == "implementation"
 
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, replace
+import re
 from typing import Any, Iterable, cast
 
 from .human_gate_policy import merge_human_gates
@@ -168,10 +169,17 @@ _RULES: tuple[_Rule, ...] = (
     ),
     _Rule(
         keywords=("ui", "frontend", "page", "button", "页面", "按钮", "前端"),
-        areas=("frontend", "api"),
-        paths=(("frontend/src/**", "frontend"), ("app/api/**", "api")),
-        verification=("ui", "api"),
+        areas=("frontend",),
+        paths=(("frontend/src/**", "frontend"),),
+        verification=("ui",),
         reason="Requirement mentions UI, page, or button behavior.",
+    ),
+    _Rule(
+        keywords=("api", "endpoint", "route", "request", "response", "contract", "接口", "端点", "路由"),
+        areas=("api",),
+        paths=(("app/api/**", "api"),),
+        verification=("api",),
+        reason="Requirement mentions API, route, endpoint, request, response, or contract behavior.",
     ),
     _Rule(
         keywords=("migration", "schema", "database", "db", "数据", "数据库"),
@@ -191,13 +199,34 @@ _RULES: tuple[_Rule, ...] = (
         reason="Requirement mentions auth, permission, or access behavior.",
     ),
     _Rule(
-        keywords=("dependency", "package", "requirements", "pyproject", "依赖"),
+        keywords=(
+            "dependency update",
+            "dependency upgrade",
+            "update dependency",
+            "upgrade dependency",
+            "bump dependency",
+            "add dependency",
+            "requirements",
+            "pyproject",
+            "package.json",
+            "lockfile",
+            "pip",
+            "npm",
+            "依赖",
+        ),
         areas=("dependencies",),
-        paths=(("pyproject.toml", "dependencies"), ("requirements*.txt", "dependencies")),
+        paths=(
+            ("pyproject.toml", "dependencies"),
+            ("requirements*.txt", "dependencies"),
+            ("package.json", "dependencies"),
+            ("package-lock.json", "dependencies"),
+            ("pnpm-lock.yaml", "dependencies"),
+            ("yarn.lock", "dependencies"),
+        ),
         verification=("dependency_check",),
         capabilities=("dependencies",),
         gates=(("before_execution", "Dependency changes require human approval before execution."),),
-        reason="Requirement mentions dependencies or package configuration.",
+        reason="Requirement mentions dependency manifests or package-manager configuration.",
     ),
     _Rule(
         keywords=("ci", "github actions", "release", "deploy", "deployment", "发布", "部署"),
@@ -237,7 +266,14 @@ def _text_for_prediction(requirement: RequirementInput, context: PlanningContext
 
 
 def _keyword_matches(text: str, keywords: tuple[str, ...]) -> bool:
-    return any(keyword.lower() in text for keyword in keywords)
+    for keyword in keywords:
+        normalized = keyword.lower()
+        if re.search(r"[a-z0-9_]", normalized):
+            if re.search(rf"(?<![a-z0-9_]){re.escape(normalized)}(?![a-z0-9_])", text):
+                return True
+        elif normalized in text:
+            return True
+    return False
 
 
 def _context_catalog_values(context: PlanningContext | None, key: str) -> list[Any]:
@@ -553,28 +589,149 @@ def _risk_for_predictions(current: RiskLevel, predictions: AutomationPredictionB
     return current if _risk_rank(current) >= _risk_rank(predicted) else predicted
 
 
+_STEP_MATCH_TERMS: dict[str, tuple[str, ...]] = {
+    "frontend": ("frontend", "ui", "page", "button", "component", "browser", "前端", "页面", "按钮", "组件"),
+    "api": ("api", "endpoint", "route", "request", "response", "contract", "接口", "端点", "路由"),
+    "db": ("db", "database", "schema", "migration", "model", "数据", "数据库", "迁移"),
+    "database": ("db", "database", "schema", "migration", "model", "数据", "数据库", "迁移"),
+    "auth": ("auth", "permission", "access", "security", "权限", "认证", "安全"),
+    "dependencies": (
+        "dependency",
+        "dependencies",
+        "requirements",
+        "pyproject",
+        "package.json",
+        "lockfile",
+        "pip",
+        "npm",
+        "依赖",
+    ),
+    "ci_config": ("ci", "github actions", "workflow", "流水线"),
+    "release": ("release", "deploy", "deployment", "发布", "部署"),
+    "deployment": ("release", "deploy", "deployment", "发布", "部署"),
+    "workflow": ("workflow", "pipeline", "temporal", "工作流"),
+    "temporal": ("workflow", "pipeline", "temporal", "工作流"),
+}
+
+_CAPABILITY_MATCH_TERMS: dict[str, tuple[str, ...]] = {
+    "dependencies": _STEP_MATCH_TERMS["dependencies"],
+    "database_schema": _STEP_MATCH_TERMS["db"],
+    "auth": _STEP_MATCH_TERMS["auth"],
+    "ci_config": _STEP_MATCH_TERMS["ci_config"],
+    "release": _STEP_MATCH_TERMS["release"],
+    "deployment": _STEP_MATCH_TERMS["deployment"],
+}
+
+
+def _step_text(step: PlanStepDraft) -> str:
+    metadata = step.metadata or {}
+    parts: list[Any] = [
+        step.id,
+        step.title,
+        step.description,
+        step.expected_output,
+        step.suggested_task_type,
+        step.process_phase_id,
+        step.delivery_phase_id,
+        metadata.get("workPackageRole"),
+        metadata.get("role"),
+    ]
+    return "\n".join(str(part) for part in parts if part).lower()
+
+
+def _matches_any(text: str, terms: Iterable[str]) -> bool:
+    return any(term.lower() in text for term in terms)
+
+
+def _step_matches_area(step: PlanStepDraft, area: str | None) -> bool:
+    if not area:
+        return False
+    normalized = area.strip().lower()
+    if not normalized:
+        return False
+    metadata = step.metadata or {}
+    if metadata.get("workPackageRole") in {"contract", "spec", "integration"} or metadata.get("role") in {"contract", "spec", "integration"}:
+        return True
+    text = _step_text(step)
+    return normalized in text or _matches_any(text, _STEP_MATCH_TERMS.get(normalized, (normalized,)))
+
+
+def _path_area(path: str) -> str | None:
+    normalized = path.replace("\\", "/").lower()
+    if "frontend" in normalized or "/ui" in normalized or "/components" in normalized:
+        return "frontend"
+    if "app/api" in normalized or "/api" in normalized or "endpoint" in normalized or "route" in normalized:
+        return "api"
+    if "app/db" in normalized or "migration" in normalized or "schema" in normalized or "database" in normalized:
+        return "db"
+    if "pyproject" in normalized or "requirements" in normalized or "package.json" in normalized or "lock" in normalized:
+        return "dependencies"
+    if ".github/workflows" in normalized:
+        return "ci_config"
+    if "dockerfile" in normalized or "deploy" in normalized:
+        return "deployment"
+    return None
+
+
+def _step_matches_path_hint(step: PlanStepDraft, hint: AffectedPathHint) -> bool:
+    return _step_matches_area(step, hint.area) or _step_matches_area(step, _path_area(hint.path))
+
+
+def _step_matches_capability(step: PlanStepDraft, hint: CapabilityLockHint) -> bool:
+    metadata = step.metadata or {}
+    if metadata.get("workPackageRole") in {"contract", "spec"} or metadata.get("role") in {"contract", "spec"}:
+        return True
+    text = _step_text(step)
+    return _matches_any(text, _CAPABILITY_MATCH_TERMS.get(hint.capability, (hint.capability,)))
+
+
+def _prediction_hints_for_step(step: PlanStepDraft, predictions: AutomationPredictionBundle) -> AutomationPredictionBundle:
+    affected_areas = [hint for hint in predictions.affected_areas if _step_matches_area(step, hint.area)]
+    affected_paths = [hint for hint in predictions.affected_paths if _step_matches_path_hint(step, hint)]
+    capabilities = [hint for hint in predictions.capability_lock_hints if _step_matches_capability(step, hint)]
+    related_gates = [
+        hint
+        for hint in predictions.human_gate_hints
+        if step.id in hint.related_step_ids
+        or (
+            hint.stage == "before_execution"
+            and (capabilities or affected_paths)
+        )
+    ]
+    return AutomationPredictionBundle(
+        affected_areas=_dedupe_area_hints(affected_areas),
+        affected_paths=_dedupe_path_hints(affected_paths),
+        capability_lock_hints=_dedupe_capability_hints(capabilities),
+        isolation=predictions.isolation if affected_paths or capabilities else IsolationHint(),
+        human_gate_hints=_dedupe_human_gate_hints(related_gates),
+        verification=list(predictions.verification),
+        task_split=predictions.task_split,
+        conflicts=list(predictions.conflicts) if affected_paths or capabilities else [],
+        requires_human_review=bool(related_gates or capabilities),
+        sources=list(predictions.sources),
+    )
+
+
 def apply_prediction_hints_to_plan(draft: PlanDraft, predictions: AutomationPredictionBundle | None) -> PlanDraft:
     if predictions is None:
         return draft
 
-    affected_areas = _dedupe_strings([hint.area for hint in predictions.affected_areas])
-    verification_strategy = _dedupe_strings([hint.strategy for hint in predictions.verification])
-    impact_hints = prediction_bundle_to_automation_impact_hints(predictions)
-    step_gate_required = predictions.requires_human_review or any(
-        hint.required and hint.stage == "before_execution" for hint in predictions.human_gate_hints
-    )
-
     steps: list[PlanStepDraft] = []
     for step in draft.decomposition.steps:
+        step_predictions = _prediction_hints_for_step(step, predictions)
+        step_areas = _dedupe_strings([hint.area for hint in step_predictions.affected_areas])
+        verification_strategy = _dedupe_strings([hint.strategy for hint in step_predictions.verification])
         metadata = dict(step.metadata or {})
-        metadata[AUTOMATION_IMPACT_HINTS_KEY] = impact_hints
+        metadata[AUTOMATION_IMPACT_HINTS_KEY] = prediction_bundle_to_automation_impact_hints(step_predictions)
         steps.append(
             replace(
                 step,
-                affected_areas=_dedupe_strings(list(step.affected_areas) + affected_areas),
+                affected_areas=_dedupe_strings(list(step.affected_areas) + step_areas),
                 verification_strategy=_dedupe_strings(list(step.verification_strategy) + verification_strategy),
-                risk_level=_risk_for_predictions(cast(RiskLevel, step.risk_level), predictions),
-                human_gate_required=step.human_gate_required or step_gate_required,
+                risk_level=_risk_for_predictions(cast(RiskLevel, step.risk_level), step_predictions),
+                human_gate_required=step.human_gate_required or any(
+                    hint.required and hint.stage == "before_execution" for hint in step_predictions.human_gate_hints
+                ),
                 metadata=metadata,
             )
         )

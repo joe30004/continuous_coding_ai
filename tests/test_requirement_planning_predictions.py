@@ -14,6 +14,7 @@ from requirement_planning.core import (
 from requirement_planning.core.predictions import (
     AUTOMATION_IMPACT_HINTS_KEY,
     AffectedAreaHint,
+    AffectedPathHint,
     AutomationPredictionBundle,
     CapabilityLockHint,
     HumanGateHint,
@@ -121,6 +122,104 @@ def test_apply_prediction_hints_to_plan_adds_versioned_step_metadata_without_exe
     assert impact_hints["schemaVersion"] == 1
     assert impact_hints["requiredCapabilities"] == ["database_schema"]
     assert impact_hints["requiresHumanReview"] is True
+
+
+def test_ui_prediction_does_not_imply_api_path_without_api_terms():
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(title="Change settings page button", description="Update frontend UI copy."),
+        PlanningContext(),
+        RequirementAnalysis(
+            normalized_goal="Update UI",
+            in_scope=[],
+            out_of_scope=[],
+            assumptions=[],
+            unclear_points=[],
+            acceptance_criteria=[],
+            risk_signals=[],
+            suggested_context_needs=[],
+        ),
+        _complexity(),
+        default_planning_policy(),
+    )
+
+    paths = {hint.path for hint in bundle.affected_paths}
+    assert "frontend/src/**" in paths
+    assert "app/api/**" not in paths
+
+
+
+def test_work_package_wording_does_not_trigger_dependency_capability():
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(title="Split work packages", description="Create execution package dependencies between tasks."),
+        PlanningContext(),
+        RequirementAnalysis(
+            normalized_goal="Split work packages",
+            in_scope=[],
+            out_of_scope=[],
+            assumptions=[],
+            unclear_points=[],
+            acceptance_criteria=[],
+            risk_signals=[],
+            suggested_context_needs=[],
+        ),
+        _complexity(),
+        default_planning_policy(),
+    )
+
+    assert "dependencies" not in {hint.capability for hint in bundle.capability_lock_hints}
+
+
+
+def test_apply_prediction_hints_scopes_paths_and_capabilities_to_matching_steps():
+    predictions = AutomationPredictionBundle(
+        affected_areas=[AffectedAreaHint(area="frontend"), AffectedAreaHint(area="db")],
+        affected_paths=[
+            AffectedPathHint(path="frontend/src/**", area="frontend"),
+            AffectedPathHint(path="app/db/**", area="db"),
+        ],
+        capability_lock_hints=[CapabilityLockHint(capability="database_schema", reason="Schema change")],
+        human_gate_hints=[HumanGateHint(stage="before_execution", reason="Review schema impact")],
+        verification=[VerificationHint(strategy="migration", reason="Schema change")],
+        requires_human_review=True,
+        sources=["rule"],
+    )
+    draft = PlanDraft(
+        requirement_summary="Update UI and schema",
+        complexity=_complexity(),
+        decomposition=PlanDecomposition(
+            strategy="process_phase",
+            steps=[
+                PlanStepDraft(
+                    id="step-ui",
+                    title="Implement frontend page",
+                    description="Update the browser UI.",
+                    order=1,
+                    expected_output="UI updated.",
+                    acceptance_criteria=["Reviewed"],
+                ),
+                PlanStepDraft(
+                    id="step-db",
+                    title="Update database schema",
+                    description="Add a migration.",
+                    order=2,
+                    expected_output="Schema updated.",
+                    acceptance_criteria=["Reviewed"],
+                ),
+            ],
+        ),
+    )
+
+    updated = apply_prediction_hints_to_plan(draft, predictions)
+    ui_hints = updated.decomposition.steps[0].metadata[AUTOMATION_IMPACT_HINTS_KEY]
+    db_step = updated.decomposition.steps[1]
+    db_hints = db_step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
+
+    assert [item["path"] for item in ui_hints["affectedPaths"]] == ["frontend/src/**"]
+    assert ui_hints["requiredCapabilities"] == []
+    assert db_hints["requiredCapabilities"] == ["database_schema"]
+    assert db_step.human_gate_required is True
+    assert updated.human_gates
+
 
 
 def test_merge_prediction_bundles_preserves_rule_hints_and_chooses_conservative_isolation():
