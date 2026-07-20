@@ -101,9 +101,9 @@ class PlanningPolicy:
     compress_small_task_threshold: int = 3
     requires_agent_sizes: tuple[RequirementSize, ...] = ("M", "L", "XL")
     human_review_sizes: tuple[RequirementSize, ...] = ("L", "XL")
-    execution_plan_sizes: tuple[RequirementSize, ...] = ("L", "XL")
+    execution_plan_sizes: tuple[RequirementSize, ...] = ("S", "M", "L", "XL")
     enable_execution_plan_compiler: bool = True
-    default_execution_plan_parallelism: tuple[tuple[RequirementSize, int], ...] = (("L", 2), ("XL", 4))
+    default_execution_plan_parallelism: tuple[tuple[RequirementSize, int], ...] = (("S", 2), ("M", 2), ("L", 4), ("XL", 6))
     complexity_policy: ComplexityPolicy = field(default_factory=ComplexityPolicy)
 
 

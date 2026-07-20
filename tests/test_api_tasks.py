@@ -2443,6 +2443,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "workItemMaterializationMode" in response.text
     assert "return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task'" in response.text
     assert '<option value="multi_task" selected>multi_task</option>' in response.text
+    assert '<option value="single_pipeline_task">single_pipeline_task</option>' in response.text
+    assert '<option value="execution_plan">execution_plan</option>' in response.text
     assert "renderWorkItemMaterializationPreview" in response.text
     assert "sourcePlanStepIds" in response.text
     assert "Affected Paths" in response.text

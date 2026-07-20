@@ -6954,6 +6954,7 @@ def ui() -> str:
                 <select id="work-item-materialization-mode" ${planDisabled}>
                   <option value="multi_task" selected>multi_task</option>
                   <option value="single_pipeline_task">single_pipeline_task</option>
+                  <option value="execution_plan">execution_plan</option>
                 </select>
               </label>
               <div class="work-item-action-bar">

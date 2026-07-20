@@ -181,13 +181,13 @@ def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> 
         process_phases = [
             ProcessPhaseDraft(id="implementation", name="Implementation", order=1, goal="Build gameplay", delivery_phase_id="delivery-1")
         ]
-        strategy = "delivery_then_process_phase"
+        strategy = "multi_delivery_phase" if resolved_complexity.size == "XL" else "delivery_then_process_phase"
         delivery_phase_id = "delivery-1"
         process_phase_id = "implementation"
     else:
         delivery_phases = []
         process_phases = []
-        strategy = "steps_only"
+        strategy = "process_phase" if resolved_complexity.size == "M" else "direct_task" if resolved_complexity.size == "XS" else "steps_only"
         delivery_phase_id = None
         process_phase_id = None
     return PlanDraft(
@@ -654,6 +654,36 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
             "SELECT COUNT(*) FROM workflow_start_outbox WHERE task_id = ?",
             (downstream_link.task_id,),
         ).fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("size", ["S", "M", "L", "XL"])
+def test_repository_persists_execution_plan_for_non_xs_complexities(sqlite_path, size):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title=f"{size} parallel plan")
+    complexity = _complexity(size)
+    runtime = MockAgentRuntime(complexity=complexity, plan=_concrete_work_item_plan(complexity))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    execution_plan = detail.plan.raw_plan["executionPlan"]
+    assert execution_plan["schemaVersion"] == 1
+    assert execution_plan["maxParallelism"] >= 1
+    assert execution_plan["packages"]
+
+
+def test_repository_does_not_persist_execution_plan_for_xs_direct_task(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="XS direct task")
+    complexity = _complexity("XS")
+    runtime = MockAgentRuntime(complexity=complexity, plan=_concrete_work_item_plan(complexity))
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    assert detail.plan.complexity_size == "XS"
+    assert detail.plan.decomposition_strategy == "direct_task"
+    assert "executionPlan" not in detail.plan.raw_plan
 
 
 def test_repository_parallelization_policy_recommends_execution_plan_for_large_preview(sqlite_path):

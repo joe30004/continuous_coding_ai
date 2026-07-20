@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 import pytest
 
 from requirement_planning.core import (
@@ -8,9 +10,11 @@ from requirement_planning.core import (
     FinalPlan,
     PlanDecomposition,
     PlanStepDraft,
+    ValidationResult,
     compile_execution_plan,
     execution_plan_from_wire,
     execution_plan_to_wire,
+    should_compile_execution_plan,
     validate_execution_plan_wire,
 )
 from requirement_planning.core.execution_plan_compiler import ExecutionPlanSchemaError
@@ -62,6 +66,23 @@ def _plan(steps: list[PlanStepDraft], size: str = "L") -> FinalPlan:
         complexity=_complexity(size),
         decomposition=PlanDecomposition(strategy="delivery_then_process_phase", steps=steps),
     )
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [("XS", False), ("S", True), ("M", True), ("L", True), ("XL", True)],
+)
+def test_should_compile_execution_plan_for_s_m_l_xl_but_not_xs(size, expected):
+    plan = _plan([_step("one", order=1)], size=size)
+
+    assert should_compile_execution_plan(plan) is expected
+
+
+def test_should_compile_execution_plan_requires_steps_and_valid_plan():
+    assert should_compile_execution_plan(_plan([], size="S")) is False
+    invalid = replace(_plan([_step("one", order=1)], size="S"), validation=ValidationResult(ok=False))
+
+    assert should_compile_execution_plan(invalid) is False
 
 
 def test_compile_execution_plan_topologically_layers_step_dag():
