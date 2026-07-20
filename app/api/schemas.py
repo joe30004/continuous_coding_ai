@@ -258,6 +258,131 @@ class PatchSetRetryRequest(BaseModel):
     reason: str | None = None
 
 
+class IntegrationStartRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    plan_id: str | None = Field(default=None, alias="planId")
+    force_restart: bool = Field(default=False, alias="forceRestart")
+    full_verification_commands: list[str] = Field(default_factory=lambda: ["pytest"], alias="fullVerificationCommands")
+    stop_on_first_repair: bool = Field(default=True, alias="stopOnFirstRepair")
+    max_repair_attempts: int = Field(default=2, ge=1, le=10, alias="maxRepairAttempts")
+
+
+class IntegrationRetryRequest(IntegrationStartRequest):
+    pass
+
+
+class IntegrationCancelRequest(BaseModel):
+    reason: str | None = None
+
+
+class IntegrationRunResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    project_id: str = Field(alias="projectId")
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    workflow_id: str | None = Field(default=None, alias="workflowId")
+    workflow_run_id: str | None = Field(default=None, alias="workflowRunId")
+    attempt: int
+    status: str
+    integration_task_id: str = Field(alias="integrationTaskId")
+    resource_lock_id: str | None = Field(default=None, alias="resourceLockId")
+    current_patch_set_id: str | None = Field(default=None, alias="currentPatchSetId")
+    applied_patch_set_ids: list[str] = Field(default_factory=list, alias="appliedPatchSetIds")
+    blocked_patch_set_ids: list[str] = Field(default_factory=list, alias="blockedPatchSetIds")
+    repair_package_ids: list[str] = Field(default_factory=list, alias="repairPackageIds")
+    target_base_commit: str | None = Field(default=None, alias="targetBaseCommit")
+    target_head_commit: str | None = Field(default=None, alias="targetHeadCommit")
+    full_verification_id: str | None = Field(default=None, alias="fullVerificationId")
+    delivery_allowed: bool = Field(alias="deliveryAllowed")
+    error: dict[str, Any] | None = None
+    started_at: str | None = Field(default=None, alias="startedAt")
+    completed_at: str | None = Field(default=None, alias="completedAt")
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class FullVerificationResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    integration_run_id: str = Field(alias="integrationRunId")
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    integration_task_id: str = Field(alias="integrationTaskId")
+    status: str
+    commands: list[str] = Field(default_factory=list)
+    result: dict[str, Any] = Field(default_factory=dict)
+    final_commit: str | None = Field(default=None, alias="finalCommit")
+    delivery_allowed: bool = Field(alias="deliveryAllowed")
+    error: dict[str, Any] | None = None
+    created_at: str = Field(alias="createdAt")
+    completed_at: str | None = Field(default=None, alias="completedAt")
+
+
+class PatchSetDriftApprovalRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    approved_by: str | None = Field(default=None, alias="approvedBy")
+    reason: str | None = None
+    scope: dict[str, Any] = Field(default_factory=dict)
+
+
+class PatchSetDriftApprovalResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    patch_set_id: str = Field(alias="patchSetId")
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    approved_by: str | None = Field(default=None, alias="approvedBy")
+    reason: str | None = None
+    scope: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(alias="createdAt")
+
+
+class RepairWorkPackageResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    source_patch_set_ids: list[str] = Field(default_factory=list, alias="sourcePatchSetIds")
+    applied_patch_set_ids: list[str] = Field(default_factory=list, alias="appliedPatchSetIds")
+    conflict_files: list[str] = Field(default_factory=list, alias="conflictFiles")
+    failed_tests: list[str] = Field(default_factory=list, alias="failedTests")
+    spec_freeze_id: str | None = Field(default=None, alias="specFreezeId")
+    repair_goal: str = Field(alias="repairGoal")
+    max_repair_attempts: int = Field(alias="maxRepairAttempts")
+    attempt_count: int = Field(alias="attemptCount")
+    status: str
+    created_task_id: str | None = Field(default=None, alias="createdTaskId")
+    produced_patch_set_id: str | None = Field(default=None, alias="producedPatchSetId")
+    error: dict[str, Any] | None = None
+    created_at: str = Field(alias="createdAt")
+    updated_at: str = Field(alias="updatedAt")
+
+
+class RepairWorkPackageRetryRequest(BaseModel):
+    reason: str | None = None
+
+
+class IntegrationStatusResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    integration_run: IntegrationRunResponse | None = Field(default=None, alias="integrationRun")
+    patch_sets: list[WorkItemPatchSetResponse] = Field(default_factory=list, alias="patchSets")
+    apply_attempts: list[WorkItemPatchApplyAttemptResponse] = Field(default_factory=list, alias="applyAttempts")
+    repair_work_packages: list[RepairWorkPackageResponse] = Field(default_factory=list, alias="repairWorkPackages")
+    full_verification: FullVerificationResponse | None = Field(default=None, alias="fullVerification")
+    delivery_allowed: bool = Field(default=False, alias="deliveryAllowed")
+    active_locks: list[ResourceLockResponse] = Field(default_factory=list, alias="activeLocks")
+
+
 class WorkItemPlanGenerationJobResponse(BaseModel):
     job_id: str
     status: str
@@ -644,6 +769,7 @@ class WorkItemDeliveryReportResponse(BaseModel):
     fallback_records: list[dict[str, Any]] = Field(default_factory=list)
     delivery_artifacts: list[ArtifactResponse] = Field(default_factory=list)
     follow_up_recommendations: list[str] = Field(default_factory=list)
+    integration: dict[str, Any] | None = None
 
 
 class CreateTaskPipelineStepRequest(BaseModel):

@@ -37,9 +37,17 @@ from app.api.schemas import (
     HumanGatePolicyConfigValues,
     HumanParticipationItemResponse,
     HumanParticipationResponse,
+    FullVerificationResponse,
+    IntegrationCancelRequest,
+    IntegrationRetryRequest,
+    IntegrationRunResponse,
+    IntegrationStartRequest,
+    IntegrationStatusResponse,
     MaterializeWorkItemPlanRequest,
     MaterializeWorkItemPlanResponse,
     PatchQueueResponse,
+    PatchSetDriftApprovalRequest,
+    PatchSetDriftApprovalResponse,
     PatchSetRetryRequest,
     PatchSetSupersedeRequest,
     PlanningApprovalRecordResponse,
@@ -51,6 +59,8 @@ from app.api.schemas import (
     ProjectResponse,
     ProjectStateResponse,
     RejectWorkItemPlanRequest,
+    RepairWorkPackageResponse,
+    RepairWorkPackageRetryRequest,
     ResourceLockResponse,
     RunSchedulerRequest,
     RunSchedulerResponse,
@@ -180,7 +190,7 @@ from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
-from app.temporal_app.workflows import TaskWorkflow, WorkItemPlanExecutionWorkflow
+from app.temporal_app.workflows import IntegrationArbiterWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
 from app.work_item_human_gate_config import (
     default_human_gate_policy_config,
     read_human_gate_policy_config_text,
@@ -299,6 +309,22 @@ def to_work_item_patch_set_response(patch_set) -> WorkItemPatchSetResponse:
 
 def to_work_item_patch_apply_attempt_response(attempt) -> WorkItemPatchApplyAttemptResponse:
     return WorkItemPatchApplyAttemptResponse(**attempt.__dict__)
+
+
+def to_integration_run_response(run) -> IntegrationRunResponse:
+    return IntegrationRunResponse(**run.__dict__)
+
+
+def to_full_verification_response(verification) -> FullVerificationResponse:
+    return FullVerificationResponse(**verification.__dict__)
+
+
+def to_patch_set_drift_approval_response(approval) -> PatchSetDriftApprovalResponse:
+    return PatchSetDriftApprovalResponse(**approval.__dict__)
+
+
+def to_repair_work_package_response(repair_package) -> RepairWorkPackageResponse:
+    return RepairWorkPackageResponse(**repair_package.__dict__)
 
 
 def to_task_response(task) -> TaskResponse:
@@ -10183,6 +10209,268 @@ def retry_project_work_item_patch_set(
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return to_work_item_patch_set_response(updated)
+
+
+def _resolve_work_item_plan_id(work_item, request_plan_id: str | None = None) -> str:
+    plan_id = request_plan_id or work_item.current_plan_id
+    if not plan_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    return plan_id
+
+
+def _integration_workflow_options(workflow_id: str, request: IntegrationStartRequest | IntegrationRetryRequest) -> dict[str, Any]:
+    return {
+        "workflow_id": workflow_id,
+        "force_new_attempt": request.force_restart,
+        "full_verification_commands": request.full_verification_commands,
+        "stop_on_first_repair": request.stop_on_first_repair,
+        "max_repair_attempts": request.max_repair_attempts,
+    }
+
+
+async def _start_integration_workflow(
+    *,
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: TaskRepository,
+    settings: Settings,
+    temporal_client: object,
+    request: IntegrationStartRequest | IntegrationRetryRequest,
+    force_new_attempt: bool,
+) -> IntegrationRunResponse:
+    latest = repository.get_latest_integration_run(work_item_id, plan_id)
+    next_attempt = (latest.attempt + 1) if latest is not None else 1
+    workflow_id = f"integration-arbiter-{work_item_id}-{plan_id}"
+    if force_new_attempt or next_attempt > 1:
+        workflow_id = f"{workflow_id}-attempt-{next_attempt}"
+    run = repository.start_integration_run(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        workflow_id=workflow_id,
+        force_new_attempt=force_new_attempt or request.force_restart,
+    )
+    options = _integration_workflow_options(workflow_id, request)
+    options["force_new_attempt"] = force_new_attempt or request.force_restart
+    try:
+        handle = await temporal_client.start_workflow(
+            IntegrationArbiterWorkflow.run,
+            project_id,
+            work_item_id,
+            plan_id,
+            options,
+            id=workflow_id,
+            task_queue=settings.temporal_task_queue,
+        )
+    except Exception as exc:  # noqa: BLE001
+        repository.update_integration_run(
+            run.id,
+            status="failed",
+            error={"reason": str(exc)},
+            completed_at=datetime.now(UTC).isoformat(),
+        )
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to start integration arbiter workflow: {exc}",
+        ) from exc
+    run = repository.update_integration_run(
+        run.id,
+        status="running",
+        workflow_run_id=_workflow_run_id_from_handle(handle),
+        started_at=datetime.now(UTC).isoformat(),
+    )
+    return to_integration_run_response(run)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/integration/start",
+    response_model=IntegrationRunResponse,
+)
+async def start_project_work_item_integration(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[IntegrationStartRequest | None, Body()] = None,
+) -> IntegrationRunResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or IntegrationStartRequest()
+    plan_id = _resolve_work_item_plan_id(work_item, request.plan_id)
+    try:
+        return await _start_integration_workflow(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            request=request,
+            force_new_attempt=request.force_restart,
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/integration/status",
+    response_model=IntegrationStatusResponse,
+)
+def get_project_work_item_integration_status(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    plan_id: str | None = None,
+) -> IntegrationStatusResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    resolved_plan_id = _resolve_work_item_plan_id(work_item, plan_id)
+    patch_sets = repository.list_patch_sets(work_item_id, resolved_plan_id)
+    attempts = [
+        attempt
+        for patch_set in patch_sets
+        for attempt in repository.list_patch_apply_attempts(patch_set.id)
+    ]
+    run = repository.get_latest_integration_run(work_item_id, resolved_plan_id)
+    verification = repository.get_latest_integration_full_verification(work_item_id, resolved_plan_id)
+    repairs = repository.list_repair_work_packages(work_item_id, resolved_plan_id)
+    active_locks = [
+        lock
+        for lock in repository.list_active_resource_locks(project_id=project_id)
+        if lock.resource_key == f"integration:{work_item_id}:{resolved_plan_id}"
+    ]
+    return IntegrationStatusResponse(
+        workItemId=work_item_id,
+        planId=resolved_plan_id,
+        integrationRun=to_integration_run_response(run) if run else None,
+        patchSets=[to_work_item_patch_set_response(patch_set) for patch_set in patch_sets],
+        applyAttempts=[to_work_item_patch_apply_attempt_response(attempt) for attempt in attempts],
+        repairWorkPackages=[to_repair_work_package_response(repair) for repair in repairs],
+        fullVerification=to_full_verification_response(verification) if verification else None,
+        deliveryAllowed=repository.is_work_item_delivery_allowed(work_item_id, resolved_plan_id),
+        activeLocks=[to_resource_lock_response(lock) for lock in active_locks],
+    )
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/integration/cancel",
+    response_model=IntegrationRunResponse,
+)
+async def cancel_project_work_item_integration(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[IntegrationCancelRequest | None, Body()] = None,
+) -> IntegrationRunResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    plan_id = _resolve_work_item_plan_id(work_item)
+    run = repository.get_latest_integration_run(work_item_id, plan_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration run has not been started")
+    if run.workflow_id:
+        handle = temporal_client.get_workflow_handle(run.workflow_id)
+        cancel = getattr(handle, "cancel", None)
+        if cancel is not None:
+            result = cancel()
+            if isawaitable(result):
+                await result
+    repository.release_resource_locks_for_holder(
+        holder_type="integration_arbiter",
+        holder_id=run.id,
+        metadata={"release_reason": "cancelled by api"},
+    )
+    updated = repository.update_integration_run(
+        run.id,
+        status="cancelled",
+        error={"reason": (request.reason if request else None) or "cancelled by api"},
+        completed_at=datetime.now(UTC).isoformat(),
+    )
+    return to_integration_run_response(updated)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/integration/retry",
+    response_model=IntegrationRunResponse,
+)
+async def retry_project_work_item_integration(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[IntegrationRetryRequest | None, Body()] = None,
+) -> IntegrationRunResponse:
+    work_item = ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or IntegrationRetryRequest()
+    plan_id = _resolve_work_item_plan_id(work_item, request.plan_id)
+    latest = repository.get_latest_integration_run(work_item_id, plan_id)
+    if latest is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Integration run has not been started")
+    if latest.status in {"pending", "running", "paused_for_drift", "verifying"}:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Integration run is still active")
+    try:
+        return await _start_integration_workflow(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            request=request,
+            force_new_attempt=True,
+        )
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/patch-sets/{patch_set_id}/approve-drift",
+    response_model=PatchSetDriftApprovalResponse,
+)
+def approve_project_work_item_patch_set_drift(
+    project_id: str,
+    work_item_id: str,
+    patch_set_id: str,
+    repository: RepositoryDep,
+    request: PatchSetDriftApprovalRequest,
+) -> PatchSetDriftApprovalResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    patch_set = repository.get_patch_set(patch_set_id)
+    if patch_set is None or patch_set.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="PatchSet not found")
+    approval = repository.approve_patch_set_drift(
+        patch_set_id,
+        approved_by=request.approved_by,
+        reason=request.reason,
+        scope=request.scope,
+    )
+    return to_patch_set_drift_approval_response(approval)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/repair-work-packages/{package_id}/retry",
+    response_model=RepairWorkPackageResponse,
+)
+def retry_project_work_item_repair_work_package(
+    project_id: str,
+    work_item_id: str,
+    package_id: str,
+    repository: RepositoryDep,
+    request: Annotated[RepairWorkPackageRetryRequest | None, Body()] = None,
+) -> RepairWorkPackageResponse:
+    del request
+    ensure_project_work_item(repository, project_id, work_item_id)
+    repair = repository.get_repair_work_package(package_id)
+    if repair is None or repair.work_item_id != work_item_id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Repair WorkPackage not found")
+    try:
+        updated = repository.retry_repair_work_package(package_id)
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return to_repair_work_package_response(updated)
 
 
 @router.get(

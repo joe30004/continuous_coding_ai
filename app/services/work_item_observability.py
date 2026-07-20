@@ -201,6 +201,18 @@ class WorkItemObservabilityService:
         delivery_artifacts = [
             artifact for artifact in context.artifacts if artifact.type in DELIVERY_ARTIFACT_TYPES
         ]
+        plan_id_value = context.current_plan.id if context.current_plan is not None else None
+        integration = None
+        if plan_id_value is not None:
+            latest_run = self.repository.get_latest_integration_run(work_item_id, plan_id_value)
+            latest_verification = self.repository.get_latest_integration_full_verification(work_item_id, plan_id_value)
+            delivery_allowed = self.repository.is_work_item_delivery_allowed(work_item_id, plan_id_value)
+            integration = {
+                "latestRun": self._record(latest_run),
+                "fullVerification": self._record(latest_verification),
+                "deliveryAllowed": delivery_allowed,
+                "blockedReason": None if delivery_allowed else "full_verification_required",
+            }
         return {
             "work_item": self._record(context.work_item),
             "plan": self._record(context.current_plan),
@@ -215,6 +227,7 @@ class WorkItemObservabilityService:
             "fallback_records": [self._planning_trace_summary(trace) for trace in context.planning_traces if trace.fallback_used],
             "delivery_artifacts": [self._record(artifact) for artifact in delivery_artifacts],
             "follow_up_recommendations": self._follow_up_recommendations(context, step_states),
+            "integration": integration,
         }
 
     def scheduling_signal_from_context(

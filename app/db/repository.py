@@ -321,6 +321,8 @@ PATCH_APPLY_ATTEMPT_STATUS_STARTED = "started"
 PATCH_APPLY_ATTEMPT_STATUS_APPLIED = "applied"
 PATCH_APPLY_ATTEMPT_STATUS_CONFLICT = "conflict"
 PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED = "test_failed"
+PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT = "spec_drift"
+PATCH_APPLY_ATTEMPT_STATUS_STALE_BASE = "stale_base"
 PATCH_APPLY_ATTEMPT_STATUS_REJECTED = "rejected"
 PATCH_APPLY_ATTEMPT_STATUS_ROLLED_BACK = "rolled_back"
 PATCH_APPLY_ATTEMPT_STATUSES = {
@@ -328,8 +330,58 @@ PATCH_APPLY_ATTEMPT_STATUSES = {
     PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
     PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
     PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED,
+    PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT,
+    PATCH_APPLY_ATTEMPT_STATUS_STALE_BASE,
     PATCH_APPLY_ATTEMPT_STATUS_REJECTED,
     PATCH_APPLY_ATTEMPT_STATUS_ROLLED_BACK,
+}
+
+INTEGRATION_RUN_STATUS_PENDING = "pending"
+INTEGRATION_RUN_STATUS_RUNNING = "running"
+INTEGRATION_RUN_STATUS_PAUSED_FOR_DRIFT = "paused_for_drift"
+INTEGRATION_RUN_STATUS_NEEDS_REPAIR = "needs_repair"
+INTEGRATION_RUN_STATUS_VERIFYING = "verifying"
+INTEGRATION_RUN_STATUS_PASSED = "passed"
+INTEGRATION_RUN_STATUS_FAILED = "failed"
+INTEGRATION_RUN_STATUS_CANCELLED = "cancelled"
+INTEGRATION_RUN_ACTIVE_STATUSES = {
+    INTEGRATION_RUN_STATUS_PENDING,
+    INTEGRATION_RUN_STATUS_RUNNING,
+    INTEGRATION_RUN_STATUS_PAUSED_FOR_DRIFT,
+    INTEGRATION_RUN_STATUS_VERIFYING,
+}
+INTEGRATION_RUN_STATUSES = {
+    *INTEGRATION_RUN_ACTIVE_STATUSES,
+    INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
+    INTEGRATION_RUN_STATUS_PASSED,
+    INTEGRATION_RUN_STATUS_FAILED,
+    INTEGRATION_RUN_STATUS_CANCELLED,
+}
+
+FULL_VERIFICATION_STATUS_STARTED = "started"
+FULL_VERIFICATION_STATUS_PASSED = "passed"
+FULL_VERIFICATION_STATUS_FAILED = "failed"
+FULL_VERIFICATION_STATUS_CANCELLED = "cancelled"
+FULL_VERIFICATION_STATUSES = {
+    FULL_VERIFICATION_STATUS_STARTED,
+    FULL_VERIFICATION_STATUS_PASSED,
+    FULL_VERIFICATION_STATUS_FAILED,
+    FULL_VERIFICATION_STATUS_CANCELLED,
+}
+
+REPAIR_PACKAGE_STATUS_PENDING = "pending"
+REPAIR_PACKAGE_STATUS_MATERIALIZED = "materialized"
+REPAIR_PACKAGE_STATUS_RUNNING = "running"
+REPAIR_PACKAGE_STATUS_RESOLVED = "resolved"
+REPAIR_PACKAGE_STATUS_EXHAUSTED = "exhausted"
+REPAIR_PACKAGE_STATUS_CANCELLED = "cancelled"
+REPAIR_PACKAGE_STATUSES = {
+    REPAIR_PACKAGE_STATUS_PENDING,
+    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+    REPAIR_PACKAGE_STATUS_RUNNING,
+    REPAIR_PACKAGE_STATUS_RESOLVED,
+    REPAIR_PACKAGE_STATUS_EXHAUSTED,
+    REPAIR_PACKAGE_STATUS_CANCELLED,
 }
 
 RESOURCE_LOCK_ACTIVE = "ACTIVE"
@@ -738,6 +790,83 @@ class WorkItemPatchApplyAttemptRecord:
     test_result: dict[str, Any]
     error: dict[str, Any] | None
     created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemIntegrationRunRecord:
+    id: str
+    project_id: str
+    work_item_id: str
+    plan_id: str
+    workflow_id: str | None
+    workflow_run_id: str | None
+    attempt: int
+    status: str
+    integration_task_id: str
+    resource_lock_id: str | None
+    current_patch_set_id: str | None
+    applied_patch_set_ids: list[str]
+    blocked_patch_set_ids: list[str]
+    repair_package_ids: list[str]
+    target_base_commit: str | None
+    target_head_commit: str | None
+    full_verification_id: str | None
+    delivery_allowed: bool
+    error: dict[str, Any] | None
+    started_at: str | None
+    completed_at: str | None
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemIntegrationVerificationRecord:
+    id: str
+    integration_run_id: str
+    work_item_id: str
+    plan_id: str
+    integration_task_id: str
+    status: str
+    commands: list[str]
+    result: dict[str, Any]
+    final_commit: str | None
+    delivery_allowed: bool
+    error: dict[str, Any] | None
+    created_at: str
+    completed_at: str | None
+
+
+@dataclass(frozen=True)
+class WorkItemPatchDriftApprovalRecord:
+    id: str
+    patch_set_id: str
+    work_item_id: str
+    plan_id: str
+    approved_by: str | None
+    reason: str | None
+    scope: dict[str, Any]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class WorkItemRepairPackageRecord:
+    id: str
+    work_item_id: str
+    plan_id: str
+    source_patch_set_ids: list[str]
+    applied_patch_set_ids: list[str]
+    conflict_files: list[str]
+    failed_tests: list[str]
+    spec_freeze_id: str | None
+    repair_goal: str
+    max_repair_attempts: int
+    attempt_count: int
+    status: str
+    created_task_id: str | None
+    produced_patch_set_id: str | None
+    error: dict[str, Any] | None
+    created_at: str
+    updated_at: str
 
 
 @dataclass(frozen=True)
@@ -1937,6 +2066,87 @@ def _work_item_patch_apply_attempt_from_row(row: Any) -> WorkItemPatchApplyAttem
         test_result=_decode_json(row["test_result_json"]) or {},
         error=_decode_json(row["error_json"]),
         created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _work_item_integration_run_from_row(row: Any) -> WorkItemIntegrationRunRecord:
+    return WorkItemIntegrationRunRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        workflow_id=row["workflow_id"],
+        workflow_run_id=row["workflow_run_id"],
+        attempt=int(row["attempt"]),
+        status=row["status"],
+        integration_task_id=row["integration_task_id"],
+        resource_lock_id=row["resource_lock_id"],
+        current_patch_set_id=row["current_patch_set_id"],
+        applied_patch_set_ids=[str(item) for item in (_decode_json_any(row["applied_patch_set_ids_json"]) or [])],
+        blocked_patch_set_ids=[str(item) for item in (_decode_json_any(row["blocked_patch_set_ids_json"]) or [])],
+        repair_package_ids=[str(item) for item in (_decode_json_any(row["repair_package_ids_json"]) or [])],
+        target_base_commit=row["target_base_commit"],
+        target_head_commit=row["target_head_commit"],
+        full_verification_id=row["full_verification_id"],
+        delivery_allowed=bool(row["delivery_allowed"]),
+        error=_decode_json(row["error_json"]),
+        started_at=_format_optional_timestamp(row["started_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_integration_verification_from_row(row: Any) -> WorkItemIntegrationVerificationRecord:
+    return WorkItemIntegrationVerificationRecord(
+        id=row["id"],
+        integration_run_id=row["integration_run_id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        integration_task_id=row["integration_task_id"],
+        status=row["status"],
+        commands=[str(item) for item in (_decode_json_any(row["commands_json"]) or [])],
+        result=_decode_json(row["result_json"]) or {},
+        final_commit=row["final_commit"],
+        delivery_allowed=bool(row["delivery_allowed"]),
+        error=_decode_json(row["error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        completed_at=_format_optional_timestamp(row["completed_at"]),
+    )
+
+
+def _work_item_patch_drift_approval_from_row(row: Any) -> WorkItemPatchDriftApprovalRecord:
+    return WorkItemPatchDriftApprovalRecord(
+        id=row["id"],
+        patch_set_id=row["patch_set_id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        approved_by=row["approved_by"],
+        reason=row["reason"],
+        scope=_decode_json(row["scope_json"]) or {},
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
+def _work_item_repair_package_from_row(row: Any) -> WorkItemRepairPackageRecord:
+    return WorkItemRepairPackageRecord(
+        id=row["id"],
+        work_item_id=row["work_item_id"],
+        plan_id=row["plan_id"],
+        source_patch_set_ids=[str(item) for item in (_decode_json_any(row["source_patch_set_ids_json"]) or [])],
+        applied_patch_set_ids=[str(item) for item in (_decode_json_any(row["applied_patch_set_ids_json"]) or [])],
+        conflict_files=[str(item) for item in (_decode_json_any(row["conflict_files_json"]) or [])],
+        failed_tests=[str(item) for item in (_decode_json_any(row["failed_tests_json"]) or [])],
+        spec_freeze_id=row["spec_freeze_id"],
+        repair_goal=row["repair_goal"],
+        max_repair_attempts=int(row["max_repair_attempts"]),
+        attempt_count=int(row["attempt_count"]),
+        status=row["status"],
+        created_task_id=row["created_task_id"],
+        produced_patch_set_id=row["produced_patch_set_id"],
+        error=_decode_json(row["error_json"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
     )
 
 
@@ -3458,6 +3668,27 @@ class TaskRepository:
                     now,
                 ),
             )
+            supersedes_patch_set_id = patch_set.get("supersedesPatchSetId") or patch_set.get("supersedes_patch_set_id")
+            if isinstance(supersedes_patch_set_id, str) and supersedes_patch_set_id.strip():
+                old = connection.execute(
+                    "SELECT * FROM work_item_patch_sets WHERE id = ?",
+                    (supersedes_patch_set_id.strip(),),
+                ).fetchone()
+                if old is None:
+                    raise WorkItemPlanNotFoundError(f"PatchSet not found: {supersedes_patch_set_id}")
+                old_record = _work_item_patch_set_from_row(old)
+                if old_record.work_item_id != work_item_id or old_record.plan_id != plan_id:
+                    raise WorkItemPlanConflictError("Superseded PatchSet must belong to the same work item plan")
+                if old_record.status not in PATCH_SET_SUPERSEDABLE_STATUSES:
+                    raise WorkItemPlanConflictError(f"PatchSet cannot be superseded from status: {old_record.status}")
+                connection.execute(
+                    """
+                    UPDATE work_item_patch_sets
+                    SET status = ?, superseded_by_patch_set_id = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (PATCH_SET_STATUS_SUPERSEDED, patch_set_id, now, old_record.id),
+                )
             row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
         return _work_item_patch_set_from_row(row)
 
@@ -3588,6 +3819,450 @@ class TaskRepository:
         with open_connection(self.sqlite_path) as connection:
             row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
         return _work_item_patch_set_from_row(row) if row is not None else None
+
+    def start_integration_run(
+        self,
+        *,
+        project_id: str,
+        work_item_id: str,
+        plan_id: str,
+        workflow_id: str | None = None,
+        workflow_run_id: str | None = None,
+        integration_task_id: str | None = None,
+        status: str = INTEGRATION_RUN_STATUS_PENDING,
+        force_new_attempt: bool = False,
+    ) -> WorkItemIntegrationRunRecord:
+        if status not in INTEGRATION_RUN_STATUSES:
+            raise ValueError(f"Unsupported integration run status: {status}")
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            work_item = connection.execute(
+                "SELECT * FROM work_items WHERE id = ? AND project_id = ?",
+                (work_item_id, project_id),
+            ).fetchone()
+            if work_item is None:
+                raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
+            if self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id) is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            active = connection.execute(
+                """
+                SELECT * FROM work_item_integration_runs
+                WHERE work_item_id = ? AND plan_id = ? AND status IN (?, ?, ?, ?)
+                ORDER BY attempt DESC, created_at DESC
+                LIMIT 1
+                """,
+                (
+                    work_item_id,
+                    plan_id,
+                    INTEGRATION_RUN_STATUS_PENDING,
+                    INTEGRATION_RUN_STATUS_RUNNING,
+                    INTEGRATION_RUN_STATUS_PAUSED_FOR_DRIFT,
+                    INTEGRATION_RUN_STATUS_VERIFYING,
+                ),
+            ).fetchone()
+            if active is not None and not force_new_attempt:
+                raise WorkItemPlanConflictError("Integration run is already active")
+            latest_attempt = connection.execute(
+                "SELECT MAX(attempt) AS attempt FROM work_item_integration_runs WHERE work_item_id = ? AND plan_id = ?",
+                (work_item_id, plan_id),
+            ).fetchone()
+            attempt = int(latest_attempt["attempt"] or 0) + 1
+            run_id = f"integration-{work_item_id}-{plan_id}-{attempt}"
+            resolved_integration_task_id = integration_task_id or run_id
+            connection.execute(
+                """
+                INSERT INTO work_item_integration_runs (
+                  id, project_id, work_item_id, plan_id, workflow_id, workflow_run_id,
+                  attempt, status, integration_task_id, applied_patch_set_ids_json,
+                  blocked_patch_set_ids_json, repair_package_ids_json, delivery_allowed,
+                  started_at, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', '[]', '[]', 0, ?, ?, ?)
+                """,
+                (
+                    run_id,
+                    project_id,
+                    work_item_id,
+                    plan_id,
+                    workflow_id,
+                    workflow_run_id,
+                    attempt,
+                    status,
+                    resolved_integration_task_id,
+                    now if status != INTEGRATION_RUN_STATUS_PENDING else None,
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute("SELECT * FROM work_item_integration_runs WHERE id = ?", (run_id,)).fetchone()
+        return _work_item_integration_run_from_row(row)
+
+    def update_integration_run(self, run_id: str, **updates: Any) -> WorkItemIntegrationRunRecord:
+        allowed = {
+            "workflow_id",
+            "workflow_run_id",
+            "status",
+            "resource_lock_id",
+            "current_patch_set_id",
+            "applied_patch_set_ids",
+            "blocked_patch_set_ids",
+            "repair_package_ids",
+            "target_base_commit",
+            "target_head_commit",
+            "full_verification_id",
+            "delivery_allowed",
+            "error",
+            "started_at",
+            "completed_at",
+        }
+        invalid = set(updates) - allowed
+        if invalid:
+            raise ValueError("Unsupported integration run update fields: " + ", ".join(sorted(invalid)))
+        if "status" in updates and updates["status"] not in INTEGRATION_RUN_STATUSES:
+            raise ValueError(f"Unsupported integration run status: {updates['status']}")
+        column_map = {
+            "applied_patch_set_ids": "applied_patch_set_ids_json",
+            "blocked_patch_set_ids": "blocked_patch_set_ids_json",
+            "repair_package_ids": "repair_package_ids_json",
+            "delivery_allowed": "delivery_allowed",
+            "error": "error_json",
+        }
+        values: list[Any] = []
+        assignments: list[str] = []
+        for key, value in updates.items():
+            column = column_map.get(key, key)
+            if key in {"applied_patch_set_ids", "blocked_patch_set_ids", "repair_package_ids"}:
+                value = _json_dumps_any(value or [])
+            elif key == "delivery_allowed":
+                value = 1 if value else 0
+            elif key == "error":
+                value = _json_dumps(value if isinstance(value, dict) else None)
+            assignments.append(f"{column} = ?")
+            values.append(value)
+        now = current_timestamp()
+        assignments.append("updated_at = ?")
+        values.append(now)
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                f"UPDATE work_item_integration_runs SET {', '.join(assignments)} WHERE id = ?",
+                (*values, run_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Integration run not found: {run_id}")
+            row = connection.execute("SELECT * FROM work_item_integration_runs WHERE id = ?", (run_id,)).fetchone()
+        return _work_item_integration_run_from_row(row)
+
+    def get_integration_run(self, run_id: str) -> WorkItemIntegrationRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM work_item_integration_runs WHERE id = ?", (run_id,)).fetchone()
+        return _work_item_integration_run_from_row(row) if row is not None else None
+
+    def get_latest_integration_run(self, work_item_id: str, plan_id: str) -> WorkItemIntegrationRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM work_item_integration_runs
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY attempt DESC, created_at DESC
+                LIMIT 1
+                """,
+                (work_item_id, plan_id),
+            ).fetchone()
+        return _work_item_integration_run_from_row(row) if row is not None else None
+
+    def list_integration_runs(self, work_item_id: str, plan_id: str) -> list[WorkItemIntegrationRunRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_integration_runs
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY attempt ASC, created_at ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_integration_run_from_row(row) for row in rows]
+
+    def record_integration_full_verification(self, payload: dict[str, Any]) -> WorkItemIntegrationVerificationRecord:
+        integration_run_id = str(payload.get("integration_run_id") or payload.get("integrationRunId") or "").strip()
+        work_item_id = str(payload.get("work_item_id") or payload.get("workItemId") or "").strip()
+        plan_id = str(payload.get("plan_id") or payload.get("planId") or "").strip()
+        integration_task_id = str(payload.get("integration_task_id") or payload.get("integrationTaskId") or "").strip()
+        if not all((integration_run_id, work_item_id, plan_id, integration_task_id)):
+            raise ValueError("integrationRunId, workItemId, planId, and integrationTaskId are required")
+        verification_id = str(payload.get("id") or uuid4())
+        status = str(payload.get("status") or FULL_VERIFICATION_STATUS_STARTED)
+        if status not in FULL_VERIFICATION_STATUSES:
+            raise ValueError(f"Unsupported full verification status: {status}")
+        delivery_allowed = bool(payload.get("delivery_allowed") or payload.get("deliveryAllowed"))
+        now = current_timestamp()
+        completed_at = now if status in {FULL_VERIFICATION_STATUS_PASSED, FULL_VERIFICATION_STATUS_FAILED, FULL_VERIFICATION_STATUS_CANCELLED} else None
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            run = connection.execute("SELECT * FROM work_item_integration_runs WHERE id = ?", (integration_run_id,)).fetchone()
+            if run is None:
+                raise WorkItemPlanNotFoundError(f"Integration run not found: {integration_run_id}")
+            connection.execute(
+                """
+                INSERT INTO work_item_integration_verifications (
+                  id, integration_run_id, work_item_id, plan_id, integration_task_id, status,
+                  commands_json, result_json, final_commit, delivery_allowed, error_json, created_at, completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    verification_id,
+                    integration_run_id,
+                    work_item_id,
+                    plan_id,
+                    integration_task_id,
+                    status,
+                    _json_dumps_any(payload.get("commands") or []),
+                    _json_dumps(payload.get("result") if isinstance(payload.get("result"), dict) else {}),
+                    payload.get("final_commit") or payload.get("finalCommit"),
+                    1 if delivery_allowed else 0,
+                    _json_dumps(payload.get("error") if isinstance(payload.get("error"), dict) else None),
+                    now,
+                    completed_at,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE work_item_integration_runs
+                SET full_verification_id = ?, delivery_allowed = ?, target_head_commit = COALESCE(?, target_head_commit),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    verification_id,
+                    1 if delivery_allowed else 0,
+                    payload.get("final_commit") or payload.get("finalCommit"),
+                    now,
+                    integration_run_id,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM work_item_integration_verifications WHERE id = ?",
+                (verification_id,),
+            ).fetchone()
+        return _work_item_integration_verification_from_row(row)
+
+    def get_latest_integration_full_verification(
+        self,
+        work_item_id: str,
+        plan_id: str,
+    ) -> WorkItemIntegrationVerificationRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM work_item_integration_verifications
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (work_item_id, plan_id),
+            ).fetchone()
+        return _work_item_integration_verification_from_row(row) if row is not None else None
+
+    def is_work_item_delivery_allowed(self, work_item_id: str, plan_id: str) -> bool:
+        verification = self.get_latest_integration_full_verification(work_item_id, plan_id)
+        return bool(
+            verification
+            and verification.status == FULL_VERIFICATION_STATUS_PASSED
+            and verification.delivery_allowed
+        )
+
+    def approve_patch_set_drift(
+        self,
+        patch_set_id: str,
+        *,
+        approved_by: str | None = None,
+        reason: str | None = None,
+        scope: dict[str, Any] | None = None,
+    ) -> WorkItemPatchDriftApprovalRecord:
+        approval_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            patch = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (patch_set_id,)).fetchone()
+            if patch is None:
+                raise WorkItemPlanNotFoundError(f"PatchSet not found: {patch_set_id}")
+            patch_record = _work_item_patch_set_from_row(patch)
+            connection.execute(
+                """
+                INSERT INTO work_item_patch_drift_approvals (
+                  id, patch_set_id, work_item_id, plan_id, approved_by, reason, scope_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    approval_id,
+                    patch_set_id,
+                    patch_record.work_item_id,
+                    patch_record.plan_id,
+                    approved_by,
+                    reason,
+                    _json_dumps(scope or {}),
+                    now,
+                ),
+            )
+            row = connection.execute("SELECT * FROM work_item_patch_drift_approvals WHERE id = ?", (approval_id,)).fetchone()
+        return _work_item_patch_drift_approval_from_row(row)
+
+    def get_patch_set_drift_approval(self, patch_set_id: str) -> WorkItemPatchDriftApprovalRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM work_item_patch_drift_approvals
+                WHERE patch_set_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (patch_set_id,),
+            ).fetchone()
+        return _work_item_patch_drift_approval_from_row(row) if row is not None else None
+
+    def list_patch_set_drift_approvals(self, work_item_id: str, plan_id: str) -> list[WorkItemPatchDriftApprovalRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_patch_drift_approvals
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_patch_drift_approval_from_row(row) for row in rows]
+
+    def create_repair_work_package(self, payload: dict[str, Any]) -> WorkItemRepairPackageRecord:
+        work_item_id = str(payload.get("work_item_id") or payload.get("workItemId") or "").strip()
+        plan_id = str(payload.get("plan_id") or payload.get("planId") or "").strip()
+        repair_goal = str(payload.get("repair_goal") or payload.get("repairGoal") or "").strip()
+        if not all((work_item_id, plan_id, repair_goal)):
+            raise ValueError("workItemId, planId, and repairGoal are required")
+        status = str(payload.get("status") or REPAIR_PACKAGE_STATUS_PENDING)
+        if status not in REPAIR_PACKAGE_STATUSES:
+            raise ValueError(f"Unsupported repair package status: {status}")
+        package_id = str(payload.get("id") or uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id) is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            connection.execute(
+                """
+                INSERT INTO work_item_repair_packages (
+                  id, work_item_id, plan_id, source_patch_set_ids_json, applied_patch_set_ids_json,
+                  conflict_files_json, failed_tests_json, spec_freeze_id, repair_goal,
+                  max_repair_attempts, attempt_count, status, created_task_id, produced_patch_set_id,
+                  error_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    package_id,
+                    work_item_id,
+                    plan_id,
+                    _json_dumps_any(payload.get("source_patch_set_ids") or payload.get("sourcePatchSetIds") or []),
+                    _json_dumps_any(payload.get("applied_patch_set_ids") or payload.get("appliedPatchSetIds") or []),
+                    _json_dumps_any(payload.get("conflict_files") or payload.get("conflictFiles") or []),
+                    _json_dumps_any(payload.get("failed_tests") or payload.get("failedTests") or []),
+                    payload.get("spec_freeze_id") or payload.get("specFreezeId"),
+                    repair_goal,
+                    int(payload.get("max_repair_attempts") or payload.get("maxRepairAttempts") or 2),
+                    int(payload.get("attempt_count") or payload.get("attemptCount") or 0),
+                    status,
+                    payload.get("created_task_id") or payload.get("createdTaskId"),
+                    payload.get("produced_patch_set_id") or payload.get("producedPatchSetId"),
+                    _json_dumps(payload.get("error") if isinstance(payload.get("error"), dict) else None),
+                    now,
+                    now,
+                ),
+            )
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(row)
+
+    def get_repair_work_package(self, package_id: str) -> WorkItemRepairPackageRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(row) if row is not None else None
+
+    def list_repair_work_packages(self, work_item_id: str, plan_id: str) -> list[WorkItemRepairPackageRecord]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_repair_packages
+                WHERE work_item_id = ? AND plan_id = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id),
+            ).fetchall()
+        return [_work_item_repair_package_from_row(row) for row in rows]
+
+    def retry_repair_work_package(self, package_id: str) -> WorkItemRepairPackageRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            record = _work_item_repair_package_from_row(row)
+            if record.attempt_count >= record.max_repair_attempts:
+                connection.execute(
+                    "UPDATE work_item_repair_packages SET status = ?, updated_at = ? WHERE id = ?",
+                    (REPAIR_PACKAGE_STATUS_EXHAUSTED, now, package_id),
+                )
+                raise WorkItemPlanConflictError("Repair WorkPackage exceeded max repair attempts")
+            connection.execute(
+                """
+                UPDATE work_item_repair_packages
+                SET attempt_count = attempt_count + 1, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (REPAIR_PACKAGE_STATUS_PENDING, now, package_id),
+            )
+            updated = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(updated)
+
+    def mark_repair_work_package_resolved(
+        self,
+        package_id: str,
+        produced_patch_set_id: str | None = None,
+    ) -> WorkItemRepairPackageRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_item_repair_packages
+                SET status = ?, produced_patch_set_id = COALESCE(?, produced_patch_set_id), updated_at = ?
+                WHERE id = ?
+                """,
+                (REPAIR_PACKAGE_STATUS_RESOLVED, produced_patch_set_id, now, package_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(row)
+
+    def mark_repair_work_package_exhausted(
+        self,
+        package_id: str,
+        error: dict[str, Any] | None = None,
+    ) -> WorkItemRepairPackageRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_item_repair_packages
+                SET status = ?, error_json = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (REPAIR_PACKAGE_STATUS_EXHAUSTED, _json_dumps(error), now, package_id),
+            )
+            if cursor.rowcount == 0:
+                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(row)
 
     def _execution_plan_read_from_raw_plan(
         self,

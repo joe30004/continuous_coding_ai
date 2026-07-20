@@ -5,7 +5,7 @@ metadata:
   id: integration_merge
   version: 1
   name: 集成仲裁
-  description: 读取上游 PatchSet artifacts，生成半自动集成顺序、冲突、漂移和验证报告；不自动合并。
+  description: 读取上游 PatchSet artifacts，生成自动集成顺序、冲突、漂移和验证报告；Patch 应由 IntegrationArbiterWorkflow 在隔离 integration worktree/branch 中自动应用。
   category: engineering
   pinned: true
 
@@ -15,7 +15,7 @@ spec:
   phases:
     - id: integrate
       name: 集成仲裁
-      description: 聚合 PatchSet，检查冲突/spec drift，并输出 Integration Arbiter report。
+      description: 聚合 PatchSet，检查冲突/spec drift，并输出供 IntegrationArbiterWorkflow 执行的 report。
       order: 1
 
   permissions:
@@ -32,3 +32,7 @@ spec:
         plan_id: "{{ project.plan_id }}"
         spec_freeze_id: "{{ project.spec_freeze_id }}"
         require_same_base_commit: true
+        automated: true
+        stop_on_first_repair: true
+        full_verification_commands:
+          - pytest

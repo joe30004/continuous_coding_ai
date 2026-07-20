@@ -392,17 +392,14 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
                 ),
                 ("verify_in_worktree", "builtin:run_verify", ["implement_in_worktree"]),
                 ("review", "builtin:agent_review", ["verify_in_worktree"]),
-                ("commit_feature_branch", "builtin:git_commit", ["review"]),
-                ("deliver", "builtin:deliver", ["commit_feature_branch"]),
+                ("produce_patch_set", "builtin:patch_set", ["review"]),
             ],
         ),
         (
             "integration_merge_v1.yaml",
             "integration_merge",
             [
-                ("merge_to_main", "builtin:git_merge_worktree_branch", []),
-                ("verify_after_merge", "builtin:run_verify", ["merge_to_main"]),
-                ("deliver", "builtin:deliver", ["verify_after_merge"]),
+                ("arbiter", "builtin:integration_arbiter", []),
             ],
         ),
         (

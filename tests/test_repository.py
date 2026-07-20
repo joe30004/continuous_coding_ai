@@ -969,7 +969,7 @@ def test_repository_parallelization_policy_recommends_spec_freeze_for_high_risk_
     assert policy.auto_execution is False
 
 
-def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(sqlite_path):
+def test_repository_parallelization_policy_requires_patch_queue_artifact_mode(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(project_id=project.id, title="XL high-risk parallel change")
@@ -996,7 +996,7 @@ def test_repository_parallelization_policy_recommends_patch_queue_advisory_only(
     assert policy.requires_execution_plan is True
     assert policy.requires_spec_freeze is True
     assert policy.requires_patch_queue is True
-    assert "patch_queue_not_implemented_phase_00" in policy.downgrade_reasons
+    assert "patch_queue_artifact_mode_phase_07" in policy.downgrade_reasons
     assert len(preview.task_specs) == len(preview.execution_plan["packages"])
     assert all(
         spec.link_type in {

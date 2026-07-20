@@ -286,6 +286,9 @@ class IntegrationArbiterConfig(BaseModel):
     spec_freeze_id: str | None = None
     frozen_path_patterns: list[str] = Field(default_factory=list)
     require_same_base_commit: bool = True
+    automated: bool = True
+    stop_on_first_repair: bool = True
+    full_verification_commands: list[str] = Field(default_factory=lambda: ["pytest"])
 
     model_config = ConfigDict(extra="forbid")
 
@@ -1473,6 +1476,8 @@ def integration_arbiter(
         spec_freeze_id=spec_freeze_id,
         frozen_path_patterns=config.frozen_path_patterns,
         require_same_base_commit=config.require_same_base_commit,
+        stop_on_first_repair=config.stop_on_first_repair,
+        max_repair_attempts=2,
     )
     next_state = _append_artifact(
         state,

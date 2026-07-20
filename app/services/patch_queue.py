@@ -43,6 +43,7 @@ class PatchSetBody(BaseModel):
     declaredSpecDrift: bool = False
     declaredSpecDriftReason: str | None = None
     dependencies: list[str] = Field(default_factory=list)
+    supersedesPatchSetId: str | None = None
 
     model_config = ConfigDict(extra="allow")
 
@@ -166,6 +167,8 @@ def build_integration_arbiter_report(
     spec_freeze_id: str | None = None,
     frozen_path_patterns: list[str] | None = None,
     require_same_base_commit: bool = True,
+    stop_on_first_repair: bool = True,
+    max_repair_attempts: int = 2,
 ) -> dict[str, Any]:
     artifacts = getattr(artifacts_or_context, "artifacts", artifacts_or_context)
     entries = _dedupe_latest_entries(_patch_set_entries(artifacts, plan_id=plan_id))
@@ -211,9 +214,16 @@ def build_integration_arbiter_report(
         "rejections": rejections,
         "needsRepair": needs_repair,
         "targetedVerification": targeted_verification,
+        "mode": "automated",
+        "deliveryGate": "full_verification_required",
+        "policy": {
+            "stopOnFirstRepair": stop_on_first_repair,
+            "requireDriftApproval": True,
+            "maxRepairAttempts": max_repair_attempts,
+        },
         "manualSteps": [
-            "Apply patches in recommended order inside an integration worktree.",
-            "Do not auto-apply patches from the arbiter; use the report as semi-automatic guidance.",
+            "Apply patches only through IntegrationArbiterWorkflow while holding the integration lock.",
+            "Use an isolated integration worktree or branch; never apply PatchSets directly in the main workspace.",
             "Run targeted verification after each patch and full verification before final delivery.",
         ],
     }

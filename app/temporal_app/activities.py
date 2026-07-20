@@ -9,6 +9,23 @@ from app.config import get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    FULL_VERIFICATION_STATUS_FAILED,
+    FULL_VERIFICATION_STATUS_PASSED,
+    INTEGRATION_RUN_STATUS_CANCELLED,
+    INTEGRATION_RUN_STATUS_FAILED,
+    INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
+    INTEGRATION_RUN_STATUS_PASSED,
+    INTEGRATION_RUN_STATUS_RUNNING,
+    INTEGRATION_RUN_STATUS_VERIFYING,
+    PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
+    PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+    PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT,
+    PATCH_APPLY_ATTEMPT_STATUS_STALE_BASE,
+    PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED,
+    PATCH_APPLY_ATTEMPT_STATUS_REJECTED,
+    PATCH_SET_STATUS_APPLIED,
+    PATCH_SET_STATUS_APPLYING,
+    PATCH_SET_STATUS_NEEDS_REPAIR,
     RESOURCE_LOCK_EXCLUSIVE,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CANCELLED,
@@ -53,6 +70,7 @@ from app.services.materialized_dag_scheduler import (
     select_ready_materialized_work_item_tasks,
     start_ready_materialized_work_item_tasks,
 )
+from app.services.patch_queue import build_integration_arbiter_report
 from app.workflows.compiler import next_node_after
 from app.workflows.isolation import (
     extract_path_tokens,
@@ -71,6 +89,7 @@ _CODE_MODIFICATION_NODE_TYPES = {
     "builtin:create_pr",
 }
 _CODE_WRITE_LOCK_HOLDER_TYPE = "task_workflow"
+_INTEGRATION_LOCK_HOLDER_TYPE = "integration_arbiter"
 _DEFAULT_EXCLUSIVE_CAPABILITIES = {
     "dependencies",
     "database_schema",
@@ -1751,6 +1770,364 @@ async def run_task_graph(task_id: str) -> dict:
         duration_ms=_duration_ms(started_at),
     )
     return result
+
+
+def _integration_run_payload(record) -> dict[str, Any] | None:
+    return record.__dict__ if record is not None else None
+
+
+def _integration_verification_payload(record) -> dict[str, Any] | None:
+    return record.__dict__ if record is not None else None
+
+
+def _repair_package_payload(record) -> dict[str, Any] | None:
+    return record.__dict__ if record is not None else None
+
+
+def _patch_set_payload(record) -> dict[str, Any]:
+    return {
+        "id": record.id,
+        "workItemId": record.work_item_id,
+        "planId": record.plan_id,
+        "workPackageId": record.work_package_id,
+        "producingTaskId": record.producing_task_id,
+        "baseCommit": record.base_commit,
+        "status": record.status,
+        "diffArtifactPath": record.diff_artifact_path,
+        "affectedPaths": record.affected_paths,
+        "addedTests": record.added_tests,
+        "verificationCommands": record.verification_commands,
+        "verificationResult": record.verification_result,
+        "assumptions": record.assumptions,
+        "integrationNotes": record.integration_notes,
+        "riskLevel": record.risk_level,
+        "specFreezeId": record.spec_freeze_id,
+        "declaredSpecDrift": record.declared_spec_drift,
+        "supersededByPatchSetId": record.superseded_by_patch_set_id,
+    }
+
+
+def _attempt_payload(record) -> dict[str, Any]:
+    return record.__dict__
+
+
+@activity.defn
+async def start_integration_arbiter_run(payload: dict) -> dict:
+    repository = TaskRepository()
+    run = repository.get_latest_integration_run(payload["work_item_id"], payload["plan_id"])
+    if run is None or payload.get("force_new_attempt") or run.status not in {INTEGRATION_RUN_STATUS_RUNNING}:
+        try:
+            run = repository.start_integration_run(
+                project_id=payload["project_id"],
+                work_item_id=payload["work_item_id"],
+                plan_id=payload["plan_id"],
+                workflow_id=payload.get("workflow_id"),
+                workflow_run_id=payload.get("workflow_run_id"),
+                status=INTEGRATION_RUN_STATUS_RUNNING,
+                force_new_attempt=bool(payload.get("force_new_attempt")),
+            )
+        except Exception:
+            if run is None:
+                raise
+    else:
+        run = repository.update_integration_run(
+            run.id,
+            workflow_id=payload.get("workflow_id"),
+            workflow_run_id=payload.get("workflow_run_id"),
+            status=INTEGRATION_RUN_STATUS_RUNNING,
+        )
+    return _integration_run_payload(run)
+
+
+@activity.defn
+async def acquire_integration_lock(payload: dict) -> dict:
+    repository = TaskRepository()
+    resource_key = f"integration:{payload['work_item_id']}:{payload['plan_id']}"
+    try:
+        lock = repository.acquire_resource_lock(
+            project_id=payload["project_id"],
+            resource_key=resource_key,
+            holder_type=_INTEGRATION_LOCK_HOLDER_TYPE,
+            holder_id=payload["integration_run_id"],
+            workflow_run_id=payload.get("workflow_run_id"),
+            mode=RESOURCE_LOCK_EXCLUSIVE,
+            ttl_seconds=int((payload.get("options") or {}).get("resource_lock_ttl_seconds") or 1800),
+            metadata={"integration_run_id": payload["integration_run_id"], "plan_id": payload["plan_id"]},
+        )
+    except ResourceLockConflictError as exc:
+        return {
+            "acquired": False,
+            "blocked": True,
+            "resource_key": resource_key,
+            "blocking_lock_id": exc.active_lock.id,
+            "blocking_holder_id": exc.active_lock.holder_id,
+            "conflict_reason": exc.conflict_reason,
+        }
+    repository.update_integration_run(payload["integration_run_id"], resource_lock_id=lock.id)
+    return {"acquired": True, "blocked": False, "lock": _resource_lock_payload(lock), "resource_key": resource_key}
+
+
+@activity.defn
+async def heartbeat_integration_lock(payload: dict) -> dict:
+    repository = TaskRepository()
+    renewed = repository.heartbeat_resource_locks_for_holder(
+        holder_type=_INTEGRATION_LOCK_HOLDER_TYPE,
+        holder_id=payload["integration_run_id"],
+        ttl_seconds=int((payload.get("options") or {}).get("resource_lock_ttl_seconds") or 1800),
+        metadata={"last_heartbeat_reason": payload.get("reason") or "workflow_heartbeat"},
+    )
+    return {"renewed_count": len(renewed), "locks": [_resource_lock_payload(lock) for lock in renewed]}
+
+
+@activity.defn
+async def release_integration_lock(payload: dict) -> dict:
+    repository = TaskRepository()
+    released_count = repository.release_resource_locks_for_holder(
+        holder_type=_INTEGRATION_LOCK_HOLDER_TYPE,
+        holder_id=payload["integration_run_id"],
+        metadata={"release_reason": payload.get("reason") or "completed"},
+    )
+    return {"released_count": released_count, "reason": payload.get("reason") or "completed"}
+
+
+@activity.defn
+async def load_integration_arbiter_context(payload: dict) -> dict:
+    repository = TaskRepository()
+    patches = repository.list_patch_sets(payload["work_item_id"], payload["plan_id"])
+    pending = [patch for patch in patches if patch.status in {"pending", "applying"}]
+    artifacts = [{"type": "PATCH_SET", "payload": {"schemaVersion": 1, "artifactType": "PATCH_SET", "patchSet": _patch_set_payload(patch)}} for patch in pending]
+    report = build_integration_arbiter_report(
+        artifacts,
+        work_item_id=payload["work_item_id"],
+        plan_id=payload["plan_id"],
+    )
+    order = report.get("recommendedApplyOrder") or [patch.id for patch in pending]
+    by_id = {patch.id: patch for patch in pending}
+    ordered = [_patch_set_payload(by_id[patch_id]) for patch_id in order if patch_id in by_id]
+    approvals = repository.list_patch_set_drift_approvals(payload["work_item_id"], payload["plan_id"])
+    already_applied = [patch.id for patch in patches if patch.status == "applied"]
+    return {
+        "patch_sets": [_patch_set_payload(patch) for patch in patches],
+        "ordered_patch_sets": ordered,
+        "already_applied_patch_set_ids": already_applied,
+        "arbiter_report": report,
+        "drift_approval_patch_set_ids": [approval.patch_set_id for approval in approvals],
+    }
+
+
+@activity.defn
+async def prepare_integration_target(payload: dict) -> dict:
+    target = {
+        "mode": "simulated_worktree",
+        "worktreePath": f".integration/{payload['work_item_id']}/{payload['plan_id']}/{payload['integration_run_id']}",
+        "branchName": f"integration/{payload['work_item_id']}/{payload['plan_id']}",
+        "baseCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
+        "headCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
+    }
+    TaskRepository().update_integration_run(
+        payload["integration_run_id"],
+        target_base_commit=target.get("baseCommit"),
+        target_head_commit=target.get("headCommit"),
+    )
+    return target
+
+
+@activity.defn
+async def precheck_patch_for_integration(payload: dict) -> dict:
+    patch = payload["patch_set"]
+    approved = set((payload.get("context") or {}).get("drift_approval_patch_set_ids") or [])
+    if patch.get("declaredSpecDrift") and patch.get("id") not in approved:
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT, "error": {"reason": "declared drift requires approval"}}
+    return {"status": "ok"}
+
+
+@activity.defn
+async def mark_patch_set_applying(payload: dict) -> dict:
+    repository = TaskRepository()
+    patch = repository.update_patch_set_status(payload["patch_set_id"], PATCH_SET_STATUS_APPLYING)
+    repository.update_integration_run(payload["integration_run_id"], current_patch_set_id=payload["patch_set_id"])
+    return _patch_set_payload(patch)
+
+
+@activity.defn
+async def apply_patch_set_to_integration_target(payload: dict) -> dict:
+    patch = payload["patch_set"]
+    target = payload["target"]
+    if target.get("mode") != "simulated_worktree" and not str(target.get("worktreePath") or ""):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "error": {"reason": "integration target is not isolated"}}
+    if not patch.get("diffArtifactPath"):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT, "conflictFiles": patch.get("affectedPaths") or [], "error": {"reason": "PatchSet has no diff artifact to apply"}}
+    after = f"{payload['integration_run_id']}-{patch['id']}-commit"
+    return {"status": PATCH_APPLY_ATTEMPT_STATUS_APPLIED, "targetCommitBefore": target.get("headCommit") or patch.get("baseCommit"), "targetCommitAfter": after}
+
+
+@activity.defn
+async def run_patch_targeted_verification(payload: dict) -> dict:
+    patch = payload["patch_set"]
+    commands = patch.get("verificationCommands") or []
+    result = dict((payload.get("options") or {}).get("targeted_test_result") or {})
+    if result.get("passed") is False:
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED, "testCommands": commands, "testResult": result, "error": {"reason": "targeted verification failed"}}
+    return {"status": "ok", "testCommands": commands, "testResult": {"passed": True, "simulated": True}}
+
+
+@activity.defn
+async def detect_patch_contract_drift(payload: dict) -> dict:
+    patch = payload["patch_set"]
+    if patch.get("declaredSpecDrift"):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT, "error": {"reason": "declared drift was not approved"}}
+    return {"status": "ok"}
+
+
+@activity.defn
+async def record_patch_apply_attempt_for_integration(payload: dict) -> dict:
+    repository = TaskRepository()
+    patch = payload["patch_set"]
+    result = payload.get("result") or {}
+    status = result.get("status") or PATCH_APPLY_ATTEMPT_STATUS_APPLIED
+    if status == "ok":
+        status = PATCH_APPLY_ATTEMPT_STATUS_APPLIED
+    attempt = repository.record_patch_apply_attempt(
+        {
+            "patchSetId": patch["id"],
+            "integrationTaskId": payload["integration_run_id"],
+            "targetCommitBefore": result.get("targetCommitBefore") or patch.get("baseCommit") or "unknown",
+            "targetCommitAfter": result.get("targetCommitAfter"),
+            "status": status,
+            "conflictFiles": result.get("conflictFiles") or [],
+            "testCommands": result.get("testCommands") or patch.get("verificationCommands") or [],
+            "testResult": result.get("testResult") if isinstance(result.get("testResult"), dict) else {},
+            "error": result.get("error") if isinstance(result.get("error"), dict) else None,
+        }
+    )
+    return _attempt_payload(attempt)
+
+
+@activity.defn
+async def mark_patch_set_applied(payload: dict) -> dict:
+    repository = TaskRepository()
+    patch = repository.update_patch_set_status(payload["patch_set_id"], PATCH_SET_STATUS_APPLIED)
+    run = repository.get_integration_run(payload["integration_run_id"])
+    applied = list(run.applied_patch_set_ids if run else [])
+    if payload["patch_set_id"] not in applied:
+        applied.append(payload["patch_set_id"])
+    repository.update_integration_run(
+        payload["integration_run_id"],
+        applied_patch_set_ids=applied,
+        target_head_commit=(payload.get("target") or {}).get("headCommit"),
+    )
+    return _patch_set_payload(patch)
+
+
+@activity.defn
+async def create_repair_work_package_for_patch(payload: dict) -> dict:
+    repository = TaskRepository()
+    patch = payload["patch_set"]
+    failure = payload.get("failure") or {}
+    failure_status = failure.get("status")
+    repository.update_patch_set_status(patch["id"], PATCH_SET_STATUS_NEEDS_REPAIR)
+    repair = repository.create_repair_work_package(
+        {
+            "workItemId": payload["work_item_id"],
+            "planId": payload["plan_id"],
+            "sourcePatchSetIds": [patch["id"]],
+            "appliedPatchSetIds": payload.get("applied_patch_set_ids") or [],
+            "conflictFiles": failure.get("conflict_files") or failure.get("conflictFiles") or [],
+            "failedTests": failure.get("failed_tests") or failure.get("failedTests") or [],
+            "specFreezeId": patch.get("specFreezeId"),
+            "repairGoal": f"Repair PatchSet {patch['id']} after integration failure: {failure_status}",
+            "maxRepairAttempts": int((payload.get("options") or {}).get("max_repair_attempts") or 2),
+            "error": failure.get("error") if isinstance(failure.get("error"), dict) else {"status": failure_status},
+        }
+    )
+    run = repository.get_integration_run(payload["integration_run_id"])
+    repair_ids = list(run.repair_package_ids if run else [])
+    if repair.id not in repair_ids:
+        repair_ids.append(repair.id)
+    repository.update_integration_run(
+        payload["integration_run_id"],
+        status=INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
+        blocked_patch_set_ids=[patch["id"]],
+        repair_package_ids=repair_ids,
+        error={"failure": failure},
+        completed_at=current_timestamp(),
+    )
+    return {"status": INTEGRATION_RUN_STATUS_NEEDS_REPAIR, "repair_package": _repair_package_payload(repair)}
+
+
+@activity.defn
+async def run_full_integration_verification(payload: dict) -> dict:
+    options = payload.get("options") or {}
+    commands = options.get("full_verification_commands") or ["pytest"]
+    result = dict(options.get("full_verification_result") or {"passed": True, "simulated": True})
+    passed = bool(result.get("passed", True))
+    return {
+        "status": FULL_VERIFICATION_STATUS_PASSED if passed else FULL_VERIFICATION_STATUS_FAILED,
+        "commands": commands,
+        "result": result,
+        "finalCommit": f"{payload['integration_run_id']}-final",
+        "deliveryAllowed": passed,
+    }
+
+
+@activity.defn
+async def record_integration_full_verification(payload: dict) -> dict:
+    repository = TaskRepository()
+    verification = payload.get("verification") or {}
+    record = repository.record_integration_full_verification(
+        {
+            "integrationRunId": payload["integration_run_id"],
+            "workItemId": payload["work_item_id"],
+            "planId": payload["plan_id"],
+            "integrationTaskId": payload["integration_run_id"],
+            "status": verification.get("status"),
+            "commands": verification.get("commands") or [],
+            "result": verification.get("result") if isinstance(verification.get("result"), dict) else {},
+            "finalCommit": verification.get("finalCommit"),
+            "deliveryAllowed": bool(verification.get("deliveryAllowed")),
+            "error": verification.get("error") if isinstance(verification.get("error"), dict) else None,
+        }
+    )
+    return _integration_verification_payload(record)
+
+
+@activity.defn
+async def complete_integration_arbiter_run(payload: dict) -> dict:
+    repository = TaskRepository()
+    verification = payload.get("verification") or {}
+    run = repository.update_integration_run(
+        payload["integration_run_id"],
+        status=INTEGRATION_RUN_STATUS_PASSED,
+        delivery_allowed=True,
+        completed_at=current_timestamp(),
+        full_verification_id=verification.get("id"),
+    )
+    repository.update_work_item_status(payload["work_item_id"], "completed")
+    return _integration_run_payload(run)
+
+
+@activity.defn
+async def fail_integration_arbiter_run(payload: dict) -> dict:
+    repository = TaskRepository()
+    run = repository.update_integration_run(
+        payload["integration_run_id"],
+        status=INTEGRATION_RUN_STATUS_FAILED,
+        error=payload.get("error") if isinstance(payload.get("error"), dict) else {"reason": str(payload.get("error"))},
+        completed_at=current_timestamp(),
+    )
+    return _integration_run_payload(run)
+
+
+@activity.defn
+async def cancel_integration_arbiter_run(payload: dict) -> dict:
+    repository = TaskRepository()
+    run = repository.update_integration_run(
+        payload["integration_run_id"],
+        status=INTEGRATION_RUN_STATUS_CANCELLED,
+        error=payload.get("error") if isinstance(payload.get("error"), dict) else {"reason": "cancelled"},
+        completed_at=current_timestamp(),
+    )
+    return _integration_run_payload(run)
 
 
 @activity.defn

@@ -9,7 +9,7 @@ from app.services.work_item_observability import WorkItemObservabilityService
 
 
 def _materialized_multi_task_work_item(sqlite_path):
-    repository = TaskRepository(sqlite_path)
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Phase 08", "/repo/phase-08")
     work_item = repository.create_work_item(
         project_id=project.id,
