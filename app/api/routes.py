@@ -284,11 +284,20 @@ def ensure_project_work_item(repository: TaskRepository, project_id: str, work_i
 
 
 def to_work_item_execution_plan_response(execution_plan) -> WorkItemExecutionPlanResponse:
+    package_payloads = []
+    for package in execution_plan.packages:
+        payload = package.__dict__.copy()
+        isolation_hints = payload.get("isolation_hints") or {}
+        execution_hints = isolation_hints.get("executionPlan") if isinstance(isolation_hints, dict) else None
+        if not isinstance(execution_hints, dict):
+            execution_hints = {}
+        payload["parallel_group"] = getattr(package, "parallel_group", None) or execution_hints.get("parallelGroup")
+        package_payloads.append(payload)
     return WorkItemExecutionPlanResponse(
         work_item_id=execution_plan.work_item_id,
         plan_id=execution_plan.plan_id,
         source=execution_plan.source,
-        packages=[package.__dict__ for package in execution_plan.packages],
+        packages=package_payloads,
         dependencies=[dependency.__dict__ for dependency in execution_plan.dependencies],
         conflicts=[conflict.__dict__ for conflict in execution_plan.conflicts],
     )
@@ -331,7 +340,7 @@ def to_task_response(task) -> TaskResponse:
     return TaskResponse(**task.__dict__)
 
 
-def to_task_summary(task) -> TaskSummary:
+def to_task_summary(task, parallel_status=None) -> TaskSummary:
     return TaskSummary(
         id=task.id,
         project_id=task.project_id,
@@ -343,6 +352,7 @@ def to_task_summary(task) -> TaskSummary:
         workflow_definition_sha256=task.workflow_definition_sha256,
         created_at=task.created_at,
         updated_at=task.updated_at,
+        parallel_status=parallel_status.__dict__ if parallel_status is not None else None,
     )
 
 
@@ -1161,6 +1171,23 @@ def ui() -> str:
     .task-meta { display: grid; gap: 0.15rem; margin-top: 0.45rem; }
     .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
     .task-meta-line span:last-child { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .task-parallel-meta {
+      border-top: 1px dashed #cbd5e1;
+      display: grid;
+      gap: 0.28rem;
+      margin-top: 0.45rem;
+      padding-top: 0.42rem;
+    }
+    .task-parallel-badges {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.25rem;
+    }
+    .task-parallel-line {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
     .work-item-page-layout {
       align-items: start;
       display: grid;
@@ -1329,6 +1356,111 @@ def ui() -> str:
     .work-item-detail-shell details { border-top: 1px solid var(--border); padding-top: 0.65rem; }
     .work-item-detail-shell details:first-of-type { border-top: 0; }
     .work-item-raw-json pre { max-height: 22rem; }
+    .work-item-subnav {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.45rem;
+      margin-top: -0.15rem;
+    }
+    .work-item-subnav-link {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 700;
+      padding: 0.42rem 0.72rem;
+      text-decoration: none;
+      transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .work-item-subnav-link:hover,
+    .work-item-subnav-link.active {
+      background: var(--soft-primary);
+      border-color: #bfdbfe;
+      color: var(--primary);
+    }
+    .work-item-subview {
+      display: grid;
+      gap: 0.7rem;
+    }
+    .work-item-subview[hidden] { display: none; }
+    .work-item-package-board {
+      display: grid;
+      gap: 0.75rem;
+      grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+      margin-top: 0.65rem;
+    }
+    .work-item-wave-column {
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 0.85rem;
+      display: grid;
+      gap: 0.55rem;
+      align-content: start;
+      padding: 0.68rem;
+    }
+    .work-item-wave-header {
+      align-items: start;
+      display: flex;
+      gap: 0.5rem;
+      justify-content: space-between;
+    }
+    .work-item-wave-header h4 { margin: 0; }
+    .work-item-package-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 0.72rem;
+      border-left: 4px solid #94a3b8;
+      display: grid;
+      gap: 0.45rem;
+      padding: 0.62rem;
+    }
+    .work-item-package-card--gate { border-left-color: #f59e0b; }
+    .work-item-package-card--materialized { border-left-color: #22c55e; }
+    .work-item-package-card--parallel { border-left-color: #2563eb; }
+    .work-item-parallel-lane {
+      background: rgb(255 255 255 / 0.76);
+      border: 1px dashed #cbd5e1;
+      border-radius: 0.75rem;
+      display: grid;
+      gap: 0.5rem;
+      padding: 0.55rem;
+    }
+    .work-item-parallel-lane-header {
+      align-items: start;
+      display: flex;
+      gap: 0.45rem;
+      justify-content: space-between;
+    }
+    .work-item-parallel-lane-header h5 { margin: 0; }
+    .work-item-parallel-lane-grid {
+      display: grid;
+      gap: 0.5rem;
+    }
+    .work-item-package-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.32rem;
+    }
+    .work-item-edge-list {
+      display: grid;
+      gap: 0.5rem;
+      margin-top: 0.6rem;
+    }
+    .work-item-edge-card,
+    .work-item-conflict-card {
+      background: #ffffff;
+      border: 1px solid var(--border);
+      border-radius: 0.68rem;
+      padding: 0.62rem;
+    }
+    .work-item-conflict-card--high,
+    .work-item-conflict-card--critical,
+    .work-item-conflict-card--error { border-left: 4px solid #ef4444; }
+    .work-item-conflict-card--medium,
+    .work-item-conflict-card--warning { border-left: 4px solid #f59e0b; }
+    .work-item-conflict-card--low,
+    .work-item-conflict-card--info { border-left: 4px solid #3b82f6; }
     .detail-grid {
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2448,48 +2580,64 @@ def ui() -> str:
             <div id="work-item-list" class="workflow-definition-list"></div>
           </div>
           <div class="panel stack work-item-detail-shell work-item-detail-panel">
-            <div class="work-item-module-header">
-              <div>
-                <span class="work-item-module-kicker">Workspace</span>
-                <h3>选中项工作区</h3>
-                <p class="muted">按 Overview → Plan Pipeline → Gates → Execution 的顺序推进当前 WorkItem。</p>
-              </div>
-            </div>
-            <div id="work-item-overview" class="work-item-module">
+            <div id="work-item-detail-header" class="work-item-module">
               <div class="work-item-module-header">
                 <div>
-                  <span class="work-item-module-kicker">Step 1</span>
-                  <h3>Overview / 当前状态</h3>
-                  <p class="muted">请从左侧选择 WorkItem。</p>
+                  <span class="work-item-module-kicker">Workspace</span>
+                  <h3>选中项工作区</h3>
+                  <p class="muted">请选择 WorkItem 后进入 Overview、Pipeline、Plan、执行包、物化任务或诊断视图。</p>
                 </div>
               </div>
             </div>
-            <div id="work-item-actions"></div>
-            <div id="work-item-plan-detail"></div>
-            <div id="work-item-plan-approvals"></div>
-            <div id="work-item-materialization-preview"></div>
-            <div id="work-item-materialized-tasks"></div>
-            <section class="work-item-module work-item-module--soft">
-              <div class="work-item-module-header">
-                <div>
-                  <span class="work-item-module-kicker">Diagnostics</span>
-                  <h3>诊断信息</h3>
-                  <p class="muted">按需展开查看 Plan 结构、执行映射和交付报告原始信息。</p>
+            <nav id="work-item-subnav" class="work-item-subnav" aria-label="WorkItem subviews"></nav>
+            <div id="work-item-view-overview" class="work-item-subview">
+              <div id="work-item-overview" class="work-item-module">
+                <div class="work-item-module-header">
+                  <div>
+                    <span class="work-item-module-kicker">Overview</span>
+                    <h3>Overview / 当前状态</h3>
+                    <p class="muted">请从左侧选择 WorkItem。</p>
+                  </div>
                 </div>
               </div>
-              <details>
-                <summary>Plan Structure</summary>
-                <div id="work-item-plan-structure" class="artifact-list"></div>
-              </details>
-              <details>
-                <summary>Execution Map</summary>
-                <div id="work-item-execution-map" class="artifact-list"></div>
-              </details>
-              <details>
-                <summary>Delivery Report</summary>
-                <div id="work-item-delivery-report"></div>
-              </details>
-            </section>
+            </div>
+            <div id="work-item-view-pipeline" class="work-item-subview" hidden>
+              <div id="work-item-actions"></div>
+              <div id="work-item-plan-approvals"></div>
+            </div>
+            <div id="work-item-view-plan" class="work-item-subview" hidden>
+              <div id="work-item-plan-detail"></div>
+            </div>
+            <div id="work-item-view-packages" class="work-item-subview" hidden>
+              <div id="work-item-packages"></div>
+            </div>
+            <div id="work-item-view-tasks" class="work-item-subview" hidden>
+              <div id="work-item-materialization-preview"></div>
+              <div id="work-item-materialized-tasks"></div>
+            </div>
+            <div id="work-item-view-diagnostics" class="work-item-subview" hidden>
+              <section class="work-item-module work-item-module--soft">
+                <div class="work-item-module-header">
+                  <div>
+                    <span class="work-item-module-kicker">Diagnostics</span>
+                    <h3>诊断信息</h3>
+                    <p class="muted">按需展开查看 Plan 结构、执行映射和交付报告原始信息。</p>
+                  </div>
+                </div>
+                <details open>
+                  <summary>Plan Structure</summary>
+                  <div id="work-item-plan-structure" class="artifact-list"></div>
+                </details>
+                <details>
+                  <summary>Execution Map</summary>
+                  <div id="work-item-execution-map" class="artifact-list"></div>
+                </details>
+                <details>
+                  <summary>Delivery Report</summary>
+                  <div id="work-item-delivery-report"></div>
+                </details>
+              </section>
+            </div>
           </div>
         </section>
       </section>
@@ -2768,6 +2916,15 @@ def ui() -> str:
     ];
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const DEFAULT_TABLE_PAGE_SIZE = 20;
+    const WORK_ITEM_SUBVIEWS = ['overview', 'pipeline', 'plan', 'packages', 'tasks', 'diagnostics'];
+    const WORK_ITEM_SUBVIEW_LABELS = {
+      overview: 'Overview',
+      pipeline: 'Pipeline',
+      plan: 'Plan',
+      packages: '执行包',
+      tasks: '物化任务',
+      diagnostics: 'Diagnostics',
+    };
     const state = {
       route: 'overview',
       projects: [],
@@ -2811,12 +2968,14 @@ def ui() -> str:
       workItemStatusFilter: 'ALL',
       workItemPlanFilter: 'ALL',
       selectedWorkItemId: null,
+      selectedWorkItemSubview: 'overview',
       selectedWorkItemOverview: null,
       selectedWorkItemPlanDetail: null,
       selectedWorkItemApprovals: [],
       selectedWorkItemMaterializationPreview: null,
       selectedWorkItemMaterializationPreviewError: null,
       selectedWorkItemStructure: null,
+      selectedWorkItemExecutionPlan: null,
       selectedWorkItemExecutionMap: null,
       selectedWorkItemDeliveryReport: null,
       workItemActionPending: false,
@@ -3057,6 +3216,9 @@ def ui() -> str:
       }
       if (route === 'work-items' && parts.length) {
         state.selectedWorkItemId = decodeURIComponent(parts[0]);
+        state.selectedWorkItemSubview = normalizeWorkItemSubview(parts[1]);
+      } else if (route === 'work-items') {
+        state.selectedWorkItemSubview = 'overview';
       }
       return route;
     }
@@ -3113,6 +3275,29 @@ def ui() -> str:
 
     function taskDeliveryReportRouteHash(taskId) {
       return taskId ? `#/task-delivery-report/${encodeURIComponent(taskId)}` : '#/tasks';
+    }
+
+    function normalizeWorkItemSubview(subview) {
+      return WORK_ITEM_SUBVIEWS.includes(subview) ? subview : 'overview';
+    }
+
+    function workItemRouteHash(workItemId = state.selectedWorkItemId, subview = state.selectedWorkItemSubview) {
+      if (!workItemId) return '#/work-items';
+      return `#/work-items/${encodeURIComponent(workItemId)}/${normalizeWorkItemSubview(subview)}`;
+    }
+
+    function navigateWorkItemSubview(subview, workItemId = state.selectedWorkItemId) {
+      state.selectedWorkItemSubview = normalizeWorkItemSubview(subview);
+      if (!workItemId) {
+        renderWorkItemDetail();
+        return;
+      }
+      const nextHash = workItemRouteHash(workItemId, state.selectedWorkItemSubview);
+      if (location.hash === nextHash) {
+        renderWorkItemDetail();
+        return;
+      }
+      location.hash = nextHash;
     }
 
     function navigateTaskDetail(taskId = state.selectedTaskId) {
@@ -6536,6 +6721,25 @@ def ui() -> str:
       });
     }
 
+    function renderTaskParallelStatus(task) {
+      const parallelStatus = task.parallelStatus || task.parallel_status;
+      if (!parallelStatus) return '';
+      const packageText = parallelStatus.packageTitle || parallelStatus.workPackageId || 'WorkPackage';
+      const laneText = parallelStatus.parallelGroup || 'ungrouped';
+      const laneSize = parallelStatus.laneSize || 1;
+      return `
+        <div class="task-parallel-meta" title="同一 Wave/Lane 仅表示候选并行分组；实际启动仍受依赖、human gate、资源锁和最大并行数限制。">
+          <div class="task-parallel-badges">
+            ${parallelStatus.waveId ? `<span class="badge neutral">Wave ${escapeHtml(parallelStatus.waveId)}</span>` : ''}
+            <span class="badge neutral">Group ${escapeHtml(laneText)}</span>
+            ${parallelStatus.role ? `<span class="badge neutral">role ${escapeHtml(parallelStatus.role)}</span>` : ''}
+            ${parallelStatus.isParallelCandidate ? '<span class="badge ok">parallel candidate</span>' : ''}
+          </div>
+          <small class="muted task-parallel-line">${escapeHtml(packageText)}${laneSize > 1 ? ` · lane ${escapeHtml(laneSize)} tasks` : ''}</small>
+        </div>
+      `;
+    }
+
     function taskCard(task) {
       const selected = task.id === state.selectedTaskId ? 'selected' : '';
       const runtimeText = task.workflow_id ? 'Temporal 已创建' : '尚未启动';
@@ -6553,6 +6757,7 @@ def ui() -> str:
             <small class="muted task-meta-line"><span>Workflow</span><span>${escapeHtml(definitionText)}</span></small>
             <small class="muted task-meta-line"><span>${escapeHtml(runtimeText)}</span><span>${escapeHtml(task.id.slice(0, 8))}</span></small>
           </div>
+          ${renderTaskParallelStatus(task)}
         </button>
       `;
     }
@@ -6688,6 +6893,7 @@ def ui() -> str:
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
       state.selectedWorkItemStructure = null;
+      state.selectedWorkItemExecutionPlan = null;
       state.selectedWorkItemExecutionMap = null;
       state.selectedWorkItemDeliveryReport = null;
       state.workItemActionPending = false;
@@ -6810,19 +7016,35 @@ def ui() -> str:
     }
 
     function renderEmptyWorkItemDetail(message = '请选择 WorkItem。') {
+      const header = document.querySelector('#work-item-detail-header');
+      const subnav = document.querySelector('#work-item-subnav');
       const overview = document.querySelector('#work-item-overview');
       const actions = document.querySelector('#work-item-actions');
       const planDetail = document.querySelector('#work-item-plan-detail');
       const approvals = document.querySelector('#work-item-plan-approvals');
+      const packages = document.querySelector('#work-item-packages');
       const preview = document.querySelector('#work-item-materialization-preview');
       const materializedTasks = document.querySelector('#work-item-materialized-tasks');
       const structure = document.querySelector('#work-item-plan-structure');
       const executionMap = document.querySelector('#work-item-execution-map');
       const report = document.querySelector('#work-item-delivery-report');
+      if (header) header.innerHTML = `
+        <div class="work-item-module-header">
+          <div>
+            <span class="work-item-module-kicker">Workspace</span>
+            <h3>选中项工作区</h3>
+            <p class="muted">${escapeHtml(message)} 从左侧选择 WorkItem 后，这里会拆分展示 Overview、Pipeline、Plan、执行包、物化任务和诊断信息。</p>
+          </div>
+        </div>
+      `;
+      if (subnav) subnav.innerHTML = '';
+      document.querySelectorAll('.work-item-subview').forEach((view) => {
+        view.hidden = view.id !== 'work-item-view-overview';
+      });
       if (overview) overview.innerHTML = `
         <div class="work-item-module-header">
           <div>
-            <span class="work-item-module-kicker">Step 1</span>
+            <span class="work-item-module-kicker">Overview</span>
             <h3>Overview / 当前状态</h3>
             <p class="muted">${escapeHtml(message)} 从左侧选择 WorkItem 后，这里会展示 Plan、审批、物化和执行信息。</p>
           </div>
@@ -6831,11 +7053,51 @@ def ui() -> str:
       if (actions) actions.innerHTML = '';
       if (planDetail) planDetail.innerHTML = '';
       if (approvals) approvals.innerHTML = '';
+      if (packages) packages.innerHTML = '';
       if (preview) preview.innerHTML = '';
       if (materializedTasks) materializedTasks.innerHTML = '';
       if (structure) structure.innerHTML = '';
       if (executionMap) executionMap.innerHTML = '';
       if (report) report.innerHTML = '';
+    }
+
+    function renderWorkItemDetailHeader() {
+      const target = document.querySelector('#work-item-detail-header');
+      if (!target) return;
+      const overview = state.selectedWorkItemOverview;
+      const item = selectedWorkItem();
+      if (!overview && !item) {
+        target.innerHTML = '';
+        return;
+      }
+      const workItem = overview?.work_item || item || {};
+      const currentPlanId = overview?.current_plan?.id || selectedWorkItemPlanId();
+      target.innerHTML = `
+        <div class="work-item-module-header">
+          <div>
+            <span class="work-item-module-kicker">Workspace</span>
+            <h3>${escapeHtml(workItem.title || '选中项工作区')}</h3>
+            <p class="muted">${escapeHtml(workItem.id || state.selectedWorkItemId || '-')} · Plan ${escapeHtml(currentPlanId || '未生成')}</p>
+          </div>
+          <div class="row">
+            <span class="badge ${badgeClass(workItem.status)}">${escapeHtml(workItem.status || '-')}</span>
+            <span class="badge primary-soft">${escapeHtml(WORK_ITEM_SUBVIEW_LABELS[state.selectedWorkItemSubview] || state.selectedWorkItemSubview)}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderWorkItemSubviewNav() {
+      const target = document.querySelector('#work-item-subnav');
+      if (!target) return;
+      const workItemId = state.selectedWorkItemId;
+      if (!workItemId) {
+        target.innerHTML = '';
+        return;
+      }
+      target.innerHTML = WORK_ITEM_SUBVIEWS.map((subview) => `
+        <a class="work-item-subnav-link ${subview === state.selectedWorkItemSubview ? 'active' : ''}" href="${workItemRouteHash(workItemId, subview)}" data-work-item-subview="${escapeHtml(subview)}">${escapeHtml(WORK_ITEM_SUBVIEW_LABELS[subview] || subview)}</a>
+      `).join('');
     }
 
     function renderWorkItemOverview() {
@@ -7149,26 +7411,7 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml(dependencies.length)}</div></div>
             <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml(warnings.length)}</div></div>
           </div>
-          <div class="artifact-list">
-            ${taskSpecs.length ? taskSpecs.map((spec) => `
-              <article class="artifact stage-card">
-                <div class="row">
-                  <div>
-                    <strong>${escapeHtml(spec.title || '未命名任务')}</strong>
-                    <p class="muted">${escapeHtml(spec.linkType || '-')} · Plan steps: ${escapeHtml((spec.sourcePlanStepIds || []).join(', ') || spec.planStepId || '-')}</p>
-                  </div>
-                  <span class="badge ${spec.humanGateRequired ? 'warn' : 'neutral'}">${spec.humanGateRequired ? 'Human gate' : 'No gate'}</span>
-                </div>
-                <div class="work-item-rich-text">${renderDisplayText(spec.description || '')}</div>
-                <div class="detail-grid">
-                  <div class="detail-item"><small class="muted">Affected Paths</small><div>${escapeHtml((spec.affectedPaths || []).join(', ') || '-')}</div></div>
-                  <div class="detail-item"><small class="muted">Required Capabilities</small><div>${escapeHtml((spec.requiredCapabilities || []).join(', ') || '-')}</div></div>
-                  <div class="detail-item"><small class="muted">Verification Strategy</small><div>${escapeHtml((spec.verificationStrategy || []).join(' / ') || '-')}</div></div>
-                  <div class="detail-item"><small class="muted">Idempotency Key</small><div class="workflow-table-mono">${escapeHtml(spec.idempotencyKey || '-')}</div></div>
-                </div>
-              </article>
-            `).join('') : '<p class="muted">暂无任务规格。</p>'}
-          </div>
+          ${renderMaterializationPreviewParallelBoard(taskSpecs)}
           ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
             <li>${escapeHtml(dependency.upstream_task_key || dependency.source_upstream_plan_step_id || '-')} → ${escapeHtml(dependency.downstream_task_key || dependency.source_downstream_plan_step_id || '-')} <span class="muted">${escapeHtml(dependency.dependency_type || '')}</span></li>
           `).join('')}</ul></div>` : '<p class="muted">无任务依赖。</p>'}
@@ -7215,63 +7458,510 @@ def ui() -> str:
             </div>
             <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
           </div>
-          <div class="artifact-list">
-            ${materializedEntries.map((entry) => {
-              const task = entry.task || {};
-              const pipelineSteps = entry.pipeline_steps || [];
-              return `
-                <article class="artifact stage-card ${escapeHtml(entry.step_status)}">
-                  <div class="row">
+          ${renderMaterializedTaskParallelBoard(materializedEntries, state.selectedWorkItemExecutionPlan)}
+        </section>
+      `;
+    }
+
+    function packageDisplayId(packageItem) {
+      return packageItem?.packageId || packageItem?.id || '-';
+    }
+
+    function packageTitle(packageItem) {
+      const hints = packageItem?.isolationHints || {};
+      const metadata = hints.metadata || packageItem?.metadata || {};
+      return packageItem?.title || metadata.title || metadata.stepTitle || packageDisplayId(packageItem);
+    }
+
+    function packageLookup(plan) {
+      return new Map((plan?.packages || []).map((packageItem) => [packageDisplayId(packageItem), packageItem]));
+    }
+
+    function packageWaveId(packageItem) {
+      return packageItem?.waveId || packageItem?.executionWaveId || packageItem?.execution_wave_id || packageItem?.isolationHints?.waveId || packageItem?.isolationHints?.executionPlan?.waveId || 'unassigned';
+    }
+
+    function packageParallelGroup(packageItem) {
+      const executionHints = packageItem?.isolationHints?.executionPlan || packageItem?.isolation_hints?.executionPlan || {};
+      return packageItem?.parallelGroup || packageItem?.parallel_group || executionHints.parallelGroup || executionHints.parallel_group || 'ungrouped';
+    }
+
+    function parallelGroupLabel(groupId) {
+      if (!groupId || groupId === 'ungrouped' || groupId === 'unassigned') return 'Ungrouped / serial';
+      return `Group ${groupId}`;
+    }
+
+    function groupItemsByParallelGroup(items, groupAccessor) {
+      const groups = new Map();
+      (items || []).forEach((item) => {
+        const groupId = groupAccessor(item) || 'ungrouped';
+        if (!groups.has(groupId)) groups.set(groupId, []);
+        groups.get(groupId).push(item);
+      });
+      return [...groups.entries()].map(([groupId, groupItems]) => ({
+        groupId,
+        items: groupItems,
+        isParallel: groupItems.length > 1 && groupId !== 'ungrouped',
+      }));
+    }
+
+    function executionPlanWaves(plan) {
+      const packages = plan?.packages || [];
+      const packageMap = new Map(packages.map((packageItem) => [packageDisplayId(packageItem), packageItem]));
+      const waves = [];
+      const seenPackages = new Set();
+      (plan?.waves || []).forEach((wave, index) => {
+        const waveId = wave.id || wave.waveId || `wave-${index}`;
+        const packageIds = wave.packageIds || wave.package_ids || [];
+        const wavePackages = packageIds.map((packageId) => packageMap.get(packageId)).filter(Boolean);
+        wavePackages.forEach((packageItem) => seenPackages.add(packageDisplayId(packageItem)));
+        waves.push({
+          waveId,
+          index: Number.isFinite(Number(wave.index)) ? Number(wave.index) : index,
+          maxParallelism: wave.maxParallelism || wave.max_parallelism || null,
+          packages: wavePackages,
+          groups: groupItemsByParallelGroup(wavePackages, packageParallelGroup),
+        });
+      });
+      const fallbackGroups = new Map();
+      packages.forEach((packageItem) => {
+        const packageId = packageDisplayId(packageItem);
+        if (seenPackages.has(packageId)) return;
+        const waveId = packageWaveId(packageItem);
+        if (!fallbackGroups.has(waveId)) fallbackGroups.set(waveId, []);
+        fallbackGroups.get(waveId).push(packageItem);
+      });
+      fallbackGroups.forEach((wavePackages, waveId) => {
+        waves.push({
+          waveId,
+          index: waves.length,
+          maxParallelism: null,
+          packages: wavePackages,
+          groups: groupItemsByParallelGroup(wavePackages, packageParallelGroup),
+        });
+      });
+      return waves.sort((left, right) => left.index - right.index || String(left.waveId).localeCompare(String(right.waveId)));
+    }
+
+    function groupTaskSpecsByWaveAndParallelGroup(taskSpecs) {
+      const waveGroups = new Map();
+      (taskSpecs || []).forEach((spec) => {
+        const waveId = spec.executionWaveId || spec.execution_wave_id || 'unassigned';
+        if (!waveGroups.has(waveId)) waveGroups.set(waveId, []);
+        waveGroups.get(waveId).push(spec);
+      });
+      return [...waveGroups.entries()].map(([waveId, specs], index) => ({
+        waveId,
+        index,
+        specs,
+        groups: groupItemsByParallelGroup(specs, (spec) => spec.parallelGroup || spec.parallel_group || 'ungrouped'),
+      }));
+    }
+
+    function enrichMaterializedEntriesWithExecutionPackage(entries, plan) {
+      const packages = plan?.packages || [];
+      const byPackageId = packageLookup(plan);
+      const byTaskId = new Map(packages.filter((packageItem) => packageItem.materializedTaskId).map((packageItem) => [packageItem.materializedTaskId, packageItem]));
+      return (entries || []).map((entry) => {
+        const task = entry.task || {};
+        const packageId = entry.link?.workPackageId || entry.link?.work_package_id || '';
+        const packageItem = byPackageId.get(packageId) || byTaskId.get(task.id) || null;
+        return {
+          ...entry,
+          executionPackage: packageItem,
+          executionPackageId: packageDisplayId(packageItem) !== '-' ? packageDisplayId(packageItem) : packageId,
+          executionPackageTitle: packageItem ? packageTitle(packageItem) : (entry.plan_step?.title || task.title || '未映射任务'),
+          executionWaveId: packageItem ? packageWaveId(packageItem) : 'legacy',
+          executionParallelGroup: packageItem ? packageParallelGroup(packageItem) : 'ungrouped',
+          executionRole: packageItem?.role || entry.link?.role || '',
+        };
+      });
+    }
+
+    function renderMaterializationPreviewParallelBoard(taskSpecs) {
+      const waves = groupTaskSpecsByWaveAndParallelGroup(taskSpecs);
+      if (!waves.length) return '<p class="muted">暂无任务规格。</p>';
+      return `
+        <div class="callout">
+          <strong>并行执行提示</strong>
+          <p class="muted">同一 Wave 表示同一依赖层；同一并行 Lane/Group 中的任务是候选并行执行项。实际启动还会受 human gate、资源锁和最大并行数限制。</p>
+        </div>
+        <div class="work-item-package-board">
+          ${waves.map((wave) => `
+            <section class="work-item-wave-column" data-preview-wave="${escapeHtml(wave.waveId)}">
+              <div class="work-item-wave-header">
+                <div>
+                  <h4>Wave ${escapeHtml(wave.index + 1)}</h4>
+                  <p class="muted">${escapeHtml(wave.waveId)}</p>
+                </div>
+                <span class="badge primary-soft">${escapeHtml(wave.specs.length)} tasks</span>
+              </div>
+              ${wave.groups.map((group) => `
+                <div class="work-item-parallel-lane" data-preview-parallel-group="${escapeHtml(group.groupId)}">
+                  <div class="work-item-parallel-lane-header">
                     <div>
-                      <strong>${escapeHtml(entry.plan_step?.step_key || '-')} · ${escapeHtml(entry.plan_step?.title || '未命名步骤')}</strong>
-                      <p class="muted">Task ${escapeHtml(task.id || '未创建')} · ${escapeHtml(task.title || '未命名任务')}</p>
+                      <h5>${escapeHtml(parallelGroupLabel(group.groupId))}</h5>
+                      <p class="muted">${group.isParallel ? 'Can run in parallel / 候选并行执行' : 'Single package lane / 单任务 Lane'}</p>
                     </div>
-                    <span class="badge ${badgeClass(task.status || entry.step_status)}">${escapeHtml(task.status || entry.step_status)}</span>
+                    <span class="badge ${group.isParallel ? 'ok' : 'neutral'}">${group.isParallel ? 'parallel candidate' : 'single'}</span>
                   </div>
-                  <div class="work-item-rich-text muted">${renderDisplayText(entry.plan_step?.description || '')}</div>
-                  <div class="detail-grid">
-                    <div class="detail-item"><small class="muted">Step status</small><div>${escapeHtml(entry.step_status || '-')}</div></div>
-                    <div class="detail-item"><small class="muted">Task status</small><div>${escapeHtml(task.status || '未创建')}</div></div>
-                    <div class="detail-item"><small class="muted">Workflow Runs</small><div>${escapeHtml((entry.workflow_runs || []).length)}</div></div>
-                    <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((entry.artifacts || []).length)}</div></div>
-                    <div class="detail-item"><small class="muted">Created</small><div>${escapeHtml(task.created_at || '-')}</div></div>
-                    <div class="detail-item"><small class="muted">Updated</small><div>${escapeHtml(task.updated_at || '-')}</div></div>
+                  <div class="work-item-parallel-lane-grid">
+                    ${group.items.map((spec) => `
+                      <article class="artifact stage-card work-item-package-card ${group.isParallel ? 'work-item-package-card--parallel' : ''}">
+                        <div class="row">
+                          <div>
+                            <strong>${escapeHtml(spec.title || '未命名任务')}</strong>
+                            <p class="muted">${escapeHtml(spec.linkType || '-')} · Plan steps: ${escapeHtml((spec.sourcePlanStepIds || []).join(', ') || spec.planStepId || '-')}</p>
+                          </div>
+                          <span class="badge ${spec.humanGateRequired ? 'warn' : 'neutral'}">${spec.humanGateRequired ? 'Human gate' : 'No gate'}</span>
+                        </div>
+                        <div class="work-item-rich-text">${renderDisplayText(spec.description || '')}</div>
+                        <div class="work-item-package-meta">
+                          <span class="badge neutral">Wave ${escapeHtml(spec.executionWaveId || '-')}</span>
+                          <span class="badge neutral">Group ${escapeHtml(spec.parallelGroup || 'ungrouped')}</span>
+                          ${group.isParallel ? '<span class="badge ok">Can run in parallel</span>' : ''}
+                          ${spec.integrationRequired ? '<span class="badge warn">Integration</span>' : ''}
+                        </div>
+                        <div class="detail-grid">
+                          <div class="detail-item"><small class="muted">WorkPackage</small><div class="workflow-table-mono">${escapeHtml(spec.workPackageId || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Execution Wave</small><div>${escapeHtml(spec.executionWaveId || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Role / Group</small><div>${escapeHtml([spec.role, spec.parallelGroup].filter(Boolean).join(' / ') || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Integration</small><div>${escapeHtml(spec.integrationRequired ? 'required' : 'not required')}</div></div>
+                          <div class="detail-item"><small class="muted">Affected Paths</small><div>${escapeHtml((spec.affectedPaths || []).join(', ') || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Required Capabilities</small><div>${escapeHtml((spec.requiredCapabilities || []).join(', ') || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Verification Strategy</small><div>${escapeHtml((spec.verificationStrategy || []).join(' / ') || '-')}</div></div>
+                          <div class="detail-item"><small class="muted">Idempotency Key</small><div class="workflow-table-mono">${escapeHtml(spec.idempotencyKey || '-')}</div></div>
+                        </div>
+                      </article>
+                    `).join('')}
                   </div>
-                  ${pipelineSteps.length ? `
-                    <details open>
-                      <summary>Pipeline Steps</summary>
-                      <div class="artifact-list">
-                        ${pipelineSteps.map((step) => `
-                          <article class="artifact stage-card">
-                            <div class="row">
-                              <div>
-                                <strong>${escapeHtml(step.step_order)}. ${escapeHtml(step.step_name)}</strong>
-                                <p class="muted">${escapeHtml(step.workflow_id)}@${escapeHtml(step.workflow_version)} · ${escapeHtml(step.step_key)}</p>
-                              </div>
-                              <span class="badge ${badgeClass(step.status || 'PENDING')}">${escapeHtml(step.status || 'PENDING')}</span>
-                            </div>
-                            <div class="detail-grid">
-                              <div class="detail-item"><small class="muted">Expected output</small><div class="work-item-rich-text">${renderDisplayText(step.expected_output || '-')}</div></div>
-                              <div class="detail-item"><small class="muted">Needs</small><div>${escapeHtml((step.needs || []).join(', ') || '无')}</div></div>
-                              <div class="detail-item"><small class="muted">Risk</small><div>${escapeHtml(step.metadata?.riskLevel || '-')}</div></div>
-                              <div class="detail-item"><small class="muted">Affected areas</small><div>${escapeHtml((step.metadata?.affectedAreas || []).join(', ') || '-')}</div></div>
-                            </div>
-                            ${step.instructions ? `<div class="callout"><strong>Instructions</strong><div class="work-item-rich-text">${renderDisplayText(step.instructions)}</div></div>` : ''}
-                            ${(step.metadata?.acceptanceCriteria || []).length ? `<div class="callout"><strong>Acceptance criteria</strong>${renderRichListItems(step.metadata.acceptanceCriteria)}</div>` : ''}
-                            ${(step.metadata?.verificationStrategy || []).length ? `<div class="callout"><strong>Verification strategy</strong>${renderRichListItems(step.metadata.verificationStrategy)}</div>` : ''}
-                          </article>
-                        `).join('')}
-                      </div>
-                    </details>
-                  ` : '<p class="muted">该任务暂无 Pipeline Step。</p>'}
-                  <div class="row">
-                    ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
-                    ${task.id && task.status === 'CREATED' ? `<button type="button" data-work-item-task-start="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>启动 Task</button>` : ''}
-                  </div>
-                </article>
-              `;
-            }).join('')}
+                </div>
+              `).join('')}
+            </section>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderMaterializedTaskCard(entry) {
+      const task = entry.task || {};
+      const pipelineSteps = entry.pipeline_steps || [];
+      return `
+        <article class="artifact stage-card ${escapeHtml(entry.step_status)}">
+          <div class="row">
+            <div>
+              <strong>${escapeHtml(entry.plan_step?.step_key || '-')} · ${escapeHtml(entry.plan_step?.title || '未命名步骤')}</strong>
+              <p class="muted">Task ${escapeHtml(task.id || '未创建')} · ${escapeHtml(task.title || '未命名任务')}</p>
+            </div>
+            <span class="badge ${badgeClass(task.status || entry.step_status)}">${escapeHtml(task.status || entry.step_status)}</span>
           </div>
+          <div class="work-item-package-meta">
+            <span class="badge neutral">Wave ${escapeHtml(entry.executionWaveId || 'legacy')}</span>
+            <span class="badge neutral">Group ${escapeHtml(entry.executionParallelGroup || 'ungrouped')}</span>
+            ${entry.executionRole ? `<span class="badge neutral">role ${escapeHtml(entry.executionRole)}</span>` : ''}
+          </div>
+          <div class="work-item-rich-text muted">${renderDisplayText(entry.plan_step?.description || '')}</div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">WorkPackage</small><div class="workflow-table-mono">${escapeHtml(entry.executionPackageId || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Package title</small><div>${escapeHtml(entry.executionPackageTitle || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Step status</small><div>${escapeHtml(entry.step_status || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Task status</small><div>${escapeHtml(task.status || '未创建')}</div></div>
+            <div class="detail-item"><small class="muted">Workflow Runs</small><div>${escapeHtml((entry.workflow_runs || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Artifacts</small><div>${escapeHtml((entry.artifacts || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Created</small><div>${escapeHtml(task.created_at || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Updated</small><div>${escapeHtml(task.updated_at || '-')}</div></div>
+          </div>
+          ${pipelineSteps.length ? `
+            <details open>
+              <summary>Pipeline Steps</summary>
+              <div class="artifact-list">
+                ${pipelineSteps.map((step) => `
+                  <article class="artifact stage-card">
+                    <div class="row">
+                      <div>
+                        <strong>${escapeHtml(step.step_order)}. ${escapeHtml(step.step_name)}</strong>
+                        <p class="muted">${escapeHtml(step.workflow_id)}@${escapeHtml(step.workflow_version)} · ${escapeHtml(step.step_key)}</p>
+                      </div>
+                      <span class="badge ${badgeClass(step.status || 'PENDING')}">${escapeHtml(step.status || 'PENDING')}</span>
+                    </div>
+                    <div class="detail-grid">
+                      <div class="detail-item"><small class="muted">Expected output</small><div class="work-item-rich-text">${renderDisplayText(step.expected_output || '-')}</div></div>
+                      <div class="detail-item"><small class="muted">Needs</small><div>${escapeHtml((step.needs || []).join(', ') || '无')}</div></div>
+                      <div class="detail-item"><small class="muted">Risk</small><div>${escapeHtml(step.metadata?.riskLevel || '-')}</div></div>
+                      <div class="detail-item"><small class="muted">Affected areas</small><div>${escapeHtml((step.metadata?.affectedAreas || []).join(', ') || '-')}</div></div>
+                    </div>
+                    ${step.instructions ? `<div class="callout"><strong>Instructions</strong><div class="work-item-rich-text">${renderDisplayText(step.instructions)}</div></div>` : ''}
+                    ${(step.metadata?.acceptanceCriteria || []).length ? `<div class="callout"><strong>Acceptance criteria</strong>${renderRichListItems(step.metadata.acceptanceCriteria)}</div>` : ''}
+                    ${(step.metadata?.verificationStrategy || []).length ? `<div class="callout"><strong>Verification strategy</strong>${renderRichListItems(step.metadata.verificationStrategy)}</div>` : ''}
+                  </article>
+                `).join('')}
+              </div>
+            </details>
+          ` : '<p class="muted">该任务暂无 Pipeline Step。</p>'}
+          <div class="row">
+            ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
+            ${task.id && task.status === 'CREATED' ? `<button type="button" data-work-item-task-start="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>启动 Task</button>` : ''}
+          </div>
+        </article>
+      `;
+    }
+
+    function renderMaterializedTaskParallelBoard(entries, plan) {
+      const enrichedEntries = enrichMaterializedEntriesWithExecutionPackage(entries, plan);
+      const waveGroups = new Map();
+      enrichedEntries.forEach((entry) => {
+        const waveId = entry.executionWaveId || 'legacy';
+        if (!waveGroups.has(waveId)) waveGroups.set(waveId, []);
+        waveGroups.get(waveId).push(entry);
+      });
+      const planWaveOrder = new Map(executionPlanWaves(plan).map((wave, index) => [wave.waveId, index]));
+      const waves = [...waveGroups.entries()].map(([waveId, waveEntries], index) => ({
+        waveId,
+        index: planWaveOrder.has(waveId) ? planWaveOrder.get(waveId) : 1000 + index,
+        entries: waveEntries,
+        groups: groupItemsByParallelGroup(waveEntries, (entry) => entry.executionParallelGroup || 'ungrouped'),
+      })).sort((left, right) => left.index - right.index || String(left.waveId).localeCompare(String(right.waveId)));
+      if (!waves.length) return '<p class="muted">暂无物化任务。</p>';
+      return `
+        <div class="callout">
+          <strong>物化任务并行视图</strong>
+          <p class="muted">这里按执行计划的 Wave 和并行 Lane 展示已物化 Task。同一 Lane 中的多个 CREATED 任务是候选并行启动项；实际启动仍以依赖、human gate、资源锁和最大并行数为准。</p>
+        </div>
+        <div class="work-item-package-board">
+          ${waves.map((wave) => {
+            const statuses = wave.entries.map((entry) => entry.task?.status || entry.step_status || 'UNKNOWN');
+            const running = statuses.filter((status) => status === 'RUNNING' || status === 'QUEUED').length;
+            const created = statuses.filter((status) => status === 'CREATED').length;
+            const succeeded = statuses.filter((status) => status === 'SUCCEEDED').length;
+            return `
+              <section class="work-item-wave-column" data-materialized-wave="${escapeHtml(wave.waveId)}">
+                <div class="work-item-wave-header">
+                  <div>
+                    <h4>${wave.waveId === 'legacy' ? 'Legacy / ungrouped tasks' : `Wave ${escapeHtml(wave.index + 1)}`}</h4>
+                    <p class="muted">${escapeHtml(wave.waveId)} · ${escapeHtml(wave.groups.length)} lanes</p>
+                  </div>
+                  <span class="badge primary-soft">${escapeHtml(wave.entries.length)} tasks</span>
+                </div>
+                <div class="work-item-package-meta">
+                  <span class="badge neutral">created ${escapeHtml(created)}</span>
+                  <span class="badge neutral">running ${escapeHtml(running)}</span>
+                  <span class="badge ok">succeeded ${escapeHtml(succeeded)}</span>
+                </div>
+                ${wave.groups.map((group) => `
+                  <div class="work-item-parallel-lane" data-materialized-parallel-group="${escapeHtml(group.groupId)}">
+                    <div class="work-item-parallel-lane-header">
+                      <div>
+                        <h5>${escapeHtml(parallelGroupLabel(group.groupId))}</h5>
+                        <p class="muted">${group.isParallel ? 'Can run in parallel / 候选并行启动' : 'Single package lane / 单任务 Lane'}</p>
+                      </div>
+                      <span class="badge ${group.isParallel ? 'ok' : 'neutral'}">${group.isParallel ? 'parallel candidate' : 'single'}</span>
+                    </div>
+                    <div class="work-item-parallel-lane-grid">
+                      ${group.items.map(renderMaterializedTaskCard).join('')}
+                    </div>
+                  </div>
+                `).join('')}
+              </section>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function packageReadableLabel(packageItem, fallbackId) {
+      if (!packageItem) return fallbackId || '-';
+      const id = packageDisplayId(packageItem);
+      const title = packageTitle(packageItem);
+      return title && title !== id ? `${title} (${id})` : id;
+    }
+
+    function renderExecutionPlanWaveBoard(plan) {
+      const waves = executionPlanWaves(plan);
+      if (!waves.length) return '<p class="muted">暂无 WorkPackage。生成支持 execution_plan 的 Plan 后，这里会显示按 Wave 分组的执行包。</p>';
+      return `
+        <div class="callout">
+          <strong>Wave / Lane 并行说明</strong>
+          <p class="muted">同一 Wave 表示同一依赖层；同一 Lane 中的多个 WorkPackage 是 parallel candidate / 候选并行执行项。实际启动仍以依赖、human gate、资源锁和最大并行数为准。</p>
+        </div>
+        <div class="work-item-package-board" id="work-item-execution-plan-visual">
+          ${waves.map((wave) => `
+            <section class="work-item-wave-column" data-execution-plan-wave="${escapeHtml(wave.waveId)}">
+              <div class="work-item-wave-header">
+                <div>
+                  <h4>Wave ${escapeHtml(wave.index + 1)}</h4>
+                  <p class="muted">${escapeHtml(wave.waveId)}${wave.maxParallelism ? ` · max ${escapeHtml(wave.maxParallelism)}` : ''}</p>
+                </div>
+                <span class="badge primary-soft">${escapeHtml(wave.packages.length)} packages</span>
+              </div>
+              ${wave.groups.map((group) => `
+                <div class="work-item-parallel-lane" data-execution-plan-parallel-group="${escapeHtml(group.groupId)}">
+                  <div class="work-item-parallel-lane-header">
+                    <div>
+                      <h5>${escapeHtml(parallelGroupLabel(group.groupId))}</h5>
+                      <p class="muted">${group.isParallel ? 'Can run in parallel / 候选并行执行' : 'Single package lane / 单包 Lane'}</p>
+                    </div>
+                    <span class="badge ${group.isParallel ? 'ok' : 'neutral'}">${group.isParallel ? 'parallel candidate' : 'single'}</span>
+                  </div>
+                  <div class="work-item-parallel-lane-grid">
+                    ${group.items.map((packageItem) => {
+                      const packageId = packageDisplayId(packageItem);
+                      const affectedPaths = packageItem.affectedPaths || [];
+                      const capabilities = packageItem.requiredCapabilities || [];
+                      const cardClasses = [
+                        'work-item-package-card',
+                        group.isParallel ? 'work-item-package-card--parallel' : '',
+                        packageItem.humanGateRequired ? 'work-item-package-card--gate' : '',
+                        packageItem.materializedTaskId ? 'work-item-package-card--materialized' : '',
+                      ].filter(Boolean).join(' ');
+                      return `
+                        <article class="${cardClasses}" data-execution-plan-package="${escapeHtml(packageId)}">
+                          <div class="row">
+                            <div>
+                              <strong>${escapeHtml(packageTitle(packageItem))}</strong>
+                              <p class="muted workflow-table-mono">${escapeHtml(packageId)}</p>
+                            </div>
+                            <span class="badge ${badgeClass(packageItem.status || 'pending')}">${escapeHtml(packageItem.status || 'pending')}</span>
+                          </div>
+                          <div class="work-item-package-meta">
+                            <span class="badge neutral">Wave ${escapeHtml(wave.waveId)}</span>
+                            <span class="badge neutral">Group ${escapeHtml(packageParallelGroup(packageItem))}</span>
+                            ${group.isParallel ? '<span class="badge ok">Can run in parallel</span>' : ''}
+                            <span class="badge neutral">role ${escapeHtml(packageItem.role || '-')}</span>
+                            <span class="badge neutral">type ${escapeHtml(packageItem.taskType || '-')}</span>
+                            <span class="badge ${packageItem.humanGateRequired ? 'warn' : 'neutral'}">${packageItem.humanGateRequired ? 'Human gate' : 'No gate'}</span>
+                            ${packageItem.materializedTaskId ? `<span class="badge ok">Task ${escapeHtml(shortId(packageItem.materializedTaskId))}</span>` : '<span class="badge neutral">planned, not materialized</span>'}
+                          </div>
+                          <div class="detail-grid">
+                            <div class="detail-item"><small class="muted">Affected Paths</small><div>${escapeHtml(affectedPaths.length)}</div></div>
+                            <div class="detail-item"><small class="muted">Capabilities</small><div>${escapeHtml(capabilities.length ? capabilities.join(', ') : '-')}</div></div>
+                            <div class="detail-item"><small class="muted">Source Steps</small><div>${escapeHtml((packageItem.sourcePlanStepIds || []).join(', ') || '-')}</div></div>
+                          </div>
+                          ${affectedPaths.length ? `<details><summary>Affected paths</summary><div class="work-item-rich-text muted">${renderRichListItems(affectedPaths)}</div></details>` : ''}
+                        </article>
+                      `;
+                    }).join('')}
+                  </div>
+                </div>
+              `).join('')}
+            </section>
+          `).join('')}
+        </div>
+      `;
+    }
+
+    function renderExecutionPlanEdges(plan) {
+      const dependencies = plan?.dependencies || [];
+      const lookup = packageLookup(plan);
+      if (!dependencies.length) return '<p class="muted">无包级依赖。</p>';
+      return `
+        <div class="work-item-edge-list">
+          ${dependencies.map((dependency) => {
+            const upstreamId = dependency.upstreamPackageId || dependency.upstream_package_id;
+            const downstreamId = dependency.downstreamPackageId || dependency.downstream_package_id;
+            return `
+              <article class="work-item-edge-card" data-execution-plan-edge="${escapeHtml(upstreamId || '-')}-${escapeHtml(downstreamId || '-')}">
+                <div class="row">
+                  <strong>${escapeHtml(packageReadableLabel(lookup.get(upstreamId), upstreamId))} → ${escapeHtml(packageReadableLabel(lookup.get(downstreamId), downstreamId))}</strong>
+                  <span class="badge neutral">${escapeHtml(dependency.dependencyType || dependency.type || 'dependency')}</span>
+                </div>
+                ${dependency.metadata ? `<pre class="log-content">${escapeHtml(formatPayload(dependency.metadata))}</pre>` : ''}
+              </article>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderExecutionPlanConflicts(plan) {
+      const conflicts = plan?.conflicts || [];
+      const lookup = packageLookup(plan);
+      if (!conflicts.length) return '<p class="muted">未发现包级冲突。</p>';
+      return `
+        <div class="work-item-edge-list">
+          ${conflicts.map((conflict) => {
+            const leftId = conflict.leftPackageId || conflict.left_package_id;
+            const rightId = conflict.rightPackageId || conflict.right_package_id;
+            const severity = String(conflict.severity || 'warning').toLowerCase();
+            return `
+              <article class="work-item-conflict-card work-item-conflict-card--${escapeHtml(severity)}" data-execution-plan-conflict="${escapeHtml(leftId || '-')}-${escapeHtml(rightId || '-')}">
+                <div class="row">
+                  <strong>${escapeHtml(packageReadableLabel(lookup.get(leftId), leftId))} ↔ ${escapeHtml(packageReadableLabel(lookup.get(rightId), rightId))}</strong>
+                  <span class="badge ${badgeClass(severity)}">${escapeHtml(severity)}</span>
+                </div>
+                <p class="muted">${escapeHtml(conflict.reason || '无冲突说明')}</p>
+                ${conflict.metadata ? `<pre class="log-content">${escapeHtml(formatPayload(conflict.metadata))}</pre>` : ''}
+              </article>
+            `;
+          }).join('')}
+        </div>
+      `;
+    }
+
+    function renderWorkItemPackages() {
+      const target = document.querySelector('#work-item-packages');
+      if (!target) return;
+      const plan = state.selectedWorkItemExecutionPlan;
+      if (!selectedWorkItemPlanId()) {
+        target.innerHTML = `
+          <section class="work-item-module">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">WorkPackages</span>
+                <h3>执行包 / Wave Board</h3>
+                <p class="muted">暂无 Plan。先生成拆分 Plan 后，这里会显示 WorkPackage 波次看板。</p>
+              </div>
+            </div>
+          </section>
+        `;
+        return;
+      }
+      if (!plan) {
+        target.innerHTML = `
+          <section class="work-item-module">
+            <div class="work-item-module-header">
+              <div>
+                <span class="work-item-module-kicker">WorkPackages</span>
+                <h3>执行包 / Wave Board</h3>
+                <p class="muted">暂无可视化执行计划。当前 Plan 可能还未编译 execution_plan，或仍是 legacy 步骤拆分。</p>
+              </div>
+            </div>
+          </section>
+        `;
+        return;
+      }
+      const packages = plan.packages || [];
+      const waves = executionPlanWaves(plan);
+      const dependencies = plan.dependencies || [];
+      const conflicts = plan.conflicts || [];
+      target.innerHTML = `
+        <section class="work-item-module">
+          <div class="work-item-module-header">
+            <div>
+              <span class="work-item-module-kicker">WorkPackages</span>
+              <h3>执行包 / Wave Board</h3>
+              <p class="muted">按 Wave 展示可并行推进的 WorkPackage，并把依赖、冲突和物化状态放到同一个视图。</p>
+            </div>
+            <span class="badge primary-soft">${escapeHtml(plan.source || 'unknown')}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">WorkPackages</small><div>${escapeHtml(packages.length)}</div></div>
+            <div class="detail-item"><small class="muted">Waves</small><div>${escapeHtml(waves.length)}</div></div>
+            <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml(dependencies.length)}</div></div>
+            <div class="detail-item"><small class="muted">Conflicts</small><div>${escapeHtml(conflicts.length)}</div></div>
+          </div>
+          ${renderExecutionPlanWaveBoard(plan)}
+          <details open>
+            <summary>Dependency edges / 包依赖</summary>
+            ${renderExecutionPlanEdges(plan)}
+          </details>
+          <details ${conflicts.length ? 'open' : ''}>
+            <summary>Conflict edges / 包冲突</summary>
+            ${renderExecutionPlanConflicts(plan)}
+          </details>
+          <details>
+            <summary>Execution plan JSON</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(plan))}</pre>
+          </details>
         </section>
       `;
     }
@@ -7374,15 +8064,28 @@ def ui() -> str:
     }
 
     function renderWorkItemDetail() {
-      renderWorkItemOverview();
-      renderWorkItemActions();
-      renderWorkItemPlanDetail();
-      renderWorkItemApprovals();
-      renderWorkItemMaterializationPreview();
-      renderWorkItemMaterializedTasks();
-      renderWorkItemStructure();
-      renderWorkItemExecutionMap();
-      renderWorkItemDeliveryReport();
+      renderWorkItemDetailHeader();
+      renderWorkItemSubviewNav();
+      document.querySelectorAll('.work-item-subview').forEach((view) => {
+        view.hidden = view.id !== `work-item-view-${state.selectedWorkItemSubview}`;
+      });
+      if (state.selectedWorkItemSubview === 'overview') {
+        renderWorkItemOverview();
+      } else if (state.selectedWorkItemSubview === 'pipeline') {
+        renderWorkItemActions();
+        renderWorkItemApprovals();
+      } else if (state.selectedWorkItemSubview === 'plan') {
+        renderWorkItemPlanDetail();
+      } else if (state.selectedWorkItemSubview === 'packages') {
+        renderWorkItemPackages();
+      } else if (state.selectedWorkItemSubview === 'tasks') {
+        renderWorkItemMaterializationPreview();
+        renderWorkItemMaterializedTasks();
+      } else if (state.selectedWorkItemSubview === 'diagnostics') {
+        renderWorkItemStructure();
+        renderWorkItemExecutionMap();
+        renderWorkItemDeliveryReport();
+      }
     }
 
     async function loadWorkItems() {
@@ -7417,23 +8120,26 @@ def ui() -> str:
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
-        const [detail, approvals, structure] = await Promise.all([
+        const [detail, approvals, structure, executionPlan] = await Promise.all([
           api(`${base}/plans/${encodedPlanId}`),
           api(`${base}/plans/${encodedPlanId}/approvals`),
           api(`${base}/plans/${encodedPlanId}/structure`),
+          optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`),
         ]);
         state.selectedWorkItemPlanDetail = detail;
         state.selectedWorkItemApprovals = approvals;
         state.selectedWorkItemStructure = structure;
+        state.selectedWorkItemExecutionPlan = executionPlan;
       } else {
         state.selectedWorkItemPlanDetail = null;
         state.selectedWorkItemApprovals = [];
         state.selectedWorkItemStructure = null;
+        state.selectedWorkItemExecutionPlan = null;
       }
       state.selectedWorkItemExecutionMap = await optionalApi(`${base}/execution-map`);
       state.selectedWorkItemDeliveryReport = await optionalApi(`${base}/delivery-report`);
       renderWorkItemDetail();
-      if (navigateToDetail) location.hash = `#/work-items/${encodeURIComponent(workItemId)}`;
+      if (navigateToDetail) location.hash = workItemRouteHash(workItemId, state.selectedWorkItemSubview);
     }
 
     async function createWorkItem(event) {
@@ -9483,6 +10189,12 @@ def ui() -> str:
         state.workItemStatusFilter = 'ALL';
         state.workItemPlanFilter = 'ALL';
         renderWorkItemList();
+      });
+      bindRequired('#work-item-subnav', 'click', (event) => {
+        const link = event.target.closest('[data-work-item-subview]');
+        if (!link) return;
+        event.preventDefault();
+        navigateWorkItemSubview(link.dataset.workItemSubview);
       });
       bindRequired('#work-item-actions', 'click', handleWorkItemActionsClick);
       bindRequired('#work-item-plan-detail', 'click', handleWorkItemPlanDetailClick);
@@ -12172,10 +12884,9 @@ def list_project_tasks(
 ) -> list[TaskSummary]:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    return [
-        to_task_summary(task)
-        for task in repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
-    ]
+    tasks = repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    parallel_statuses = repository.task_parallel_statuses([task.id for task in tasks])
+    return [to_task_summary(task, parallel_statuses.get(task.id)) for task in tasks]
 
 
 @router.post("/tasks", response_model=TaskResponse, status_code=status.HTTP_201_CREATED)
@@ -12200,10 +12911,9 @@ def list_tasks(
         )
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    return [
-        to_task_summary(task)
-        for task in repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
-    ]
+    tasks = repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    parallel_statuses = repository.task_parallel_statuses([task.id for task in tasks])
+    return [to_task_summary(task, parallel_statuses.get(task.id)) for task in tasks]
 
 
 @router.get("/tasks/{task_id}/human-gates", response_model=list[ApprovalRequestResponse])

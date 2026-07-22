@@ -122,6 +122,7 @@ class WorkItemExecutionPackageResponse(BaseModel):
     plan_id: str = Field(alias="planId")
     package_id: str = Field(alias="packageId")
     wave_id: str = Field(alias="waveId")
+    parallel_group: str | None = Field(default=None, alias="parallelGroup")
     title: str
     description: str
     role: str
@@ -852,7 +853,23 @@ class TaskResponse(BaseModel):
     updated_at: str
 
 
+class TaskParallelStatusResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    plan_id: str = Field(alias="planId")
+    work_package_id: str | None = Field(default=None, alias="workPackageId")
+    package_title: str | None = Field(default=None, alias="packageTitle")
+    wave_id: str | None = Field(default=None, alias="waveId")
+    parallel_group: str | None = Field(default=None, alias="parallelGroup")
+    role: str | None = None
+    lane_size: int | None = Field(default=None, alias="laneSize")
+    is_parallel_candidate: bool = Field(default=False, alias="isParallelCandidate")
+
+
 class TaskSummary(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     id: str
     project_id: str | None
     title: str
@@ -863,6 +880,7 @@ class TaskSummary(BaseModel):
     workflow_definition_sha256: str | None
     created_at: str
     updated_at: str
+    parallel_status: TaskParallelStatusResponse | None = Field(default=None, alias="parallelStatus")
 
 
 class TaskTemplatePipelineStepResponse(BaseModel):

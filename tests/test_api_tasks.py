@@ -702,6 +702,18 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert dry_body["maxParallel"] == 1
     assert dry_body["dryRun"] is True
     assert any(item["reason"] == "dry_run" for item in dry_body["skipped"])
+    task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=50")
+    assert task_list_response.status_code == 200
+    task_list = task_list_response.json()
+    parallel_tasks = [task for task in task_list if task.get("parallelStatus")]
+    assert parallel_tasks
+    parallel_status = parallel_tasks[0]["parallelStatus"]
+    assert parallel_status["workItemId"] == work_item["id"]
+    assert parallel_status["planId"] == plan_id
+    assert parallel_status["workPackageId"]
+    assert "waveId" in parallel_status
+    assert "parallelGroup" in parallel_status
+    assert isinstance(parallel_status["isParallelCandidate"], bool)
     assert len(temporal.calls) == 0
     repository = TaskRepository(sqlite_path)
     for task_id in materialized["task_ids"]:
@@ -1056,6 +1068,7 @@ def test_work_item_phase08_execution_plan_and_spec_freeze_endpoints(sqlite_path)
     assert execution_body["source"] in {"db", "raw_plan", "legacy"}
     assert execution_body["planId"] == plan_id
     assert execution_body["packages"]
+    assert "parallelGroup" in execution_body["packages"][0]
     assert spec_response.status_code == 200
     spec_body = spec_response.json()
     assert spec_body["source"] in {"db", "none"}
@@ -2430,6 +2443,18 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/projects/${state.selectedProjectId}/human-participation" in response.text
     assert "work-item-create-form" in response.text
     assert "work-item-title" in response.text
+    assert "work-item-detail-header" in response.text
+    assert "work-item-subnav" in response.text
+    assert "work-item-view-overview" in response.text
+    assert "work-item-view-pipeline" in response.text
+    assert "work-item-view-plan" in response.text
+    assert "work-item-view-packages" in response.text
+    assert "work-item-view-tasks" in response.text
+    assert "work-item-view-diagnostics" in response.text
+    assert "WORK_ITEM_SUBVIEWS" in response.text
+    assert "selectedWorkItemSubview" in response.text
+    assert "workItemRouteHash" in response.text
+    assert "navigateWorkItemSubview" in response.text
     assert "work-item-actions" in response.text
     assert "work-item-plan-detail" in response.text
     assert "data-open-question-answer-index" in response.text
@@ -2446,6 +2471,21 @@ def test_ui_prototype_renders(sqlite_path):
     assert '<option value="single_pipeline_task">single_pipeline_task</option>' in response.text
     assert '<option value="execution_plan">execution_plan</option>' in response.text
     assert "renderWorkItemMaterializationPreview" in response.text
+    assert "renderMaterializationPreviewParallelBoard" in response.text
+    assert "renderMaterializedTaskParallelBoard" in response.text
+    assert "work-item-parallel-lane" in response.text
+    assert "parallel candidate" in response.text
+    assert "Can run in parallel" in response.text
+    assert "workPackageId" in response.text
+    assert "executionWaveId" in response.text
+    assert "parallelGroup" in response.text
+    assert "integrationRequired" in response.text
+    assert "renderWorkItemPackages" in response.text
+    assert "renderExecutionPlanWaveBoard" in response.text
+    assert "work-item-execution-plan-visual" in response.text
+    assert "work-item-package-board" in response.text
+    assert "data-execution-plan-package" in response.text
+    assert "/execution-plan?plan_id=" in response.text
     assert "sourcePlanStepIds" in response.text
     assert "Affected Paths" in response.text
     assert "Required Capabilities" in response.text
@@ -2466,6 +2506,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "分拆任务详情" in response.text
     assert "data-work-item-task-start" in response.text
     assert "data-work-item-task-view" in response.text
+    assert "parallelStatus" in response.text
+    assert "renderTaskParallelStatus" in response.text
+    assert "task-parallel-meta" in response.text
     assert "startWorkItemTask" in response.text
     assert "loadLogs" in response.text
     assert "/diagnostics/logs" in response.text

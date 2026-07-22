@@ -686,6 +686,19 @@ class TaskDependencyRecord:
 
 
 @dataclass(frozen=True)
+class TaskParallelStatusRecord:
+    work_item_id: str
+    plan_id: str
+    work_package_id: str | None
+    package_title: str | None
+    wave_id: str | None
+    parallel_group: str | None
+    role: str | None
+    lane_size: int | None
+    is_parallel_candidate: bool
+
+
+@dataclass(frozen=True)
 class WorkItemExecutionPackageRecord:
     id: str
     work_item_id: str
@@ -10415,6 +10428,109 @@ class TaskRepository:
                 (*parameters, limit),
             ).fetchall()
         return [_task_from_row(row) for row in rows]
+
+    @staticmethod
+    def _work_package_id_from_materialization_key(materialization_key: str | None) -> str | None:
+        if not materialization_key or ":package:" not in materialization_key:
+            return None
+        return materialization_key.split(":package:", 1)[1].rsplit(":", 1)[0]
+
+    @staticmethod
+    def _role_from_link_type(link_type: str) -> str | None:
+        if link_type == "integration_task":
+            return "integration"
+        if link_type == "verification_task":
+            return "verification"
+        if link_type == "repair_task":
+            return "repair"
+        if link_type == "work_package_task":
+            return "implementation"
+        return None
+
+    def task_parallel_statuses(self, task_ids: list[str]) -> dict[str, TaskParallelStatusRecord]:
+        task_ids = list(dict.fromkeys(task_id for task_id in task_ids if task_id))
+        if not task_ids:
+            return {}
+        package_link_types = {"work_package_task", "integration_task", "verification_task", "repair_task"}
+        placeholders = ", ".join("?" for _ in task_ids)
+        with open_connection(self.sqlite_path) as connection:
+            link_rows = connection.execute(
+                f"""
+                SELECT * FROM work_item_task_links
+                WHERE task_id IN ({placeholders})
+                ORDER BY created_at ASC, id ASC
+                """,
+                tuple(task_ids),
+            ).fetchall()
+            links = [_work_item_task_link_from_row(row) for row in link_rows]
+            if not links:
+                return {}
+            plan_ids = list(dict.fromkeys(link.plan_id for link in links))
+            plan_placeholders = ", ".join("?" for _ in plan_ids)
+            package_rows = connection.execute(
+                f"""
+                SELECT * FROM work_item_execution_packages
+                WHERE plan_id IN ({plan_placeholders})
+                ORDER BY wave_id ASC, package_id ASC
+                """,
+                tuple(plan_ids),
+            ).fetchall()
+        packages = [_work_item_execution_package_from_row(row) for row in package_rows]
+        packages_by_key = {
+            (package.work_item_id, package.plan_id, package.package_id): package
+            for package in packages
+        }
+        packages_by_task = {
+            package.materialized_task_id: package
+            for package in packages
+            if package.materialized_task_id
+        }
+        lane_sizes: dict[tuple[str, str | None, str | None], int] = {}
+        for package in packages:
+            execution_hints = package.isolation_hints.get("executionPlan") if isinstance(package.isolation_hints, dict) else None
+            parallel_group = execution_hints.get("parallelGroup") if isinstance(execution_hints, dict) else None
+            key = (package.plan_id, package.wave_id, parallel_group)
+            lane_sizes[key] = lane_sizes.get(key, 0) + 1
+
+        selected_links: dict[str, WorkItemTaskLinkRecord] = {}
+        for link in links:
+            current = selected_links.get(link.task_id)
+            if current is None:
+                selected_links[link.task_id] = link
+                continue
+            current_is_package = current.link_type in package_link_types
+            link_is_package = link.link_type in package_link_types
+            if link_is_package and not current_is_package:
+                selected_links[link.task_id] = link
+
+        statuses: dict[str, TaskParallelStatusRecord] = {}
+        for task_id, link in selected_links.items():
+            package_id = self._work_package_id_from_materialization_key(link.materialization_key)
+            package = None
+            if package_id:
+                package = packages_by_key.get((link.work_item_id, link.plan_id, package_id))
+            if package is None:
+                package = packages_by_task.get(task_id)
+                if package is not None:
+                    package_id = package.package_id
+            if package is None:
+                continue
+            execution_hints = package.isolation_hints.get("executionPlan") if isinstance(package.isolation_hints, dict) else None
+            parallel_group = execution_hints.get("parallelGroup") if isinstance(execution_hints, dict) else None
+            lane_size = lane_sizes.get((package.plan_id, package.wave_id, parallel_group), 1)
+            normalized_group = str(parallel_group or "").lower()
+            statuses[task_id] = TaskParallelStatusRecord(
+                work_item_id=link.work_item_id,
+                plan_id=link.plan_id,
+                work_package_id=package_id,
+                package_title=package.title,
+                wave_id=package.wave_id,
+                parallel_group=parallel_group,
+                role=package.role or self._role_from_link_type(link.link_type),
+                lane_size=lane_size,
+                is_parallel_candidate=lane_size > 1 and normalized_group not in {"", "ungrouped", "unassigned"},
+            )
+        return statuses
 
     def create_backlog_item(
         self,
