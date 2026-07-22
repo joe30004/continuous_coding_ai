@@ -399,7 +399,12 @@ def to_work_item_task_link_response(link) -> WorkItemTaskLinkResponse:
     )
 
 
-def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanResponse:
+def to_materialize_work_item_plan_response(
+    result,
+    *,
+    execution=None,
+    auto_start_error: dict[str, Any] | None = None,
+) -> MaterializeWorkItemPlanResponse:
     return MaterializeWorkItemPlanResponse(
         status="materialized" if result.created else "already_materialized",
         message=(
@@ -433,6 +438,8 @@ def to_materialize_work_item_plan_response(result) -> MaterializeWorkItemPlanRes
             }
             for dependency in result.task_dependencies
         ],
+        execution=to_work_item_plan_execution_response(execution) if execution is not None else None,
+        auto_start_error=auto_start_error,
     )
 
 
@@ -468,6 +475,72 @@ def _workflow_run_id_from_handle(handle: object) -> str | None:
     execution = getattr(handle, "execution", None)
     value = getattr(execution, "run_id", None)
     return value if isinstance(value, str) and value else None
+
+
+async def _start_work_item_plan_execution_workflow(
+    *,
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: TaskRepository,
+    settings: Settings,
+    temporal_client: object,
+    mode: str = WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+    failure_policy: str = "fail_fast",
+    max_parallel: int | None = None,
+    force_restart: bool = False,
+):
+    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}"
+    try:
+        execution = repository.start_work_item_plan_execution_run(
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            mode=mode,
+            workflow_id=workflow_id,
+            failure_policy=failure_policy,
+            max_parallel=max_parallel,
+            force_new_attempt=force_restart,
+        )
+        options = {
+            "workflow_id": workflow_id,
+            "mode": mode,
+            "failure_policy": failure_policy,
+            "max_parallel": max_parallel,
+            "force_new_attempt": force_restart,
+        }
+        try:
+            handle = await temporal_client.start_workflow(
+                WorkItemPlanExecutionWorkflow.run,
+                project_id,
+                work_item_id,
+                plan_id,
+                options,
+                id=workflow_id,
+                task_queue=settings.temporal_task_queue,
+            )
+        except Exception as exc:  # noqa: BLE001 - support fake clients and Temporal already-started variants.
+            if exc.__class__.__name__ != "WorkflowAlreadyStartedError":
+                repository.fail_work_item_plan_execution_run(
+                    work_item_id,
+                    plan_id,
+                    error={"reason": str(exc)},
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=f"Failed to start plan execution workflow: {exc}",
+                ) from exc
+        else:
+            execution = repository.mark_work_item_plan_execution_running(
+                work_item_id,
+                plan_id,
+                workflow_id=workflow_id,
+                workflow_run_id=_workflow_run_id_from_handle(handle),
+            ) or execution
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return execution
 
 
 def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedPlanResponse:
@@ -2870,6 +2943,11 @@ def ui() -> str:
               <select id="task-pipeline-workflow-c-select" data-task-pipeline-stage="3"></select>
             </label>
           </div>
+          <label class="checkbox-label">
+            <input id="task-auto-start" type="checkbox">
+            <span>创建后自动启动</span>
+          </label>
+          <p class="muted">自动启动会在创建成功后立即进入执行流程；并行数仅适用于 WorkItem 物化后的批量执行。</p>
           <div class="row">
             <button id="cancel-task-create-dialog" class="secondary" type="button">取消</button>
             <button type="submit">创建任务</button>
@@ -6963,6 +7041,23 @@ def ui() -> str:
       return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task';
     }
 
+    function workItemMaterializationAutoStart() {
+      return Boolean(document.querySelector('#work-item-materialization-auto-start')?.checked);
+    }
+
+    function workItemMaterializationMaxParallel() {
+      const value = document.querySelector('#work-item-materialization-max-parallel')?.value;
+      const parsed = Number.parseInt(value || '', 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+    }
+
+    function updateWorkItemMaterializationAutoStartFields() {
+      const checkbox = document.querySelector('#work-item-materialization-auto-start');
+      const maxParallel = document.querySelector('#work-item-materialization-max-parallel');
+      if (!checkbox || !maxParallel) return;
+      maxParallel.disabled = checkbox.disabled || !checkbox.checked;
+    }
+
     function closePlanningEventSource() {
       if (state.planningEventSource) {
         state.planningEventSource.close();
@@ -7355,6 +7450,14 @@ def ui() -> str:
                   <option value="execution_plan">execution_plan</option>
                 </select>
               </label>
+              <label class="checkbox-label">
+                <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
+                <span>物化后自动执行</span>
+              </label>
+              <label>并行数
+                <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="例如：2" ${planDisabled} disabled>
+              </label>
+              <p class="muted">自动执行会启动当前 Plan 的执行工作流，并按依赖、资源锁和并发限制持续启动 CREATED 且 ready 的任务。</p>
               <div class="work-item-action-bar">
                 <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
                 <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
@@ -7365,6 +7468,7 @@ def ui() -> str:
           ${planId ? '' : '<p class="muted">请先生成 Plan，再进行审批或物化。</p>'}
         </section>
       `;
+      updateWorkItemMaterializationAutoStartFields();
     }
 
     function renderWorkItemOpenQuestions(plan) {
@@ -8462,12 +8566,31 @@ def ui() -> str:
             showMessage(`物化预览失败：${error.message}`, workItemMutationMessageKind(error));
           }
         } else if (action === 'materialize-plan') {
+          const autoStart = workItemMaterializationAutoStart();
+          const maxParallel = workItemMaterializationMaxParallel();
+          if (autoStart && !maxParallel) {
+            showMessage('请填写自动执行的并行数。', 'warn');
+            return;
+          }
           if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;
+          const payload = {
+            mode: materializationMode,
+            require_preview_accepted: false,
+            autoStart,
+          };
+          if (autoStart) payload.maxParallel = maxParallel;
           const result = await api(`${base}/plans/${encodedPlanId}/materialize`, {
             method: 'POST',
-            body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
+            body: JSON.stringify(payload),
           });
-          showMessage(`${result.message} Tasks: ${(result.task_ids || []).join(', ') || 'none'}`, 'ok');
+          const taskLabel = (result.task_ids || []).join(', ') || 'none';
+          if (result.autoStartError) {
+            showMessage(`${result.message} Tasks: ${taskLabel}。自动执行启动失败：${result.autoStartError.reason || '未知错误'}`, 'warn');
+          } else if (result.execution) {
+            showMessage(`${result.message} Tasks: ${taskLabel}。自动执行已启动（${result.execution.status}，并行数 ${result.execution.maxParallel || '-'}）。`, 'ok');
+          } else {
+            showMessage(`${result.message} Tasks: ${taskLabel}`, 'ok');
+          }
           await refreshSelectedWorkItemAfterMutation();
         }
       } catch (error) {
@@ -8561,6 +8684,12 @@ def ui() -> str:
       event.preventDefault();
       event.stopPropagation();
       runWorkItemAction(button.dataset.workItemAction);
+    }
+
+    function handleWorkItemActionsChange(event) {
+      if (event.target.matches('#work-item-materialization-auto-start')) {
+        updateWorkItemMaterializationAutoStartFields();
+      }
     }
 
     async function startWorkItemTask(taskId) {
@@ -9801,7 +9930,8 @@ def ui() -> str:
       const title = document.querySelector('#task-title').value.trim();
       const description = document.querySelector('#task-description').value.trim();
       const executionMode = document.querySelector('#task-execution-mode').value;
-      const payload = { title, description };
+      const autoStart = Boolean(document.querySelector('#task-auto-start')?.checked);
+      const payload = { title, description, autoStart };
       if (executionMode === 'pipeline') {
         const stageSelectors = Array.from(document.querySelectorAll('[data-task-pipeline-stage]'));
         const steps = stageSelectors.map((select, index) => {
@@ -9833,7 +9963,8 @@ def ui() -> str:
         });
         event.target.reset();
         closeTaskCreateDialog();
-        showMessage(`已创建任务：${task.title}`, 'ok');
+        const started = autoStart && task.status !== 'CREATED';
+        showMessage(started ? `已创建并启动任务：${task.title}（${task.status}）` : `已创建任务：${task.title}`, 'ok');
         await loadBoard();
         await selectTask(task.id);
       } catch (error) {
@@ -10339,6 +10470,7 @@ def ui() -> str:
         navigateWorkItemSubview(link.dataset.workItemSubview);
       });
       bindRequired('#work-item-actions', 'click', handleWorkItemActionsClick);
+      bindRequired('#work-item-actions', 'change', handleWorkItemActionsChange);
       bindRequired('#work-item-plan-detail', 'click', handleWorkItemPlanDetailClick);
       bindRequired('#work-item-plan-approvals', 'click', handleWorkItemApprovalsClick);
       bindRequired('#work-item-materialized-tasks', 'click', handleWorkItemMaterializedTasksClick);
@@ -11849,11 +11981,13 @@ def preview_project_work_item_plan_materialization(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/materialize",
     response_model=MaterializeWorkItemPlanResponse,
 )
-def materialize_project_work_item_plan(
+async def materialize_project_work_item_plan(
     project_id: str,
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
     request: Annotated[MaterializeWorkItemPlanRequest | None, Body()] = None,
 ) -> MaterializeWorkItemPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
@@ -11875,7 +12009,27 @@ def materialize_project_work_item_plan(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-    return to_materialize_work_item_plan_response(result)
+
+    execution = None
+    auto_start_error = None
+    if request.auto_start:
+        try:
+            execution = await _start_work_item_plan_execution_workflow(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                repository=repository,
+                settings=settings,
+                temporal_client=temporal_client,
+                max_parallel=request.max_parallel,
+            )
+        except HTTPException as exc:
+            auto_start_error = {"statusCode": exc.status_code, "reason": str(exc.detail)}
+    return to_materialize_work_item_plan_response(
+        result,
+        execution=execution,
+        auto_start_error=auto_start_error,
+    )
 
 
 @router.post(
@@ -11893,56 +12047,18 @@ async def start_project_work_item_plan_execution(
 ) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or WorkItemPlanExecutionStartRequest()
-    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}"
-    try:
-        execution = repository.start_work_item_plan_execution_run(
-            work_item_id=work_item_id,
-            plan_id=plan_id,
-            mode=request.mode,
-            workflow_id=workflow_id,
-            failure_policy=request.failure_policy,
-            max_parallel=request.max_parallel,
-            force_new_attempt=request.force_restart,
-        )
-        options = {
-            "workflow_id": workflow_id,
-            "mode": request.mode,
-            "failure_policy": request.failure_policy,
-            "max_parallel": request.max_parallel,
-            "force_new_attempt": request.force_restart,
-        }
-        try:
-            handle = await temporal_client.start_workflow(
-                WorkItemPlanExecutionWorkflow.run,
-                project_id,
-                work_item_id,
-                plan_id,
-                options,
-                id=workflow_id,
-                task_queue=settings.temporal_task_queue,
-            )
-        except Exception as exc:  # noqa: BLE001 - support fake clients and Temporal already-started variants.
-            if exc.__class__.__name__ != "WorkflowAlreadyStartedError":
-                repository.fail_work_item_plan_execution_run(
-                    work_item_id,
-                    plan_id,
-                    error={"reason": str(exc)},
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to start plan execution workflow: {exc}",
-                ) from exc
-        else:
-            execution = repository.mark_work_item_plan_execution_running(
-                work_item_id,
-                plan_id,
-                workflow_id=workflow_id,
-                workflow_run_id=_workflow_run_id_from_handle(handle),
-            ) or execution
-    except WorkItemPlanNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except WorkItemPlanConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    execution = await _start_work_item_plan_execution_workflow(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=settings,
+        temporal_client=temporal_client,
+        mode=request.mode,
+        failure_policy=request.failure_policy,
+        max_parallel=request.max_parallel,
+        force_restart=request.force_restart,
+    )
     return to_work_item_plan_execution_response(execution)
 
 
@@ -13015,10 +13131,12 @@ async def fire_project_automation_rule(
     response_model=TaskResponse,
     status_code=status.HTTP_201_CREATED,
 )
-def create_project_task(
+async def create_project_task(
     project_id: str,
     request: CreateTaskRequest,
     repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
 ) -> TaskResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -13040,6 +13158,22 @@ def create_project_task(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if request.auto_start:
+        try:
+            await start_existing_task_workflow(
+                task_id=task.id,
+                repository=repository,
+                settings=settings,
+                temporal_client=temporal_client,
+            )
+        except TaskStartNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except TaskStartConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except TaskStartTemporalError as exc:
+            raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+        task = repository.get_task(task.id) or task
     return to_task_response(task)
 
 

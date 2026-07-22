@@ -465,6 +465,21 @@ class MaterializeWorkItemPlanRequest(BaseModel):
 
     mode: Literal["single_pipeline_task", "multi_task", "execution_plan"] = "multi_task"
     require_preview_accepted: bool = Field(default=False, alias="requirePreviewAccepted")
+    auto_start: bool = False
+    max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_auto_start_alias(cls, data: object) -> object:
+        if isinstance(data, dict) and "autoStart" in data and "auto_start" not in data:
+            return {**data, "auto_start": data["autoStart"]}
+        return data
+
+    @model_validator(mode="after")
+    def ensure_parallel_requires_auto_start(self) -> MaterializeWorkItemPlanRequest:
+        if self.max_parallel is not None and not self.auto_start:
+            raise ValueError("maxParallel requires autoStart")
+        return self
 
 
 class MaterializedTaskResponse(BaseModel):
@@ -522,6 +537,8 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     links: list[WorkItemTaskLinkResponse]
     created_tasks: list[MaterializedTaskResponse] = Field(default_factory=list, alias="createdTasks")
     dependencies: list[MaterializedDependencyResponse] = Field(default_factory=list)
+    execution: WorkItemPlanExecutionRunResponse | None = None
+    auto_start_error: dict[str, Any] | None = Field(default=None, alias="autoStartError")
 
 
 class StartReadyMaterializedPlanRequest(BaseModel):
@@ -824,11 +841,21 @@ class CreateTaskPipelineRequest(BaseModel):
 
 
 class CreateTaskRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     title: str = Field(min_length=1, max_length=200)
     description: str = Field(min_length=1)
     workflow_id: str | None = Field(default=None, min_length=1, max_length=200)
     workflow_version: str | int | None = None
     pipeline: CreateTaskPipelineRequest | None = None
+    auto_start: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_auto_start_alias(cls, data: object) -> object:
+        if isinstance(data, dict) and "autoStart" in data and "auto_start" not in data:
+            return {**data, "auto_start": data["autoStart"]}
+        return data
 
     @model_validator(mode="after")
     def ensure_workflow_or_pipeline(self) -> CreateTaskRequest:

@@ -36,7 +36,7 @@ from app.main import create_app
 from app.services import task_starter
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app import client as temporal_client_module
-from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow
+from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
 
@@ -258,6 +258,70 @@ def create_project_task(
     assert response.status_code == 201
     return project, response.json()
 
+
+def test_create_project_task_does_not_auto_start_by_default(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post(
+        "/projects",
+        json={"name": "Manual Project", "repo_path": "/repo/manual"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Manual task", "description": "Create only"},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == TASK_STATUS_CREATED
+    assert body["workflow_id"] is None
+    assert temporal.calls == []
+
+
+def test_create_project_task_auto_start_starts_task(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post(
+        "/projects",
+        json={"name": "Auto Project", "repo_path": "/repo/auto"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Auto task", "description": "Create and start", "autoStart": True},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["status"] == TASK_STATUS_QUEUED
+    assert body["workflow_id"] == f"task-{body['id']}"
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is TaskWorkflow.run
+    assert args[1] == body["id"]
+    assert kwargs["id"] == f"task-{body['id']}"
+
+
+def test_create_project_task_auto_start_temporal_failure_keeps_created_task(sqlite_path):
+    temporal = RecordingTemporalClient(exc=RuntimeError("temporal unavailable"))
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal)
+    project = client.post(
+        "/projects",
+        json={"name": "Auto Fail Project", "repo_path": "/repo/auto-fail"},
+    ).json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Auto fail", "description": "Create then fail start", "autoStart": True},
+    )
+
+    assert response.status_code == 503
+    assert "Failed to start Temporal workflow" in response.json()["detail"]
+    tasks = TaskRepository(sqlite_path).list_tasks(project_id=project["id"])
+    assert len(tasks) == 1
+    assert tasks[0].title == "Auto fail"
+    assert tasks[0].status == TASK_STATUS_RETRY_LATER
 
 
 def _decode_sse_events(text: str) -> list[dict]:
@@ -713,6 +777,67 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     repeat = repeat_response.json()
     assert repeat["status"] == "already_materialized"
     assert repeat["task_ids"] == materialized["task_ids"]
+
+
+def test_project_work_item_plan_materialize_auto_start_starts_parent_execution(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Materialize Auto Project", "repo_path": "/repo/materialize-auto"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement materialize auto start", "description": "Create tasks and execute."},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"autoStart": True, "maxParallel": 2},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "materialized"
+    assert body["task_ids"]
+    assert body["execution"]["maxParallel"] == 2
+    assert body["autoStartError"] is None
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[1:4] == (project["id"], work_item["id"], plan_id)
+    assert args[4]["max_parallel"] == 2
+    assert kwargs["id"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+
+
+def test_project_work_item_plan_materialize_rejects_max_parallel_without_auto_start(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+
+    response = client.post(
+        "/projects/project/work-items/work-item/plans/plan/materialize",
+        json={"maxParallel": 2},
+    )
+
+    assert response.status_code == 422
+
+
+def test_project_work_item_plan_materialize_rejects_invalid_max_parallel(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+
+    response = client.post(
+        "/projects/project/work-items/work-item/plans/plan/materialize",
+        json={"autoStart": True, "maxParallel": 0},
+    )
+
+    assert response.status_code == 422
 
 
 def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sqlite_path):
