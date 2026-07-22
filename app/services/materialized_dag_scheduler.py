@@ -16,7 +16,10 @@ from app.db.repository import (
     TaskRecord,
     TaskRepository,
 )
-from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.platform_nodes.runtime_limits import (
+    resolve_runtime_limits,
+    resolve_task_execution_concurrency,
+)
 from app.services.task_starter import (
     TaskStartConflictError,
     TaskStartError,
@@ -30,6 +33,7 @@ from app.workflows.isolation import (
     normalize_materialized_execution_hints,
     resource_lock_specs_conflict,
     resource_locks_for_isolation_plan,
+    task_execution_bucket_for_materialized_hints,
 )
 
 REASON_UNSATISFIED_DEPENDENCY = "unsatisfied_dependency"
@@ -43,6 +47,10 @@ REASON_RESOURCE_LOCK_CONFLICT = "resource_lock_conflict"
 REASON_PREDICTED_RESOURCE_CONFLICT = "predicted_resource_conflict"
 REASON_HUMAN_GATE_REQUIRED = "human_gate_required"
 REASON_BLOCKED_BY_RESOURCE_LOCK = "blocked_by_resource_lock"
+REASON_PROJECT_TASK_CAPACITY_FULL = "project_task_capacity_full"
+REASON_WORK_ITEM_TASK_CAPACITY_FULL = "work_item_task_capacity_full"
+REASON_CODE_CAPACITY_FULL = "code_capacity_full"
+REASON_DOC_TEST_CAPACITY_FULL = "doc_test_capacity_full"
 
 
 class StartMaterializedPlanNotFoundError(TaskStartError):
@@ -87,6 +95,25 @@ class SkippedMaterializedTask:
 
 
 @dataclass(frozen=True)
+class TaskExecutionCapacityLimits:
+    requested_max_parallel: int | None = None
+    plan_max_parallelism: int | None = None
+    max_running_tasks_per_project: int | None = None
+    max_running_tasks_per_work_item: int | None = None
+    max_code_tasks_per_project: int | None = None
+    max_doc_test_tasks_per_project: int | None = None
+    effective_capacity: int | None = None
+
+
+@dataclass(frozen=True)
+class TaskExecutionActiveCounts:
+    project: int = 0
+    work_item: int = 0
+    code: int = 0
+    docs_tests: int = 0
+
+
+@dataclass(frozen=True)
 class MaterializedPlanReadySelection:
     work_item_id: str
     plan_id: str
@@ -99,6 +126,8 @@ class MaterializedPlanReadySelection:
     capacity: int | None = None
     predicted_conflicts: list[PredictedConflict] = field(default_factory=list)
     remaining_ready_count: int = 0
+    limits: TaskExecutionCapacityLimits = field(default_factory=TaskExecutionCapacityLimits)
+    active_counts: TaskExecutionActiveCounts = field(default_factory=TaskExecutionActiveCounts)
 
 
 @dataclass(frozen=True)
@@ -114,6 +143,8 @@ class StartMaterializedPlanResult:
     capacity: int | None = None
     predicted_conflicts: list[PredictedConflict] = field(default_factory=list)
     remaining_ready_count: int = 0
+    limits: TaskExecutionCapacityLimits = field(default_factory=TaskExecutionCapacityLimits)
+    active_counts: TaskExecutionActiveCounts = field(default_factory=TaskExecutionActiveCounts)
     dry_run: bool = False
 
 
@@ -212,6 +243,34 @@ def _selected_lock_conflict(
     return None
 
 
+def _positive_int(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _plan_max_parallelism(context: object) -> int | None:
+    current_plan = getattr(context, "current_plan", None)
+    raw_plan = getattr(current_plan, "raw_plan", None) or {}
+    execution_plan = raw_plan.get("executionPlan") if isinstance(raw_plan, dict) else None
+    if not isinstance(execution_plan, dict):
+        return None
+    return _positive_int(execution_plan.get("maxParallelism"))
+
+
+def _remaining(limit: int | None, active: int) -> int | None:
+    return None if limit is None else max(limit - active, 0)
+
+
+def _min_non_null(values: list[int | None]) -> int | None:
+    present = [value for value in values if value is not None]
+    return min(present) if present else None
+
+
 def select_ready_materialized_work_item_tasks(
     *,
     project_id: str,
@@ -240,7 +299,38 @@ def select_ready_materialized_work_item_tasks(
         requested_max_parallel=max_parallel,
     )
     active_count = repository.count_active_materialized_plan_tasks(work_item_id, plan_id)
-    capacity = None if effective_max_parallel is None else max(effective_max_parallel - active_count, 0)
+    runtime_limits = resolve_runtime_limits(settings)
+    concurrency = resolve_task_execution_concurrency(runtime_limits)
+    active_project_count = repository.count_active_tasks_for_project(project_id)
+    active_work_item_count = repository.count_active_tasks_for_work_item(work_item_id)
+    active_bucket_counts = repository.count_active_task_buckets_for_project(project_id)
+    plan_max_parallelism = _plan_max_parallelism(context)
+    project_remaining = _remaining(concurrency.max_running_tasks_per_project, active_project_count)
+    work_item_remaining = _remaining(concurrency.max_running_tasks_per_work_item, active_work_item_count)
+    code_remaining = _remaining(concurrency.max_code_tasks_per_project, active_bucket_counts.get("code", 0))
+    doc_test_remaining = _remaining(
+        concurrency.max_doc_test_tasks_per_project,
+        active_bucket_counts.get("docs_tests", 0),
+    )
+    legacy_remaining = _remaining(effective_max_parallel, active_count)
+    capacity = _min_non_null(
+        [project_remaining, work_item_remaining, code_remaining, doc_test_remaining, legacy_remaining]
+    )
+    limits = TaskExecutionCapacityLimits(
+        requested_max_parallel=max_parallel,
+        plan_max_parallelism=plan_max_parallelism,
+        max_running_tasks_per_project=concurrency.max_running_tasks_per_project,
+        max_running_tasks_per_work_item=concurrency.max_running_tasks_per_work_item,
+        max_code_tasks_per_project=concurrency.max_code_tasks_per_project,
+        max_doc_test_tasks_per_project=concurrency.max_doc_test_tasks_per_project,
+        effective_capacity=capacity,
+    )
+    active_counts = TaskExecutionActiveCounts(
+        project=active_project_count,
+        work_item=active_work_item_count,
+        code=active_bucket_counts.get("code", 0),
+        docs_tests=active_bucket_counts.get("docs_tests", 0),
+    )
     pending_gate_stages = repository.list_pending_required_work_item_plan_human_gates(
         work_item_id,
         plan_id,
@@ -261,6 +351,8 @@ def select_ready_materialized_work_item_tasks(
             effective_max_parallel=effective_max_parallel,
             active_count=active_count,
             capacity=capacity,
+            limits=limits,
+            active_counts=active_counts,
         )
     spec_freeze_status = repository.get_work_item_plan_spec_freeze_status(work_item_id, plan_id)
 
@@ -271,6 +363,10 @@ def select_ready_materialized_work_item_tasks(
     selected_locks: list[tuple[str, list[dict[str, Any]]]] = []
     predicted_conflicts: list[PredictedConflict] = []
     deferred_ready_count = 0
+    selected_project_count = 0
+    selected_work_item_count = 0
+    selected_code_count = 0
+    selected_doc_test_count = 0
 
     for record in readiness:
         task = record.task
@@ -293,9 +389,21 @@ def select_ready_materialized_work_item_tasks(
         if hints and bool(hints.get("humanGateRequired")) and not _task_is_phase06_artifact(hints):
             blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
             continue
-        if capacity is not None and len(selected_task_ids) >= capacity:
+        bucket = task_execution_bucket_for_materialized_hints(hints)
+        capacity_reason = None
+        if project_remaining is not None and selected_project_count >= project_remaining:
+            capacity_reason = REASON_PROJECT_TASK_CAPACITY_FULL
+        elif work_item_remaining is not None and selected_work_item_count >= work_item_remaining:
+            capacity_reason = REASON_WORK_ITEM_TASK_CAPACITY_FULL
+        elif bucket == "code" and code_remaining is not None and selected_code_count >= code_remaining:
+            capacity_reason = REASON_CODE_CAPACITY_FULL
+        elif bucket == "docs_tests" and doc_test_remaining is not None and selected_doc_test_count >= doc_test_remaining:
+            capacity_reason = REASON_DOC_TEST_CAPACITY_FULL
+        elif legacy_remaining is not None and len(selected_task_ids) >= legacy_remaining:
+            capacity_reason = REASON_PARALLELISM_LIMIT_REACHED
+        if capacity_reason is not None:
             deferred_ready_count += 1
-            blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_PARALLELISM_LIMIT_REACHED))
+            blocked.append(BlockedMaterializedTask(task_id=task.id, reason=capacity_reason))
             continue
         active_conflict = _active_lock_conflict(locks, active_resource_locks)
         if active_conflict is not None:
@@ -342,6 +450,12 @@ def select_ready_materialized_work_item_tasks(
             continue
         selected_task_ids.append(task.id)
         selected_locks.append((task.id, locks))
+        selected_project_count += 1
+        selected_work_item_count += 1
+        if bucket == "code":
+            selected_code_count += 1
+        elif bucket == "docs_tests":
+            selected_doc_test_count += 1
 
     return MaterializedPlanReadySelection(
         work_item_id=work_item_id,
@@ -355,6 +469,8 @@ def select_ready_materialized_work_item_tasks(
         capacity=capacity,
         predicted_conflicts=predicted_conflicts,
         remaining_ready_count=deferred_ready_count,
+        limits=limits,
+        active_counts=active_counts,
     )
 
 
@@ -403,6 +519,8 @@ async def start_ready_materialized_work_item_tasks(
             capacity=selection.capacity,
             predicted_conflicts=selection.predicted_conflicts,
             remaining_ready_count=selection.remaining_ready_count,
+            limits=selection.limits,
+            active_counts=selection.active_counts,
             dry_run=True,
         )
 
@@ -464,5 +582,7 @@ async def start_ready_materialized_work_item_tasks(
         capacity=selection.capacity,
         predicted_conflicts=selection.predicted_conflicts,
         remaining_ready_count=selection.remaining_ready_count,
+        limits=selection.limits,
+        active_counts=selection.active_counts,
         dry_run=False,
     )

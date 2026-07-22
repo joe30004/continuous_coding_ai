@@ -609,6 +609,27 @@ class PredictedMaterializedTaskConflictResponse(BaseModel):
     reason: str
 
 
+class StartReadyMaterializedPlanLimitsResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    requested_max_parallel: int | None = Field(default=None, alias="requestedMaxParallel")
+    plan_max_parallelism: int | None = Field(default=None, alias="planMaxParallelism")
+    max_running_tasks_per_project: int | None = Field(default=None, alias="maxRunningTasksPerProject")
+    max_running_tasks_per_work_item: int | None = Field(default=None, alias="maxRunningTasksPerWorkItem")
+    max_code_tasks_per_project: int | None = Field(default=None, alias="maxCodeTasksPerProject")
+    max_doc_test_tasks_per_project: int | None = Field(default=None, alias="maxDocTestTasksPerProject")
+    effective_capacity: int | None = Field(default=None, alias="effectiveCapacity")
+
+
+class StartReadyMaterializedPlanActiveCountsResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    project: int = 0
+    work_item: int = Field(default=0, alias="workItem")
+    code: int = 0
+    docs_tests: int = Field(default=0, alias="docsTests")
+
+
 class StartReadyMaterializedPlanResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -623,6 +644,13 @@ class StartReadyMaterializedPlanResponse(BaseModel):
     effective_max_parallel: int | None = Field(default=None, alias="effectiveMaxParallel")
     active_count: int = Field(default=0, alias="activeCount")
     capacity: int | None = None
+    limits: StartReadyMaterializedPlanLimitsResponse = Field(
+        default_factory=StartReadyMaterializedPlanLimitsResponse
+    )
+    active_counts: StartReadyMaterializedPlanActiveCountsResponse = Field(
+        default_factory=StartReadyMaterializedPlanActiveCountsResponse,
+        alias="activeCounts",
+    )
     predicted_conflicts: list[PredictedMaterializedTaskConflictResponse] = Field(
         default_factory=list,
         alias="predictedConflicts",
@@ -695,6 +723,17 @@ class WorkItemOverviewResponse(BaseModel):
     next_action: str
     scheduling_signal: PlanningSchedulingSignalResponse | None = None
     recovery_actions: list[WorkItemRecoveryActionResponse] = Field(default_factory=list)
+
+
+class WorkItemListSummaryResponse(BaseModel):
+    work_item: WorkItemResponse
+    current_plan: WorkItemPlanSummaryResponse | None = None
+    progress: WorkItemProgressSummaryResponse | None = None
+    next_action: str | None = None
+    open_risk_count: int = 0
+    blocking_approval_count: int = 0
+    failed_task_count: int = 0
+    active_lock_count: int = 0
 
 
 class WorkItemPlanStepStatusResponse(BaseModel):
@@ -1446,6 +1485,19 @@ class RuntimeLimitsIsolationConcurrency(BaseModel):
     max_doc_test_tasks_per_project: int = Field(default=2, ge=1, le=50)
 
 
+class RuntimeLimitsTaskExecutionConcurrency(BaseModel):
+    max_running_tasks_per_project: int = Field(default=3, ge=1, le=100)
+    max_running_tasks_per_work_item: int = Field(default=2, ge=1, le=100)
+    max_code_tasks_per_project: int = Field(default=1, ge=1, le=20)
+    max_doc_test_tasks_per_project: int = Field(default=2, ge=1, le=50)
+
+
+class RuntimeLimitsTaskExecution(BaseModel):
+    concurrency: RuntimeLimitsTaskExecutionConcurrency = Field(
+        default_factory=RuntimeLimitsTaskExecutionConcurrency
+    )
+
+
 class RuntimeLimitsIsolationLocks(BaseModel):
     exclusive_capabilities: list[RuntimeLimitCapabilityName] = Field(
         default_factory=lambda: [
@@ -1496,6 +1548,7 @@ class RuntimeLimitsIsolation(BaseModel):
 class RuntimeLimitsValues(BaseModel):
     agent_backend_timeout_seconds: int = Field(ge=1, le=3600)
     task_graph_activity_timeout_seconds: int = Field(ge=1, le=3600)
+    task_execution: RuntimeLimitsTaskExecution = Field(default_factory=RuntimeLimitsTaskExecution)
     code_task_isolation: RuntimeLimitsIsolation = Field(default_factory=RuntimeLimitsIsolation)
 
 

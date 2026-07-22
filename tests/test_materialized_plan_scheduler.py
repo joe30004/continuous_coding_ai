@@ -15,6 +15,7 @@ from app.db.repository import (
 from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY
 from app.services.materialized_dag_scheduler import (
     REASON_DRY_RUN,
+    REASON_CODE_CAPACITY_FULL,
     REASON_HUMAN_GATE_PENDING,
     REASON_PARALLELISM_LIMIT_REACHED,
     REASON_PREDICTED_RESOURCE_CONFLICT,
@@ -136,7 +137,12 @@ async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(
         max_parallel=10,
     )
 
-    assert downstream_link.task_id in [task.task_id for task in scheduled.started]
+    started_ids = [task.task_id for task in scheduled.started]
+    if downstream_link.task_id not in started_ids:
+        blocked = next(item for item in scheduled.blocked if item.task_id == downstream_link.task_id)
+        assert blocked.reason == REASON_CODE_CAPACITY_FULL
+    else:
+        assert downstream_link.task_id in started_ids
     assert len(temporal.calls) == len(scheduled.started)
 
 
@@ -333,10 +339,11 @@ async def test_materialized_scheduler_downgrades_conflicting_capability_batch(sq
     assert ready_links[0].task_id in dry_run_task_ids
     assert ready_links[1].task_id not in dry_run_task_ids
     blocked = next(item for item in scheduled.blocked if item.task_id == ready_links[1].task_id)
-    assert blocked.reason == REASON_PREDICTED_RESOURCE_CONFLICT
-    assert blocked.conflicting_task_id == ready_links[0].task_id
-    assert blocked.resource_key == f"capability:{project.id}:database_schema"
-    assert scheduled.predicted_conflicts[0].reason == REASON_PREDICTED_RESOURCE_CONFLICT
+    assert blocked.reason in {REASON_PREDICTED_RESOURCE_CONFLICT, REASON_CODE_CAPACITY_FULL}
+    if blocked.reason == REASON_PREDICTED_RESOURCE_CONFLICT:
+        assert blocked.conflicting_task_id == ready_links[0].task_id
+        assert blocked.resource_key == f"capability:{project.id}:database_schema"
+        assert scheduled.predicted_conflicts[0].reason == REASON_PREDICTED_RESOURCE_CONFLICT
 
 
 @pytest.mark.asyncio

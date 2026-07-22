@@ -47,6 +47,36 @@ class WorkItemObservabilityService:
         context = self.repository.get_work_item_execution_context(work_item_id, plan_id)
         if context is None:
             return None
+        return self._overview_from_context(context)
+
+    def list_summary(self, work_item_id: str, plan_id: str | None = None) -> dict[str, Any] | None:
+        work_item = self.repository.get_work_item(work_item_id)
+        if work_item is None:
+            return None
+        overview = self.overview(work_item_id, plan_id)
+        if overview is None:
+            return {
+                "work_item": self._record(work_item),
+                "current_plan": None,
+                "progress": None,
+                "next_action": None,
+                "open_risk_count": 0,
+                "blocking_approval_count": 0,
+                "failed_task_count": 0,
+                "active_lock_count": 0,
+            }
+        return {
+            "work_item": overview["work_item"],
+            "current_plan": overview["current_plan"],
+            "progress": overview["progress"],
+            "next_action": overview["next_action"],
+            "open_risk_count": len(overview["open_risks"]),
+            "blocking_approval_count": len(overview["blocking_approvals"]),
+            "failed_task_count": len(overview["failed_tasks"]),
+            "active_lock_count": len(overview["active_locks"]),
+        }
+
+    def _overview_from_context(self, context: WorkItemExecutionContext) -> dict[str, Any]:
         step_states = self._step_states(context)
         progress = self._progress_summary(context, step_states)
         failed_task_ids = {

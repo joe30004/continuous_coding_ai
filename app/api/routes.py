@@ -33,11 +33,11 @@ from app.api.schemas import (
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
     FireAutomationRuleRequest,
+    FullVerificationResponse,
     HumanGatePolicyConfigResponse,
     HumanGatePolicyConfigValues,
     HumanParticipationItemResponse,
     HumanParticipationResponse,
-    FullVerificationResponse,
     IntegrationCancelRequest,
     IntegrationRetryRequest,
     IntegrationRunResponse,
@@ -100,6 +100,7 @@ from app.api.schemas import (
     WorkItemDeliveryReportResponse,
     WorkItemExecutionMapResponse,
     WorkItemExecutionPlanResponse,
+    WorkItemListSummaryResponse,
     WorkItemOverviewResponse,
     WorkItemPatchApplyAttemptResponse,
     WorkItemPatchSetResponse,
@@ -114,8 +115,8 @@ from app.api.schemas import (
     WorkItemPlanStructureResponse,
     WorkItemPlanSummaryResponse,
     WorkItemRecoveryActionsResponse,
-    WorkItemSpecFreezeListResponse,
     WorkItemResponse,
+    WorkItemSpecFreezeListResponse,
     WorkItemTaskLinkResponse,
 )
 from app.config import Settings, get_settings
@@ -190,7 +191,11 @@ from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
-from app.temporal_app.workflows import IntegrationArbiterWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
+from app.temporal_app.workflows import (
+    IntegrationArbiterWorkflow,
+    TaskWorkflow,
+    WorkItemPlanExecutionWorkflow,
+)
 from app.work_item_human_gate_config import (
     default_human_gate_policy_config,
     read_human_gate_policy_config_text,
@@ -478,6 +483,8 @@ def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedP
         effective_max_parallel=result.effective_max_parallel,
         active_count=result.active_count,
         capacity=result.capacity,
+        limits=result.limits.__dict__,
+        active_counts=result.active_counts.__dict__,
         predicted_conflicts=[conflict.__dict__ for conflict in result.predicted_conflicts],
         dry_run=result.dry_run,
     )
@@ -1199,11 +1206,11 @@ def ui() -> str:
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .work-item-page-layout {
-      align-items: start;
+    .work-item-page-view[hidden] { display: none; }
+    .work-item-list-view,
+    .work-item-detail-view {
       display: grid;
       gap: 0.95rem;
-      grid-template-columns: minmax(360px, 0.42fr) minmax(0, 1fr);
     }
     .work-item-page-actions {
       align-items: end;
@@ -1215,11 +1222,18 @@ def ui() -> str:
     .work-item-page-actions label { min-width: 220px; }
     .work-item-list-panel,
     .work-item-detail-panel { align-self: start; }
+    .work-item-detail-toolbar {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.55rem;
+      justify-content: space-between;
+    }
     .work-item-toolbar {
       align-items: end;
       display: grid;
       gap: 0.65rem;
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(220px, 1fr) minmax(160px, 0.35fr) minmax(160px, 0.35fr) auto;
     }
     .work-item-toolbar button { justify-self: start; }
     .work-item-filter-summary {
@@ -1229,14 +1243,16 @@ def ui() -> str:
       gap: 0.45rem;
       justify-content: space-between;
     }
-    .workflow-definition-table--work-items { min-width: 720px; }
-    .work-item-title-cell { min-width: 0; }
+    .workflow-definition-table--work-items { min-width: 1180px; }
+    .work-item-title-cell { min-width: 0; width: 24%; }
     .work-item-title-cell strong { margin-bottom: 0.18rem; }
     .work-item-row { cursor: pointer; }
-    .work-item-plan-cell { width: 12%; }
-    .work-item-status-cell { width: 12%; }
-    .work-item-time-cell { width: 15%; }
-    .work-item-id-cell { width: 16%; }
+    .work-item-plan-cell { width: 11%; }
+    .work-item-status-cell { width: 11%; }
+    .work-item-progress-cell { width: 17%; }
+    .work-item-signal-cell { width: 18%; }
+    .work-item-time-cell { width: 11%; }
+    .work-item-id-cell { width: 8%; }
     .work-item-card-list {
       display: grid;
       gap: 0.6rem;
@@ -1373,6 +1389,12 @@ def ui() -> str:
       gap: 0.45rem;
       margin-top: -0.15rem;
     }
+    .secondary-link {
+      color: var(--primary);
+      font-weight: 750;
+      text-decoration: none;
+    }
+    .secondary-link:hover { text-decoration: underline; }
     .work-item-subnav-link {
       background: #f8fafc;
       border: 1px solid var(--border);
@@ -1876,7 +1898,6 @@ def ui() -> str:
       .app-shell.sidebar-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
       .grid,
       .workflow-dag-editor,
-      .work-item-page-layout,
       .task-page-layout { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
       .task-board { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
@@ -2376,7 +2397,7 @@ def ui() -> str:
             <div>
               <h3>Runtime Limits</h3>
               <p class="muted">
-                配置 Claude / Agent backend 默认执行时长与 Temporal task graph activity 单次尝试超时。
+                配置 Claude / Agent backend 默认执行时长、Temporal task graph activity 超时，以及 Task execution 并发限制。
               </p>
             </div>
             <span id="runtime-limits-status" class="badge primary-soft">未加载</span>
@@ -2398,21 +2419,27 @@ def ui() -> str:
             <label>任务图执行超时（秒）
               <input id="runtime-limit-task-graph-timeout" type="number" min="1" max="3600" step="1">
             </label>
-            <label>每项目代码任务并发数
+            <label>每项目运行中 Task 数
+              <input id="runtime-limit-max-running-tasks-per-project" type="number" min="1" max="100" step="1">
+            </label>
+            <label>每 WorkItem 运行中 Task 数
+              <input id="runtime-limit-max-running-tasks-per-work-item" type="number" min="1" max="100" step="1">
+            </label>
+            <label>每项目代码 Task 执行并发数
               <input id="runtime-limit-max-code-tasks-per-project" type="number" min="1" max="20" step="1">
             </label>
-            <label>每项目文档/测试任务并发数
+            <label>每项目文档/测试 Task 执行并发数
               <input id="runtime-limit-max-doc-test-tasks-per-project" type="number" min="1" max="50" step="1">
             </label>
           </div>
           <p class="muted">
             节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
             timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
-            通常应大于最长 Claude 执行超时加 graph overhead。代码任务隔离并发数用于限制同一项目中
-            普通代码任务与文档/测试任务可同时执行的数量。
+            通常应大于最长 Claude 执行超时加 graph overhead。Task execution 并发限制只控制已物化 Task 的启动/运行容量，
+            不限制 WorkItem 创建、规划或物化；请求里的 maxParallel 仅临时收紧本次 ready Task 启动批次。
           </p>
           <div class="row">
-            <button id="save-runtime-limits-button" type="button">保存运行时长</button>
+            <button id="save-runtime-limits-button" type="button">保存 Runtime Limits</button>
             <button id="reload-runtime-limits-button" type="button" class="secondary">Reload</button>
           </div>
           <div id="runtime-limits-result" class="validation-result"></div>
@@ -2546,7 +2573,7 @@ def ui() -> str:
         <div class="page-header">
           <div>
             <h2>WorkItems</h2>
-            <p class="muted">从需求到 Plan、审批、物化和执行跟踪的工作台。</p>
+            <p class="muted">默认查看需求级工作单元列表，点进 WorkItem 后处理详情。</p>
           </div>
           <div class="work-item-page-actions">
             <label>当前项目
@@ -2557,20 +2584,20 @@ def ui() -> str:
             <button id="open-work-item-create-dialog" type="button">创建 WorkItem</button>
           </div>
         </div>
-        <section class="panel stack">
-          <div>
-            <span class="work-item-module-kicker">Project health</span>
-            <h3>工作总览</h3>
-            <p class="muted">先看当前项目的 WorkItem 分布，再进入左侧定位和右侧处理流程。</p>
-          </div>
-          <div id="work-item-summary" class="summary-grid"></div>
-        </section>
-        <section class="work-item-page-layout">
-          <div class="panel stack work-item-list-panel">
+        <div id="work-item-list-view" class="work-item-page-view work-item-list-view">
+          <section class="panel stack">
             <div>
-              <span class="work-item-module-kicker">Locator</span>
-              <h3>1. 定位 WorkItem</h3>
-              <p class="muted">用搜索、状态和 Plan 筛选快速找到要推进的需求级工作单元。</p>
+              <span class="work-item-module-kicker">Project health</span>
+              <h3>工作总览</h3>
+              <p class="muted">查看当前项目的 WorkItem 完成、执行和阻塞分布。</p>
+            </div>
+            <div id="work-item-summary" class="summary-grid"></div>
+          </section>
+          <section class="panel stack work-item-list-panel">
+            <div>
+              <span class="work-item-module-kicker">WorkItem list</span>
+              <h3>WorkItems 列表</h3>
+              <p class="muted">用搜索、状态和 Plan 筛选定位需求级工作单元；点击行进入详情页。</p>
             </div>
             <div class="work-item-toolbar">
               <label>搜索
@@ -2590,6 +2617,12 @@ def ui() -> str:
             </div>
             <div id="work-item-filter-summary" class="work-item-filter-summary"></div>
             <div id="work-item-list" class="workflow-definition-list"></div>
+          </section>
+        </div>
+        <div id="work-item-detail-view" class="work-item-page-view work-item-detail-view" hidden>
+          <div class="work-item-detail-toolbar">
+            <a class="secondary-link" href="#/work-items">← 返回 WorkItems 列表</a>
+            <span class="muted">详情页会按子视图加载 Overview、Pipeline、Plan、执行包、物化任务和诊断信息。</span>
           </div>
           <div class="panel stack work-item-detail-shell work-item-detail-panel">
             <div id="work-item-detail-header" class="work-item-module">
@@ -2651,7 +2684,7 @@ def ui() -> str:
               </section>
             </div>
           </div>
-        </section>
+        </div>
       </section>
 
       <dialog id="work-item-create-dialog" class="modal">
@@ -3230,7 +3263,10 @@ def ui() -> str:
         state.selectedWorkItemId = decodeURIComponent(parts[0]);
         state.selectedWorkItemSubview = normalizeWorkItemSubview(parts[1]);
       } else if (route === 'work-items') {
+        state.selectedWorkItemId = null;
         state.selectedWorkItemSubview = 'overview';
+        state.selectedWorkItemOverview = null;
+        resetSelectedWorkItemPlanningState();
       }
       return route;
     }
@@ -6508,7 +6544,7 @@ def ui() -> str:
     }
 
     function runtimeLimitsResultHtml(result) {
-      if (!result) return '<p class="muted">加载后可保存运行时长配置。</p>';
+      if (!result) return '<p class="muted">加载后可保存 Task execution 并发与运行时长配置。</p>';
       const errors = result.errors || [];
       if (errors.length) {
         return `
@@ -6517,14 +6553,17 @@ def ui() -> str:
         `;
       }
       const limits = result.limits || {};
-      const concurrency = limits.code_task_isolation?.concurrency || {};
+      const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
+      const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
       return `
         <div class="message ok">Runtime limits 配置有效</div>
         <p class="muted">
           Claude backend: ${escapeHtml(limits.agent_backend_timeout_seconds || '-')}s ·
           Task graph activity: ${escapeHtml(limits.task_graph_activity_timeout_seconds || '-')}s ·
-          Code tasks/project: ${escapeHtml(concurrency.max_code_tasks_per_project || '-')} ·
-          Docs/tests tasks/project: ${escapeHtml(concurrency.max_doc_test_tasks_per_project || '-')}
+          Running Tasks/project: ${escapeHtml(concurrency.max_running_tasks_per_project || '-')} ·
+          Running Tasks/WorkItem: ${escapeHtml(concurrency.max_running_tasks_per_work_item || '-')} ·
+          Code Tasks/project: ${escapeHtml(concurrency.max_code_tasks_per_project || '-')} ·
+          Docs/tests Tasks/project: ${escapeHtml(concurrency.max_doc_test_tasks_per_project || '-')}
         </p>
       `;
     }
@@ -6537,9 +6576,12 @@ def ui() -> str:
         ? (data.exists ? '已保存' : '使用默认值')
         : '未加载';
       document.querySelector('#runtime-limits-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
-      const concurrency = limits.code_task_isolation?.concurrency || {};
+      const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
+      const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
       document.querySelector('#runtime-limit-agent-backend-timeout').value = limits.agent_backend_timeout_seconds || '';
       document.querySelector('#runtime-limit-task-graph-timeout').value = limits.task_graph_activity_timeout_seconds || '';
+      document.querySelector('#runtime-limit-max-running-tasks-per-project').value = concurrency.max_running_tasks_per_project || 3;
+      document.querySelector('#runtime-limit-max-running-tasks-per-work-item').value = concurrency.max_running_tasks_per_work_item || 2;
       document.querySelector('#runtime-limit-max-code-tasks-per-project').value = concurrency.max_code_tasks_per_project || 1;
       document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value = concurrency.max_doc_test_tasks_per_project || 2;
       document.querySelector('#runtime-limits-result').innerHTML = runtimeLimitsResultHtml(data);
@@ -6554,8 +6596,12 @@ def ui() -> str:
     async function saveRuntimeLimits() {
       const agentBackendTimeout = Number(document.querySelector('#runtime-limit-agent-backend-timeout').value);
       const taskGraphTimeout = Number(document.querySelector('#runtime-limit-task-graph-timeout').value);
+      const maxRunningTasksPerProject = Number(document.querySelector('#runtime-limit-max-running-tasks-per-project').value);
+      const maxRunningTasksPerWorkItem = Number(document.querySelector('#runtime-limit-max-running-tasks-per-work-item').value);
       const maxCodeTasks = Number(document.querySelector('#runtime-limit-max-code-tasks-per-project').value);
       const maxDocTestTasks = Number(document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value);
+      const currentTaskExecution = state.runtimeLimits?.limits?.task_execution || {};
+      const currentTaskExecutionConcurrency = currentTaskExecution.concurrency || {};
       const currentIsolation = state.runtimeLimits?.limits?.code_task_isolation || {};
       const currentConcurrency = currentIsolation.concurrency || {};
       state.runtimeLimits = await api('/runtime-limits', {
@@ -6563,6 +6609,16 @@ def ui() -> str:
         body: JSON.stringify({
           agent_backend_timeout_seconds: agentBackendTimeout,
           task_graph_activity_timeout_seconds: taskGraphTimeout,
+          task_execution: {
+            ...currentTaskExecution,
+            concurrency: {
+              ...currentTaskExecutionConcurrency,
+              max_running_tasks_per_project: maxRunningTasksPerProject,
+              max_running_tasks_per_work_item: maxRunningTasksPerWorkItem,
+              max_code_tasks_per_project: maxCodeTasks,
+              max_doc_test_tasks_per_project: maxDocTestTasks,
+            },
+          },
           code_task_isolation: {
             ...currentIsolation,
             concurrency: {
@@ -6851,17 +6907,39 @@ def ui() -> str:
       return [...new Set(state.workItems.map((item) => item.status).filter(Boolean))].sort();
     }
 
+    function workItemListSummary(item) {
+      return item?.list_summary || null;
+    }
+
+    function workItemProgress(item) {
+      return workItemListSummary(item)?.progress || null;
+    }
+
+    function isWorkItemDone(item) {
+      const progress = workItemProgress(item);
+      if (progress && progress.total_steps > 0 && progress.completed_steps >= progress.total_steps) return true;
+      return ['approved', 'materialized', 'completed', 'COMPLETED'].includes(item.status);
+    }
+
+    function isWorkItemFailed(item) {
+      const progress = workItemProgress(item);
+      if (progress && (progress.failed_steps || 0) > 0) return true;
+      return ['failed', 'FAILED', 'rejected', 'REJECTED', 'partially_failed'].includes(item.status);
+    }
+
     function workItemSummaryCounts() {
       const total = state.workItems.length;
       const withPlan = state.workItems.filter((item) => workItemPlanState(item) === 'WITH_PLAN').length;
-      const done = state.workItems.filter((item) => ['approved', 'materialized', 'completed', 'COMPLETED'].includes(item.status)).length;
-      const failed = state.workItems.filter((item) => ['failed', 'FAILED', 'rejected', 'REJECTED'].includes(item.status)).length;
+      const done = state.workItems.filter(isWorkItemDone).length;
+      const failed = state.workItems.filter(isWorkItemFailed).length;
+      const blocked = state.workItems.filter((item) => (workItemProgress(item)?.blocked_steps || 0) > 0).length;
       return {
         total,
         withPlan,
         noPlan: total - withPlan,
         active: Math.max(total - done - failed, 0),
         done,
+        blocked,
       };
     }
 
@@ -6955,7 +7033,16 @@ def ui() -> str:
       }
     }
 
+    function renderWorkItemPageMode() {
+      const listView = document.querySelector('#work-item-list-view');
+      const detailView = document.querySelector('#work-item-detail-view');
+      const showingDetail = Boolean(state.selectedWorkItemId);
+      if (listView) listView.hidden = showingDetail;
+      if (detailView) detailView.hidden = !showingDetail;
+    }
+
     function renderWorkItemList() {
+      renderWorkItemPageMode();
       const target = document.querySelector('#work-item-list');
       const summaryTarget = document.querySelector('#work-item-summary');
       const filterSummary = document.querySelector('#work-item-filter-summary');
@@ -6979,6 +7066,7 @@ def ui() -> str:
           <article class="panel summary-card"><span class="muted">With Plan</span><strong>${escapeHtml(counts.withPlan)}</strong><small class="muted">已生成 Plan</small></article>
           <article class="panel summary-card"><span class="muted">No Plan</span><strong>${escapeHtml(counts.noPlan)}</strong><small class="muted">待拆分</small></article>
           <article class="panel summary-card"><span class="muted">Done</span><strong>${escapeHtml(counts.done)}</strong><small class="muted">已完成/批准</small></article>
+          <article class="panel summary-card"><span class="muted">Blocked</span><strong>${escapeHtml(counts.blocked)}</strong><small class="muted">存在阻塞步骤</small></article>
         `;
       }
       if (!state.selectedProjectId) {
@@ -7003,27 +7091,63 @@ def ui() -> str:
         return;
       }
       target.innerHTML = `
-        <div class="work-item-card-list">
-          ${items.map((item) => `
-            <button class="work-item-card ${item.id === state.selectedWorkItemId ? 'selected' : ''}" type="button" data-work-item-id="${escapeHtml(item.id)}">
-              <span class="work-item-card-meta">
-                <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
-                <span class="badge ${item.current_plan_id ? 'primary-soft' : 'neutral'}">${escapeHtml(item.current_plan_id ? '已生成 Plan' : '未生成 Plan')}</span>
-                <span class="badge neutral" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</span>
-              </span>
-              <span class="work-item-card-title">
-                <strong>${escapeHtml(item.title)}</strong>
-                <div class="work-item-card-description muted work-item-rich-text">${renderDisplayText(item.description || '无描述')}</div>
-              </span>
-              <span class="work-item-card-meta muted">
-                <span>更新时间 ${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</span>
-              </span>
-            </button>
-          `).join('')}
-        </div>
+        <table class="workflow-definition-table workflow-definition-table--work-items">
+          <thead>
+            <tr>
+              <th class="work-item-title-cell">WorkItem</th>
+              <th class="work-item-status-cell">状态</th>
+              <th class="work-item-plan-cell">Plan</th>
+              <th class="work-item-progress-cell">完成度</th>
+              <th class="work-item-signal-cell">当前推进</th>
+              <th class="work-item-time-cell">更新时间</th>
+              <th class="work-item-id-cell">ID</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${items.map((item) => {
+              const summary = workItemListSummary(item) || {};
+              const progress = summary.progress || {};
+              const blockingReason = (progress.blocking_reasons || [])[0] || '';
+              const progressLabel = summary.progress
+                ? `${progress.progress_percent || 0}% · ${progress.completed_steps || 0}/${progress.total_steps || 0}`
+                : '暂无执行进度';
+              return `
+                <tr class="work-item-row ${item.id === state.selectedWorkItemId ? 'selected' : ''}" data-work-item-id="${escapeHtml(item.id)}">
+                  <td class="work-item-title-cell">
+                    <strong class="workflow-table-title">${escapeHtml(item.title)}</strong>
+                    <div class="workflow-table-description workflow-table-clamp work-item-rich-text">${renderDisplayText(item.description || '无描述')}</div>
+                  </td>
+                  <td class="work-item-status-cell">
+                    <span class="badge ${badgeClass(item.status)}">${escapeHtml(item.status)}</span>
+                  </td>
+                  <td class="work-item-plan-cell">
+                    <span class="badge ${item.current_plan_id ? 'primary-soft' : 'neutral'}">${escapeHtml(item.current_plan_id ? '已生成 Plan' : '未生成 Plan')}</span>
+                  </td>
+                  <td class="work-item-progress-cell">
+                    <strong>${escapeHtml(progressLabel)}</strong>
+                    <div class="work-item-card-meta muted">
+                      <span>运行 ${escapeHtml(progress.running_steps || 0)}</span>
+                      <span>阻塞 ${escapeHtml(progress.blocked_steps || 0)}</span>
+                      <span>失败 ${escapeHtml(summary.failed_task_count || progress.failed_steps || 0)}</span>
+                    </div>
+                  </td>
+                  <td class="work-item-signal-cell">
+                    <div class="workflow-table-clamp">${escapeHtml(summary.next_action || '暂无下一步')}</div>
+                    <small class="muted">${escapeHtml(progress.current_step || progress.current_delivery_phase || progress.current_process_phase || '-')}</small>
+                    ${blockingReason ? `<div><span class="badge warn">${escapeHtml(blockingReason)}</span></div>` : ''}
+                  </td>
+                  <td class="work-item-time-cell workflow-table-time">${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</td>
+                  <td class="work-item-id-cell"><span class="badge neutral" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</span></td>
+                </tr>
+              `;
+            }).join('')}
+          </tbody>
+        </table>
       `;
-      target.querySelectorAll('[data-work-item-id]').forEach((card) => {
-        card.addEventListener('click', () => selectWorkItem(card.dataset.workItemId));
+      target.querySelectorAll('[data-work-item-id]').forEach((row) => {
+        row.addEventListener('click', () => {
+          location.hash = workItemRouteHash(row.dataset.workItemId, 'overview');
+        });
       });
     }
 
@@ -8076,6 +8200,7 @@ def ui() -> str:
     }
 
     function renderWorkItemDetail() {
+      renderWorkItemPageMode();
       renderWorkItemDetailHeader();
       renderWorkItemSubviewNav();
       document.querySelectorAll('.work-item-subview').forEach((view) => {
@@ -8106,10 +8231,15 @@ def ui() -> str:
         state.workItems = [];
         resetSelectedWorkItemPlanningState();
         renderWorkItemList();
+        renderWorkItemPageMode();
         renderEmptyWorkItemDetail('请先创建或选择项目。');
         return;
       }
-      state.workItems = await api(`/projects/${state.selectedProjectId}/work-items?limit=200`);
+      const summaries = await api(`/projects/${state.selectedProjectId}/work-items/summaries?limit=200`);
+      state.workItems = summaries.map((summary) => ({
+        ...summary.work_item,
+        list_summary: summary,
+      }));
       if (state.selectedWorkItemId && !state.workItems.some((item) => item.id === state.selectedWorkItemId)) {
         state.selectedWorkItemId = null;
         resetSelectedWorkItemPlanningState();
@@ -8185,7 +8315,7 @@ def ui() -> str:
         closeWorkItemCreateDialog();
         state.selectedWorkItemId = workItem.id;
         showMessage(`WorkItem 已创建：${workItem.id}`, 'ok');
-        await loadWorkItems();
+        location.hash = workItemRouteHash(workItem.id, 'overview');
       } catch (error) {
         showMessage(`创建 WorkItem 失败：${error.message}`, workItemMutationMessageKind(error));
       }
@@ -10373,6 +10503,14 @@ def update_runtime_limits(
         for field_name in request.model_fields_set:
             value = getattr(request, field_name)
             merged[field_name] = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+        if "code_task_isolation" in request.model_fields_set and "task_execution" not in request.model_fields_set:
+            legacy_concurrency = (merged.get("code_task_isolation") or {}).get("concurrency") or {}
+            task_execution = merged.setdefault("task_execution", {})
+            task_concurrency = task_execution.setdefault("concurrency", {})
+            if "max_code_tasks_per_project" in legacy_concurrency:
+                task_concurrency["max_code_tasks_per_project"] = legacy_concurrency["max_code_tasks_per_project"]
+            if "max_doc_test_tasks_per_project" in legacy_concurrency:
+                task_concurrency["max_doc_test_tasks_per_project"] = legacy_concurrency["max_doc_test_tasks_per_project"]
         write_runtime_limits(merged, settings)
     except Exception as exc:
         raise HTTPException(
@@ -10701,6 +10839,24 @@ def list_project_work_items(
             limit=limit,
         )
     ]
+
+
+@router.get("/projects/{project_id}/work-items/summaries", response_model=list[WorkItemListSummaryResponse])
+def list_project_work_item_summaries(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> list[WorkItemListSummaryResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    service = WorkItemObservabilityService(repository)
+    summaries = []
+    for work_item in repository.list_work_items(project_id, status=status_filter, limit=limit):
+        summary = service.list_summary(work_item.id)
+        if summary is not None:
+            summaries.append(WorkItemListSummaryResponse(**summary))
+    return summaries
 
 
 @router.get("/projects/{project_id}/work-items/{work_item_id}", response_model=WorkItemResponse)

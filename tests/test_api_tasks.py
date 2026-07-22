@@ -139,6 +139,12 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
 
     assert response.status_code == 200
     body = response.json()
+    assert body["limits"]["task_execution"]["concurrency"] == {
+        "max_running_tasks_per_project": 3,
+        "max_running_tasks_per_work_item": 2,
+        "max_code_tasks_per_project": 1,
+        "max_doc_test_tasks_per_project": 2,
+    }
     assert body["limits"]["code_task_isolation"]["concurrency"] == {
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
@@ -148,6 +154,14 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
     payload = {
         "agent_backend_timeout_seconds": 120,
         "task_graph_activity_timeout_seconds": 240,
+        "task_execution": {
+            "concurrency": {
+                "max_running_tasks_per_project": 5,
+                "max_running_tasks_per_work_item": 3,
+                "max_code_tasks_per_project": 2,
+                "max_doc_test_tasks_per_project": 4,
+            },
+        },
         "code_task_isolation": {
             "concurrency": {
                 "max_code_tasks_per_project": 2,
@@ -172,6 +186,7 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
 
     assert update.status_code == 200
     assert update.json()["limits"] == payload
+    assert "task_execution" in runtime_limits_path.read_text(encoding="utf-8")
     assert "code_task_isolation" in runtime_limits_path.read_text(encoding="utf-8")
 
 
@@ -277,6 +292,43 @@ def create_project_work_item(client: TestClient):
     )
     assert response.status_code == 201
     return project, response.json()
+
+
+def test_project_work_item_summaries_include_progress_and_do_not_shadow_detail_route(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project, work_item = create_project_work_item(client)
+
+    draft_response = client.get(f"/projects/{project['id']}/work-items/summaries")
+
+    assert draft_response.status_code == 200
+    draft_summary = draft_response.json()[0]
+    assert draft_summary["work_item"]["id"] == work_item["id"]
+    assert draft_summary["current_plan"] is None
+    assert draft_summary["progress"]["total_steps"] == 0
+    assert draft_summary["open_risk_count"] == 0
+
+    generate_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert generate_response.status_code == 200
+    detail = generate_response.json()
+
+    response = client.get(f"/projects/{project['id']}/work-items/summaries")
+
+    assert response.status_code == 200
+    summaries = response.json()
+    assert [summary["work_item"]["id"] for summary in summaries] == [work_item["id"]]
+    summary = summaries[0]
+    assert summary["current_plan"]["id"] == detail["plan"]["id"]
+    assert summary["progress"]["total_steps"] == len(detail["steps"])
+    assert "completed_steps" in summary["progress"]
+    assert "blocked_steps" in summary["progress"]
+    assert "failed_steps" in summary["progress"]
+    assert "progress_percent" in summary["progress"]
+    assert summary["next_action"]
+    assert summary["failed_task_count"] == 0
+    assert summary["blocking_approval_count"] == 0
+    assert summary["active_lock_count"] == 0
 
 
 def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
@@ -700,6 +752,9 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert dry_body["planId"] == plan_id
     assert dry_body["startedTaskIds"] == []
     assert dry_body["maxParallel"] == 1
+    assert dry_body["limits"]["requestedMaxParallel"] == 1
+    assert dry_body["limits"]["maxRunningTasksPerProject"] == 3
+    assert dry_body["activeCounts"]["project"] == 0
     assert dry_body["dryRun"] is True
     assert any(item["reason"] == "dry_run" for item in dry_body["skipped"])
     task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=50")
@@ -2404,8 +2459,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "Human Gate 策略" in response.text
     assert "runtime-limit-agent-backend-timeout" in response.text
     assert "runtime-limit-task-graph-timeout" in response.text
+    assert "runtime-limit-max-running-tasks-per-project" in response.text
+    assert "runtime-limit-max-running-tasks-per-work-item" in response.text
     assert "runtime-limit-max-code-tasks-per-project" in response.text
     assert "runtime-limit-max-doc-test-tasks-per-project" in response.text
+    assert "task_execution" in response.text
+    assert "max_running_tasks_per_project" in response.text
+    assert "max_running_tasks_per_work_item" in response.text
     assert "max_code_tasks_per_project" in response.text
     assert "max_doc_test_tasks_per_project" in response.text
     assert "loadRuntimeLimits" in response.text
@@ -2446,6 +2506,15 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/projects/${state.selectedProjectId}/human-participation" in response.text
     assert "work-item-create-form" in response.text
     assert "work-item-title" in response.text
+    assert "work-item-list-view" in response.text
+    assert "work-item-detail-view" in response.text
+    assert "返回 WorkItems 列表" in response.text
+    assert "/work-items/summaries?limit=200" in response.text
+    assert "progress_percent" in response.text
+    assert "completed_steps" in response.text
+    assert "blocked_steps" in response.text
+    assert "failed_steps" in response.text
+    assert "state.selectedWorkItemId = null;" in response.text
     assert "work-item-detail-header" in response.text
     assert "work-item-subnav" in response.text
     assert "work-item-view-overview" in response.text
@@ -2557,7 +2626,7 @@ def test_ui_work_item_text_uses_readable_rich_text_renderer(sqlite_path):
     assert "overflow-wrap: anywhere;" in response.text
     assert "word-break: break-word;" in response.text
     assert "white-space: normal;" in response.text
-    assert "<div class=\"work-item-card-description muted work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in response.text
+    assert "<div class=\"workflow-table-description workflow-table-clamp work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in response.text
     assert "<div class=\"work-item-rich-text\">${renderDisplayText(step.description)}</div>" in response.text
 
 
@@ -2776,6 +2845,12 @@ def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
     assert payload["path"] == str(limits_path)
     assert payload["limits"]["agent_backend_timeout_seconds"] == 600
     assert payload["limits"]["task_graph_activity_timeout_seconds"] == 720
+    assert payload["limits"]["task_execution"]["concurrency"] == {
+        "max_running_tasks_per_project": 3,
+        "max_running_tasks_per_work_item": 2,
+        "max_code_tasks_per_project": 1,
+        "max_doc_test_tasks_per_project": 2,
+    }
     assert payload["limits"]["code_task_isolation"]["concurrency"] == {
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,

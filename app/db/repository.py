@@ -23,7 +23,11 @@ from app.db.schema import (
 from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.work_item_human_gate_config import resolve_human_gate_policy_config
-from app.workflows.isolation import parse_path_resource_key, path_resource_keys_overlap
+from app.workflows.isolation import (
+    parse_path_resource_key,
+    path_resource_keys_overlap,
+    task_execution_bucket_for_materialized_hints,
+)
 from app.workflows.loader import (
     BUILTIN_WORKFLOW_PATHS,
     load_workflow_yaml_text,
@@ -5645,6 +5649,114 @@ class TaskRepository:
                 ),
             ).fetchone()
         return int(row["active_count"] or 0) if row else 0
+
+    def count_active_tasks_for_project(self, project_id: str) -> int:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT COUNT(DISTINCT tasks.id) AS active_count
+                FROM tasks
+                LEFT JOIN workflow_start_outbox AS outbox ON outbox.task_id = tasks.id
+                WHERE tasks.project_id = ?
+                  AND (
+                    tasks.status IN (?, ?)
+                    OR (
+                      outbox.status IN (?, ?, ?)
+                      AND tasks.status NOT IN (?, ?, ?, ?)
+                    )
+                  )
+                """,
+                (
+                    project_id,
+                    TASK_STATUS_QUEUED,
+                    TASK_STATUS_RUNNING,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    WORKFLOW_START_OUTBOX_ACKED,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                    TASK_STATUS_FAILED,
+                ),
+            ).fetchone()
+        return int(row["active_count"] or 0) if row else 0
+
+    def count_active_tasks_for_work_item(self, work_item_id: str, plan_id: str | None = None) -> int:
+        plan_clause = "AND link.plan_id = ?" if plan_id is not None else ""
+        params: list[Any] = [work_item_id]
+        if plan_id is not None:
+            params.append(plan_id)
+        params.extend(
+            [
+                TASK_STATUS_QUEUED,
+                TASK_STATUS_RUNNING,
+                WORKFLOW_START_OUTBOX_PENDING,
+                WORKFLOW_START_OUTBOX_STARTING,
+                WORKFLOW_START_OUTBOX_ACKED,
+                TASK_STATUS_SUCCEEDED,
+                TASK_STATUS_CANCELLED,
+                TASK_STATUS_DEAD_LETTER,
+                TASK_STATUS_FAILED,
+            ]
+        )
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                f"""
+                SELECT COUNT(DISTINCT tasks.id) AS active_count
+                FROM work_item_task_links AS link
+                JOIN tasks ON tasks.id = link.task_id
+                LEFT JOIN workflow_start_outbox AS outbox ON outbox.task_id = tasks.id
+                WHERE link.work_item_id = ?
+                  {plan_clause}
+                  AND (
+                    tasks.status IN (?, ?)
+                    OR (
+                      outbox.status IN (?, ?, ?)
+                      AND tasks.status NOT IN (?, ?, ?, ?)
+                    )
+                  )
+                """,
+                tuple(params),
+            ).fetchone()
+        return int(row["active_count"] or 0) if row else 0
+
+    def count_active_task_buckets_for_project(self, project_id: str) -> dict[str, int]:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT DISTINCT tasks.id
+                FROM tasks
+                LEFT JOIN workflow_start_outbox AS outbox ON outbox.task_id = tasks.id
+                WHERE tasks.project_id = ?
+                  AND (
+                    tasks.status IN (?, ?)
+                    OR (
+                      outbox.status IN (?, ?, ?)
+                      AND tasks.status NOT IN (?, ?, ?, ?)
+                    )
+                  )
+                ORDER BY tasks.created_at ASC, tasks.id ASC
+                """,
+                (
+                    project_id,
+                    TASK_STATUS_QUEUED,
+                    TASK_STATUS_RUNNING,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    WORKFLOW_START_OUTBOX_ACKED,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                    TASK_STATUS_FAILED,
+                ),
+            ).fetchall()
+        counts = {"code": 0, "docs_tests": 0, "other": 0}
+        for row in rows:
+            bucket = task_execution_bucket_for_materialized_hints(
+                self.get_materialized_task_execution_hints(str(row["id"]))
+            )
+            counts[bucket if bucket in counts else "other"] += 1
+        return counts
 
     def list_pending_workflow_start_outbox_task_ids_for_plan(
         self,

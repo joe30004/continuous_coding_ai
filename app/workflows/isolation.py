@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 RESOURCE_LOCK_EXCLUSIVE = "exclusive"
 RESOURCE_LOCK_SHARED = "shared"
@@ -363,6 +364,46 @@ def materialized_hints_to_isolation_plan(
     base["materialized_hints"] = hints
     base["source"] = "materialized_work_package"
     return base
+
+
+def task_execution_bucket_for_materialized_hints(hints: dict[str, Any] | None) -> str:
+    normalized = normalize_materialized_execution_hints(hints)
+    isolation = materialized_hints_to_isolation_plan(normalized, fallback={})
+    execution_plan = normalized.get("executionPlan") if isinstance(normalized, dict) else None
+    metadata = execution_plan.get("metadata") if isinstance(execution_plan, dict) else None
+    task_type = str(
+        (execution_plan or {}).get("taskType")
+        or (metadata or {}).get("taskType")
+        or (normalized or {}).get("taskType")
+        or ""
+    ).lower()
+    role = str((normalized or {}).get("workPackageRole") or (metadata or {}).get("role") or "").lower()
+    affected_paths = [str(path) for path in isolation.get("affected_paths") or []]
+    capability_locks = [str(lock) for lock in isolation.get("capability_locks") or []]
+    resource_lock_hints = list(isolation.get("resource_lock_hints") or [])
+    has_exclusive_resource = bool(capability_locks or resource_lock_hints)
+    paths_are_docs_tests = bool(affected_paths) and all(_is_doc_or_test_path(path) for path in affected_paths)
+    doc_test_types = {
+        "acceptance_test_skeleton",
+        "doc",
+        "docs",
+        "documentation",
+        "spec_freeze",
+        "test",
+        "tests",
+        "verification",
+    }
+    if paths_are_docs_tests and not has_exclusive_resource:
+        return "docs_tests"
+    if task_type in doc_test_types and not has_exclusive_resource and not affected_paths:
+        return "docs_tests"
+    if bool(isolation.get("code_modification")) or has_exclusive_resource:
+        return "code"
+    if role in {"implementation", "integration"}:
+        return "code"
+    if role in {"verification", "spec"} or task_type in doc_test_types:
+        return "docs_tests"
+    return "other"
 
 
 def resource_locks_for_isolation_plan(

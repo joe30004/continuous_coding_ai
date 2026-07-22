@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from app.config import Settings, get_settings
 
@@ -14,6 +14,8 @@ DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS = 600
 DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS = 720
 MIN_RUNTIME_LIMIT_SECONDS = 1
 MAX_RUNTIME_LIMIT_SECONDS = 3600
+DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT = 3
+DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM = 2
 DEFAULT_MAX_CODE_TASKS_PER_PROJECT = 1
 DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT = 2
 DEFAULT_RESOURCE_LOCK_TTL_SECONDS = 1800
@@ -59,6 +61,12 @@ CapabilityLockName = Literal[
 DEFAULT_RUNTIME_LIMITS_YAML = f"""version: 1
 agent_backend_timeout_seconds: {DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS}
 task_graph_activity_timeout_seconds: {DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS}
+task_execution:
+  concurrency:
+    max_running_tasks_per_project: {DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT}
+    max_running_tasks_per_work_item: {DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM}
+    max_code_tasks_per_project: {DEFAULT_MAX_CODE_TASKS_PER_PROJECT}
+    max_doc_test_tasks_per_project: {DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT}
 code_task_isolation:
   concurrency:
     max_code_tasks_per_project: {DEFAULT_MAX_CODE_TASKS_PER_PROJECT}
@@ -86,6 +94,35 @@ class CodeTaskIsolationConcurrencyConfig(BaseModel):
         default=DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT,
         ge=1,
         le=50,
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class TaskExecutionConcurrencyConfig(BaseModel):
+    max_running_tasks_per_project: int = Field(
+        default=DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT,
+        ge=1,
+        le=100,
+    )
+    max_running_tasks_per_work_item: int = Field(
+        default=DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM,
+        ge=1,
+        le=100,
+    )
+    max_code_tasks_per_project: int = Field(default=DEFAULT_MAX_CODE_TASKS_PER_PROJECT, ge=1, le=20)
+    max_doc_test_tasks_per_project: int = Field(
+        default=DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT,
+        ge=1,
+        le=50,
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class TaskExecutionConfig(BaseModel):
+    concurrency: TaskExecutionConcurrencyConfig = Field(
+        default_factory=TaskExecutionConcurrencyConfig
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -137,14 +174,49 @@ class RuntimeLimitsConfig(BaseModel):
         ge=MIN_RUNTIME_LIMIT_SECONDS,
         le=MAX_RUNTIME_LIMIT_SECONDS,
     )
+    task_execution: TaskExecutionConfig = Field(default_factory=TaskExecutionConfig)
     code_task_isolation: CodeTaskIsolationConfig = Field(default_factory=CodeTaskIsolationConfig)
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _apply_legacy_code_task_isolation_defaults(cls, data: object) -> object:
+        if not isinstance(data, dict) or "task_execution" in data:
+            return data
+        legacy_concurrency = (
+            data.get("code_task_isolation", {}).get("concurrency", {})
+            if isinstance(data.get("code_task_isolation"), dict)
+            else {}
+        )
+        if not isinstance(legacy_concurrency, dict):
+            return data
+        task_execution = {
+            "concurrency": {
+                "max_running_tasks_per_project": DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT,
+                "max_running_tasks_per_work_item": DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM,
+                "max_code_tasks_per_project": legacy_concurrency.get(
+                    "max_code_tasks_per_project",
+                    DEFAULT_MAX_CODE_TASKS_PER_PROJECT,
+                ),
+                "max_doc_test_tasks_per_project": legacy_concurrency.get(
+                    "max_doc_test_tasks_per_project",
+                    DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT,
+                ),
+            }
+        }
+        return {**data, "task_execution": task_execution}
 
 
 def runtime_limits_path(settings: Settings | None = None) -> Path:
     active_settings = settings or get_settings()
     return Path(active_settings.runtime_limits_path)
+
+
+def resolve_task_execution_concurrency(
+    runtime_limits: RuntimeLimitsConfig,
+) -> TaskExecutionConcurrencyConfig:
+    return runtime_limits.task_execution.concurrency
 
 
 def default_runtime_limits_yaml() -> str:

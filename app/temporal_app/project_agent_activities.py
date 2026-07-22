@@ -29,10 +29,17 @@ from app.db.repository import (
     TaskRepository,
     current_timestamp,
 )
-from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.platform_nodes.runtime_limits import (
+    resolve_runtime_limits,
+    resolve_task_execution_concurrency,
+)
 from app.services.project_agent_policy import evaluate_shadow_policy
 from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
-from app.workflows.isolation import extract_path_tokens, path_lock_specs_for_paths, path_resource_keys_overlap
+from app.workflows.isolation import (
+    extract_path_tokens,
+    path_lock_specs_for_paths,
+    path_resource_keys_overlap,
+)
 
 MAX_TODO_CANDIDATES = 20
 MAX_TODO_FILES = 100
@@ -683,16 +690,12 @@ async def select_runnable_project_backlog(
 
     repository.requeue_unblocked_resource_lock_backlog_items(agent.project_id)
     active_count = _active_backlog_count(repository, agent.project_id)
-    capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count))
     runtime_limits = resolve_runtime_limits()
     isolation_config = getattr(runtime_limits, "code_task_isolation", None)
-    isolation_limits = getattr(isolation_config, "concurrency", None)
-    if isolation_limits is None:
-        isolation_limits = type(
-            "DefaultIsolationLimits",
-            (),
-            {"max_code_tasks_per_project": 1, "max_doc_test_tasks_per_project": 2},
-        )()
+    isolation_limits = resolve_task_execution_concurrency(runtime_limits)
+    active_project_tasks = repository.count_active_tasks_for_project(agent.project_id)
+    project_capacity = max(0, isolation_limits.max_running_tasks_per_project - active_project_tasks)
+    capacity = max(0, min(limit, agent.max_concurrent_tasks - active_count, project_capacity))
     lock_config = getattr(isolation_config, "locks", None)
     active_buckets = [
         _backlog_isolation_bucket(item, project_id=agent.project_id, lock_config=lock_config)
