@@ -18,6 +18,8 @@ DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT = 3
 DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM = 2
 DEFAULT_MAX_CODE_TASKS_PER_PROJECT = 1
 DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT = 2
+DEFAULT_TASK_AUTO_EXECUTION_ENABLED = True
+DEFAULT_TASK_AUTO_EXECUTION_SCOPE = "materialized_work_items"
 DEFAULT_RESOURCE_LOCK_TTL_SECONDS = 1800
 DEFAULT_RESOURCE_LOCK_HEARTBEAT_INTERVAL_SECONDS = 60
 DEFAULT_RESOURCE_LOCK_RECLAIM_BATCH_SIZE = 200
@@ -67,6 +69,9 @@ task_execution:
     max_running_tasks_per_work_item: {DEFAULT_MAX_RUNNING_TASKS_PER_WORK_ITEM}
     max_code_tasks_per_project: {DEFAULT_MAX_CODE_TASKS_PER_PROJECT}
     max_doc_test_tasks_per_project: {DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT}
+  auto_execution:
+    enabled: {str(DEFAULT_TASK_AUTO_EXECUTION_ENABLED).lower()}
+    scope: {DEFAULT_TASK_AUTO_EXECUTION_SCOPE}
 code_task_isolation:
   concurrency:
     max_code_tasks_per_project: {DEFAULT_MAX_CODE_TASKS_PER_PROJECT}
@@ -120,9 +125,19 @@ class TaskExecutionConcurrencyConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class TaskExecutionAutoExecutionConfig(BaseModel):
+    enabled: bool = DEFAULT_TASK_AUTO_EXECUTION_ENABLED
+    scope: Literal["materialized_work_items"] = DEFAULT_TASK_AUTO_EXECUTION_SCOPE
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class TaskExecutionConfig(BaseModel):
     concurrency: TaskExecutionConcurrencyConfig = Field(
         default_factory=TaskExecutionConcurrencyConfig
+    )
+    auto_execution: TaskExecutionAutoExecutionConfig = Field(
+        default_factory=TaskExecutionAutoExecutionConfig
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -203,7 +218,11 @@ class RuntimeLimitsConfig(BaseModel):
                     "max_doc_test_tasks_per_project",
                     DEFAULT_MAX_DOC_TEST_TASKS_PER_PROJECT,
                 ),
-            }
+            },
+            "auto_execution": {
+                "enabled": DEFAULT_TASK_AUTO_EXECUTION_ENABLED,
+                "scope": DEFAULT_TASK_AUTO_EXECUTION_SCOPE,
+            },
         }
         return {**data, "task_execution": task_execution}
 
@@ -217,6 +236,13 @@ def resolve_task_execution_concurrency(
     runtime_limits: RuntimeLimitsConfig,
 ) -> TaskExecutionConcurrencyConfig:
     return runtime_limits.task_execution.concurrency
+
+
+def allows_materialized_work_item_auto_execution(
+    runtime_limits: RuntimeLimitsConfig,
+) -> bool:
+    auto_execution = runtime_limits.task_execution.auto_execution
+    return auto_execution.enabled and auto_execution.scope == "materialized_work_items"
 
 
 def default_runtime_limits_yaml() -> str:

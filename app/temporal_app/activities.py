@@ -16,13 +16,11 @@ from app.db.repository import (
     INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
     INTEGRATION_RUN_STATUS_PASSED,
     INTEGRATION_RUN_STATUS_RUNNING,
-    INTEGRATION_RUN_STATUS_VERIFYING,
     PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
     PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
-    PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT,
-    PATCH_APPLY_ATTEMPT_STATUS_STALE_BASE,
-    PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED,
     PATCH_APPLY_ATTEMPT_STATUS_REJECTED,
+    PATCH_APPLY_ATTEMPT_STATUS_SPEC_DRIFT,
+    PATCH_APPLY_ATTEMPT_STATUS_TEST_FAILED,
     PATCH_SET_STATUS_APPLIED,
     PATCH_SET_STATUS_APPLYING,
     PATCH_SET_STATUS_NEEDS_REPAIR,
@@ -65,7 +63,10 @@ from app.graph.task_graph import (
     run_task_graph as run_langgraph_task,
 )
 from app.observability.logging import get_logger, log_event, log_exception
-from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.platform_nodes.runtime_limits import (
+    allows_materialized_work_item_auto_execution,
+    resolve_runtime_limits,
+)
 from app.services.materialized_dag_scheduler import (
     select_ready_materialized_work_item_tasks,
     start_ready_materialized_work_item_tasks,
@@ -2415,6 +2416,15 @@ async def _enqueue_materialized_plan_continuations_for_task(
         return {"plan_count": 0, "enqueued_task_ids": [], "errors": []}
 
     settings = get_settings()
+    runtime_limits = resolve_runtime_limits(settings)
+    if not allows_materialized_work_item_auto_execution(runtime_limits):
+        return {
+            "plan_count": len(plan_keys),
+            "enqueued_task_ids": [],
+            "errors": [],
+            "skipped": "task_auto_execution_disabled",
+        }
+
     enqueued_task_ids: list[str] = []
     errors: list[str] = []
     for project_id, work_item_id, plan_id in plan_keys:

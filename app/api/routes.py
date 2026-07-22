@@ -2505,6 +2505,26 @@ def ui() -> str:
               <input id="runtime-limit-max-doc-test-tasks-per-project" type="number" min="1" max="50" step="1">
             </label>
           </div>
+          <div class="section-divider"></div>
+          <div class="stack">
+            <div>
+              <h4>任务自动执行</h4>
+              <p class="muted">
+                由后台 reconciler / worker 自动启动符合条件的已物化 WorkItem 任务；普通 CREATED 任务不会被全局自动启动。
+              </p>
+            </div>
+            <div class="form-grid two-columns">
+              <label class="checkbox-label">
+                <input id="runtime-limit-auto-execution-enabled" type="checkbox">
+                <span>启用后台任务自动执行</span>
+              </label>
+              <label>自动执行 scope
+                <select id="runtime-limit-auto-execution-scope">
+                  <option value="materialized_work_items">materialized_work_items</option>
+                </select>
+              </label>
+            </div>
+          </div>
           <p class="muted">
             节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
             timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
@@ -6633,6 +6653,7 @@ def ui() -> str:
       const limits = result.limits || {};
       const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
       const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
+      const autoExecution = limits.task_execution?.auto_execution || {};
       return `
         <div class="message ok">Runtime limits 配置有效</div>
         <p class="muted">
@@ -6642,6 +6663,10 @@ def ui() -> str:
           Running Tasks/WorkItem: ${escapeHtml(concurrency.max_running_tasks_per_work_item || '-')} ·
           Code Tasks/project: ${escapeHtml(concurrency.max_code_tasks_per_project || '-')} ·
           Docs/tests Tasks/project: ${escapeHtml(concurrency.max_doc_test_tasks_per_project || '-')}
+        </p>
+        <p class="muted">
+          任务自动执行：${autoExecution.enabled === false ? '关闭' : '开启'} ·
+          scope: ${escapeHtml(autoExecution.scope || 'materialized_work_items')}
         </p>
       `;
     }
@@ -6656,12 +6681,15 @@ def ui() -> str:
       document.querySelector('#runtime-limits-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
       const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
       const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
+      const autoExecution = limits.task_execution?.auto_execution || {};
       document.querySelector('#runtime-limit-agent-backend-timeout').value = limits.agent_backend_timeout_seconds || '';
       document.querySelector('#runtime-limit-task-graph-timeout').value = limits.task_graph_activity_timeout_seconds || '';
       document.querySelector('#runtime-limit-max-running-tasks-per-project').value = concurrency.max_running_tasks_per_project || 3;
       document.querySelector('#runtime-limit-max-running-tasks-per-work-item').value = concurrency.max_running_tasks_per_work_item || 2;
       document.querySelector('#runtime-limit-max-code-tasks-per-project').value = concurrency.max_code_tasks_per_project || 1;
       document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value = concurrency.max_doc_test_tasks_per_project || 2;
+      document.querySelector('#runtime-limit-auto-execution-enabled').checked = autoExecution.enabled !== false;
+      document.querySelector('#runtime-limit-auto-execution-scope').value = autoExecution.scope || 'materialized_work_items';
       document.querySelector('#runtime-limits-result').innerHTML = runtimeLimitsResultHtml(data);
     }
 
@@ -6678,6 +6706,8 @@ def ui() -> str:
       const maxRunningTasksPerWorkItem = Number(document.querySelector('#runtime-limit-max-running-tasks-per-work-item').value);
       const maxCodeTasks = Number(document.querySelector('#runtime-limit-max-code-tasks-per-project').value);
       const maxDocTestTasks = Number(document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value);
+      const autoExecutionEnabled = document.querySelector('#runtime-limit-auto-execution-enabled').checked;
+      const autoExecutionScope = document.querySelector('#runtime-limit-auto-execution-scope').value || 'materialized_work_items';
       const currentTaskExecution = state.runtimeLimits?.limits?.task_execution || {};
       const currentTaskExecutionConcurrency = currentTaskExecution.concurrency || {};
       const currentIsolation = state.runtimeLimits?.limits?.code_task_isolation || {};
@@ -6695,6 +6725,11 @@ def ui() -> str:
               max_running_tasks_per_work_item: maxRunningTasksPerWorkItem,
               max_code_tasks_per_project: maxCodeTasks,
               max_doc_test_tasks_per_project: maxDocTestTasks,
+            },
+            auto_execution: {
+              ...(currentTaskExecution.auto_execution || {}),
+              enabled: autoExecutionEnabled,
+              scope: autoExecutionScope,
             },
           },
           code_task_isolation: {
@@ -7450,14 +7485,17 @@ def ui() -> str:
                   <option value="execution_plan">execution_plan</option>
                 </select>
               </label>
-              <label class="checkbox-label">
-                <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
-                <span>物化后自动执行</span>
-              </label>
-              <label>并行数
-                <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="例如：2" ${planDisabled} disabled>
-              </label>
-              <p class="muted">自动执行会启动当前 Plan 的执行工作流，并按依赖、资源锁和并发限制持续启动 CREATED 且 ready 的任务。</p>
+              <details class="stack">
+                <summary>高级：物化后立即启动执行工作流</summary>
+                <label class="checkbox-label">
+                  <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
+                  <span>立即启动当前 Plan 执行工作流</span>
+                </label>
+                <label>并行数
+                  <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="例如：2" ${planDisabled} disabled>
+                </label>
+              </details>
+              <p class="muted">默认自动执行入口已统一到 Runtime Limits / 任务自动执行；后台 reconciler / worker 会按依赖、资源锁和并发限制启动已物化且 ready 的任务。</p>
               <div class="work-item-action-bar">
                 <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
                 <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
@@ -8569,7 +8607,7 @@ def ui() -> str:
           const autoStart = workItemMaterializationAutoStart();
           const maxParallel = workItemMaterializationMaxParallel();
           if (autoStart && !maxParallel) {
-            showMessage('请填写自动执行的并行数。', 'warn');
+            showMessage('请填写立即启动执行工作流的并行数。', 'warn');
             return;
           }
           if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;

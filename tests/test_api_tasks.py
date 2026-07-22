@@ -36,7 +36,11 @@ from app.main import create_app
 from app.services import task_starter
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app import client as temporal_client_module
-from app.temporal_app.workflows import ProjectAgentWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
+from app.temporal_app.workflows import (
+    ProjectAgentWorkflow,
+    TaskWorkflow,
+    WorkItemPlanExecutionWorkflow,
+)
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
 
@@ -145,6 +149,10 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
     }
+    assert body["limits"]["task_execution"]["auto_execution"] == {
+        "enabled": True,
+        "scope": "materialized_work_items",
+    }
     assert body["limits"]["code_task_isolation"]["concurrency"] == {
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
@@ -160,6 +168,10 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
                 "max_running_tasks_per_work_item": 3,
                 "max_code_tasks_per_project": 2,
                 "max_doc_test_tasks_per_project": 4,
+            },
+            "auto_execution": {
+                "enabled": False,
+                "scope": "materialized_work_items",
             },
         },
         "code_task_isolation": {
@@ -2976,6 +2988,10 @@ def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
     }
+    assert payload["limits"]["task_execution"]["auto_execution"] == {
+        "enabled": True,
+        "scope": "materialized_work_items",
+    }
     assert payload["limits"]["code_task_isolation"]["concurrency"] == {
         "max_code_tasks_per_project": 1,
         "max_doc_test_tasks_per_project": 2,
@@ -3012,6 +3028,21 @@ def test_runtime_limits_api_reads_defaults_and_saves(sqlite_path, tmp_path):
         },
     )
     assert invalid_response.status_code == 422
+
+    invalid_scope_response = client.put(
+        "/runtime-limits",
+        json={
+            "agent_backend_timeout_seconds": 1800,
+            "task_graph_activity_timeout_seconds": 2400,
+            "task_execution": {
+                "auto_execution": {
+                    "enabled": True,
+                    "scope": "all_created_tasks",
+                }
+            },
+        },
+    )
+    assert invalid_scope_response.status_code == 422
 
 
 

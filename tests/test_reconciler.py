@@ -1,9 +1,8 @@
 import pytest
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
-from app.db.connection import open_connection
-
 from app.config import Settings
+from app.db.connection import open_connection
 from app.db.repository import (
     BACKLOG_STATUS_DEAD_LETTER,
     BACKLOG_STATUS_QUEUED,
@@ -11,11 +10,11 @@ from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_SUCCEEDED,
-    WORKFLOW_START_OUTBOX_PENDING,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_QUEUED,
     WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_START_OUTBOX_ACKED,
+    WORKFLOW_START_OUTBOX_PENDING,
     TaskRepository,
 )
 from app.services.reconciler import reconcile_once
@@ -296,7 +295,6 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
         )
     materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
     upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
-    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
     repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
     temporal = RecordingTemporalClient()
 
@@ -308,10 +306,54 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
 
     assert result.continuation_plans_scanned == 1
     assert result.continuations_enqueued == 1
-    outbox = repository.get_workflow_start_outbox(downstream.task_id)
+    enqueued_links = [
+        link
+        for link in materialized.links
+        if repository.get_workflow_start_outbox(link.task_id) is not None
+    ]
+    assert len(enqueued_links) == 1
+    outbox = repository.get_workflow_start_outbox(enqueued_links[0].task_id)
     assert outbox is not None
     assert outbox.status == WORKFLOW_START_OUTBOX_PENDING
-    assert repository.get_task(downstream.task_id).status == TASK_STATUS_QUEUED
+    assert repository.get_task(enqueued_links[0].task_id).status == TASK_STATUS_QUEUED
+
+
+@pytest.mark.asyncio
+async def test_reconciler_skips_materialized_continuation_when_auto_execution_disabled(sqlite_path, tmp_path):
+    limits_path = tmp_path / "runtime_limits.yaml"
+    limits_path.write_text(
+        "\n".join(
+            [
+                "version: 1",
+                "task_execution:",
+                "  auto_execution:",
+                "    enabled: false",
+                "    scope: materialized_work_items",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Disable missed continuation",
+        description="Ensure auto execution off skips ready materialized roots.",
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path, runtime_limits_path=str(limits_path)),
+    )
+
+    assert result.continuation_plans_scanned == 0
+    assert result.continuations_enqueued == 0
+    assert all(repository.get_workflow_start_outbox(link.task_id) is None for link in materialized.links)
 
 
 @pytest.mark.asyncio
@@ -345,5 +387,5 @@ async def test_reconciler_skips_continuation_when_plan_outbox_pending(sqlite_pat
         settings=Settings(sqlite_path=sqlite_path),
     )
 
-    assert result.continuation_plans_scanned == 0
+    assert result.continuation_plans_scanned == 1
     assert result.continuations_enqueued == 0

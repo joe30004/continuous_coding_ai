@@ -399,6 +399,43 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
     assert events[-1].type == "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED"
 
 
+async def test_finalize_task_skips_materialized_continuation_when_auto_execution_disabled(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Disable scheduler continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_runtime_limits",
+        lambda settings=None: SimpleNamespace(
+            task_execution=SimpleNamespace(
+                auto_execution=SimpleNamespace(enabled=False, scope="materialized_work_items")
+            )
+        ),
+    )
+
+    result = await activities.finalize_task(
+        {"task_id": upstream.task_id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 1}
+    )
+
+    assert result["continuation"]["skipped"] == "task_auto_execution_disabled"
+    assert result["continuation"]["enqueued_task_ids"] == []
+    assert repository.get_task(downstream.task_id).status != TASK_STATUS_QUEUED
+    assert repository.get_workflow_start_outbox(downstream.task_id) is None
+
+
 async def test_finalize_task_does_not_continue_when_waiting_for_approval(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
     project = repository.create_project("Planning", "/repo/planning")

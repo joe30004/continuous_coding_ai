@@ -23,7 +23,10 @@ from app.db.repository import (
     WorkflowRunRecord,
     WorkflowStartOutboxRecord,
 )
-from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.platform_nodes.runtime_limits import (
+    allows_materialized_work_item_auto_execution,
+    resolve_runtime_limits,
+)
 from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
 from app.temporal_app.workflows import TaskWorkflow
 
@@ -178,10 +181,10 @@ async def reconcile_once(
     errors: list[str] = []
 
     backlog_reclaimed = repository.reclaim_stale_backlog_claims()
+    runtime_limits = resolve_runtime_limits(settings)
     resource_locks_expired = 0
     resource_lock_backlog_requeued = 0
     try:
-        runtime_limits = resolve_runtime_limits(settings)
         lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
         reclaim_batch_size = int(getattr(lock_config, "resource_lock_reclaim_batch_size", 200) or 200)
         expired_locks = repository.expire_stale_resource_locks(limit=reclaim_batch_size)
@@ -293,26 +296,27 @@ async def reconcile_once(
             reason = f"Terminal workflow reconciliation failed for {workflow_run.id}: {exc}"
             errors.append(reason)
 
-    for candidate in repository.list_materialized_plans_with_ready_continuations(limit=50):
-        continuation_plans_scanned += 1
-        if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
-            continue
-        try:
-            result = await start_ready_materialized_work_item_tasks(
-                project_id=candidate.project_id,
-                work_item_id=candidate.work_item_id,
-                plan_id=candidate.plan_id,
-                requested_by="reconciler",
-                repository=repository,
-                settings=settings,
-                temporal_client=temporal_client,
-                start_mode="enqueue",
-            )
-            continuations_enqueued += len(result.started)
-        except Exception as exc:  # noqa: BLE001 - missed-trigger recovery must isolate per-plan failures.
-            errors.append(
-                f"Continuation reconciliation failed for {candidate.work_item_id}:{candidate.plan_id}: {exc}"
-            )
+    if allows_materialized_work_item_auto_execution(runtime_limits):
+        for candidate in repository.list_materialized_plans_with_ready_continuations(limit=50):
+            continuation_plans_scanned += 1
+            if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
+                continue
+            try:
+                result = await start_ready_materialized_work_item_tasks(
+                    project_id=candidate.project_id,
+                    work_item_id=candidate.work_item_id,
+                    plan_id=candidate.plan_id,
+                    requested_by="reconciler",
+                    repository=repository,
+                    settings=settings,
+                    temporal_client=temporal_client,
+                    start_mode="enqueue",
+                )
+                continuations_enqueued += len(result.started)
+            except Exception as exc:  # noqa: BLE001 - missed-trigger recovery must isolate per-plan failures.
+                errors.append(
+                    f"Continuation reconciliation failed for {candidate.work_item_id}:{candidate.plan_id}: {exc}"
+                )
 
     return ReconcilerResult(
         started=started,

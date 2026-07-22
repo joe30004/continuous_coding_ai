@@ -1519,9 +1519,17 @@ class RuntimeLimitsTaskExecutionConcurrency(BaseModel):
     max_doc_test_tasks_per_project: int = Field(default=2, ge=1, le=50)
 
 
+class RuntimeLimitsTaskExecutionAutoExecution(BaseModel):
+    enabled: bool = True
+    scope: Literal["materialized_work_items"] = "materialized_work_items"
+
+
 class RuntimeLimitsTaskExecution(BaseModel):
     concurrency: RuntimeLimitsTaskExecutionConcurrency = Field(
         default_factory=RuntimeLimitsTaskExecutionConcurrency
+    )
+    auto_execution: RuntimeLimitsTaskExecutionAutoExecution = Field(
+        default_factory=RuntimeLimitsTaskExecutionAutoExecution
     )
 
 
