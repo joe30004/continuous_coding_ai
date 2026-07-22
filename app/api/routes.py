@@ -1043,8 +1043,10 @@ def ui() -> str:
       gap: 0.85rem;
     }
     .task-page-layout {
+      align-items: start;
       display: grid;
       gap: 0.85rem;
+      grid-template-columns: minmax(260px, 0.28fr) minmax(0, 1fr);
     }
     dialog.modal {
       border: 0;
@@ -1130,26 +1132,33 @@ def ui() -> str:
     .task-board {
       display: grid;
       gap: 0.65rem;
-      grid-template-columns: repeat(5, minmax(164px, 1fr));
-      overflow-x: auto;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      overflow-x: visible;
       padding-bottom: 0.2rem;
     }
     .lane {
       background: rgb(248 250 252 / 0.78);
       border: 1px solid rgb(226 232 240 / 0.9);
       border-radius: 0.85rem;
-      min-width: 164px;
+      min-width: 0;
       padding: 0.58rem;
     }
     .lane-header { margin-bottom: 0.55rem; }
     .lane-header h3 { color: #334155; font-size: 0.82rem; text-transform: uppercase; }
-    .task-stack { display: grid; gap: 0.48rem; }
+    .task-stack {
+      display: grid;
+      gap: 0.48rem;
+      grid-template-columns: minmax(0, 1fr);
+      min-width: 0;
+    }
     .task-card {
       background: white;
       border: 1px solid var(--border);
       border-radius: 0.7rem;
       color: var(--text);
       cursor: pointer;
+      min-width: 0;
+      overflow: hidden;
       padding: 0.58rem;
       text-align: left;
       width: 100%;
@@ -1166,7 +1175,7 @@ def ui() -> str:
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .task-card-head { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
+    .task-card-head { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; min-width: 0; }
     .task-card-head strong { margin-bottom: 0; min-width: 0; }
     .task-meta { display: grid; gap: 0.15rem; margin-top: 0.45rem; }
     .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
@@ -1182,8 +1191,10 @@ def ui() -> str:
       display: flex;
       flex-wrap: wrap;
       gap: 0.25rem;
+      min-width: 0;
     }
     .task-parallel-line {
+      display: block;
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
@@ -1865,9 +1876,10 @@ def ui() -> str:
       .app-shell.sidebar-collapsed { grid-template-columns: 72px minmax(0, 1fr); }
       .grid,
       .workflow-dag-editor,
-      .work-item-page-layout { grid-template-columns: 1fr; }
+      .work-item-page-layout,
+      .task-page-layout { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .task-board { grid-template-columns: repeat(5, minmax(190px, 1fr)); }
+      .task-board { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
       .workflow-dag-canvas { min-height: 30rem; }
     }
     @media (max-width: 900px) {

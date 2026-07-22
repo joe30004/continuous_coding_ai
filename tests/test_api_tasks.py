@@ -2193,6 +2193,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "closeTaskCreateDialog" in response.text
     assert "showModal" in response.text
     assert "task-board" in response.text
+    assert "repeat(auto-fit, minmax(220px, 1fr))" in response.text
+    assert "grid-template-columns: minmax(0, 1fr)" in response.text
+    assert "min-width: 0" in response.text
     assert "status-filter" in response.text
     assert "task-project-select" in response.text
     assert "auto-refresh" in response.text
