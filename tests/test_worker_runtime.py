@@ -122,6 +122,31 @@ async def test_record_worker_heartbeats_writes_runtime_status(sqlite_path):
 
 
 @pytest.mark.asyncio
+async def test_record_worker_heartbeats_continues_after_write_failure():
+    settings = Settings(worker_heartbeat_interval_seconds=0.01)
+
+    class FlakyHeartbeatRepository:
+        def __init__(self):
+            self.attempts = 0
+
+        def record_runtime_component_heartbeat(self, *args, **kwargs):
+            del args, kwargs
+            self.attempts += 1
+            if self.attempts == 1:
+                raise RuntimeError("sqlite locked")
+
+    repository = FlakyHeartbeatRepository()
+
+    heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings))
+    await asyncio.sleep(0.05)
+    heartbeat_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await heartbeat_task
+
+    assert repository.attempts >= 2
+
+
+@pytest.mark.asyncio
 async def test_run_reconciler_loop_repeats_and_isolates_errors(sqlite_path, monkeypatch):
     settings = Settings(
         sqlite_path=sqlite_path,
@@ -152,6 +177,72 @@ async def test_run_reconciler_loop_repeats_and_isolates_errors(sqlite_path, monk
         "task_queue": settings.temporal_task_queue,
         "reconciler_error": "reconciler down",
     }
+
+
+@pytest.mark.asyncio
+async def test_run_reconciler_loop_continues_when_error_heartbeat_fails(monkeypatch):
+    settings = Settings(worker_reconcile_interval_seconds=0.01)
+    calls = []
+
+    class FlakyHeartbeatRepository:
+        def __init__(self):
+            self.heartbeat_attempts = 0
+
+        def record_runtime_component_heartbeat(self, *args, **kwargs):
+            del args, kwargs
+            self.heartbeat_attempts += 1
+            if self.heartbeat_attempts == 1:
+                raise RuntimeError("heartbeat write failed")
+
+    async def fake_reconcile_once(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            raise RuntimeError("reconciler down")
+        return type("Result", (), {"errors": []})()
+
+    repository = FlakyHeartbeatRepository()
+    monkeypatch.setattr(worker_module, "reconcile_once", fake_reconcile_once)
+
+    task = asyncio.create_task(run_reconciler_loop(repository, object(), settings))
+    await asyncio.sleep(0.08)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    assert len(calls) >= 2
+    assert repository.heartbeat_attempts >= 1
+
+
+@pytest.mark.asyncio
+async def test_run_reconciler_loop_continues_when_result_error_heartbeat_fails(monkeypatch):
+    settings = Settings(worker_reconcile_interval_seconds=0.01)
+    calls = []
+
+    class FlakyHeartbeatRepository:
+        def __init__(self):
+            self.heartbeat_attempts = 0
+
+        def record_runtime_component_heartbeat(self, *args, **kwargs):
+            del args, kwargs
+            self.heartbeat_attempts += 1
+            if self.heartbeat_attempts == 1:
+                raise RuntimeError("heartbeat write failed")
+
+    async def fake_reconcile_once(**kwargs):
+        calls.append(kwargs)
+        return type("Result", (), {"errors": ["recoverable issue"]})()
+
+    repository = FlakyHeartbeatRepository()
+    monkeypatch.setattr(worker_module, "reconcile_once", fake_reconcile_once)
+
+    task = asyncio.create_task(run_reconciler_loop(repository, object(), settings))
+    await asyncio.sleep(0.08)
+    task.cancel()
+    with suppress(asyncio.CancelledError):
+        await task
+
+    assert len(calls) >= 2
+    assert repository.heartbeat_attempts >= 2
 
 
 async def test_worker_main_registers_workflow_and_activities_and_records_stopped(

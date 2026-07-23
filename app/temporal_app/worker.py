@@ -79,24 +79,64 @@ from app.temporal_app.workflows import IntegrationArbiterWorkflow, ProjectAgentW
 logger = get_logger(__name__)
 
 
+def _safe_log_event(event: str, **fields: object) -> None:
+    try:
+        log_event(logger, event, **fields)
+    except Exception:  # noqa: BLE001 - diagnostics must not stop worker background loops.
+        pass
+
+
+def _safe_log_exception(event: str, **fields: object) -> None:
+    try:
+        log_exception(logger, event, **fields)
+    except Exception:  # noqa: BLE001 - diagnostics must not stop worker background loops.
+        pass
+
+
+def _safe_record_runtime_component_heartbeat(
+    repository: TaskRepository,
+    settings: Settings,
+    *,
+    status: str,
+    detail: dict[str, object],
+) -> bool:
+    try:
+        repository.record_runtime_component_heartbeat(
+            settings.worker_runtime_component_name,
+            status=status,
+            detail=detail,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001 - a failed health write must not kill the worker loop.
+        _safe_log_event(
+            "worker.heartbeat.record_failed",
+            level="warning",
+            component_name=settings.worker_runtime_component_name,
+            task_queue=settings.temporal_task_queue,
+            error_type=type(exc).__name__,
+            error=str(exc),
+        )
+        return False
+
+
 async def record_worker_heartbeats(
     repository: TaskRepository,
     settings: Settings,
 ) -> None:
     detail = {"task_queue": settings.temporal_task_queue}
     while True:
-        repository.record_runtime_component_heartbeat(
-            settings.worker_runtime_component_name,
+        if _safe_record_runtime_component_heartbeat(
+            repository,
+            settings,
             status=RUNTIME_COMPONENT_OK,
             detail=detail,
-        )
-        log_event(
-            logger,
-            "worker.heartbeat.recorded",
-            level="debug",
-            component_name=settings.worker_runtime_component_name,
-            task_queue=settings.temporal_task_queue,
-        )
+        ):
+            _safe_log_event(
+                "worker.heartbeat.recorded",
+                level="debug",
+                component_name=settings.worker_runtime_component_name,
+                task_queue=settings.temporal_task_queue,
+            )
         await asyncio.sleep(settings.worker_heartbeat_interval_seconds)
 
 
@@ -107,8 +147,7 @@ async def run_reconciler_loop(
 ) -> None:
     while True:
         started_at = time.monotonic()
-        log_event(
-            logger,
+        _safe_log_event(
             "worker.reconciler.iteration.started",
             level="debug",
             task_queue=settings.temporal_task_queue,
@@ -121,8 +160,7 @@ async def run_reconciler_loop(
                 claimed_by=settings.worker_runtime_component_name,
             )
             duration_ms = round((time.monotonic() - started_at) * 1000, 3)
-            log_event(
-                logger,
+            _safe_log_event(
                 "worker.reconciler.iteration.completed",
                 level="debug",
                 task_queue=settings.temporal_task_queue,
@@ -132,8 +170,7 @@ async def run_reconciler_loop(
                 duration_ms=duration_ms,
             )
             if result.errors:
-                log_event(
-                    logger,
+                _safe_log_event(
                     "worker.reconciler.errors",
                     level="warning",
                     task_queue=settings.temporal_task_queue,
@@ -141,8 +178,9 @@ async def run_reconciler_loop(
                     errors=result.errors,
                     duration_ms=duration_ms,
                 )
-                repository.record_runtime_component_heartbeat(
-                    settings.worker_runtime_component_name,
+                _safe_record_runtime_component_heartbeat(
+                    repository,
+                    settings,
                     status=RUNTIME_COMPONENT_OK,
                     detail={
                         "task_queue": settings.temporal_task_queue,
@@ -151,17 +189,16 @@ async def run_reconciler_loop(
                 )
         except Exception as exc:  # noqa: BLE001 - keep worker alive while isolating recovery failures.
             duration_ms = round((time.monotonic() - started_at) * 1000, 3)
-            log_event(
-                logger,
+            _safe_log_exception(
                 "worker.reconciler.iteration.failed",
-                level="warning",
                 task_queue=settings.temporal_task_queue,
                 error_type=type(exc).__name__,
                 error=str(exc),
                 duration_ms=duration_ms,
             )
-            repository.record_runtime_component_heartbeat(
-                settings.worker_runtime_component_name,
+            _safe_record_runtime_component_heartbeat(
+                repository,
+                settings,
                 status=RUNTIME_COMPONENT_OK,
                 detail={
                     "task_queue": settings.temporal_task_queue,

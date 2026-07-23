@@ -180,8 +180,18 @@ async def reconcile_once(
     failed = 0
     errors: list[str] = []
 
-    backlog_reclaimed = repository.reclaim_stale_backlog_claims()
-    runtime_limits = resolve_runtime_limits(settings)
+    try:
+        backlog_reclaimed = repository.reclaim_stale_backlog_claims()
+    except Exception as exc:  # noqa: BLE001 - independent maintenance failures should not stop reconciliation.
+        backlog_reclaimed = 0
+        errors.append(f"Backlog claim reclamation failed: {exc}")
+
+    try:
+        runtime_limits = resolve_runtime_limits(settings)
+    except Exception as exc:  # noqa: BLE001 - continue domains that do not need runtime limits.
+        runtime_limits = None
+        errors.append(f"Runtime limits resolution failed: {exc}")
+
     resource_locks_expired = 0
     resource_lock_backlog_requeued = 0
     try:
@@ -223,7 +233,11 @@ async def reconcile_once(
     terminal_reconciled = 0
 
     while True:
-        item = repository.claim_workflow_start_outbox(claimed_by=claimed_by)
+        try:
+            item = repository.claim_workflow_start_outbox(claimed_by=claimed_by)
+        except Exception as exc:  # noqa: BLE001 - avoid tight retry loops on claim failures.
+            errors.append(f"Workflow start outbox claim failed: {exc}")
+            break
         if item is None:
             break
 
@@ -254,26 +268,35 @@ async def reconcile_once(
             errors.append(reason)
             retry_later = item.attempt_count < DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS
             error = {"reason": reason, "attempt_count": item.attempt_count}
-            repository.fail_workflow_start_outbox(
-                task_id=item.task_id,
-                reason=reason,
-                error=error,
-                retry_later=retry_later,
-            )
-            task_status = TASK_STATUS_RETRY_LATER if retry_later else TASK_STATUS_DEAD_LETTER
-            backlog_status = BACKLOG_STATUS_RETRY_LATER if retry_later else BACKLOG_STATUS_DEAD_LETTER
-            repository.update_task_status(item.task_id, task_status)
-            repository.fail_backlog_item_for_task(
-                item.task_id,
-                reason=reason,
-                error=error,
-                status=backlog_status,
-            )
+            try:
+                repository.fail_workflow_start_outbox(
+                    task_id=item.task_id,
+                    reason=reason,
+                    error=error,
+                    retry_later=retry_later,
+                )
+                task_status = TASK_STATUS_RETRY_LATER if retry_later else TASK_STATUS_DEAD_LETTER
+                backlog_status = BACKLOG_STATUS_RETRY_LATER if retry_later else BACKLOG_STATUS_DEAD_LETTER
+                repository.update_task_status(item.task_id, task_status)
+                repository.fail_backlog_item_for_task(
+                    item.task_id,
+                    reason=reason,
+                    error=error,
+                    status=backlog_status,
+                )
+            except Exception as repair_exc:  # noqa: BLE001 - report repair failure but keep the loop alive.
+                errors.append(f"Workflow start failure repair failed for {item.task_id}: {repair_exc}")
 
     continuation_plans_scanned = 0
     continuations_enqueued = 0
 
-    for workflow_run in repository.list_active_temporal_workflow_runs():
+    try:
+        workflow_runs = repository.list_active_temporal_workflow_runs()
+    except Exception as exc:  # noqa: BLE001 - skip terminal reconciliation this iteration only.
+        workflow_runs = []
+        errors.append(f"Terminal workflow run listing failed: {exc}")
+
+    for workflow_run in workflow_runs:
         try:
             description, described_run_id = await _describe_workflow(
                 temporal_client,
@@ -296,12 +319,25 @@ async def reconcile_once(
             reason = f"Terminal workflow reconciliation failed for {workflow_run.id}: {exc}"
             errors.append(reason)
 
-    if allows_materialized_work_item_auto_execution(runtime_limits):
-        for candidate in repository.list_materialized_plans_with_ready_continuations(limit=50):
+    try:
+        auto_execution_enabled = bool(
+            runtime_limits is not None and allows_materialized_work_item_auto_execution(runtime_limits)
+        )
+    except Exception as exc:  # noqa: BLE001 - skip continuation recovery this iteration only.
+        auto_execution_enabled = False
+        errors.append(f"Materialized auto-execution policy check failed: {exc}")
+
+    if auto_execution_enabled:
+        try:
+            candidates = repository.list_materialized_plans_with_ready_continuations(limit=50)
+        except Exception as exc:  # noqa: BLE001 - skip continuation recovery this iteration only.
+            candidates = []
+            errors.append(f"Continuation candidate listing failed: {exc}")
+        for candidate in candidates:
             continuation_plans_scanned += 1
-            if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
-                continue
             try:
+                if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
+                    continue
                 result = await start_ready_materialized_work_item_tasks(
                     project_id=candidate.project_id,
                     work_item_id=candidate.work_item_id,

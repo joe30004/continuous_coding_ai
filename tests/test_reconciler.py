@@ -1,6 +1,8 @@
 import pytest
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
+from app.services import reconciler as reconciler_module
+
 from app.config import Settings
 from app.db.connection import open_connection
 from app.db.repository import (
@@ -389,3 +391,99 @@ async def test_reconciler_skips_continuation_when_plan_outbox_pending(sqlite_pat
 
     assert result.continuation_plans_scanned == 1
     assert result.continuations_enqueued == 0
+
+
+class FailingRepositoryProxy:
+    def __init__(self, repository, **failures):
+        self.repository = repository
+        self.failures = failures
+
+    def __getattr__(self, name):
+        return getattr(self.repository, name)
+
+    def _fail_once(self, name: str) -> None:
+        if self.failures.get(name, 0) > 0:
+            self.failures[name] -= 1
+            raise RuntimeError(f"{name} failed")
+
+    def claim_workflow_start_outbox(self, *args, **kwargs):
+        self._fail_once("claim_workflow_start_outbox")
+        return self.repository.claim_workflow_start_outbox(*args, **kwargs)
+
+    def list_active_temporal_workflow_runs(self, *args, **kwargs):
+        self._fail_once("list_active_temporal_workflow_runs")
+        return self.repository.list_active_temporal_workflow_runs(*args, **kwargs)
+
+    def list_materialized_plans_with_ready_continuations(self, *args, **kwargs):
+        self._fail_once("list_materialized_plans_with_ready_continuations")
+        return self.repository.list_materialized_plans_with_ready_continuations(*args, **kwargs)
+
+    def is_work_item_plan_parent_execution_active(self, *args, **kwargs):
+        self._fail_once("is_work_item_plan_parent_execution_active")
+        return self.repository.is_work_item_plan_parent_execution_active(*args, **kwargs)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_reports_outbox_claim_failure(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    result = await reconcile_once(
+        repository=FailingRepositoryProxy(repository, claim_workflow_start_outbox=1),
+        temporal_client=RecordingTemporalClient(),
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert any("Workflow start outbox claim failed" in error for error in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_reports_terminal_workflow_listing_failure(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    result = await reconcile_once(
+        repository=FailingRepositoryProxy(repository, list_active_temporal_workflow_runs=1),
+        temporal_client=RecordingTemporalClient(),
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert any("Terminal workflow run listing failed" in error for error in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_reports_continuation_candidate_listing_failure(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    result = await reconcile_once(
+        repository=FailingRepositoryProxy(repository, list_materialized_plans_with_ready_continuations=1),
+        temporal_client=RecordingTemporalClient(),
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert any("Continuation candidate listing failed" in error for error in result.errors)
+
+
+@pytest.mark.asyncio
+async def test_reconciler_isolates_continuation_parent_status_failure(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    for title in ("Continuation one", "Continuation two"):
+        work_item = repository.create_work_item(project_id=project.id, title=title)
+        detail = repository.generate_rule_only_work_item_plan(work_item.id)
+        repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+        repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+
+    async def fake_start_ready_materialized_work_item_tasks(**kwargs):
+        return type("StartResult", (), {"started": [kwargs["plan_id"]]})()
+
+    monkeypatch.setattr(
+        reconciler_module,
+        "start_ready_materialized_work_item_tasks",
+        fake_start_ready_materialized_work_item_tasks,
+    )
+
+    result = await reconcile_once(
+        repository=FailingRepositoryProxy(repository, is_work_item_plan_parent_execution_active=1),
+        temporal_client=RecordingTemporalClient(),
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.continuation_plans_scanned == 2
+    assert result.continuations_enqueued == 1
+    assert any("Continuation reconciliation failed" in error for error in result.errors)

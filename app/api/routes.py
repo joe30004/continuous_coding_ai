@@ -1157,6 +1157,15 @@ def ui() -> str:
     .status-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .summary-grid { grid-template-columns: repeat(5, minmax(0, 1fr)); }
     .status-card, .summary-card { display: grid; gap: 0.22rem; }
+    .status-card.degraded {
+      background: linear-gradient(135deg, var(--soft-bad), #fff7ed);
+      border-color: #fca5a5;
+      box-shadow: 0 12px 30px rgb(220 38 38 / 0.16);
+    }
+    .status-card.degraded > .muted:first-child {
+      color: var(--bad);
+      font-weight: 900;
+    }
     .summary-card strong { font-size: 1.45rem; letter-spacing: -0.04em; }
     .muted { color: var(--muted); }
     .stack { display: grid; gap: 0.8rem; }
@@ -3117,6 +3126,7 @@ def ui() -> str:
       selectedWorkItemApprovals: [],
       selectedWorkItemMaterializationPreview: null,
       selectedWorkItemMaterializationPreviewError: null,
+      selectedWorkItemAutoStartError: null,
       selectedWorkItemStructure: null,
       selectedWorkItemExecutionPlan: null,
       selectedWorkItemExecutionMap: null,
@@ -4504,10 +4514,11 @@ def ui() -> str:
       return { status: response.status, body };
     }
 
-    function renderReadinessCard(name, status, detail = '', detailsHtml = '') {
+    function renderReadinessCard(name, status, detail = '', detailsHtml = '', extraClass = '') {
       const label = status || 'unknown';
+      const className = ['panel status-card', extraClass].filter(Boolean).join(' ');
       return `
-        <article class="panel status-card">
+        <article class="${escapeHtml(className)}">
           <span class="muted">${escapeHtml(name)}</span>
           <strong class="badge ${badgeClass(label)}">${escapeHtml(label)}</strong>
           ${detail ? `<small class="muted">${escapeHtml(detail)}</small>` : ''}
@@ -4533,6 +4544,9 @@ def ui() -> str:
           `).join('')}
         </div>
       ` : '';
+      const stale = worker.status === 'stale' ? `
+        <div class="callout bad"><strong>Worker heartbeat 已过期：</strong>后台自动执行可能已停摆，QUEUED / CREATED 的物化任务可能不会被消费。请检查或重启 worker/reconciler。</div>
+      ` : '';
       const error = metadata.error ? `
         <div class="callout bad"><strong>Worker error:</strong> ${escapeHtml(metadata.error)}</div>
       ` : '';
@@ -4546,7 +4560,8 @@ def ui() -> str:
         'Worker',
         worker.status,
         worker.detail,
-        `${details}${error}${metadataJson}`,
+        `${details}${stale}${error}${metadataJson}`,
+        worker.status === 'stale' ? 'degraded' : '',
       );
     }
 
@@ -4563,7 +4578,9 @@ def ui() -> str:
         : temporal.detail;
       const workerHint = worker.status === 'ok'
         ? 'Worker heartbeat 正常，任务应会被消费。'
-        : worker.detail || '未检测到 worker，QUEUED 任务可能不会继续执行。';
+        : worker.status === 'stale'
+          ? `${worker.detail || 'Worker heartbeat 已过期'}：后台自动执行可能已停摆。`
+          : worker.detail || '未检测到 worker，QUEUED 任务可能不会继续执行。';
       const cards = [
         renderReadinessCard('/health', health.body?.status || health.status),
         renderReadinessCard('/ready', readyBody.status || ready.status),
@@ -7112,6 +7129,7 @@ def ui() -> str:
       state.selectedWorkItemApprovals = [];
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemAutoStartError = null;
       state.selectedWorkItemStructure = null;
       state.selectedWorkItemExecutionPlan = null;
       state.selectedWorkItemExecutionMap = null;
@@ -7712,6 +7730,10 @@ def ui() -> str:
         return;
       }
       const materializedEntries = entries.filter((entry) => entry.task || (entry.pipeline_steps || []).length);
+      const autoStartError = state.selectedWorkItemAutoStartError;
+      const autoStartErrorCallout = autoStartError ? `
+        <div class="callout bad"><strong>自动执行启动失败：</strong>${escapeHtml(autoStartError.reason || '未知错误')}<br><span>Plan 已物化，但自动启动执行工作流失败。请检查 Temporal / worker 状态后手动启动执行。</span></div>
+      ` : '';
       if (!materializedEntries.length) {
         target.innerHTML = `
           <section class="work-item-module">
@@ -7722,6 +7744,7 @@ def ui() -> str:
                 <p class="muted">Plan 尚未物化为 Task。物化后这里会显示拆分任务详情。</p>
               </div>
             </div>
+            ${autoStartErrorCallout}
           </section>
         `;
         return;
@@ -7736,6 +7759,7 @@ def ui() -> str:
             </div>
             <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
           </div>
+          ${autoStartErrorCallout}
           ${renderMaterializedTaskParallelBoard(materializedEntries, state.selectedWorkItemExecutionPlan)}
         </section>
       `;
@@ -8397,6 +8421,7 @@ def ui() -> str:
       state.selectedWorkItemId = workItemId;
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemAutoStartError = null;
       renderWorkItemList();
       renderEmptyWorkItemDetail('正在加载 WorkItem 详情...');
       const base = `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`;
@@ -8589,7 +8614,9 @@ def ui() -> str:
         } else if (action === 'preview-materialization') {
           state.selectedWorkItemMaterializationPreview = null;
           state.selectedWorkItemMaterializationPreviewError = null;
+          state.selectedWorkItemAutoStartError = null;
           renderWorkItemMaterializationPreview();
+          renderWorkItemMaterializedTasks();
           try {
             state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
               method: 'POST',
@@ -8622,20 +8649,29 @@ def ui() -> str:
             body: JSON.stringify(payload),
           });
           const taskLabel = (result.task_ids || []).join(', ') || 'none';
-          if (result.autoStartError) {
-            showMessage(`${result.message} Tasks: ${taskLabel}。自动执行启动失败：${result.autoStartError.reason || '未知错误'}`, 'warn');
+          const autoStartError = result.autoStartError || null;
+          if (autoStartError) {
+            showMessage(`${result.message} Tasks: ${taskLabel}。Plan 已物化，但自动执行启动失败：${autoStartError.reason || '未知错误'}。请检查 Temporal / worker 状态后手动启动执行。`, 'bad');
           } else if (result.execution) {
+            state.selectedWorkItemAutoStartError = null;
             showMessage(`${result.message} Tasks: ${taskLabel}。自动执行已启动（${result.execution.status}，并行数 ${result.execution.maxParallel || '-'}）。`, 'ok');
           } else {
+            state.selectedWorkItemAutoStartError = null;
             showMessage(`${result.message} Tasks: ${taskLabel}`, 'ok');
           }
           await refreshSelectedWorkItemAfterMutation();
+          if (autoStartError) {
+            state.selectedWorkItemAutoStartError = autoStartError;
+            renderWorkItemMaterializedTasks();
+          }
         }
       } catch (error) {
         if (action === 'materialize-plan') {
           state.selectedWorkItemMaterializationPreview = null;
           state.selectedWorkItemMaterializationPreviewError = error.message;
+          state.selectedWorkItemAutoStartError = null;
           renderWorkItemMaterializationPreview();
+          renderWorkItemMaterializedTasks();
         }
         showMessage(`WorkItem 操作失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
@@ -8694,6 +8730,7 @@ def ui() -> str:
       setWorkItemActionPending(true);
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemAutoStartError = null;
       renderWorkItemMaterializationPreview();
       try {
         await api(`${base}/plans/${encodeURIComponent(planId)}/clarifications`, {
