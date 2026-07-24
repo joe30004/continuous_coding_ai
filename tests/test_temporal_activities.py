@@ -28,6 +28,7 @@ from app.graph.schemas import GraphArtifact, GraphResult
 from app.graph.task_graph import GraphStepEvent
 from app.platform_nodes.builtins import platform
 from app.temporal_app import activities
+from app.work_item_human_gate_config import HumanGatePolicyConfig
 
 
 def graph_artifact(
@@ -498,6 +499,13 @@ async def test_finalize_task_creates_human_gate_approval(sqlite_path, monkeypatc
         status=WORKFLOW_RUN_RUNNING,
     )
     patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_human_gate_policy_config",
+        lambda settings=None: HumanGatePolicyConfig.model_validate(
+            {"task_workflow": {"human_gate_mode": "always_require"}}
+        ),
+    )
     artifact = graph_artifact(
         artifact_type="HUMAN_GATE_REQUEST",
         name="确认需求理解",
@@ -562,6 +570,83 @@ async def test_finalize_task_creates_human_gate_approval(sqlite_path, monkeypatc
     ]
     assert detail.events[-1].type == "TASK_WAITING_FOR_HUMAN_GATE"
     assert not any(event.type == "TASK_FAILED" for event in detail.events)
+
+
+async def test_finalize_task_auto_approves_human_gate_by_policy(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Confirm requirements")
+    workflow_run = repository.get_or_create_workflow_run_for_task(
+        task_id=task.id,
+        input={"title": task.title, "description": task.description, "project_id": task.project_id},
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_human_gate_policy_config",
+        lambda settings=None: HumanGatePolicyConfig.model_validate(
+            {
+                "task_workflow": {
+                    "human_gate_mode": "always_skip",
+                    "auto_decided_by": "test-policy",
+                    "auto_decision_reason": "Skipped by test policy.",
+                }
+            }
+        ),
+    )
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认需求理解",
+        stage="PLAN",
+        payload={
+            "gate_type": "requirement_confirmation",
+            "title": "确认需求理解",
+            "prompt": "请确认需求拆解是否准确。",
+            "risk_level": "medium",
+            "node_id": "confirm_requirements",
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        workflow_run.id,
+    ).record_artifact_completed(artifact)
+
+    result = await activities.finalize_task(
+        {
+            "task_id": task.id,
+            "workflow_run_id": workflow_run.id,
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 3,
+        }
+    )
+    retry_result = await activities.finalize_task(
+        {
+            "task_id": task.id,
+            "workflow_run_id": workflow_run.id,
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 3,
+        }
+    )
+
+    assert result["human_gate"]["auto_decision"]["action"] == APPROVAL_STATUS_APPROVED
+    assert result["human_gate"]["auto_decision"]["decided_by"] == "test-policy"
+    assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status != TASK_STATUS_WAITING_FOR_APPROVAL
+    updated_run = repository.get_workflow_run(workflow_run.id)
+    assert updated_run is not None
+    assert updated_run.status == WORKFLOW_RUN_RUNNING
+    approvals = repository.list_approval_requests(task_id=task.id)
+    assert len(approvals) == 1
+    assert approvals[0].status == APPROVAL_STATUS_APPROVED
+    assert approvals[0].approved_by == "test-policy"
+    assert approvals[0].decision_reason == "Skipped by test policy."
+    assert approvals[0].metadata["auto_decided"] is True
+    assert approvals[0].metadata["policy_mode"] == "always_skip"
+    assert approvals[0].metadata["policy_source"] == "human_gate_policy.yaml"
+    assert detail.events[-1].type == "TASK_HUMAN_GATE_AUTO_APPROVED"
 
 
 async def test_resume_task_graph_after_human_gate_runs_downstream_deliver(sqlite_path, monkeypatch):
@@ -1531,6 +1616,13 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
         ],
     )
     patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_human_gate_policy_config",
+        lambda settings=None: HumanGatePolicyConfig.model_validate(
+            {"task_workflow": {"human_gate_mode": "always_require"}}
+        ),
+    )
     started = await activities.start_pipeline_step(task.id, 2, [])
     artifact = graph_artifact(
         artifact_type="HUMAN_GATE_REQUEST",

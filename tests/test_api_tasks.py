@@ -39,7 +39,6 @@ from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import (
     ProjectAgentWorkflow,
     TaskWorkflow,
-    WorkItemPlanExecutionWorkflow,
 )
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
@@ -219,20 +218,36 @@ def test_human_gate_policy_api_reads_defaults_and_saves(sqlite_path, tmp_path):
     assert payload["exists"] is False
     assert payload["path"] == str(policy_path)
     assert payload["config"]["work_item_planning"]["human_gate_mode"] == "policy_based"
+    assert payload["config"]["task_workflow"]["human_gate_mode"] == "policy_based"
+    assert payload["config"]["task_workflow"]["gate_types"]["diff_review"] == "always_require"
+    assert "task_workflow:" in payload["yaml_text"]
     assert "human_gate_mode: policy_based" in payload["yaml_text"]
     assert payload["errors"] == []
 
     save_response = client.put(
         "/human-gate-policy",
-        json={"work_item_planning": {"human_gate_mode": "always_skip"}},
+        json={
+            "work_item_planning": {"human_gate_mode": "always_skip"},
+            "task_workflow": {
+                "human_gate_mode": "always_skip",
+                "auto_decided_by": "api-test-policy",
+                "auto_decision_reason": "Skipped by API test policy.",
+                "gate_types": {"diff_review": "always_skip"},
+            },
+        },
     )
 
     assert save_response.status_code == 200
     saved = save_response.json()
     assert saved["exists"] is True
     assert saved["config"]["work_item_planning"]["human_gate_mode"] == "always_skip"
+    assert saved["config"]["task_workflow"]["human_gate_mode"] == "always_skip"
+    assert saved["config"]["task_workflow"]["auto_decided_by"] == "api-test-policy"
+    assert saved["config"]["task_workflow"]["gate_types"]["diff_review"] == "always_skip"
     assert client.get("/human-gate-policy").json()["config"] == saved["config"]
-    assert "human_gate_mode: always_skip" in policy_path.read_text(encoding="utf-8")
+    saved_text = policy_path.read_text(encoding="utf-8")
+    assert "human_gate_mode: always_skip" in saved_text
+    assert "task_workflow:" in saved_text
 
 
 def test_human_gate_policy_api_rejects_invalid_mode(sqlite_path, tmp_path):
@@ -251,6 +266,13 @@ def test_human_gate_policy_api_rejects_invalid_mode(sqlite_path, tmp_path):
     )
 
     assert response.status_code == 422
+
+    task_workflow_response = client.put(
+        "/human-gate-policy",
+        json={"task_workflow": {"gate_types": {"diff_review": "sometimes"}}},
+    )
+
+    assert task_workflow_response.status_code == 422
 
 
 def create_project_task(
@@ -630,7 +652,7 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert structure["delivery_phases"][0]["source"] == "derived"
 
     execution_map_response = client.get(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/execution-map"
+        f"/projects/{project['id']}/work-items/{work_item['id']}/execution-map?plan_id={plan_id}"
     )
     assert execution_map_response.status_code == 200
     execution_map = execution_map_response.json()
@@ -638,6 +660,11 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert {entry["plan_step"]["id"] for entry in execution_map["entries"]} == {
         step["id"] for step in detail["steps"]
     }
+    assert all("dependencySummary" in entry for entry in execution_map["entries"])
+    assert all("upstreamDependencies" in entry for entry in execution_map["entries"])
+    assert all("downstreamDependencies" in entry for entry in execution_map["entries"])
+    assert any(entry["upstreamDependencies"] for entry in execution_map["entries"])
+    assert any(entry["downstreamDependencies"] for entry in execution_map["entries"])
 
     report_response = client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/delivery-report"
@@ -791,7 +818,7 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert repeat["task_ids"] == materialized["task_ids"]
 
 
-def test_project_work_item_plan_materialize_auto_start_starts_parent_execution(sqlite_path):
+def test_project_work_item_plan_materialize_auto_start_starts_ready_tasks(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
     project = client.post(
@@ -820,14 +847,18 @@ def test_project_work_item_plan_materialize_auto_start_starts_parent_execution(s
     body = response.json()
     assert body["status"] == "materialized"
     assert body["task_ids"]
-    assert body["execution"]["maxParallel"] == 2
+    assert body["execution"] is None
     assert body["autoStartError"] is None
-    assert len(temporal.calls) == 1
-    args, kwargs = temporal.calls[0]
-    assert args[0] is WorkItemPlanExecutionWorkflow.run
-    assert args[1:4] == (project["id"], work_item["id"], plan_id)
-    assert args[4]["max_parallel"] == 2
-    assert kwargs["id"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    auto_start = body["autoStartResult"]
+    assert auto_start["maxParallel"] == 2
+    assert auto_start["startedTaskIds"]
+    assert len(auto_start["startedTaskIds"]) == len(temporal.calls)
+    for task_id, call in zip(auto_start["startedTaskIds"], temporal.calls, strict=True):
+        args, kwargs = call
+        assert args[0] is TaskWorkflow.run
+        assert args[1] == task_id
+        assert kwargs["id"] == f"task-{task_id}"
+        assert TaskRepository(sqlite_path).get_task(task_id).status == TASK_STATUS_QUEUED
 
 
 def test_project_work_item_plan_materialize_rejects_max_parallel_without_auto_start(sqlite_path):
@@ -1780,7 +1811,12 @@ def test_project_human_participation_api_filters_pending_and_handled(sqlite_path
         task_id=rejected_task["id"],
         metadata={"kind": "HUMAN_GATE", "gate_type": "rejected"},
     )
-    repository.approve_approval_request(approved.id, approved_by="ui")
+    repository.auto_approve_human_gate_approval_request(
+        approved.id,
+        approved_by="human_gate_policy",
+        reason="Skipped by policy.",
+        metadata={"auto_decided": True, "policy_mode": "always_skip"},
+    )
     repository.reject_approval_request(rejected.id, rejected_by="ui")
 
     pending_response = client.get(
@@ -1791,9 +1827,12 @@ def test_project_human_participation_api_filters_pending_and_handled(sqlite_path
     assert pending_response.status_code == 200
     assert [item["human_gate"]["id"] for item in pending_response.json()["items"]] == [pending.id]
     assert handled_response.status_code == 200
-    handled_statuses = {item["human_gate"]["status"] for item in handled_response.json()["items"]}
+    handled_items = handled_response.json()["items"]
+    handled_statuses = {item["human_gate"]["status"] for item in handled_items}
     assert handled_statuses == {APPROVAL_STATUS_APPROVED, APPROVAL_STATUS_REJECTED}
     assert APPROVAL_STATUS_PENDING not in handled_statuses
+    auto_approved = next(item for item in handled_items if item["human_gate"]["id"] == approved.id)
+    assert auto_approved["human_gate"]["metadata"]["auto_decided"] is True
 
 
 
@@ -2383,8 +2422,39 @@ def test_ui_prototype_renders(sqlite_path):
     assert "open-task-create-dialog" in response.text
     assert "openTaskCreateDialog" in response.text
     assert "closeTaskCreateDialog" in response.text
+    assert "task-template-quick-dialog" in response.text
+    assert "task-template-quick-form" in response.text
+    assert "task-template-quick-select" in response.text
+    assert "task-template-quick-description" in response.text
+    assert "open-task-template-quick-dialog" in response.text
+    assert "close-task-template-quick-dialog" in response.text
+    assert "cancel-task-template-quick-dialog" in response.text
+    assert "openTaskTemplateQuickDialog" in response.text
+    assert "closeTaskTemplateQuickDialog" in response.text
+    assert "createTaskFromTemplate" in response.text
     assert "showModal" in response.text
     assert "task-board" in response.text
+    assert "selectedTaskIds" in response.text
+    assert "data-task-select" in response.text
+    assert "data-task-select-id" in response.text
+    assert "<article class=\"task-card" in response.text
+    assert "role=\"button\" tabindex=\"0\"" in response.text
+    assert "item.addEventListener('keydown'" in response.text
+    assert "<button type=\"button\" class=\"task-card" not in response.text
+    assert "batch-start-selected-tasks" in response.text
+    assert "select-visible-created-tasks" in response.text
+    assert "clear-selected-tasks" in response.text
+    assert "startSelectedTasks" in response.text
+    assert "batchStartedTaskIds" in response.text
+    assert "batchFailurePreview" in response.text
+    assert "batchHasDependencyFailures" in response.text
+    assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”" in response.text
+    assert "/projects/${state.selectedProjectId}/tasks/start" in response.text
+    assert "taskIds" in response.text
+    assert "dryRun: true" in response.text
+    assert "暂不可启动任务" in response.text
+    assert "物化后立即启动 ready 任务" in response.text
+    assert "autoStartResult" in response.text
     assert "repeat(auto-fit, minmax(220px, 1fr))" in response.text
     assert "grid-template-columns: minmax(0, 1fr)" in response.text
     assert "min-width: 0" in response.text
@@ -2713,12 +2783,28 @@ def test_ui_prototype_renders(sqlite_path):
     assert "approveSelectedWorkItemGate" in response.text
     assert "renderWorkItemMaterializedTasks" in response.text
     assert "分拆任务详情" in response.text
-    assert "data-work-item-task-start" in response.text
+    assert "Ready 任务启动" in response.text
+    assert "预检可启动任务" in response.text
+    assert "启动 Ready 任务" in response.text
+    assert "data-work-item-plan-start-ready-dry-run" in response.text
+    assert "data-work-item-plan-start-ready" in response.text
+    assert "startSelectedWorkItemPlanReadyTasks" in response.text
+    assert "/execution/start-ready" in response.text
+    assert "由“启动 Ready 任务”按依赖调度" in response.text
+    assert "依赖关系概览" in response.text
+    assert "Ready 可启动" in response.text
+    assert "依赖阻塞" in response.text
+    assert "renderMaterializedTaskDependencies" in response.text
+    assert "dependencySummary" in response.text
+    assert "upstreamDependencies" in response.text
+    assert "downstreamDependencies" in response.text
+    assert "/execution-map?plan_id=" in response.text
+    assert "data-work-item-task-start" not in response.text
+    assert "启动 Task</button>" not in response.text
     assert "data-work-item-task-view" in response.text
     assert "parallelStatus" in response.text
     assert "renderTaskParallelStatus" in response.text
     assert "task-parallel-meta" in response.text
-    assert "startWorkItemTask" in response.text
     assert "loadLogs" in response.text
     assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
@@ -3580,6 +3666,111 @@ def test_task_api_create_list_get_and_start(sqlite_path):
         "workflow_id": f"task-{task['id']}",
         "workflow_run_id": "fake-run-id",
     }
+
+
+def test_project_tasks_batch_start_starts_selected_created_tasks(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    project, first = create_project_task(client, title="Batch One")
+    second_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Batch Two", "description": "Second selected task"},
+    )
+    assert second_response.status_code == 201
+    second = second_response.json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/start",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["projectId"] == project["id"]
+    assert body["requestedTaskIds"] == [first["id"], second["id"]]
+    assert body["startedTaskIds"] == [first["id"], second["id"]]
+    assert body["failed"] == []
+    assert body["counts"] == {"requested": 2, "started": 2, "failed": 0}
+    assert len(temporal_client.calls) == 2
+    for task_id, call in zip(body["startedTaskIds"], temporal_client.calls, strict=True):
+        args, kwargs = call
+        assert args == (TaskWorkflow.run, task_id)
+        assert kwargs["id"] == f"task-{task_id}"
+        assert TaskRepository(sqlite_path).get_task(task_id).status == TASK_STATUS_QUEUED
+
+
+
+def test_project_tasks_batch_start_reports_partial_conflicts(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    project, first = create_project_task(client, title="Batch Partial")
+    second_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Already queued", "description": "Cannot start again"},
+    )
+    assert second_response.status_code == 201
+    second = second_response.json()
+    TaskRepository(sqlite_path).update_task_status(second["id"], TASK_STATUS_QUEUED)
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/start",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["startedTaskIds"] == [first["id"]]
+    assert body["counts"] == {"requested": 2, "started": 1, "failed": 1}
+    assert body["failed"] == [
+        {
+            "taskId": second["id"],
+            "code": "conflict",
+            "statusCode": 409,
+            "message": "Task is already started",
+        }
+    ]
+    assert len(temporal_client.calls) == 1
+
+
+
+def test_project_tasks_batch_start_rejects_cross_project_task(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    first_project, first = create_project_task(client, title="Batch Scope A")
+    _, second = create_project_task(client, title="Batch Scope B")
+
+    response = client.post(
+        f"/projects/{first_project['id']}/tasks/start",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["startedTaskIds"] == [first["id"]]
+    assert body["failed"] == [
+        {
+            "taskId": second["id"],
+            "code": "not_in_project",
+            "statusCode": 404,
+            "message": "Task not found in project",
+        }
+    ]
+    assert len(temporal_client.calls) == 1
+    assert TaskRepository(sqlite_path).get_task(second["id"]).status == TASK_STATUS_CREATED
+
+
+
+def test_project_tasks_batch_start_empty_task_ids_returns_422(sqlite_path):
+    client = build_client(sqlite_path)
+    project, _ = create_project_task(client, title="Batch Empty")
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/start",
+        json={"taskIds": []},
+    )
+
+    assert response.status_code == 422
+
 
 
 def test_task_api_deletes_created_task(sqlite_path):

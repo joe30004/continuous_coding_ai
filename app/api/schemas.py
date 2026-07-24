@@ -538,6 +538,7 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     created_tasks: list[MaterializedTaskResponse] = Field(default_factory=list, alias="createdTasks")
     dependencies: list[MaterializedDependencyResponse] = Field(default_factory=list)
     execution: WorkItemPlanExecutionRunResponse | None = None
+    auto_start_result: dict[str, Any] | None = Field(default=None, alias="autoStartResult")
     auto_start_error: dict[str, Any] | None = Field(default=None, alias="autoStartError")
 
 
@@ -786,7 +787,39 @@ class WorkItemPlanStructureResponse(BaseModel):
     delivery_phases: list[WorkItemDeliveryPhaseResponse] = Field(default_factory=list)
 
 
+class WorkItemExecutionDependencyEdgeResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    id: str
+    work_item_id: str
+    plan_id: str
+    upstream_task_id: str = Field(alias="upstreamTaskId")
+    downstream_task_id: str = Field(alias="downstreamTaskId")
+    dependency_type: str = Field(alias="dependencyType")
+    source_upstream_plan_step_id: str | None = Field(default=None, alias="sourceUpstreamPlanStepId")
+    source_downstream_plan_step_id: str | None = Field(default=None, alias="sourceDownstreamPlanStepId")
+    source_plan_step_dependency: str | None = Field(default=None, alias="sourcePlanStepDependency")
+    metadata: dict[str, Any] | None = None
+    created_at: str
+    related_task: TaskSummary | None = Field(default=None, alias="relatedTask")
+
+
+class WorkItemExecutionDependencySummaryResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    upstream_total: int = Field(default=0, alias="upstreamTotal")
+    upstream_satisfied: int = Field(default=0, alias="upstreamSatisfied")
+    upstream_unsatisfied: int = Field(default=0, alias="upstreamUnsatisfied")
+    upstream_task_ids: list[str] = Field(default_factory=list, alias="upstreamTaskIds")
+    satisfied_upstream_task_ids: list[str] = Field(default_factory=list, alias="satisfiedUpstreamTaskIds")
+    unsatisfied_upstream_task_ids: list[str] = Field(default_factory=list, alias="unsatisfiedUpstreamTaskIds")
+    downstream_total: int = Field(default=0, alias="downstreamTotal")
+    downstream_task_ids: list[str] = Field(default_factory=list, alias="downstreamTaskIds")
+
+
 class WorkItemExecutionMapEntryResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     plan_step: WorkItemPlanStepResponse
     step_status: str
     task: TaskSummary | None = None
@@ -797,6 +830,9 @@ class WorkItemExecutionMapEntryResponse(BaseModel):
     artifacts: list[ArtifactResponse] = Field(default_factory=list)
     locks: list[ResourceLockResponse] = Field(default_factory=list)
     blocking_reasons: list[str] = Field(default_factory=list)
+    upstream_dependencies: list[WorkItemExecutionDependencyEdgeResponse] = Field(default_factory=list, alias="upstreamDependencies")
+    downstream_dependencies: list[WorkItemExecutionDependencyEdgeResponse] = Field(default_factory=list, alias="downstreamDependencies")
+    dependency_summary: WorkItemExecutionDependencySummaryResponse = Field(default_factory=WorkItemExecutionDependencySummaryResponse, alias="dependencySummary")
 
 
 class WorkItemExecutionMapResponse(BaseModel):
@@ -1092,6 +1128,52 @@ class StartTaskResponse(BaseModel):
     task_id: str
     workflow_id: str
     status: str
+
+
+class BatchStartTasksRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_ids: list[str] = Field(min_length=1, max_length=100)
+    dry_run: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_aliases(cls, data: object) -> object:
+        if isinstance(data, dict):
+            normalized = dict(data)
+            if "taskIds" in normalized and "task_ids" not in normalized:
+                normalized["task_ids"] = normalized["taskIds"]
+            if "dryRun" in normalized and "dry_run" not in normalized:
+                normalized["dry_run"] = normalized["dryRun"]
+            return normalized
+        return data
+
+
+class BatchStartTaskFailureResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    code: str
+    status_code: int = Field(alias="statusCode")
+    message: str
+
+
+class BatchStartTasksCountsResponse(BaseModel):
+    requested: int
+    started: int
+    failed: int
+
+
+class BatchStartTasksResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    project_id: str = Field(alias="projectId")
+    requested_task_ids: list[str] = Field(alias="requestedTaskIds")
+    started_task_ids: list[str] = Field(alias="startedTaskIds")
+    started: list[StartTaskResponse] = Field(default_factory=list)
+    failed: list[BatchStartTaskFailureResponse] = Field(default_factory=list)
+    counts: BatchStartTasksCountsResponse
+    dry_run: bool = Field(default=False, alias="dryRun")
 
 
 class TemplateTaskStartResponse(BaseModel):
@@ -1599,13 +1681,33 @@ class RuntimeLimitsResponse(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+HumanGateModeValue = Literal["always_skip", "policy_based", "always_require"]
+
+
 class WorkItemPlanningHumanGateConfigValues(BaseModel):
-    human_gate_mode: Literal["always_skip", "policy_based", "always_require"] = "policy_based"
+    human_gate_mode: HumanGateModeValue = "policy_based"
+
+
+class TaskWorkflowHumanGateConfigValues(BaseModel):
+    human_gate_mode: HumanGateModeValue = "policy_based"
+    auto_decided_by: str = Field(default="human_gate_policy", min_length=1)
+    auto_decision_reason: str = Field(default="Skipped by Human Gate policy.", min_length=1)
+    gate_types: dict[str, HumanGateModeValue] = Field(
+        default_factory=lambda: {
+            "requirement_confirmation": "always_skip",
+            "requirement_analysis_review": "always_skip",
+            "diff_review": "always_require",
+            "patch_review": "always_require",
+        }
+    )
 
 
 class HumanGatePolicyConfigValues(BaseModel):
     work_item_planning: WorkItemPlanningHumanGateConfigValues = Field(
         default_factory=WorkItemPlanningHumanGateConfigValues
+    )
+    task_workflow: TaskWorkflowHumanGateConfigValues = Field(
+        default_factory=TaskWorkflowHumanGateConfigValues
     )
 
 

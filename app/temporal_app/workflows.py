@@ -136,13 +136,15 @@ class TaskWorkflow:
                     human_gate = result.get("human_gate")
                     if human_gate:
                         approval_request_id = human_gate["approval_request_id"]
-                        if lock_acquired:
-                            await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
-                        decision = await self._wait_for_human_gate_decision(
-                            task_id,
-                            plan,
-                            approval_request_id,
-                        )
+                        decision = human_gate.get("auto_decision")
+                        if decision is None:
+                            if lock_acquired:
+                                await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
+                            decision = await self._wait_for_human_gate_decision(
+                                task_id,
+                                plan,
+                                approval_request_id,
+                            )
                         decision_result = await workflow.execute_activity(
                             "resolve_human_gate_decision",
                             args=[task_id, human_gate, decision],
@@ -191,13 +193,15 @@ class TaskWorkflow:
             human_gate = result.get("human_gate")
             if human_gate:
                 approval_request_id = human_gate["approval_request_id"]
-                if lock_acquired:
-                    await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
-                decision = await self._wait_for_human_gate_decision(
-                    task_id,
-                    plan,
-                    approval_request_id,
-                )
+                decision = human_gate.get("auto_decision")
+                if decision is None:
+                    if lock_acquired:
+                        await self._heartbeat_locks(task_id, plan, "before_human_gate_wait")
+                    decision = await self._wait_for_human_gate_decision(
+                        task_id,
+                        plan,
+                        approval_request_id,
+                    )
                 decision_result = await workflow.execute_activity(
                     "resolve_human_gate_decision",
                     args=[task_id, human_gate, decision],

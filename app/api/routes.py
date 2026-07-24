@@ -18,6 +18,10 @@ from app.api.schemas import (
     AutomationRuleResponse,
     BackendProfilesResponse,
     BacklogItemResponse,
+    BatchStartTaskFailureResponse,
+    BatchStartTasksCountsResponse,
+    BatchStartTasksRequest,
+    BatchStartTasksResponse,
     BuiltinNodeResponse,
     ClarifyWorkItemPlanRequest,
     CreateAutomationRuleRequest,
@@ -128,6 +132,7 @@ from app.db.repository import (
     APPROVAL_STATUS_PENDING,
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
+    STARTABLE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     RuntimeComponentHealth,
@@ -403,6 +408,7 @@ def to_materialize_work_item_plan_response(
     result,
     *,
     execution=None,
+    auto_start_result=None,
     auto_start_error: dict[str, Any] | None = None,
 ) -> MaterializeWorkItemPlanResponse:
     return MaterializeWorkItemPlanResponse(
@@ -439,6 +445,11 @@ def to_materialize_work_item_plan_response(
             for dependency in result.task_dependencies
         ],
         execution=to_work_item_plan_execution_response(execution) if execution is not None else None,
+        auto_start_result=(
+            to_start_ready_materialized_plan_response(auto_start_result).model_dump(by_alias=True)
+            if auto_start_result is not None
+            else None
+        ),
         auto_start_error=auto_start_error,
     )
 
@@ -997,7 +1008,7 @@ def ui() -> str:
       box-shadow: none;
     }
     button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible,
-    a:focus-visible {
+    a:focus-visible, [role="button"]:focus-visible {
       outline: 3px solid rgb(147 197 253 / 0.75);
       outline-offset: 2px;
     }
@@ -1126,7 +1137,7 @@ def ui() -> str:
       align-items: start;
       display: grid;
       gap: 0.85rem;
-      grid-template-columns: minmax(260px, 0.28fr) minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr);
     }
     dialog.modal {
       border: 0;
@@ -1202,6 +1213,13 @@ def ui() -> str:
       color: var(--bad);
     }
     .hidden { display: none; }
+    .sr-only {
+      height: 1px;
+      margin: -1px;
+      overflow: hidden;
+      position: absolute;
+      width: 1px;
+    }
     .status-filter {
       display: flex;
       flex-wrap: wrap;
@@ -1265,6 +1283,23 @@ def ui() -> str:
       white-space: nowrap;
     }
     .task-card-head { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; min-width: 0; }
+    .task-card-head-main { align-items: center; display: flex; gap: 0.4rem; min-width: 0; }
+    .task-card-head-main strong { margin-bottom: 0; min-width: 0; }
+    .task-select-control { align-items: center; display: inline-flex; gap: 0.25rem; }
+    .task-select-control input { accent-color: var(--primary); }
+    .task-batch-bar {
+      align-items: center;
+      background: #f8fafc;
+      border: 1px solid var(--border);
+      border-radius: 0.8rem;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      justify-content: space-between;
+      margin-bottom: 0.75rem;
+      padding: 0.6rem 0.7rem;
+    }
+    .task-batch-actions { display: flex; flex-wrap: wrap; gap: 0.45rem; }
     .task-card-head strong { margin-bottom: 0; min-width: 0; }
     .task-meta { display: grid; gap: 0.15rem; margin-top: 0.45rem; }
     .task-meta-line { align-items: center; display: flex; justify-content: space-between; gap: 0.45rem; }
@@ -2581,16 +2616,16 @@ def ui() -> str:
       <section id="page-human-gate-policy" class="page" data-page="human-gate-policy" hidden>
         <div class="page-header">
           <div>
-            <h2>WorkItem Human Gate 策略</h2>
-            <p class="muted">控制当前项目 WorkItem planning 阶段是否需要人工确认；不影响运行时 Task / Temporal Human Gate。</p>
+            <h2>Human Gate 策略</h2>
+            <p class="muted">统一控制 WorkItem planning 与运行时 Task workflow Human Gate。</p>
           </div>
         </div>
         <section class="panel stack">
           <div class="row">
             <div>
-              <h3>WorkItem Human Gate Policy</h3>
+              <h3>Unified Human Gate Policy</h3>
               <p class="muted">
-                配置 WorkItem planning Human Gates 的全局模式。配置会写入当前项目的 human_gate_policy.yaml。
+                配置 WorkItem planning 与 Task workflow Human Gates 的全局模式。配置会写入当前项目的 human_gate_policy.yaml。
               </p>
             </div>
             <span id="human-gate-policy-status" class="badge primary-soft">未加载</span>
@@ -2602,7 +2637,7 @@ def ui() -> str:
             </div>
             <div class="detail-item">
               <small class="muted">作用范围</small>
-              <code>WorkItem planning gates only</code>
+              <code>WorkItem planning + Task workflow gates</code>
             </div>
           </div>
           <label>Planning Human Gate 模式
@@ -2611,6 +2646,22 @@ def ui() -> str:
               <option value="always_skip">always_skip — 全局跳过 planning Human Gates</option>
               <option value="always_require">always_require — 所有 Plan 都需要 planning Human Gates</option>
             </select>
+          </label>
+          <label>Task Workflow Human Gate 默认模式
+            <select id="task-workflow-human-gate-mode">
+              <option value="policy_based">policy_based — 按 gate type / 风险策略判断</option>
+              <option value="always_skip">always_skip — 自动通过 Task workflow Human Gates</option>
+              <option value="always_require">always_require — 所有 Task workflow Human Gates 都需要人工审批</option>
+            </select>
+          </label>
+          <label>自动决策人
+            <input id="task-workflow-auto-decided-by" type="text" placeholder="human_gate_policy" />
+          </label>
+          <label>自动决策原因
+            <input id="task-workflow-auto-decision-reason" type="text" placeholder="Skipped by Human Gate policy." />
+          </label>
+          <label>Gate type overrides（JSON）
+            <textarea id="task-workflow-gate-types" rows="5" placeholder='{"diff_review":"always_require"}'></textarea>
           </label>
           <div class="row">
             <button id="save-human-gate-policy-button" type="button">保存 Human Gate 策略</button>
@@ -2635,37 +2686,27 @@ def ui() -> str:
           </div>
         </div>
         <div class="task-page-layout">
-          <section class="panel stack">
-            <div class="row">
-              <div>
-                <h3>模板快速创建</h3>
-                <p class="muted">选择预配置的项目 + Workflow 模板，只填写任务说明即可创建并启动流程。</p>
-              </div>
-              <a class="nav-link" data-route="task-templates" href="#/task-templates">管理模板</a>
-            </div>
-            <form id="task-template-quick-form" class="stack">
-              <label>任务模板
-                <select id="task-template-quick-select"></select>
-              </label>
-              <label>任务说明
-                <textarea id="task-template-quick-description" required
-                  placeholder="描述这次任务需要完成什么；系统会从说明生成任务标题"></textarea>
-              </label>
-              <div class="row">
-                <span id="task-template-quick-hint" class="muted">未加载模板</span>
-                <button type="submit">按模板创建并启动</button>
-              </div>
-            </form>
-          </section>
           <section class="panel">
             <div class="row">
               <div>
                 <h3>任务看板</h3>
                 <p class="muted">按项目和状态筛选任务。</p>
               </div>
-              <button id="open-task-create-dialog" type="button">创建任务</button>
+              <div class="row">
+                <a class="nav-link" data-route="task-templates" href="#/task-templates">管理模板</a>
+                <button id="open-task-template-quick-dialog" type="button" class="secondary">按模板快速创建</button>
+                <button id="open-task-create-dialog" type="button">创建任务</button>
+              </div>
             </div>
             <div id="status-filter" class="status-filter"></div>
+            <div id="task-batch-bar" class="task-batch-bar">
+              <span id="task-batch-selection-label" class="muted">已选择 0 个 CREATED 任务</span>
+              <div class="task-batch-actions">
+                <button id="select-visible-created-tasks" type="button" class="secondary">选择当前可见 CREATED</button>
+                <button id="batch-start-selected-tasks" type="button" disabled>启动所选</button>
+                <button id="clear-selected-tasks" type="button" class="secondary" disabled>清空选择</button>
+              </div>
+            </div>
             <div id="task-board" class="task-board"></div>
           </section>
         </div>
@@ -2933,6 +2974,30 @@ def ui() -> str:
         </section>
       </section>
 
+      <dialog id="task-template-quick-dialog" class="modal">
+        <form id="task-template-quick-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>模板快速创建</h3>
+              <p class="muted">选择任务模板，只填写任务说明即可创建并启动流程。</p>
+            </div>
+            <button id="close-task-template-quick-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>任务模板
+            <select id="task-template-quick-select"></select>
+          </label>
+          <label>任务说明
+            <textarea id="task-template-quick-description" required
+              placeholder="描述这次任务需要完成什么；系统会从说明生成任务标题"></textarea>
+          </label>
+          <div class="row">
+            <span id="task-template-quick-hint" class="muted">未加载模板</span>
+            <button id="cancel-task-template-quick-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">按模板创建并启动</button>
+          </div>
+        </form>
+      </dialog>
+
       <dialog id="task-create-dialog" class="modal">
         <form id="task-form" class="stack">
           <div class="row">
@@ -3112,8 +3177,10 @@ def ui() -> str:
       projectAgentState: [],
       projectAgentBacklog: [],
       selectedTaskId: null,
+      selectedTaskIds: new Set(),
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
+      batchStarting: false,
       selectedDeliveryReport: null,
       workItems: [],
       workItemSearch: '',
@@ -3285,6 +3352,36 @@ def ui() -> str:
 
     function closeTaskCreateDialog() {
       const dialog = document.querySelector('#task-create-dialog');
+      if (typeof dialog.close === 'function') {
+        dialog.close();
+      } else {
+        dialog.removeAttribute('open');
+      }
+    }
+
+    function openTaskTemplateQuickDialog() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      renderTaskTemplateQuickCreate();
+      const dialog = document.querySelector('#task-template-quick-dialog');
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+      const select = document.querySelector('#task-template-quick-select');
+      const description = document.querySelector('#task-template-quick-description');
+      if (select && !select.disabled) {
+        select.focus();
+      } else if (description) {
+        description.focus();
+      }
+    }
+
+    function closeTaskTemplateQuickDialog() {
+      const dialog = document.querySelector('#task-template-quick-dialog');
       if (typeof dialog.close === 'function') {
         dialog.close();
       } else {
@@ -6763,17 +6860,32 @@ def ui() -> str:
       showMessage('Runtime limits 已保存。', 'ok');
     }
 
-    function humanGatePolicyModeLabel(mode) {
-      const labels = {
-        always_skip: '全局跳过 WorkItem planning Human Gates',
-        policy_based: '按风险策略判断',
-        always_require: '所有 WorkItem Plan 都需要 planning Human Gates',
-      };
+    function humanGatePolicyModeLabel(mode, scope = 'planning') {
+      const labels = scope === 'task_workflow'
+        ? {
+            always_skip: '自动通过 Task workflow Human Gates',
+            policy_based: '按 gate type / 风险策略判断',
+            always_require: '所有 Task workflow Human Gates 都需要人工审批',
+          }
+        : {
+            always_skip: '全局跳过 WorkItem planning Human Gates',
+            policy_based: '按风险策略判断',
+            always_require: '所有 WorkItem Plan 都需要 planning Human Gates',
+          };
       return labels[mode] || mode || '-';
     }
 
+    function defaultTaskWorkflowGateTypes() {
+      return {
+        requirement_confirmation: 'always_skip',
+        requirement_analysis_review: 'always_skip',
+        diff_review: 'always_require',
+        patch_review: 'always_require',
+      };
+    }
+
     function humanGatePolicyResultHtml(result) {
-      if (!result) return '<p class="muted">加载后可保存 WorkItem planning Human Gate 策略。</p>';
+      if (!result) return '<p class="muted">加载后可保存 Human Gate 策略。</p>';
       const errors = result.errors || [];
       if (errors.length) {
         return `
@@ -6781,22 +6893,31 @@ def ui() -> str:
           <ul>${errors.map((error) => `<li>${escapeHtml(error)}</li>`).join('')}</ul>
         `;
       }
-      const mode = result.config?.work_item_planning?.human_gate_mode || 'policy_based';
+      const planningMode = result.config?.work_item_planning?.human_gate_mode || 'policy_based';
+      const taskWorkflowMode = result.config?.task_workflow?.human_gate_mode || 'policy_based';
       return `
         <div class="message ok">Human Gate policy 配置有效</div>
-        <p class="muted">当前模式：${escapeHtml(mode)} · ${escapeHtml(humanGatePolicyModeLabel(mode))}</p>
+        <p class="muted">Planning：${escapeHtml(planningMode)} · ${escapeHtml(humanGatePolicyModeLabel(planningMode))}</p>
+        <p class="muted">Task workflow：${escapeHtml(taskWorkflowMode)} · ${escapeHtml(humanGatePolicyModeLabel(taskWorkflowMode, 'task_workflow'))}</p>
       `;
     }
 
     function renderHumanGatePolicy() {
       const data = state.humanGatePolicy;
       const mode = data?.config?.work_item_planning?.human_gate_mode || 'policy_based';
+      const taskWorkflow = data?.config?.task_workflow || {};
+      const taskWorkflowMode = taskWorkflow.human_gate_mode || 'policy_based';
+      const gateTypes = taskWorkflow.gate_types || defaultTaskWorkflowGateTypes();
       document.querySelector('#human-gate-policy-path').textContent = data?.path || '-';
       document.querySelector('#human-gate-policy-status').textContent = data
         ? (data.exists ? '已保存' : '使用默认值')
         : '未加载';
       document.querySelector('#human-gate-policy-status').className = `badge ${data?.errors?.length ? 'bad' : 'primary-soft'}`;
       document.querySelector('#planning-human-gate-mode').value = mode;
+      document.querySelector('#task-workflow-human-gate-mode').value = taskWorkflowMode;
+      document.querySelector('#task-workflow-auto-decided-by').value = taskWorkflow.auto_decided_by || 'human_gate_policy';
+      document.querySelector('#task-workflow-auto-decision-reason').value = taskWorkflow.auto_decision_reason || 'Skipped by Human Gate policy.';
+      document.querySelector('#task-workflow-gate-types').value = JSON.stringify(gateTypes, null, 2);
       document.querySelector('#human-gate-policy-result').innerHTML = humanGatePolicyResultHtml(data);
     }
 
@@ -6809,10 +6930,26 @@ def ui() -> str:
 
     async function saveHumanGatePolicy() {
       const mode = document.querySelector('#planning-human-gate-mode').value || 'policy_based';
+      const taskWorkflowMode = document.querySelector('#task-workflow-human-gate-mode').value || 'policy_based';
+      const autoDecidedBy = document.querySelector('#task-workflow-auto-decided-by').value.trim() || 'human_gate_policy';
+      const autoDecisionReason = document.querySelector('#task-workflow-auto-decision-reason').value.trim() || 'Skipped by Human Gate policy.';
+      let gateTypes = defaultTaskWorkflowGateTypes();
+      try {
+        gateTypes = JSON.parse(document.querySelector('#task-workflow-gate-types').value || '{}');
+      } catch (error) {
+        showMessage(`Gate type overrides JSON 无效：${error.message}`, 'bad');
+        return;
+      }
       state.humanGatePolicy = await api('/human-gate-policy', {
         method: 'PUT',
         body: JSON.stringify({
           work_item_planning: { human_gate_mode: mode },
+          task_workflow: {
+            human_gate_mode: taskWorkflowMode,
+            auto_decided_by: autoDecidedBy,
+            auto_decision_reason: autoDecisionReason,
+            gate_types: gateTypes,
+          },
         }),
       });
       renderHumanGatePolicy();
@@ -6938,16 +7075,31 @@ def ui() -> str:
       `;
     }
 
+    function isTaskBatchStartable(task) {
+      return task.status === 'CREATED' && !task.workflow_id;
+    }
+
     function taskCard(task) {
       const selected = task.id === state.selectedTaskId ? 'selected' : '';
       const runtimeText = task.workflow_id ? 'Temporal 已创建' : '尚未启动';
       const definitionText = task.workflow_definition_id
         ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
         : '默认 Workflow';
+      const canBatchStart = isTaskBatchStartable(task);
+      const checked = state.selectedTaskIds.has(task.id) ? 'checked' : '';
+      const selectControl = canBatchStart
+        ? `<label class="task-select-control" title="选择用于批量启动" data-task-select-wrapper>
+             <input type="checkbox" data-task-select data-task-select-id="${escapeHtml(task.id)}" ${checked} />
+             <span class="sr-only">选择任务</span>
+           </label>`
+        : '';
       return `
-        <button type="button" class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}">
+        <article class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}" role="button" tabindex="0">
           <div class="task-card-head">
-            <strong title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</strong>
+            <div class="task-card-head-main">
+              ${selectControl}
+              <strong title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</strong>
+            </div>
             <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
           </div>
           <div class="task-meta">
@@ -6956,7 +7108,7 @@ def ui() -> str:
             <small class="muted task-meta-line"><span>${escapeHtml(runtimeText)}</span><span>${escapeHtml(task.id.slice(0, 8))}</span></small>
           </div>
           ${renderTaskParallelStatus(task)}
-        </button>
+        </article>
       `;
     }
 
@@ -6979,16 +7131,57 @@ def ui() -> str:
       `;
     }
 
+    function visibleCreatedTaskIds() {
+      const tasks = state.selectedFilter === 'ALL'
+        ? state.tasksByStatus.CREATED || []
+        : (state.selectedFilter === 'CREATED' ? state.tasksByStatus.CREATED || [] : []);
+      return tasks.filter(isTaskBatchStartable).map((task) => task.id);
+    }
+
+    function pruneSelectedTaskIds() {
+      const startableIds = new Set((state.tasksByStatus.CREATED || []).filter(isTaskBatchStartable).map((task) => task.id));
+      Array.from(state.selectedTaskIds).forEach((taskId) => {
+        if (!startableIds.has(taskId)) state.selectedTaskIds.delete(taskId);
+      });
+    }
+
+    function renderTaskBatchBar() {
+      const selectedCount = state.selectedTaskIds.size;
+      const label = document.querySelector('#task-batch-selection-label');
+      if (label) label.textContent = `已选择 ${selectedCount} 个 CREATED 任务`;
+      const startButton = document.querySelector('#batch-start-selected-tasks');
+      const clearButton = document.querySelector('#clear-selected-tasks');
+      const selectVisibleButton = document.querySelector('#select-visible-created-tasks');
+      if (startButton) startButton.disabled = selectedCount === 0 || state.batchStarting;
+      if (clearButton) clearButton.disabled = selectedCount === 0 || state.batchStarting;
+      if (selectVisibleButton) selectVisibleButton.disabled = state.batchStarting || visibleCreatedTaskIds().length === 0;
+    }
+
     function renderBoard() {
+      pruneSelectedTaskIds();
       document.querySelector('#task-board').innerHTML = STATUSES.map(renderLane).join('');
       document.querySelectorAll('[data-task-id]').forEach((item) => {
         item.addEventListener('click', () => selectTask(item.dataset.taskId));
+        item.addEventListener('keydown', (event) => {
+          if (!['Enter', ' '].includes(event.key)) return;
+          event.preventDefault();
+          selectTask(item.dataset.taskId);
+        });
       });
+      document.querySelectorAll('[data-task-select]').forEach((input) => {
+        input.addEventListener('click', (event) => event.stopPropagation());
+        input.addEventListener('change', (event) => {
+          event.stopPropagation();
+          toggleTaskSelection(input.dataset.taskSelectId, input.checked);
+        });
+      });
+      renderTaskBatchBar();
     }
 
     async function loadBoard() {
       if (!state.selectedProjectId) {
         state.tasksByStatus = Object.fromEntries(STATUSES.map((status) => [status, []]));
+        state.selectedTaskIds.clear();
         renderSummary();
         renderFilters();
         renderBoard();
@@ -7152,6 +7345,7 @@ def ui() -> str:
       renderWorkItemActions();
       renderWorkItemPlanDetail();
       renderWorkItemApprovals();
+      renderWorkItemMaterializedTasks();
     }
 
     function renderWorkItemPlanGenerationStream() {
@@ -7504,16 +7698,16 @@ def ui() -> str:
                 </select>
               </label>
               <details class="stack">
-                <summary>高级：物化后立即启动执行工作流</summary>
+                <summary>高级：物化后立即启动 ready 任务</summary>
                 <label class="checkbox-label">
                   <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
-                  <span>立即启动当前 Plan 执行工作流</span>
+                  <span>物化后立即启动当前 Plan 中已 ready 的任务</span>
                 </label>
                 <label>并行数
-                  <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="例如：2" ${planDisabled} disabled>
+                  <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="留空则使用默认限制，例如：2" ${planDisabled} disabled>
                 </label>
               </details>
-              <p class="muted">默认自动执行入口已统一到 Runtime Limits / 任务自动执行；后台 reconciler / worker 会按依赖、资源锁和并发限制启动已物化且 ready 的任务。</p>
+              <p class="muted">自动启动会按依赖、资源锁、Runtime Limits 和并发限制启动已物化且 ready 的任务；未 ready 的任务会等待后续 reconciler / worker 继续推进。</p>
               <div class="work-item-action-bar">
                 <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
                 <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
@@ -7760,6 +7954,17 @@ def ui() -> str:
             <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
           </div>
           ${autoStartErrorCallout}
+          <div class="callout stack">
+            <div>
+              <strong>Ready 任务启动</strong>
+              <p class="muted">按依赖、human gate、资源锁和并发限制启动当前可运行的物化任务；下游任务会在依赖完成后继续保持待启动。</p>
+            </div>
+            <div class="work-item-action-bar">
+              <button type="button" class="secondary" data-work-item-plan-start-ready-dry-run ${state.workItemActionPending ? 'disabled' : ''}>预检可启动任务</button>
+              <button type="button" data-work-item-plan-start-ready ${state.workItemActionPending ? 'disabled' : ''}>启动 Ready 任务</button>
+            </div>
+          </div>
+          ${renderMaterializedDependencyOverview(materializedEntries)}
           ${renderMaterializedTaskParallelBoard(materializedEntries, state.selectedWorkItemExecutionPlan)}
         </section>
       `;
@@ -7880,6 +8085,102 @@ def ui() -> str:
       });
     }
 
+    function materializedEntryDependencySummary(entry) {
+      return entry.dependencySummary || entry.dependency_summary || {};
+    }
+
+    function materializedEntryUpstreamDependencies(entry) {
+      return entry.upstreamDependencies || entry.upstream_dependencies || [];
+    }
+
+    function materializedEntryDownstreamDependencies(entry) {
+      return entry.downstreamDependencies || entry.downstream_dependencies || [];
+    }
+
+    function dependencyRelatedTask(dependency) {
+      return dependency.relatedTask || dependency.related_task || null;
+    }
+
+    function dependencyTaskLabel(taskId, task) {
+      if (!task) return shortId(taskId || '-');
+      return `${task.title || '未命名任务'} (${shortId(task.id || taskId)})`;
+    }
+
+    function materializedDependencyState(entry) {
+      const task = entry.task || {};
+      const status = task.status || entry.step_status || 'UNKNOWN';
+      const summary = materializedEntryDependencySummary(entry);
+      const upstreamTotal = Number(summary.upstreamTotal ?? summary.upstream_total ?? 0);
+      const upstreamSatisfied = Number(summary.upstreamSatisfied ?? summary.upstream_satisfied ?? 0);
+      const upstreamUnsatisfied = Number(summary.upstreamUnsatisfied ?? summary.upstream_unsatisfied ?? 0);
+      const blockingReasons = entry.blocking_reasons || entry.blockingReasons || [];
+      if (status === 'SUCCEEDED') return { key: 'succeeded', label: '已完成', badge: 'ok', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (status === 'RUNNING' || status === 'QUEUED') return { key: 'running', label: '执行中', badge: 'primary-soft', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (upstreamUnsatisfied > 0) return { key: 'dependency_blocked', label: `等待依赖 ${upstreamSatisfied}/${upstreamTotal}`, badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (blockingReasons.some((reason) => String(reason).toLowerCase().includes('human'))) return { key: 'gate_blocked', label: '等待人工审批', badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (status === 'CREATED') return { key: 'ready', label: upstreamTotal ? `Ready ${upstreamSatisfied}/${upstreamTotal}` : 'Ready 可启动', badge: 'ok', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      return { key: 'other', label: status, badge: badgeClass(status), upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+    }
+
+    function materializedDependencyCounts(entries) {
+      const counts = { ready: 0, dependency_blocked: 0, gate_blocked: 0, running: 0, succeeded: 0, other: 0 };
+      (entries || []).forEach((entry) => {
+        const key = materializedDependencyState(entry).key;
+        counts[key] = (counts[key] || 0) + 1;
+      });
+      return counts;
+    }
+
+    function renderMaterializedDependencyOverview(entries) {
+      const counts = materializedDependencyCounts(entries);
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>依赖关系概览</strong>
+            <p class="muted">Ready 表示当前可由“启动 Ready 任务”调度；等待依赖的任务会显示还缺哪些上游任务。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Ready 可启动</small><div>${escapeHtml(counts.ready)}</div></div>
+            <div class="detail-item"><small class="muted">依赖阻塞</small><div>${escapeHtml(counts.dependency_blocked)}</div></div>
+            <div class="detail-item"><small class="muted">等待人工</small><div>${escapeHtml(counts.gate_blocked)}</div></div>
+            <div class="detail-item"><small class="muted">执行中</small><div>${escapeHtml(counts.running)}</div></div>
+            <div class="detail-item"><small class="muted">已完成</small><div>${escapeHtml(counts.succeeded)}</div></div>
+          </div>
+        </div>
+      `;
+    }
+
+    function renderMaterializedTaskDependencies(entry) {
+      const upstreamDependencies = materializedEntryUpstreamDependencies(entry);
+      const downstreamDependencies = materializedEntryDownstreamDependencies(entry);
+      const state = materializedDependencyState(entry);
+      if (!upstreamDependencies.length && !downstreamDependencies.length) {
+        return '<p class="muted">无任务依赖，可作为根任务启动。</p>';
+      }
+      const upstreamItems = upstreamDependencies.map((dependency) => {
+        const taskId = dependency.upstreamTaskId || dependency.upstream_task_id;
+        const relatedTask = dependencyRelatedTask(dependency);
+        const done = relatedTask?.status === 'SUCCEEDED';
+        return `<li><span class="badge ${done ? 'ok' : 'warn'}">${done ? '✅ 已完成' : '⏳ 未完成'}</span> ${escapeHtml(dependencyTaskLabel(taskId, relatedTask))}</li>`;
+      }).join('');
+      const downstreamItems = downstreamDependencies.map((dependency) => {
+        const taskId = dependency.downstreamTaskId || dependency.downstream_task_id;
+        const relatedTask = dependencyRelatedTask(dependency);
+        return `<li><span class="badge neutral">下游</span> ${escapeHtml(dependencyTaskLabel(taskId, relatedTask))}</li>`;
+      }).join('');
+      return `
+        <div class="work-item-dependency-panel">
+          <div class="work-item-package-meta">
+            <span class="badge ${state.badge}">${escapeHtml(state.label)}</span>
+            <span class="badge neutral">上游 ${escapeHtml(state.upstreamSatisfied)}/${escapeHtml(state.upstreamTotal)}</span>
+            <span class="badge neutral">下游 ${escapeHtml(downstreamDependencies.length)}</span>
+          </div>
+          ${upstreamItems ? `<details ${state.key === 'dependency_blocked' ? 'open' : ''}><summary>上游依赖</summary><ul>${upstreamItems}</ul></details>` : ''}
+          ${downstreamItems ? `<details><summary>下游任务</summary><ul>${downstreamItems}</ul></details>` : ''}
+        </div>
+      `;
+    }
+
     function renderMaterializationPreviewParallelBoard(taskSpecs) {
       const waves = groupTaskSpecsByWaveAndParallelGroup(taskSpecs);
       if (!waves.length) return '<p class="muted">暂无任务规格。</p>';
@@ -7961,7 +8262,9 @@ def ui() -> str:
             <span class="badge neutral">Wave ${escapeHtml(entry.executionWaveId || 'legacy')}</span>
             <span class="badge neutral">Group ${escapeHtml(entry.executionParallelGroup || 'ungrouped')}</span>
             ${entry.executionRole ? `<span class="badge neutral">role ${escapeHtml(entry.executionRole)}</span>` : ''}
+            <span class="badge ${materializedDependencyState(entry).badge}">${escapeHtml(materializedDependencyState(entry).label)}</span>
           </div>
+          ${renderMaterializedTaskDependencies(entry)}
           <div class="work-item-rich-text muted">${renderDisplayText(entry.plan_step?.description || '')}</div>
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">WorkPackage</small><div class="workflow-table-mono">${escapeHtml(entry.executionPackageId || '-')}</div></div>
@@ -8002,7 +8305,7 @@ def ui() -> str:
           ` : '<p class="muted">该任务暂无 Pipeline Step。</p>'}
           <div class="row">
             ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
-            ${task.id && task.status === 'CREATED' ? `<button type="button" data-work-item-task-start="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>启动 Task</button>` : ''}
+            ${task.id && task.status === 'CREATED' ? '<span class="muted">由“启动 Ready 任务”按依赖调度</span>' : ''}
           </div>
         </article>
       `;
@@ -8445,7 +8748,8 @@ def ui() -> str:
         state.selectedWorkItemStructure = null;
         state.selectedWorkItemExecutionPlan = null;
       }
-      state.selectedWorkItemExecutionMap = await optionalApi(`${base}/execution-map`);
+      const executionMapPath = planId ? `${base}/execution-map?plan_id=${encodeURIComponent(planId)}` : `${base}/execution-map`;
+      state.selectedWorkItemExecutionMap = await optionalApi(executionMapPath);
       state.selectedWorkItemDeliveryReport = await optionalApi(`${base}/delivery-report`);
       renderWorkItemDetail();
       if (navigateToDetail) location.hash = workItemRouteHash(workItemId, state.selectedWorkItemSubview);
@@ -8633,10 +8937,6 @@ def ui() -> str:
         } else if (action === 'materialize-plan') {
           const autoStart = workItemMaterializationAutoStart();
           const maxParallel = workItemMaterializationMaxParallel();
-          if (autoStart && !maxParallel) {
-            showMessage('请填写立即启动执行工作流的并行数。', 'warn');
-            return;
-          }
           if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;
           const payload = {
             mode: materializationMode,
@@ -8650,11 +8950,15 @@ def ui() -> str:
           });
           const taskLabel = (result.task_ids || []).join(', ') || 'none';
           const autoStartError = result.autoStartError || null;
+          const autoStartResult = result.autoStartResult || null;
           if (autoStartError) {
-            showMessage(`${result.message} Tasks: ${taskLabel}。Plan 已物化，但自动执行启动失败：${autoStartError.reason || '未知错误'}。请检查 Temporal / worker 状态后手动启动执行。`, 'bad');
-          } else if (result.execution) {
+            showMessage(`${result.message} Tasks: ${taskLabel}。Plan 已物化，但自动启动 ready 任务失败：${autoStartError.reason || '未知错误'}。请检查 Temporal / worker 状态后手动启动 ready 任务。`, 'bad');
+          } else if (autoStartResult) {
             state.selectedWorkItemAutoStartError = null;
-            showMessage(`${result.message} Tasks: ${taskLabel}。自动执行已启动（${result.execution.status}，并行数 ${result.execution.maxParallel || '-'}）。`, 'ok');
+            const startedCount = (autoStartResult.startedTaskIds || []).length;
+            const blockedCount = (autoStartResult.blocked || []).length;
+            const skippedCount = (autoStartResult.skipped || []).length;
+            showMessage(`${result.message} Tasks: ${taskLabel}。已自动启动 ${startedCount} 个 ready 任务（阻塞 ${blockedCount}，跳过 ${skippedCount}，并行数 ${autoStartResult.maxParallel || '-'}）。`, 'ok');
           } else {
             state.selectedWorkItemAutoStartError = null;
             showMessage(`${result.message} Tasks: ${taskLabel}`, 'ok');
@@ -8767,16 +9071,80 @@ def ui() -> str:
       }
     }
 
-    async function startWorkItemTask(taskId) {
-      if (!taskId) return;
+    function materializedStartReasonLabel(reason) {
+      const labels = {
+        unsatisfied_dependency: '依赖未完成',
+        human_gate_pending: '等待人工审批',
+        human_gate_required: '需要人工介入',
+        resource_lock_conflict: '资源锁冲突',
+        predicted_resource_conflict: '预计资源冲突',
+        parallelism_limit_reached: '达到最大并行数',
+        already_running: '已在运行',
+        already_succeeded: '已完成',
+        not_startable_status: '状态不可启动',
+        blocked_by_resource_lock: '被资源锁阻塞',
+        project_task_capacity_full: '项目并发已满',
+        work_item_task_capacity_full: 'WorkItem 并发已满',
+        code_capacity_full: '代码任务并发已满',
+        doc_test_capacity_full: '文档/测试任务并发已满',
+        dry_run: '预检可启动',
+      };
+      return labels[reason] || reason || '未知原因';
+    }
+
+    function startReadyTaskId(item) {
+      return item.taskId || item.task_id || item.task_id || '-';
+    }
+
+    function readyTaskIdsFromDryRun(result) {
+      return (result.skipped || [])
+        .filter((item) => item.reason === 'dry_run')
+        .map(startReadyTaskId)
+        .filter(Boolean);
+    }
+
+    function startReadyBlockedPreview(blocked) {
+      if (!blocked.length) return '';
+      const preview = blocked.slice(0, 3).map((item) => `${startReadyTaskId(item)}: ${materializedStartReasonLabel(item.reason)}`).join('；');
+      const suffix = blocked.length > 3 ? `；另有 ${blocked.length - 3} 个暂不可启动` : '';
+      return `${preview}${suffix}`;
+    }
+
+    function summarizeStartReadyResult(result, { dryRun = false } = {}) {
+      const startedIds = result.startedTaskIds || result.started_task_ids || [];
+      const readyIds = dryRun ? readyTaskIdsFromDryRun(result) : startedIds;
+      const blocked = result.blocked || [];
+      const skipped = (result.skipped || []).filter((item) => !dryRun || item.reason !== 'dry_run');
+      const prefix = dryRun ? `预检完成：${readyIds.length} 个 ready 任务可启动` : `已启动 ${startedIds.length} 个 ready 任务`;
+      const blockedText = blocked.length ? `，${blocked.length} 个暂不可启动` : '';
+      const skippedText = skipped.length ? `，${skipped.length} 个已跳过` : '';
+      const preview = startReadyBlockedPreview(blocked);
+      return `${prefix}${blockedText}${skippedText}。${preview}`;
+    }
+
+    async function startSelectedWorkItemPlanReadyTasks({ dryRun = false } = {}) {
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已物化的 WorkItem Plan。', 'warn');
+        return;
+      }
       clearMessage();
       setWorkItemActionPending(true);
       try {
-        const result = await api(`/tasks/${encodeURIComponent(taskId)}/start`, { method: 'POST' });
-        showMessage(`任务已启动：${result.workflow_id}`, 'ok');
+        const body = { dryRun };
+        const result = await api(`${base}/plans/${encodeURIComponent(planId)}/execution/start-ready`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        if (dryRun) {
+          showMessage(summarizeStartReadyResult(result, { dryRun: true }), readyTaskIdsFromDryRun(result).length ? 'ok' : 'warn');
+          return;
+        }
+        showMessage(summarizeStartReadyResult(result), (result.startedTaskIds || []).length ? 'ok' : 'warn');
         await refreshSelectedWorkItemAfterMutation();
       } catch (error) {
-        showMessage(`启动任务失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+        showMessage(`启动 Ready 任务失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
         setWorkItemActionPending(false);
       }
@@ -8789,13 +9157,21 @@ def ui() -> str:
     }
 
     function handleWorkItemMaterializedTasksClick(event) {
+      const dryRunButton = event.target.closest('[data-work-item-plan-start-ready-dry-run]');
+      if (dryRunButton) {
+        startSelectedWorkItemPlanReadyTasks({ dryRun: true });
+        return;
+      }
+      const startReadyButton = event.target.closest('[data-work-item-plan-start-ready]');
+      if (startReadyButton) {
+        startSelectedWorkItemPlanReadyTasks({ dryRun: false });
+        return;
+      }
       const viewButton = event.target.closest('[data-work-item-task-view]');
       if (viewButton) {
         selectTask(viewButton.dataset.workItemTaskView);
         return;
       }
-      const startButton = event.target.closest('[data-work-item-task-start]');
-      if (startButton) startWorkItemTask(startButton.dataset.workItemTaskStart);
     }
 
     function humanParticipationStatusGroup(item) {
@@ -8859,6 +9235,7 @@ def ui() -> str:
       const task = item.task || {};
       const metadata = gate.metadata || {};
       const isPending = gate.status === 'PENDING';
+      const isAutoDecided = metadata.auto_decided === true;
       const gateType = metadata.gate_type || 'human_gate';
       const actions = isPending ? `
         <div class="row">
@@ -8875,6 +9252,7 @@ def ui() -> str:
               <p class="muted">Gate Type：${escapeHtml(gateType)} · ${escapeHtml(gate.id || '')}</p>
             </div>
             <div class="row">
+              ${isAutoDecided ? '<span class="badge ok">AUTO APPROVED</span>' : ''}
               <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status || 'UNKNOWN')}</span>
               <span class="badge ${badgeClass(gate.status)}">${escapeHtml(gate.status || 'UNKNOWN')}</span>
             </div>
@@ -9986,6 +10364,7 @@ def ui() -> str:
           body: JSON.stringify({ description }),
         });
         document.querySelector('#task-template-quick-description').value = '';
+        closeTaskTemplateQuickDialog();
         const startStatus = result.start?.status || result.task.status;
         showMessage(`已按模板创建任务并进入流程：${result.task.title}（${startStatus}）`, startStatus === 'START_RETRY_LATER' ? 'warn' : 'ok');
         await loadBoard();
@@ -10316,6 +10695,93 @@ def ui() -> str:
       }
     }
 
+    function toggleTaskSelection(taskId, selected) {
+      if (!taskId) return;
+      if (selected) {
+        state.selectedTaskIds.add(taskId);
+      } else {
+        state.selectedTaskIds.delete(taskId);
+      }
+      renderTaskBatchBar();
+    }
+
+    function selectVisibleCreatedTasks() {
+      visibleCreatedTaskIds().forEach((taskId) => state.selectedTaskIds.add(taskId));
+      renderBoard();
+    }
+
+    function clearSelectedTasks() {
+      state.selectedTaskIds.clear();
+      renderBoard();
+    }
+
+    function batchStartedTaskIds(result) {
+      return result.startedTaskIds
+        || result.started_task_ids
+        || (result.started || []).map((item) => item.taskId || item.task_id).filter(Boolean);
+    }
+
+    function batchHasDependencyFailures(failed) {
+      return failed.some((item) => String(item.message || '').includes('Task dependencies are not satisfied'));
+    }
+
+    function batchFailurePreview(failed) {
+      const preview = failed.slice(0, 3).map((item) => `${item.taskId || item.task_id}: ${item.message}`).join('；');
+      const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
+      const guidance = batchHasDependencyFailures(failed) ? '。依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”按依赖启动。' : '';
+      return `${preview}${suffix}${guidance}`;
+    }
+
+    async function startSelectedTasks() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const taskIds = Array.from(state.selectedTaskIds);
+      if (!taskIds.length) {
+        showMessage('请先选择要启动的 CREATED 任务。', 'warn');
+        return;
+      }
+      clearMessage();
+      state.batchStarting = true;
+      renderTaskBatchBar();
+      try {
+        const preflight = await api(`/projects/${state.selectedProjectId}/tasks/start`, {
+          method: 'POST',
+          body: JSON.stringify({ taskIds, dryRun: true }),
+        });
+        const readyTaskIds = batchStartedTaskIds(preflight);
+        const preflightFailed = preflight.failed || [];
+        if (!readyTaskIds.length) {
+          showMessage(`所选 ${taskIds.length} 个任务当前都不能启动。${batchFailurePreview(preflightFailed)}`, 'bad');
+          return;
+        }
+        const blockedText = preflightFailed.length ? `；将跳过 ${preflightFailed.length} 个暂不可启动任务` : '';
+        if (!window.confirm(`将启动 ${readyTaskIds.length} 个可启动任务${blockedText}。继续？`)) return;
+        const result = await api(`/projects/${state.selectedProjectId}/tasks/start`, {
+          method: 'POST',
+          body: JSON.stringify({ taskIds: readyTaskIds }),
+        });
+        const startedIds = batchStartedTaskIds(result);
+        const failed = [...preflightFailed, ...(result.failed || [])];
+        startedIds.forEach((taskId) => state.selectedTaskIds.delete(taskId));
+        if (failed.length) {
+          showMessage(`批量启动完成：已启动 ${startedIds.length} 个，跳过/失败 ${failed.length} 个。${batchFailurePreview(failed)}`, startedIds.length ? 'warn' : 'bad');
+        } else {
+          showMessage(`已批量启动 ${startedIds.length} 个任务。`, 'ok');
+        }
+        await loadBoard();
+        if (state.selectedTaskId && taskIds.includes(state.selectedTaskId)) {
+          await selectTask(state.selectedTaskId, { navigateToDetail: false });
+        }
+      } catch (error) {
+        showMessage(`批量启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      } finally {
+        state.batchStarting = false;
+        renderTaskBatchBar();
+      }
+    }
+
     async function startSelectedTask() {
       if (!state.selectedTaskId) return;
       clearMessage();
@@ -10508,7 +10974,16 @@ def ui() -> str:
         if (event.target === event.currentTarget) closeTaskCreateDialog();
       });
       bindRequired('#task-form', 'submit', createTask);
+      bindRequired('#open-task-template-quick-dialog', 'click', openTaskTemplateQuickDialog);
+      bindRequired('#close-task-template-quick-dialog', 'click', closeTaskTemplateQuickDialog);
+      bindRequired('#cancel-task-template-quick-dialog', 'click', closeTaskTemplateQuickDialog);
+      bindRequired('#task-template-quick-dialog', 'click', (event) => {
+        if (event.target === event.currentTarget) closeTaskTemplateQuickDialog();
+      });
       bindRequired('#task-template-quick-form', 'submit', createTaskFromTemplate);
+      bindRequired('#select-visible-created-tasks', 'click', selectVisibleCreatedTasks);
+      bindRequired('#batch-start-selected-tasks', 'click', startSelectedTasks);
+      bindRequired('#clear-selected-tasks', 'click', clearSelectedTasks);
       bindRequired('#task-template-form', 'submit', saveTaskTemplate);
       bindRequired('#reset-task-template-form', 'click', resetTaskTemplateForm);
       bindRequired('#delete-task-template-button', 'click', deleteSelectedTaskTemplate);
@@ -12085,24 +12560,32 @@ async def materialize_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    execution = None
+    auto_start_result = None
     auto_start_error = None
     if request.auto_start:
         try:
-            execution = await _start_work_item_plan_execution_workflow(
+            auto_start_result = await start_ready_materialized_work_item_tasks(
                 project_id=project_id,
                 work_item_id=work_item_id,
                 plan_id=plan_id,
+                requested_by="materialize_auto_start",
                 repository=repository,
                 settings=settings,
                 temporal_client=temporal_client,
                 max_parallel=request.max_parallel,
+                dry_run=False,
             )
-        except HTTPException as exc:
-            auto_start_error = {"statusCode": exc.status_code, "reason": str(exc.detail)}
+        except StartMaterializedPlanNotFoundError as exc:
+            auto_start_error = {"statusCode": status.HTTP_404_NOT_FOUND, "reason": str(exc)}
+        except StartMaterializedPlanConflictError as exc:
+            auto_start_error = {"statusCode": status.HTTP_409_CONFLICT, "reason": str(exc)}
+        except TaskStartTemporalError as exc:
+            auto_start_error = {"statusCode": status.HTTP_503_SERVICE_UNAVAILABLE, "reason": str(exc)}
+        except ValueError as exc:
+            auto_start_error = {"statusCode": status.HTTP_400_BAD_REQUEST, "reason": str(exc)}
     return to_materialize_work_item_plan_response(
         result,
-        execution=execution,
+        auto_start_result=auto_start_result,
         auto_start_error=auto_start_error,
     )
 
@@ -13366,6 +13849,140 @@ def delete_task(task_id: str, repository: RepositoryDep) -> Response:
     except TaskDeleteConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/projects/{project_id}/tasks/start", response_model=BatchStartTasksResponse)
+async def batch_start_project_tasks(
+    project_id: str,
+    request: BatchStartTasksRequest,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+) -> BatchStartTasksResponse:
+    project = repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    requested_task_ids = list(dict.fromkeys(request.task_ids))
+    started: list[StartTaskResponse] = []
+    failed: list[BatchStartTaskFailureResponse] = []
+
+    for task_id in requested_task_ids:
+        task = repository.get_task(task_id)
+        if task is None:
+            failed.append(
+                BatchStartTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Task not found",
+                )
+            )
+            continue
+        if task.project_id != project_id:
+            failed.append(
+                BatchStartTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_in_project",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Task not found in project",
+                )
+            )
+            continue
+        if request.dry_run:
+            if task.status not in STARTABLE_STATUSES or task.workflow_id:
+                failed.append(
+                    BatchStartTaskFailureResponse(
+                        taskId=task_id,
+                        code="conflict",
+                        statusCode=status.HTTP_409_CONFLICT,
+                        message="Task is already started",
+                    )
+                )
+            elif repository.list_unsatisfied_task_dependencies(task_id):
+                failed.append(
+                    BatchStartTaskFailureResponse(
+                        taskId=task_id,
+                        code="conflict",
+                        statusCode=status.HTTP_409_CONFLICT,
+                        message="Task dependencies are not satisfied",
+                    )
+                )
+            elif repository.is_materialized_task_blocked_by_spec_freeze(task_id):
+                failed.append(
+                    BatchStartTaskFailureResponse(
+                        taskId=task_id,
+                        code="conflict",
+                        statusCode=status.HTTP_409_CONFLICT,
+                        message="Spec Freeze is not approved",
+                    )
+                )
+            else:
+                started.append(
+                    StartTaskResponse(
+                        task_id=task.id,
+                        workflow_id=f"task-{task.id}",
+                        status=task.status,
+                    )
+                )
+            continue
+        try:
+            result = await start_existing_task_workflow(
+                task_id=task_id,
+                repository=repository,
+                settings=settings,
+                temporal_client=temporal_client,
+            )
+        except TaskStartNotFoundError as exc:
+            failed.append(
+                BatchStartTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message=str(exc),
+                )
+            )
+        except TaskStartConflictError as exc:
+            failed.append(
+                BatchStartTaskFailureResponse(
+                    taskId=task_id,
+                    code="conflict",
+                    statusCode=status.HTTP_409_CONFLICT,
+                    message=str(exc),
+                )
+            )
+        except TaskStartTemporalError as exc:
+            failed.append(
+                BatchStartTaskFailureResponse(
+                    taskId=task_id,
+                    code="temporal_error",
+                    statusCode=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    message=str(exc),
+                )
+            )
+        else:
+            started.append(
+                StartTaskResponse(
+                    task_id=result.task_id,
+                    workflow_id=result.workflow_id,
+                    status=result.status,
+                )
+            )
+
+    started_task_ids = [item.task_id for item in started]
+    return BatchStartTasksResponse(
+        projectId=project_id,
+        requestedTaskIds=requested_task_ids,
+        startedTaskIds=started_task_ids,
+        started=started,
+        failed=failed,
+        counts=BatchStartTasksCountsResponse(
+            requested=len(requested_task_ids),
+            started=len(started),
+            failed=len(failed),
+        ),
+        dryRun=request.dry_run,
+    )
 
 
 @router.post("/tasks/{task_id}/start", response_model=StartTaskResponse)

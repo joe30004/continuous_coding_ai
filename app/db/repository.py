@@ -9595,17 +9595,18 @@ class TaskRepository:
         ]
         return human_gates[:limit]
 
-    def find_pending_human_gate_approval(
+    def find_human_gate_approval(
         self,
         *,
         task_id: str,
         workflow_run_id: str,
         artifact_id: int,
         gate_type: str,
+        status: str | None = None,
     ) -> ApprovalRequestRecord | None:
         approvals = self.list_approval_requests(
             task_id=task_id,
-            status=APPROVAL_STATUS_PENDING,
+            status=status,
             limit=200,
         )
         for approval in approvals:
@@ -9618,6 +9619,22 @@ class TaskRepository:
             ):
                 return approval
         return None
+
+    def find_pending_human_gate_approval(
+        self,
+        *,
+        task_id: str,
+        workflow_run_id: str,
+        artifact_id: int,
+        gate_type: str,
+    ) -> ApprovalRequestRecord | None:
+        return self.find_human_gate_approval(
+            task_id=task_id,
+            workflow_run_id=workflow_run_id,
+            artifact_id=artifact_id,
+            gate_type=gate_type,
+            status=APPROVAL_STATUS_PENDING,
+        )
 
     def approve_approval_request(
         self,
@@ -9632,6 +9649,57 @@ class TaskRepository:
             decided_by=approved_by,
             reason=reason,
         )
+
+    def auto_approve_human_gate_approval_request(
+        self,
+        approval_request_id: str,
+        *,
+        approved_by: str,
+        reason: str,
+        metadata: dict[str, Any],
+    ) -> ApprovalRequestRecord | None:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_request_id,),
+            ).fetchone()
+            if existing is None:
+                return None
+            if existing["status"] != APPROVAL_STATUS_PENDING:
+                return _approval_request_from_row(existing)
+            current_metadata = _decode_json(existing["metadata_json"]) or {}
+            merged_metadata = {**current_metadata, **metadata}
+            connection.execute(
+                """
+                UPDATE approval_requests
+                SET status = ?,
+                    approved_by = ?,
+                    decision = ?,
+                    decision_reason = ?,
+                    decided_at = ?,
+                    metadata_json = ?,
+                    updated_at = ?
+                WHERE id = ? AND status = ?
+                """,
+                (
+                    APPROVAL_STATUS_APPROVED,
+                    approved_by,
+                    APPROVAL_STATUS_APPROVED,
+                    reason,
+                    now,
+                    _bounded_json_dumps(merged_metadata),
+                    now,
+                    approval_request_id,
+                    APPROVAL_STATUS_PENDING,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM approval_requests WHERE id = ?",
+                (approval_request_id,),
+            ).fetchone()
+        return _approval_request_from_row(row) if row else None
 
     def reject_approval_request(
         self,

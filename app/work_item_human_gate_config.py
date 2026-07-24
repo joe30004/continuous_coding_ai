@@ -10,13 +10,32 @@ from app.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
-PlanningHumanGateMode = Literal["always_skip", "policy_based", "always_require"]
+HumanGateMode = Literal["always_skip", "policy_based", "always_require"]
+PlanningHumanGateMode = HumanGateMode
 DEFAULT_PLANNING_HUMAN_GATE_MODE: PlanningHumanGateMode = "policy_based"
+DEFAULT_TASK_WORKFLOW_HUMAN_GATE_MODE: HumanGateMode = "policy_based"
+DEFAULT_TASK_WORKFLOW_AUTO_DECIDED_BY = "human_gate_policy"
+DEFAULT_TASK_WORKFLOW_AUTO_DECISION_REASON = "Skipped by Human Gate policy."
+DEFAULT_TASK_WORKFLOW_GATE_TYPES: dict[str, HumanGateMode] = {
+    "requirement_confirmation": "always_skip",
+    "requirement_analysis_review": "always_skip",
+    "diff_review": "always_require",
+    "patch_review": "always_require",
+}
 _MAX_HUMAN_GATE_POLICY_CONFIG_BYTES = 16 * 1024
 
 DEFAULT_HUMAN_GATE_POLICY_CONFIG_YAML = f"""version: 1
 work_item_planning:
   human_gate_mode: {DEFAULT_PLANNING_HUMAN_GATE_MODE}
+task_workflow:
+  human_gate_mode: {DEFAULT_TASK_WORKFLOW_HUMAN_GATE_MODE}
+  auto_decided_by: {DEFAULT_TASK_WORKFLOW_AUTO_DECIDED_BY}
+  auto_decision_reason: {DEFAULT_TASK_WORKFLOW_AUTO_DECISION_REASON}
+  gate_types:
+    requirement_confirmation: always_skip
+    requirement_analysis_review: always_skip
+    diff_review: always_require
+    patch_review: always_require
 """
 
 
@@ -26,10 +45,24 @@ class WorkItemPlanningHumanGateConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class TaskWorkflowHumanGateConfig(BaseModel):
+    human_gate_mode: HumanGateMode = DEFAULT_TASK_WORKFLOW_HUMAN_GATE_MODE
+    auto_decided_by: str = Field(default=DEFAULT_TASK_WORKFLOW_AUTO_DECIDED_BY, min_length=1)
+    auto_decision_reason: str = Field(default=DEFAULT_TASK_WORKFLOW_AUTO_DECISION_REASON, min_length=1)
+    gate_types: dict[str, HumanGateMode] = Field(
+        default_factory=lambda: dict(DEFAULT_TASK_WORKFLOW_GATE_TYPES)
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class HumanGatePolicyConfig(BaseModel):
     version: Literal[1] = 1
     work_item_planning: WorkItemPlanningHumanGateConfig = Field(
         default_factory=WorkItemPlanningHumanGateConfig
+    )
+    task_workflow: TaskWorkflowHumanGateConfig = Field(
+        default_factory=TaskWorkflowHumanGateConfig
     )
 
     model_config = ConfigDict(extra="forbid")
@@ -46,6 +79,26 @@ def default_human_gate_policy_config_yaml() -> str:
 
 def default_human_gate_policy_config() -> HumanGatePolicyConfig:
     return HumanGatePolicyConfig()
+
+
+def _risk_based_task_workflow_human_gate_mode(risk_level: str | None) -> HumanGateMode:
+    return "always_require" if str(risk_level or "").lower() == "high" else "always_skip"
+
+
+def resolve_task_workflow_human_gate_mode(
+    config: HumanGatePolicyConfig,
+    *,
+    gate_type: str | None,
+    risk_level: str | None,
+) -> HumanGateMode:
+    task_workflow = config.task_workflow
+    if task_workflow.human_gate_mode in {"always_skip", "always_require"}:
+        return task_workflow.human_gate_mode
+    gate_type_key = str(gate_type or "").strip()
+    override = task_workflow.gate_types.get(gate_type_key) if gate_type_key else None
+    if override in {"always_skip", "always_require"}:
+        return override
+    return _risk_based_task_workflow_human_gate_mode(risk_level)
 
 
 def parse_human_gate_policy_config_yaml(yaml_text: str) -> HumanGatePolicyConfig:
