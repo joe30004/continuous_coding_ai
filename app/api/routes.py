@@ -79,6 +79,7 @@ from app.api.schemas import (
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
+    TaskWorkItemMembershipResponse,
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
@@ -401,6 +402,13 @@ def to_work_item_task_link_response(link) -> WorkItemTaskLinkResponse:
         **link.__dict__,
         work_package_id=_work_package_id_from_materialization_key(link.materialization_key),
         role=_role_from_link_type(link.link_type),
+    )
+
+
+def to_task_work_item_membership_response(work_item, link) -> TaskWorkItemMembershipResponse:
+    return TaskWorkItemMembershipResponse(
+        work_item=to_work_item_response(work_item),
+        link=to_work_item_task_link_response(link),
     )
 
 
@@ -1220,11 +1228,22 @@ def ui() -> str:
       position: absolute;
       width: 1px;
     }
+    .task-filter-row {
+      align-items: flex-end;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      margin-bottom: 0.75rem;
+    }
+    .task-filter-row label {
+      display: grid;
+      gap: 0.25rem;
+      min-width: min(320px, 100%);
+    }
     .status-filter {
       display: flex;
       flex-wrap: wrap;
       gap: 0.4rem;
-      margin-bottom: 0.75rem;
     }
     .filter-button {
       background: #f1f5f9;
@@ -1236,12 +1255,54 @@ def ui() -> str:
       background: var(--primary);
       color: white;
     }
+    .task-view-toggle {
+      align-items: center;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      margin-bottom: 0.75rem;
+    }
     .task-board {
       display: grid;
       gap: 0.65rem;
       grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
       overflow-x: visible;
       padding-bottom: 0.2rem;
+    }
+    .task-board--work-items {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .work-item-task-group {
+      background: rgb(248 250 252 / 0.82);
+      border: 1px solid rgb(203 213 225 / 0.9);
+      border-radius: 0.9rem;
+      display: grid;
+      gap: 0.7rem;
+      padding: 0.72rem;
+    }
+    .work-item-task-group--standalone {
+      background: rgb(241 245 249 / 0.7);
+      border-style: dashed;
+    }
+    .work-item-task-group-header {
+      align-items: start;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.75rem;
+      justify-content: space-between;
+    }
+    .work-item-task-group-title { display: grid; gap: 0.25rem; min-width: min(22rem, 100%); }
+    .work-item-task-group-title h3 { margin: 0; }
+    .work-item-task-group-meta,
+    .work-item-task-group-counts {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+    .work-item-task-group-body {
+      display: grid;
+      gap: 0.5rem;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
     }
     .lane {
       background: rgb(248 250 252 / 0.78);
@@ -2616,8 +2677,8 @@ def ui() -> str:
       <section id="page-human-gate-policy" class="page" data-page="human-gate-policy" hidden>
         <div class="page-header">
           <div>
-            <h2>Human Gate 策略</h2>
-            <p class="muted">统一控制 WorkItem planning 与运行时 Task workflow Human Gate。</p>
+            <h2>WorkItem Human Gate 策略</h2>
+            <p class="muted">WorkItem Human Gate Policy：统一控制 WorkItem planning 与运行时 Task workflow Human Gate。</p>
           </div>
         </div>
         <section class="panel stack">
@@ -2638,6 +2699,7 @@ def ui() -> str:
             <div class="detail-item">
               <small class="muted">作用范围</small>
               <code>WorkItem planning + Task workflow gates</code>
+              <p class="muted">WorkItem planning gates only 可通过策略模式控制。</p>
             </div>
           </div>
           <label>Planning Human Gate 模式
@@ -2698,7 +2760,13 @@ def ui() -> str:
                 <button id="open-task-create-dialog" type="button">创建任务</button>
               </div>
             </div>
-            <div id="status-filter" class="status-filter"></div>
+            <div id="task-view-toggle" class="task-view-toggle"></div>
+            <div class="task-filter-row">
+              <div id="status-filter" class="status-filter"></div>
+              <label>WorkItem
+                <select id="task-work-item-filter"></select>
+              </label>
+            </div>
             <div id="task-batch-bar" class="task-batch-bar">
               <span id="task-batch-selection-label" class="muted">已选择 0 个 CREATED 任务</span>
               <div class="task-batch-actions">
@@ -3177,6 +3245,7 @@ def ui() -> str:
       projectAgentState: [],
       projectAgentBacklog: [],
       selectedTaskId: null,
+      selectedTaskWorkItemId: 'ALL',
       selectedTaskIds: new Set(),
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
@@ -3209,6 +3278,7 @@ def ui() -> str:
       humanParticipationStatusFilter: 'ALL',
       humanParticipationSearch: '',
       selectedFilter: 'ALL',
+      taskBoardView: localStorage.getItem('taskBoardView') || 'status',
       workerStatus: 'unknown',
       autoRefreshTimer: null,
       sidebarCollapsed: localStorage.getItem('sidebarCollapsed') === 'true',
@@ -4950,6 +5020,7 @@ def ui() -> str:
       if (!state.selectedProjectId || !selectedProjectExists) {
         state.selectedProjectId = state.projects[0]?.id || null;
         state.selectedTaskId = null;
+        state.selectedTaskWorkItemId = 'ALL';
       }
       renderProjects();
       renderProjectConfig();
@@ -7037,6 +7108,30 @@ def ui() -> str:
       `).join('');
     }
 
+    function renderTaskBoardViewToggle() {
+      const views = [
+        ['status', '按状态'],
+        ['workItem', '按 WorkItem'],
+      ];
+      document.querySelector('#task-view-toggle').innerHTML = `
+        <span class="muted">任务视图</span>
+        ${views.map(([view, label]) => `
+          <button type="button" class="filter-button ${state.taskBoardView === view ? 'active' : ''}"
+            data-task-board-view="${escapeHtml(view)}">
+            ${escapeHtml(label)}
+          </button>
+        `).join('')}
+      `;
+      document.querySelectorAll('[data-task-board-view]').forEach((button) => {
+        button.addEventListener('click', () => {
+          state.taskBoardView = button.dataset.taskBoardView || 'status';
+          localStorage.setItem('taskBoardView', state.taskBoardView);
+          renderTaskBoardViewToggle();
+          renderBoard();
+        });
+      });
+    }
+
     function renderFilters() {
       document.querySelector('#status-filter').innerHTML = FILTERS.map((filter) => {
         const active = filter === state.selectedFilter ? 'active' : '';
@@ -7054,6 +7149,33 @@ def ui() -> str:
           renderBoard();
         });
       });
+      renderTaskWorkItemFilter();
+    }
+
+    function taskWorkItemFilterOptions() {
+      return [
+        '<option value="ALL">全部 WorkItems</option>',
+        ...state.workItems.map((item) => {
+          const selected = item.id === state.selectedTaskWorkItemId ? 'selected' : '';
+          return `<option value="${escapeHtml(item.id)}" ${selected}>${escapeHtml(item.title)} · ${escapeHtml(shortId(item.id))}</option>`;
+        }),
+      ].join('');
+    }
+
+    function renderTaskWorkItemFilter() {
+      const select = document.querySelector('#task-work-item-filter');
+      if (!select) return;
+      if (state.selectedTaskWorkItemId !== 'ALL' && !state.workItems.some((item) => item.id === state.selectedTaskWorkItemId)) {
+        state.selectedTaskWorkItemId = 'ALL';
+      }
+      select.innerHTML = taskWorkItemFilterOptions();
+      select.disabled = !state.workItems.length;
+      select.value = state.selectedTaskWorkItemId;
+      select.onchange = async () => {
+        state.selectedTaskWorkItemId = select.value || 'ALL';
+        state.selectedTaskIds.clear();
+        await loadBoard();
+      };
     }
 
     function renderTaskParallelStatus(task) {
@@ -7131,6 +7253,151 @@ def ui() -> str:
       `;
     }
 
+    function taskParallelStatus(task) {
+      return task.parallelStatus || task.parallel_status || null;
+    }
+
+    function taskWorkItemId(task) {
+      const memberships = task.workItems || task.work_items || [];
+      const firstMembership = Array.isArray(memberships) ? memberships[0] : null;
+      const membershipWorkItem = firstMembership?.work_item || firstMembership?.workItem || null;
+      const membershipLink = firstMembership?.link || null;
+      const parallelStatus = taskParallelStatus(task);
+      return membershipWorkItem?.id
+        || membershipLink?.work_item_id
+        || membershipLink?.workItemId
+        || firstMembership?.work_item_id
+        || firstMembership?.workItemId
+        || parallelStatus?.workItemId
+        || parallelStatus?.work_item_id
+        || null;
+    }
+
+    function workItemLookup() {
+      return new Map(state.workItems.map((item) => [item.id, item]));
+    }
+
+    function statusCountsForTasks(tasks) {
+      return tasks.reduce((counts, task) => {
+        counts[task.status] = (counts[task.status] || 0) + 1;
+        return counts;
+      }, {});
+    }
+
+    function taskStatusPriority(status) {
+      const order = ['FAILED', 'RETRY_LATER', 'BLOCKED_BY_RESOURCE_LOCK', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
+      const index = order.indexOf(status);
+      return index === -1 ? order.length : index;
+    }
+
+    function visibleTasksForBoard() {
+      const tasks = allTasks();
+      if (state.selectedFilter === 'ALL') return tasks;
+      return tasks.filter((task) => task.status === state.selectedFilter);
+    }
+
+    function groupTasksByWorkItem(tasks = visibleTasksForBoard()) {
+      const lookup = workItemLookup();
+      const groupsById = new Map();
+      const standaloneTasks = [];
+      tasks.forEach((task) => {
+        const workItemId = taskWorkItemId(task);
+        if (!workItemId) {
+          standaloneTasks.push(task);
+          return;
+        }
+        if (!groupsById.has(workItemId)) {
+          groupsById.set(workItemId, {
+            id: workItemId,
+            workItem: lookup.get(workItemId) || null,
+            tasks: [],
+            countsByStatus: {},
+            isStandalone: false,
+          });
+        }
+        groupsById.get(workItemId).tasks.push(task);
+      });
+      const sortTasks = (items) => [...items].sort((left, right) => {
+        const statusDelta = taskStatusPriority(left.status) - taskStatusPriority(right.status);
+        if (statusDelta !== 0) return statusDelta;
+        return String(right.updated_at || '').localeCompare(String(left.updated_at || ''));
+      });
+      const groups = Array.from(groupsById.values()).map((group) => ({
+        ...group,
+        tasks: sortTasks(group.tasks),
+        countsByStatus: statusCountsForTasks(group.tasks),
+      })).sort((left, right) => {
+        const leftKnown = left.workItem ? 0 : 1;
+        const rightKnown = right.workItem ? 0 : 1;
+        if (leftKnown !== rightKnown) return leftKnown - rightKnown;
+        const leftTime = left.workItem?.updated_at || left.workItem?.created_at || '';
+        const rightTime = right.workItem?.updated_at || right.workItem?.created_at || '';
+        const timeDelta = String(rightTime).localeCompare(String(leftTime));
+        if (timeDelta !== 0) return timeDelta;
+        return String(left.workItem?.title || left.id).localeCompare(String(right.workItem?.title || right.id));
+      });
+      if (standaloneTasks.length) {
+        groups.push({
+          id: 'standalone',
+          workItem: null,
+          tasks: sortTasks(standaloneTasks),
+          countsByStatus: statusCountsForTasks(standaloneTasks),
+          isStandalone: true,
+        });
+      }
+      return groups;
+    }
+
+    function renderWorkItemTaskGroupCounts(group) {
+      const statuses = ['FAILED', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
+      return `
+        <span class="badge primary-soft">${escapeHtml(group.tasks.length)} tasks</span>
+        ${statuses.filter((status) => group.countsByStatus[status]).map((status) => `
+          <span class="badge ${badgeClass(status)}">${escapeHtml(status)} ${escapeHtml(group.countsByStatus[status])}</span>
+        `).join('')}
+      `;
+    }
+
+    function renderWorkItemGroupedBoard() {
+      const groups = groupTasksByWorkItem();
+      if (!groups.length) return '<p class="muted">当前筛选条件下暂无任务。</p>';
+      return groups.map((group) => {
+        const workItem = group.workItem;
+        const currentPlanId = workItem?.current_plan_id || workItem?.list_summary?.current_plan?.id || null;
+        const title = group.isStandalone
+          ? '独立任务 / 未关联 WorkItem'
+          : (workItem?.title || `WorkItem ${shortId(group.id)}`);
+        const subtitle = group.isStandalone
+          ? '没有关联 WorkItem 的任务'
+          : `${shortId(group.id)}${currentPlanId ? ` · Plan ${shortId(currentPlanId)}` : ''}`;
+        const linkHtml = group.isStandalone ? '' : `
+          <a class="secondary-link" href="${escapeHtml(workItemRouteHash(group.id, 'tasks'))}">查看 WorkItem</a>
+        `;
+        return `
+          <section class="work-item-task-group ${group.isStandalone ? 'work-item-task-group--standalone' : ''}">
+            <div class="work-item-task-group-header">
+              <div class="work-item-task-group-title">
+                <div class="row">
+                  <h3>${escapeHtml(title)}</h3>
+                  ${workItem?.status ? `<span class="badge ${badgeClass(workItem.status)}">${escapeHtml(workItem.status)}</span>` : ''}
+                </div>
+                <div class="work-item-task-group-meta">
+                  <span class="muted">${escapeHtml(subtitle)}</span>
+                  ${linkHtml}
+                </div>
+              </div>
+              <div class="work-item-task-group-counts">
+                ${renderWorkItemTaskGroupCounts(group)}
+              </div>
+            </div>
+            <div class="work-item-task-group-body">
+              ${group.tasks.map(taskCard).join('')}
+            </div>
+          </section>
+        `;
+      }).join('');
+    }
+
     function visibleCreatedTaskIds() {
       const tasks = state.selectedFilter === 'ALL'
         ? state.tasksByStatus.CREATED || []
@@ -7159,7 +7426,10 @@ def ui() -> str:
 
     function renderBoard() {
       pruneSelectedTaskIds();
-      document.querySelector('#task-board').innerHTML = STATUSES.map(renderLane).join('');
+      const board = document.querySelector('#task-board');
+      const groupedView = state.taskBoardView === 'workItem';
+      board.className = groupedView ? 'task-board task-board--work-items' : 'task-board';
+      board.innerHTML = groupedView ? renderWorkItemGroupedBoard() : STATUSES.map(renderLane).join('');
       document.querySelectorAll('[data-task-id]').forEach((item) => {
         item.addEventListener('click', () => selectTask(item.dataset.taskId));
         item.addEventListener('keydown', (event) => {
@@ -7181,20 +7451,31 @@ def ui() -> str:
     async function loadBoard() {
       if (!state.selectedProjectId) {
         state.tasksByStatus = Object.fromEntries(STATUSES.map((status) => [status, []]));
+        state.workItems = [];
+        state.selectedTaskWorkItemId = 'ALL';
         state.selectedTaskIds.clear();
         renderSummary();
+        renderTaskBoardViewToggle();
         renderFilters();
         renderBoard();
         document.querySelector('#last-refresh').textContent = '请先创建或选择项目';
         return;
       }
+      state.workItems = await fetchWorkItemSummariesForSelectedProject();
+      if (state.selectedTaskWorkItemId !== 'ALL' && !state.workItems.some((item) => item.id === state.selectedTaskWorkItemId)) {
+        state.selectedTaskWorkItemId = 'ALL';
+      }
       const entries = await Promise.all(STATUSES.map(async (status) => {
-        const path = `/projects/${state.selectedProjectId}/tasks?status=${status}&limit=50`;
+        let path = `/projects/${state.selectedProjectId}/tasks?status=${encodeURIComponent(status)}&limit=200`;
+        if (state.selectedTaskWorkItemId !== 'ALL') {
+          path += `&work_item_id=${encodeURIComponent(state.selectedTaskWorkItemId)}`;
+        }
         const tasks = await api(path);
         return [status, tasks];
       }));
       state.tasksByStatus = Object.fromEntries(entries);
       renderSummary();
+      renderTaskBoardViewToggle();
       renderFilters();
       renderBoard();
       const refreshTime = new Date().toLocaleTimeString();
@@ -8305,6 +8586,7 @@ def ui() -> str:
           ` : '<p class="muted">该任务暂无 Pipeline Step。</p>'}
           <div class="row">
             ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
+            ${task.id && task.status === 'FAILED' ? `<button type="button" data-work-item-task-retry="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>重试失败任务</button>` : ''}
             ${task.id && task.status === 'CREATED' ? '<span class="muted">由“启动 Ready 任务”按依赖调度</span>' : ''}
           </div>
         </article>
@@ -8694,6 +8976,15 @@ def ui() -> str:
       }
     }
 
+    async function fetchWorkItemSummariesForSelectedProject() {
+      if (!state.selectedProjectId) return [];
+      const summaries = await api(`/projects/${state.selectedProjectId}/work-items/summaries?limit=200`);
+      return summaries.map((summary) => ({
+        ...summary.work_item,
+        list_summary: summary,
+      }));
+    }
+
     async function loadWorkItems() {
       renderWorkItemProjectScope();
       if (!state.selectedProjectId) {
@@ -8704,11 +8995,7 @@ def ui() -> str:
         renderEmptyWorkItemDetail('请先创建或选择项目。');
         return;
       }
-      const summaries = await api(`/projects/${state.selectedProjectId}/work-items/summaries?limit=200`);
-      state.workItems = summaries.map((summary) => ({
-        ...summary.work_item,
-        list_summary: summary,
-      }));
+      state.workItems = await fetchWorkItemSummariesForSelectedProject();
       if (state.selectedWorkItemId && !state.workItems.some((item) => item.id === state.selectedWorkItemId)) {
         state.selectedWorkItemId = null;
         resetSelectedWorkItemPlanningState();
@@ -9150,6 +9437,25 @@ def ui() -> str:
       }
     }
 
+    async function retrySelectedWorkItemMaterializedTask(taskId) {
+      const base = workItemBasePath();
+      if (!base || !taskId) {
+        showMessage('请先选择 WorkItem 和失败任务。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        const result = await api(`${base}/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
+        showMessage(`已重新启动失败任务：${result.task_id || taskId}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`重试失败任务失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
     function handleWorkItemApprovalsClick(event) {
       const button = event.target.closest('[data-work-item-gate-stage]');
       if (!button) return;
@@ -9165,6 +9471,11 @@ def ui() -> str:
       const startReadyButton = event.target.closest('[data-work-item-plan-start-ready]');
       if (startReadyButton) {
         startSelectedWorkItemPlanReadyTasks({ dryRun: false });
+        return;
+      }
+      const retryButton = event.target.closest('[data-work-item-task-retry]');
+      if (retryButton) {
+        retrySelectedWorkItemMaterializedTask(retryButton.dataset.workItemTaskRetry);
         return;
       }
       const viewButton = event.target.closest('[data-work-item-task-view]');
@@ -10081,6 +10392,46 @@ def ui() -> str:
       `;
     }
 
+    function renderTaskWorkItems(detail) {
+      const memberships = detail.work_items || [];
+      if (!Array.isArray(memberships) || !memberships.length) return '';
+      return `
+        <section class="callout stack">
+          <div>
+            <strong>所属 WorkItem</strong>
+            <p class="muted">该任务由以下 WorkItem / Plan 物化生成。</p>
+          </div>
+          <div class="artifact-list">
+            ${memberships.map((membership) => {
+              const workItem = membership.work_item || {};
+              const link = membership.link || {};
+              const workItemHref = workItem.id ? workItemRouteHash(workItem.id, 'tasks') : '#/work-items';
+              const packageText = link.workPackageId ? ` · Package ${escapeHtml(link.workPackageId)}` : '';
+              const roleText = link.role || link.link_type || '-';
+              return `
+                <article class="artifact">
+                  <div class="row">
+                    <div>
+                      <strong>${escapeHtml(workItem.title || workItem.id || '-')}</strong>
+                      <p class="muted">
+                        ${escapeHtml(workItem.id || '-')}
+                        · Plan ${escapeHtml(link.plan_id || '-')}${packageText}
+                      </p>
+                    </div>
+                    <span class="badge ${badgeClass(workItem.status)}">${escapeHtml(workItem.status || '-')}</span>
+                  </div>
+                  <div class="row">
+                    <span class="badge neutral">${escapeHtml(roleText)}</span>
+                    <a class="secondary-link" href="${escapeHtml(workItemHref)}">查看 WorkItem</a>
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
+        </section>
+      `;
+    }
+
     async function decideHumanGate(approvalRequestId, action) {
       const reason = action === 'approve' ? null : window.prompt('请输入原因（可选）') || null;
       await api(`/human-gates/${approvalRequestId}/${action}`, {
@@ -10134,6 +10485,7 @@ def ui() -> str:
       const humanGatesHtml = renderHumanGates(state.selectedTaskHumanGates);
       const deliveryReport = latestArtifactOfType(artifacts, 'DELIVERY_REPORT');
       const deliveryReportHtml = renderDeliveryReportLink(task.id, deliveryReport);
+      const workItemsHtml = renderTaskWorkItems(detail);
       const pipelineStagesHtml = renderPipelineStages(detail);
       const workflowDefinitionText = (detail.pipeline_steps || []).length
         ? 'Human Gate Pipeline'
@@ -10152,6 +10504,7 @@ def ui() -> str:
         ${failureHtml}
         ${humanGatesHtml}
         ${deliveryReportHtml}
+        ${workItemsHtml}
         <div class="detail-grid">
           <div class="detail-item">
             <small class="muted">Project</small>
@@ -10687,6 +11040,7 @@ def ui() -> str:
         event.target.reset();
         document.querySelector('#project-default-branch').value = 'main';
         state.selectedProjectId = project.id;
+        state.selectedTaskWorkItemId = 'ALL';
         showMessage(`已创建项目：${project.name}`, 'ok');
         await loadProjects();
         await loadBoard();
@@ -10916,6 +11270,7 @@ def ui() -> str:
       resetWorkItemPlanGenerationStream();
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
+      state.selectedTaskWorkItemId = 'ALL';
       state.selectedWorkItemId = null;
       state.workItemSearch = '';
       state.workItemStatusFilter = 'ALL';
@@ -13740,11 +14095,19 @@ def list_project_tasks(
     project_id: str,
     repository: RepositoryDep,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
+    work_item_id: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[TaskSummary]:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    tasks = repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    if work_item_id is not None:
+        ensure_project_work_item(repository, project_id, work_item_id)
+    tasks = repository.list_tasks(
+        project_id=project_id,
+        status=status_filter,
+        work_item_id=work_item_id,
+        limit=limit,
+    )
     parallel_statuses = repository.task_parallel_statuses([task.id for task in tasks])
     return [to_task_summary(task, parallel_statuses.get(task.id)) for task in tasks]
 
@@ -13762,6 +14125,7 @@ def list_tasks(
     repository: RepositoryDep,
     project_id: str | None = None,
     status_filter: Annotated[str | None, Query(alias="status")] = None,
+    work_item_id: str | None = None,
     limit: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> list[TaskSummary]:
     if project_id is None:
@@ -13771,7 +14135,14 @@ def list_tasks(
         )
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
-    tasks = repository.list_tasks(project_id=project_id, status=status_filter, limit=limit)
+    if work_item_id is not None:
+        ensure_project_work_item(repository, project_id, work_item_id)
+    tasks = repository.list_tasks(
+        project_id=project_id,
+        status=status_filter,
+        work_item_id=work_item_id,
+        limit=limit,
+    )
     parallel_statuses = repository.task_parallel_statuses([task.id for task in tasks])
     return [to_task_summary(task, parallel_statuses.get(task.id)) for task in tasks]
 
@@ -13828,6 +14199,12 @@ def get_task(
         )
         for artifact in detail.artifacts
     ]
+    work_items = []
+    for link in repository.list_materialized_task_links_for_task(task_id):
+        work_item = repository.get_work_item(link.work_item_id)
+        if work_item is None:
+            continue
+        work_items.append(to_task_work_item_membership_response(work_item, link))
     return TaskDetailResponse(
         task=to_task_response(detail.task),
         events=[TaskEventResponse(**event.__dict__) for event in detail.events],
@@ -13837,6 +14214,7 @@ def get_task(
         workflow_node_runs=[
             to_workflow_node_run_response(node_run) for node_run in detail.workflow_node_runs
         ],
+        work_items=work_items,
     )
 
 

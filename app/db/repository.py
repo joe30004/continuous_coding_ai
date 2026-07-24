@@ -10584,6 +10584,7 @@ class TaskRepository:
         *,
         project_id: str | None = None,
         status: str | None = None,
+        work_item_id: str | None = None,
         limit: int = 50,
     ) -> list[TaskRecord]:
         limit = max(1, min(limit, 200))
@@ -10595,6 +10596,16 @@ class TaskRepository:
         if status:
             clauses.append("status = ?")
             parameters.append(status)
+        if work_item_id:
+            clauses.append(
+                """
+                EXISTS (
+                  SELECT 1 FROM work_item_task_links AS link
+                  WHERE link.task_id = tasks.id AND link.work_item_id = ?
+                )
+                """
+            )
+            parameters.append(work_item_id)
 
         where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with open_connection(self.sqlite_path) as connection:

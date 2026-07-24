@@ -818,6 +818,44 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert repeat["task_ids"] == materialized["task_ids"]
 
 
+def test_task_detail_includes_materialized_work_item_memberships(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Task Membership Project", "repo_path": "/repo/task-membership"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Expose task WorkItems", "description": "Show task ownership."},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+    task_id = materialized["task_ids"][0]
+
+    response = client.get(f"/tasks/{task_id}?include_delivery_report_payload=false")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["work_items"]
+    membership = body["work_items"][0]
+    assert membership["work_item"]["id"] == work_item["id"]
+    assert membership["work_item"]["title"] == work_item["title"]
+    assert membership["link"]["task_id"] == task_id
+    assert membership["link"]["work_item_id"] == work_item["id"]
+    assert membership["link"]["plan_id"] == plan_id
+    assert "workPackageId" in membership["link"]
+    assert "role" in membership["link"]
+
+
 def test_project_work_item_plan_materialize_auto_start_starts_ready_tasks(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
@@ -925,7 +963,7 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert dry_body["activeCounts"]["project"] == 0
     assert dry_body["dryRun"] is True
     assert any(item["reason"] == "dry_run" for item in dry_body["skipped"])
-    task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=50")
+    task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=200")
     assert task_list_response.status_code == 200
     task_list = task_list_response.json()
     parallel_tasks = [task for task in task_list if task.get("parallelStatus")]
@@ -956,6 +994,58 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert len(temporal.calls) == 1
     assert body["remainingReadyCount"] == dry_body["remainingReadyCount"]
     assert [item["reason"] for item in body["blocked"]].count("parallelism_limit_reached") == dry_body["remainingReadyCount"]
+
+
+def test_project_work_item_task_retry_resets_and_starts_failed_materialized_task(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Retry Failed Materialized Task", "repo_path": "/repo/retry-materialized"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Retry failed package", "description": "Retry one failed materialized task."},
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+    repository = TaskRepository(sqlite_path)
+    task_id = next(
+        candidate
+        for candidate in materialized["task_ids"]
+        if not repository.list_unsatisfied_task_dependencies(candidate)
+    )
+    failed = repository.update_task_status(task_id, TASK_STATUS_FAILED)
+    assert failed is not None
+    assert failed.status == TASK_STATUS_FAILED
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/tasks/{task_id}/retry"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["task_id"] == task_id
+    assert body["workflow_id"] == f"task-{task_id}"
+    assert body["status"] == TASK_STATUS_QUEUED
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is TaskWorkflow.run
+    assert args[1] == task_id
+    assert kwargs["id"] == f"task-{task_id}"
+    updated = repository.get_task(task_id)
+    assert updated is not None
+    assert updated.status == TASK_STATUS_QUEUED
+    assert updated.workflow_id == f"task-{task_id}"
 
 
 def test_project_work_item_plan_start_ready_requires_materialized_plan(sqlite_path):
@@ -1410,6 +1500,7 @@ def test_task_detail_can_omit_delivery_report_payload(sqlite_path):
 
     assert detail_response.status_code == 200
     detail_body = detail_response.json()
+    assert detail_body["work_items"] == []
     assert detail_body["artifacts"] == [
         {
             "id": report.id,
@@ -2625,6 +2716,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "renderDeliveryReportLink" in response.text
     assert "/tasks/${encodeURIComponent(taskId)}/delivery-report" in response.text
     assert "include_delivery_report_payload=false" in response.text
+    assert "renderTaskWorkItems" in response.text
+    assert "work_items" in response.text
+    assert "所属 WorkItem" in response.text
+    assert "workItemRouteHash(workItem.id, 'tasks')" in response.text
+    assert "查看 WorkItem" in response.text
     assert "app-shell" in response.text
     assert "sidebar" in response.text
     assert "main-content" in response.text
@@ -2790,6 +2886,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "data-work-item-plan-start-ready" in response.text
     assert "startSelectedWorkItemPlanReadyTasks" in response.text
     assert "/execution/start-ready" in response.text
+    assert "data-work-item-task-retry" in response.text
+    assert "retrySelectedWorkItemMaterializedTask" in response.text
+    assert "/tasks/${encodeURIComponent(taskId)}/retry" in response.text
+    assert "重试失败任务" in response.text
     assert "由“启动 Ready 任务”按依赖调度" in response.text
     assert "依赖关系概览" in response.text
     assert "Ready 可启动" in response.text
@@ -2805,6 +2905,16 @@ def test_ui_prototype_renders(sqlite_path):
     assert "parallelStatus" in response.text
     assert "renderTaskParallelStatus" in response.text
     assert "task-parallel-meta" in response.text
+    assert "taskBoardView" in response.text
+    assert "renderTaskBoardViewToggle" in response.text
+    assert "renderWorkItemGroupedBoard" in response.text
+    assert "groupTasksByWorkItem" in response.text
+    assert "taskWorkItemId" in response.text
+    assert "独立任务 / 未关联 WorkItem" in response.text
+    assert "按 WorkItem" in response.text
+    assert "workItemRouteHash(group.id, 'tasks')" in response.text
+    assert "/work-items/summaries?limit=200" in response.text
+    assert "limit=200" in response.text
     assert "loadLogs" in response.text
     assert "/diagnostics/logs" in response.text
     assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
@@ -4000,6 +4110,67 @@ def test_task_api_status_filter(sqlite_path):
     assert unscoped_response.status_code == 400
     assert [task["id"] for task in queued_response.json()] == [queued_task["id"]]
     assert [task["id"] for task in created_response.json()] == [created_task["id"]]
+
+
+def test_task_api_filters_by_work_item(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Task WorkItem Filter", "repo_path": "/repo/task-work-item-filter"},
+    ).json()
+    other_project = client.post(
+        "/projects",
+        json={"name": "Other Task WorkItem Filter", "repo_path": "/repo/other-task-work-item-filter"},
+    ).json()
+
+    def materialize_work_item(project_id: str, title: str) -> tuple[dict, list[str]]:
+        work_item = client.post(
+            f"/projects/{project_id}/work-items",
+            json={"title": title, "description": f"Materialize {title}"},
+        ).json()
+        detail = client.post(
+            f"/projects/{project_id}/work-items/{work_item['id']}/plans/generate"
+        ).json()
+        plan_id = detail["plan"]["id"]
+        assert client.post(
+            f"/projects/{project_id}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+            json={"decided_by": "api-test"},
+        ).status_code == 200
+        materialized = client.post(
+            f"/projects/{project_id}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+        ).json()
+        return work_item, materialized["task_ids"]
+
+    first_work_item, first_task_ids = materialize_work_item(project["id"], "First WorkItem")
+    second_work_item, second_task_ids = materialize_work_item(project["id"], "Second WorkItem")
+    other_work_item, _ = materialize_work_item(other_project["id"], "Other WorkItem")
+    TaskRepository(sqlite_path).update_task_status(first_task_ids[0], TASK_STATUS_RUNNING)
+
+    project_response = client.get(
+        f"/projects/{project['id']}/tasks?work_item_id={first_work_item['id']}"
+    )
+    global_response = client.get(
+        f"/tasks?project_id={project['id']}&work_item_id={first_work_item['id']}"
+    )
+    running_response = client.get(
+        f"/projects/{project['id']}/tasks?work_item_id={first_work_item['id']}&status={TASK_STATUS_RUNNING}"
+    )
+    second_created_response = client.get(
+        f"/projects/{project['id']}/tasks?work_item_id={second_work_item['id']}&status={TASK_STATUS_CREATED}"
+    )
+    cross_project_response = client.get(
+        f"/projects/{project['id']}/tasks?work_item_id={other_work_item['id']}"
+    )
+
+    assert project_response.status_code == 200
+    assert global_response.status_code == 200
+    assert running_response.status_code == 200
+    assert second_created_response.status_code == 200
+    assert cross_project_response.status_code == 404
+    assert {task["id"] for task in project_response.json()} == set(first_task_ids)
+    assert {task["id"] for task in global_response.json()} == set(first_task_ids)
+    assert [task["id"] for task in running_response.json()] == [first_task_ids[0]]
+    assert {task["id"] for task in second_created_response.json()} == set(second_task_ids)
 
 
 def test_task_api_missing_task_returns_404(sqlite_path):

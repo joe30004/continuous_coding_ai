@@ -46,6 +46,16 @@ def test_work_item_observability_maps_plan_steps_to_tasks_and_structure(sqlite_p
         step.id for step in detail.steps
     }
     assert {entry["task"]["id"] for entry in execution_map["entries"] if entry["task"]} == set(result.task_ids)
+    assert all("dependency_summary" in entry for entry in execution_map["entries"])
+    assert all("upstream_dependencies" in entry for entry in execution_map["entries"])
+    assert all("downstream_dependencies" in entry for entry in execution_map["entries"])
+    dependency_entries = [
+        entry for entry in execution_map["entries"]
+        if entry["dependency_summary"]["upstream_total"] or entry["dependency_summary"]["downstream_total"]
+    ]
+    assert dependency_entries
+    assert any(entry["upstream_dependencies"] for entry in execution_map["entries"])
+    assert any(entry["downstream_dependencies"] for entry in execution_map["entries"])
 
     structure = service.plan_structure(work_item.id, detail.plan.id)
     assert structure is not None

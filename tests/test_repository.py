@@ -127,6 +127,47 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     assert [task.id for task in second_project_tasks] == [second_task.id]
 
 
+def test_repository_filters_project_tasks_by_work_item(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    first_work_item = repository.create_work_item(project_id=project.id, title="First WorkItem")
+    second_work_item = repository.create_work_item(project_id=project.id, title="Second WorkItem")
+
+    first_detail = repository.generate_rule_only_work_item_plan(first_work_item.id)
+    second_detail = repository.generate_rule_only_work_item_plan(second_work_item.id)
+    repository.approve_work_item_plan(first_work_item.id, first_detail.plan.id, approver="tester")
+    repository.approve_work_item_plan(second_work_item.id, second_detail.plan.id, approver="tester")
+    first_result = repository.materialize_work_item_plan(
+        first_work_item.id,
+        first_detail.plan.id,
+        mode="single_pipeline_task",
+    )
+    second_result = repository.materialize_work_item_plan(
+        second_work_item.id,
+        second_detail.plan.id,
+        mode="single_pipeline_task",
+    )
+    repository.update_task_status(first_result.task_id, TASK_STATUS_RUNNING)
+
+    first_tasks = repository.list_tasks(project_id=project.id, work_item_id=first_work_item.id)
+    second_tasks = repository.list_tasks(project_id=project.id, work_item_id=second_work_item.id)
+    running_first_tasks = repository.list_tasks(
+        project_id=project.id,
+        status=TASK_STATUS_RUNNING,
+        work_item_id=first_work_item.id,
+    )
+    created_first_tasks = repository.list_tasks(
+        project_id=project.id,
+        status=TASK_STATUS_CREATED,
+        work_item_id=first_work_item.id,
+    )
+
+    assert [task.id for task in first_tasks] == [first_result.task_id]
+    assert [task.id for task in second_tasks] == [second_result.task_id]
+    assert [task.id for task in running_first_tasks] == [first_result.task_id]
+    assert created_first_tasks == []
+
+
 def _complexity(size: str) -> ComplexityAssessment:
     score_by_size = {"XS": 0, "S": 3, "M": 6, "L": 10, "XL": 15}
     return ComplexityAssessment(

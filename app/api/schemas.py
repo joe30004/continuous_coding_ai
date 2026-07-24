@@ -1104,6 +1104,11 @@ class WorkflowNodeRunResponse(BaseModel):
     updated_at: str
 
 
+class TaskWorkItemMembershipResponse(BaseModel):
+    work_item: WorkItemResponse
+    link: WorkItemTaskLinkResponse
+
+
 class TaskDetailResponse(BaseModel):
     task: TaskResponse
     events: list[TaskEventResponse]
@@ -1111,6 +1116,7 @@ class TaskDetailResponse(BaseModel):
     pipeline_steps: list[TaskPipelineStepResponse] = Field(default_factory=list)
     workflow_runs: list[WorkflowRunResponse] = Field(default_factory=list)
     workflow_node_runs: list[WorkflowNodeRunResponse] = Field(default_factory=list)
+    work_items: list[TaskWorkItemMembershipResponse] = Field(default_factory=list)
 
 
 class PatchQueueResponse(BaseModel):

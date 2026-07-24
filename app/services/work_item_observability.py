@@ -153,6 +153,11 @@ class WorkItemObservabilityService:
         for lock in context.active_resource_locks:
             if lock.task_id:
                 locks_by_task[lock.task_id].append(lock)
+        dependencies_by_downstream = defaultdict(list)
+        dependencies_by_upstream = defaultdict(list)
+        for dependency in context.task_dependencies:
+            dependencies_by_downstream[dependency.downstream_task_id].append(dependency)
+            dependencies_by_upstream[dependency.upstream_task_id].append(dependency)
 
         entries: list[dict[str, Any]] = []
         mapped_task_ids: set[str] = set()
@@ -160,7 +165,7 @@ class WorkItemObservabilityService:
             links = links_by_step.get(step.id, [])
             linked_task_ids = list(dict.fromkeys(link.task_id for link in links))
             if not linked_task_ids:
-                entries.append(self._execution_entry(step, step_states[step.id], None, None, [], [], [], [], []))
+                entries.append(self._execution_entry(step, step_states[step.id], None, None, [], [], [], [], [], [], [], tasks_by_id))
                 continue
             for task_id in linked_task_ids:
                 task = tasks_by_id.get(task_id)
@@ -192,6 +197,9 @@ class WorkItemObservabilityService:
                         node_runs,
                         artifacts,
                         locks_by_task.get(task_id, []),
+                        dependencies_by_downstream.get(task_id, []),
+                        dependencies_by_upstream.get(task_id, []),
+                        tasks_by_id,
                     )
                 )
         return {
@@ -517,7 +525,21 @@ class WorkItemObservabilityService:
                 process["status"] = self._aggregate_status(process.pop("_statuses"))
         return deliveries
 
-    def _execution_entry(self, step, state, task, link, pipeline_steps, workflow_runs, node_runs, artifacts, locks) -> dict[str, Any]:
+    def _execution_entry(
+        self,
+        step,
+        state,
+        task,
+        link,
+        pipeline_steps,
+        workflow_runs,
+        node_runs,
+        artifacts,
+        locks,
+        upstream_dependencies,
+        downstream_dependencies,
+        tasks_by_id,
+    ) -> dict[str, Any]:
         return {
             "plan_step": self._record(step),
             "step_status": state.status,
@@ -529,6 +551,39 @@ class WorkItemObservabilityService:
             "artifacts": [self._record(item) for item in artifacts],
             "locks": [self._record(item) for item in locks],
             "blocking_reasons": state.blocking_reasons,
+            "upstream_dependencies": self._dependency_edges(upstream_dependencies, "upstream_task_id", tasks_by_id),
+            "downstream_dependencies": self._dependency_edges(downstream_dependencies, "downstream_task_id", tasks_by_id),
+            "dependency_summary": self._dependency_summary(upstream_dependencies, downstream_dependencies, tasks_by_id),
+        }
+
+    def _dependency_edges(self, dependencies, related_task_field: str, tasks_by_id) -> list[dict[str, Any]]:
+        edges = []
+        for dependency in dependencies:
+            related_task_id = getattr(dependency, related_task_field)
+            related_task = tasks_by_id.get(related_task_id)
+            edges.append({
+                **self._record(dependency),
+                "related_task": self._task_summary(related_task) if related_task else None,
+            })
+        return edges
+
+    def _dependency_summary(self, upstream_dependencies, downstream_dependencies, tasks_by_id) -> dict[str, Any]:
+        upstream_task_ids = list(dict.fromkeys(dependency.upstream_task_id for dependency in upstream_dependencies))
+        downstream_task_ids = list(dict.fromkeys(dependency.downstream_task_id for dependency in downstream_dependencies))
+        satisfied_upstream_task_ids = [
+            task_id for task_id in upstream_task_ids
+            if tasks_by_id.get(task_id) and tasks_by_id[task_id].status == TASK_STATUS_SUCCEEDED
+        ]
+        unsatisfied_upstream_task_ids = [task_id for task_id in upstream_task_ids if task_id not in satisfied_upstream_task_ids]
+        return {
+            "upstream_total": len(upstream_task_ids),
+            "upstream_satisfied": len(satisfied_upstream_task_ids),
+            "upstream_unsatisfied": len(unsatisfied_upstream_task_ids),
+            "upstream_task_ids": upstream_task_ids,
+            "satisfied_upstream_task_ids": satisfied_upstream_task_ids,
+            "unsatisfied_upstream_task_ids": unsatisfied_upstream_task_ids,
+            "downstream_total": len(downstream_task_ids),
+            "downstream_task_ids": downstream_task_ids,
         }
 
     def _aggregate_status(self, statuses: list[str]) -> str:
