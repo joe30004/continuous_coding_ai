@@ -818,8 +818,6 @@ def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
 
     def fake_run(argv, **kwargs):
         calls.append((argv, kwargs))
-        if argv[:3] == ["git", "status", "--porcelain"]:
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[:3] == ["git", "rev-parse", "origin/main"]:
             return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
         if argv[:3] == ["git", "rev-parse", "HEAD"]:
@@ -848,22 +846,36 @@ def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
     assert payload["head_commit"] == "base123"
     assert payload["status"] == "READY"
     assert Path(payload["worktree_path"]).name == "task-1-demo"
-    assert calls[2][0][:4] == ["git", "worktree", "add", "-b"]
+    assert any(call[0][:4] == ["git", "worktree", "add", "-b"] for call in calls)
+    assert not any(call[0][:3] == ["git", "status", "--porcelain"] for call in calls)
 
 
-def test_git_worktree_create_rejects_dirty_repository(tmp_path, monkeypatch):
-    monkeypatch.setattr(
-        platform.subprocess,
-        "run",
-        lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=" M app.py\n", stderr=""),
+def test_git_worktree_create_allows_dirty_primary_repository(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "status", "--porcelain"]:
+            return subprocess.CompletedProcess(argv, 0, stdout=" M app.py\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="agent/project-1/task-1-demo\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+
+    result = platform.git_worktree_create(
+        make_state(tmp_path),
+        platform.GitWorktreeCreateConfig(base_branch="origin/{{ project.default_branch }}"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
     )
 
-    with pytest.raises(RuntimeError, match="dirty repository"):
-        platform.git_worktree_create(
-            make_state(tmp_path),
-            platform.GitWorktreeCreateConfig(),
-            {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
-        )
+    assert result["status"] == "SUCCEEDED"
+    assert any(call[0][:4] == ["git", "worktree", "add", "-b"] for call in calls)
+    assert not any(call[0][:3] == ["git", "status", "--porcelain"] for call in calls)
 
 
 def test_git_merge_worktree_branch_merges_source_branch(tmp_path, monkeypatch):

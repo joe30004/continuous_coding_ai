@@ -667,7 +667,6 @@ def git_worktree_create(
     worktree_path = worktree_root / _slugify_path_segment(f"{state['task_id']}-{slug}")
 
     _ensure_command_allowed_by_name("git", permissions)
-    _ensure_clean_git_worktree(repo_root, config.timeout_seconds)
     base_commit_result = _run_subprocess(
         ["git", "rev-parse", base_ref], cwd=repo_root, timeout_seconds=config.timeout_seconds
     )
