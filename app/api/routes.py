@@ -7890,6 +7890,13 @@ def ui() -> str:
           <div class="detail-item"><small class="muted">Ready Steps</small><div>${escapeHtml((signal.ready_step_ids || []).length)}</div></div>
           <div class="detail-item"><small class="muted">Failed Tasks</small><div>${escapeHtml((overview.failed_tasks || []).length)}</div></div>
         </div>
+        <div class="callout row spread">
+          <div>
+            <strong>拆分任务列表</strong>
+            <p class="muted">完整拆分任务列表在“物化任务”视图中展示。</p>
+          </div>
+          <a class="button secondary" href="${workItemRouteHash(overview.work_item.id, 'tasks')}">查看物化任务</a>
+        </div>
         ${(progress.blocking_reasons || []).length ? `<div class="callout"><strong>Blocking reasons</strong>${renderListItems(progress.blocking_reasons)}</div>` : ''}
       `;
     }

@@ -679,6 +679,7 @@ class WorkItemObservabilityService:
             "title": task.title,
             "status": task.status,
             "workflow_id": task.workflow_id,
+            "workflow_run_id": task.workflow_run_id,
             "workflow_definition_id": task.workflow_definition_id,
             "workflow_definition_version": task.workflow_definition_version,
             "workflow_definition_sha256": task.workflow_definition_sha256,

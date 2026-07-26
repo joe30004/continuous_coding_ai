@@ -429,6 +429,62 @@ def test_project_work_item_summaries_include_progress_and_do_not_shadow_detail_r
     assert summary["active_lock_count"] == 0
 
 
+def test_project_work_item_observability_api_includes_workflow_run_id(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project, work_item = create_project_work_item(client)
+    detail_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    for record in client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
+    ).json():
+        if record["approval_status"] == APPROVAL_STATUS_PENDING:
+            assert client.post(
+                f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/human-gates/{record['gate_stage']}/approve",
+                json={"decided_by": "api-test", "reason": "ready"},
+            ).status_code == 200
+
+    materialize_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    )
+    assert materialize_response.status_code == 200
+    materialized = materialize_response.json()
+    assert materialized["task_ids"]
+    TaskRepository(sqlite_path).update_task_status(materialized["task_ids"][0], TASK_STATUS_FAILED)
+
+    overview_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/overview"
+    )
+    assert overview_response.status_code == 200
+    overview = overview_response.json()
+    assert overview["failed_tasks"]
+    assert all("workflow_run_id" in task for task in overview["failed_tasks"])
+
+    execution_map_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/execution-map?plan_id={plan_id}"
+    )
+    assert execution_map_response.status_code == 200
+    execution_map = execution_map_response.json()
+    task_summaries = [entry["task"] for entry in execution_map["entries"] if entry["task"]]
+    assert task_summaries
+    assert all("workflow_run_id" in task for task in task_summaries)
+
+    delivery_report_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/delivery-report"
+    )
+    assert delivery_report_response.status_code == 200
+    delivery_report = delivery_report_response.json()
+    assert delivery_report["task_summaries"]
+    assert all("workflow_run_id" in task for task in delivery_report["task_summaries"])
+
+
 def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
     service = WorkItemPlanGenerationService(heartbeat_seconds=0.01)
     with build_client(sqlite_path, plan_generation_service=service) as client:

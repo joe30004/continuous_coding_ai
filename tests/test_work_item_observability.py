@@ -1,3 +1,8 @@
+from app.api.schemas import (
+    WorkItemDeliveryReportResponse,
+    WorkItemExecutionMapResponse,
+    WorkItemOverviewResponse,
+)
 from app.db.repository import (
     APPROVAL_STATUS_PENDING,
     TASK_STATUS_FAILED,
@@ -45,7 +50,10 @@ def test_work_item_observability_maps_plan_steps_to_tasks_and_structure(sqlite_p
     assert {entry["plan_step"]["id"] for entry in execution_map["entries"]} == {
         step.id for step in detail.steps
     }
-    assert {entry["task"]["id"] for entry in execution_map["entries"] if entry["task"]} == set(result.task_ids)
+    task_summaries = [entry["task"] for entry in execution_map["entries"] if entry["task"]]
+    assert {task["id"] for task in task_summaries} == set(result.task_ids)
+    assert all("workflow_run_id" in task for task in task_summaries)
+    WorkItemExecutionMapResponse(**execution_map)
     assert all("dependency_summary" in entry for entry in execution_map["entries"])
     assert all("upstream_dependencies" in entry for entry in execution_map["entries"])
     assert all("downstream_dependencies" in entry for entry in execution_map["entries"])
@@ -84,6 +92,8 @@ def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
     assert overview["progress"]["completed_steps"] == 1
     assert overview["progress"]["failed_steps"] == 1
     assert overview["failed_tasks"][0]["id"] == result.task_ids[1]
+    assert "workflow_run_id" in overview["failed_tasks"][0]
+    WorkItemOverviewResponse(**overview)
     assert overview["next_action"] == "retry_failed_task"
     assert overview["scheduling_signal"]["work_item_id"] == work_item.id
     assert result.task_ids[1] == overview["recovery_actions"][0]["target_id"]
@@ -112,5 +122,7 @@ def test_work_item_delivery_report_includes_verification_artifacts(sqlite_path):
     assert report is not None
     assert report["work_item"]["id"] == work_item.id
     assert report["task_summaries"]
+    assert all("workflow_run_id" in task for task in report["task_summaries"])
+    WorkItemDeliveryReportResponse(**report)
     assert report["verification_results"][0]["type"] == "VERIFY_RESULT"
     assert report["approvals"]
