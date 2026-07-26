@@ -1282,6 +1282,8 @@ def ui() -> str:
       flex-wrap: wrap;
       gap: 0.75rem;
       margin-bottom: 0.75rem;
+      max-width: 100%;
+      min-width: 0;
     }
     .task-filter-row label {
       display: grid;
@@ -1290,8 +1292,13 @@ def ui() -> str:
     }
     .status-filter {
       display: flex;
-      flex-wrap: wrap;
+      flex: 1 1 100%;
+      flex-wrap: nowrap;
       gap: 0.4rem;
+      min-width: 0;
+      overflow-x: auto;
+      padding-bottom: 0.15rem;
+      white-space: nowrap;
     }
     .filter-button {
       background: #f1f5f9;
