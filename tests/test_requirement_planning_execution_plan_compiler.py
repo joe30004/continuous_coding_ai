@@ -38,14 +38,16 @@ def _step(
     dependencies: list[str] | None = None,
     affected_paths: list[str] | None = None,
     capabilities: list[str] | None = None,
+    resource_lock_hints: list[dict[str, object]] | None = None,
     role: str | None = None,
 ) -> PlanStepDraft:
     metadata = {}
-    if affected_paths is not None or capabilities is not None:
+    if affected_paths is not None or capabilities is not None or resource_lock_hints is not None:
         metadata[AUTOMATION_IMPACT_HINTS_KEY] = {
             "schemaVersion": 1,
             "affectedPaths": [{"path": path} for path in affected_paths or []],
             "requiredCapabilities": capabilities or [],
+            "resourceLockHints": resource_lock_hints or [],
             "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
         }
     if role is not None:
@@ -232,3 +234,46 @@ def test_execution_plan_wire_round_trips():
     round_tripped = execution_plan_from_wire(wire)
 
     assert execution_plan_to_wire(round_tripped) == wire
+
+
+def test_execution_plan_wire_preserves_resource_lock_hints():
+    plan = _plan(
+        [
+            _step(
+                "deps",
+                order=1,
+                title="Add dependency",
+                affected_paths=["frontend/package.json"],
+                resource_lock_hints=[{"capability": "dependencies", "reason": "Package manifest change"}],
+            )
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-deps")
+    round_tripped = execution_plan_from_wire(wire)
+
+    assert package["requiredCapabilities"] == ["dependencies"]
+    assert package["resourceLockHints"] == [{"capability": "dependencies", "reason": "Package manifest change"}]
+    assert execution_plan_to_wire(round_tripped) == wire
+
+
+def test_execution_plan_filters_broad_dependency_capability_from_unrelated_step():
+    plan = _plan(
+        [
+            _step(
+                "game-engine",
+                order=1,
+                title="Implement snake core game state",
+                affected_paths=["frontend/src/games/snake3d/**"],
+                capabilities=["dependencies"],
+                resource_lock_hints=[{"capability": "dependencies", "reason": "Work item level hint"}],
+            )
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-game-engine")
+
+    assert package["requiredCapabilities"] == []
+    assert package["resourceLockHints"] == []

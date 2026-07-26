@@ -22,10 +22,15 @@ from app.db.schema import (
 )
 from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins.current_graph import build_default_registry
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import (
+    materialized_hints_to_isolation_plan,
+    normalize_materialized_execution_hints,
     parse_path_resource_key,
     path_resource_keys_overlap,
+    resource_lock_specs_conflict,
+    resource_locks_for_isolation_plan,
     task_execution_bucket_for_materialized_hints,
 )
 from app.workflows.loader import (
@@ -980,6 +985,31 @@ class TaskMaterializationPlan:
     execution_plan: dict[str, Any] | None = None
     spec_freeze: dict[str, Any] | None = None
     acceptance_test_skeleton: dict[str, Any] | None = None
+
+
+def _task_materialization_spec_order(spec: TaskMaterializationSpec) -> tuple[int, str]:
+    order = None
+    if isinstance(spec.isolation_hints, dict):
+        execution_plan = spec.isolation_hints.get("executionPlan")
+        metadata = execution_plan.get("metadata") if isinstance(execution_plan, dict) else None
+        if isinstance(metadata, dict):
+            order = metadata.get("sourceStepOrder")
+    return (int(order) if isinstance(order, int) else 10_000, spec.work_package_id or spec.materialization_key)
+
+
+def _first_resource_lock_conflict(
+    left_locks: list[dict[str, Any]],
+    right_locks: list[dict[str, Any]],
+    *,
+    case_sensitive: bool,
+) -> tuple[str, str] | None:
+    for left in left_locks:
+        for right in right_locks:
+            if resource_lock_specs_conflict(left, right, case_sensitive=case_sensitive):
+                resource_key = str(left.get("resource_key") or right.get("resource_key") or "")
+                reason = "exact_key_exclusive_conflict" if left.get("resource_key") == right.get("resource_key") else "overlapping_path_exclusive_conflict"
+                return resource_key, reason
+    return None
 
 
 @dataclass(frozen=True)
@@ -7300,6 +7330,10 @@ class TaskRepository:
                 integration_required=package_id in {integration_package_id, verification_package_id},
             )
             package_specs_by_id[package_id] = spec
+        wave_conflict_dependencies, wave_conflict_warnings = self._same_wave_resource_conflict_dependencies(
+            detail,
+            list(package_specs_by_id.values()),
+        )
         task_dependencies: list[TaskDependencySpec] = []
         for edge in execution_plan.get("dependencyEdges") or []:
             if not isinstance(edge, dict):
@@ -7335,12 +7369,13 @@ class TaskRepository:
                     },
                 )
             )
+        task_dependencies = [*task_dependencies, *wave_conflict_dependencies]
         return TaskMaterializationPlan(
             work_item_id=detail.work_item.id,
             plan_id=detail.plan.id,
             task_specs=list(package_specs_by_id.values()),
             task_dependencies=task_dependencies,
-            warnings=[],
+            warnings=wave_conflict_warnings,
             parallelization_policy=self._build_parallelization_policy_snapshot(
                 detail,
                 mode=mode,
@@ -7349,6 +7384,112 @@ class TaskRepository:
             execution_plan=execution_plan,
             spec_freeze=self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
             acceptance_test_skeleton=self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan),
+        )
+
+    def _same_wave_resource_conflict_dependencies(
+        self,
+        detail: WorkItemPlanDetail,
+        specs: list[TaskMaterializationSpec],
+    ) -> tuple[list[TaskDependencySpec], list[str]]:
+        lock_config = getattr(resolve_runtime_limits(self.settings).code_task_isolation, "locks", None)
+        case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
+        grouped: dict[str, list[TaskMaterializationSpec]] = {}
+        for spec in specs:
+            wave_id = spec.execution_wave_id or spec.parallel_group
+            if not wave_id:
+                continue
+            grouped.setdefault(wave_id, []).append(spec)
+        dependencies: list[TaskDependencySpec] = []
+        warnings: list[str] = []
+        existing_pairs: set[tuple[str, str]] = set()
+        for wave_id, wave_specs in grouped.items():
+            if len(wave_specs) < 2:
+                continue
+            lock_sets = [
+                (
+                    spec,
+                    self._predicted_locks_for_materialization_spec(
+                        detail,
+                        spec,
+                        lock_config=lock_config,
+                    ),
+                )
+                for spec in sorted(wave_specs, key=_task_materialization_spec_order)
+            ]
+            for index, (left_spec, left_locks) in enumerate(lock_sets):
+                for right_spec, right_locks in lock_sets[index + 1 :]:
+                    conflict = _first_resource_lock_conflict(left_locks, right_locks, case_sensitive=case_sensitive)
+                    if conflict is None:
+                        continue
+                    resource_key, conflict_reason = conflict
+                    pair = (left_spec.materialization_key, right_spec.materialization_key)
+                    if pair in existing_pairs:
+                        continue
+                    existing_pairs.add(pair)
+                    warnings.append(
+                        "same_wave_resource_lock_conflict: "
+                        f"{left_spec.work_package_id or left_spec.materialization_key} -> "
+                        f"{right_spec.work_package_id or right_spec.materialization_key} "
+                        f"in {wave_id} on {resource_key} ({conflict_reason})"
+                    )
+                    dependencies.append(
+                        TaskDependencySpec(
+                            upstream_task_key=left_spec.materialization_key,
+                            downstream_task_key=right_spec.materialization_key,
+                            dependency_type="conflict_serialization",
+                            source_upstream_plan_step_id=(left_spec.source_plan_step_ids or [None])[0],
+                            source_downstream_plan_step_id=(right_spec.source_plan_step_ids or [None])[0],
+                            source_plan_step_dependency=None,
+                            metadata={
+                                "materializationMode": "execution_plan",
+                                "reason": "same_wave_resource_lock_conflict",
+                                "resourceKey": resource_key,
+                                "conflictReason": conflict_reason,
+                                "waveId": wave_id,
+                                "upstreamPackageId": left_spec.work_package_id,
+                                "downstreamPackageId": right_spec.work_package_id,
+                            },
+                        )
+                    )
+        return dependencies, warnings
+
+    def _predicted_locks_for_materialization_spec(
+        self,
+        detail: WorkItemPlanDetail,
+        spec: TaskMaterializationSpec,
+        *,
+        lock_config: Any,
+    ) -> list[dict[str, Any]]:
+        hints = normalize_materialized_execution_hints(
+            {
+                "executionPlan": {
+                    "planId": detail.plan.id,
+                    "workPackageId": spec.work_package_id,
+                    "waveId": spec.execution_wave_id,
+                    "role": spec.work_package_role,
+                    "sourceStepIds": list(spec.source_plan_step_ids or []),
+                    "parallelGroup": spec.parallel_group,
+                },
+                "isolationHints": {
+                    "affectedPaths": list(spec.affected_paths or []),
+                    "requiredCapabilities": list(spec.required_capabilities or []),
+                    "resourceLockHints": list(spec.resource_lock_hints or []),
+                },
+                "humanGateRequired": bool(spec.human_gate_required),
+                "workPackageId": spec.work_package_id,
+                "workPackageRole": spec.work_package_role,
+                "parallelGroup": spec.parallel_group,
+            }
+        )
+        isolation = materialized_hints_to_isolation_plan(hints, fallback={})
+        return resource_locks_for_isolation_plan(
+            detail.work_item.project_id,
+            isolation,
+            module_lock_roots=getattr(lock_config, "module_lock_roots", ["app"]),
+            exact_path_locks=getattr(lock_config, "exact_path_locks", []),
+            case_sensitive=bool(getattr(lock_config, "path_case_sensitive", False)),
+            exclusive_capabilities=getattr(lock_config, "exclusive_capabilities", []),
+            path_module_locks_enabled=bool(getattr(lock_config, "path_module_locks_enabled", True)),
         )
 
     def _build_task_materialization_plan_in_connection(
@@ -7673,16 +7814,26 @@ class TaskRepository:
         task_ids_by_key: dict[str, str] = {}
         created_any = False
         for spec in plan.task_specs:
-            existing_row = connection.execute(
-                """
-                SELECT * FROM work_item_task_links
-                WHERE materialization_key = ?
-                   OR (plan_id = ? AND plan_step_id = ? AND link_type = ?)
-                ORDER BY created_at ASC
-                LIMIT 1
-                """,
-                (spec.materialization_key, detail.plan.id, spec.plan_step_id, spec.link_type),
-            ).fetchone()
+            if spec.materialization_key:
+                existing_row = connection.execute(
+                    """
+                    SELECT * FROM work_item_task_links
+                    WHERE materialization_key = ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (spec.materialization_key,),
+                ).fetchone()
+            else:
+                existing_row = connection.execute(
+                    """
+                    SELECT * FROM work_item_task_links
+                    WHERE plan_id = ? AND plan_step_id = ? AND link_type = ?
+                    ORDER BY created_at ASC
+                    LIMIT 1
+                    """,
+                    (detail.plan.id, spec.plan_step_id, spec.link_type),
+                ).fetchone()
             if existing_row is not None:
                 existing = _work_item_task_link_from_row(existing_row)
                 if existing.work_item_id != detail.work_item.id:

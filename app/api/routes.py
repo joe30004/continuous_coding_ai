@@ -237,7 +237,17 @@ def get_repository(settings: SettingsDep) -> TaskRepository:
 
 
 RepositoryDep = Annotated[TaskRepository, Depends(get_repository)]
-TemporalClientDep = Annotated[object, Depends(get_temporal_client)]
+
+
+async def resolve_temporal_client(request: Request) -> object:
+    dependency = request.app.dependency_overrides.get(get_temporal_client, get_temporal_client)
+    result = dependency()
+    if isawaitable(result):
+        return await result
+    return result
+
+
+TemporalClientDep = Annotated[object, Depends(resolve_temporal_client)]
 
 
 def get_work_item_plan_generation_service() -> WorkItemPlanGenerationService:
@@ -386,6 +396,19 @@ def to_task_pipeline_step_response(step) -> TaskPipelineStepResponse:
 
 def to_resource_lock_response(lock) -> ResourceLockResponse:
     return ResourceLockResponse(**lock.__dict__)
+
+
+def resource_lock_blocking_from_task_detail(detail) -> dict[str, Any] | None:
+    for event in reversed(detail.events):
+        if event.type == "TASK_BLOCKED_BY_RESOURCE_LOCK" and isinstance(event.payload, dict):
+            return event.payload
+    for run in reversed(detail.workflow_runs):
+        if isinstance(run.error, dict):
+            error_type = str(run.error.get("type") or run.error.get("error_type") or "")
+            reason = str(run.error.get("reason") or run.error.get("message") or "")
+            if "RESOURCE_LOCK" in error_type.upper() or "resource_lock" in reason.lower():
+                return run.error
+    return None
 
 
 def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepResponse:
@@ -3179,7 +3202,7 @@ def ui() -> str:
     </main>
   </div>
   <script>
-    const STATUSES = ['CREATED', 'QUEUED', 'RUNNING', 'SUCCEEDED', 'FAILED'];
+    const STATUSES = ['FAILED', 'RETRY_LATER', 'BLOCKED_BY_RESOURCE_LOCK', 'NEEDS_HUMAN', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
     const FILTERS = ['ALL', ...STATUSES];
     const ARTIFACT_STAGE_BY_TYPE = {
       INTAKE_SUMMARY: 'INTAKE',
@@ -3417,7 +3440,7 @@ def ui() -> str:
       if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'rejected', 'EXPIRED'].includes(status)) return 'bad';
       if ([
         'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
-        'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'CHANGES_REQUESTED',
+        'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'BLOCKED_BY_RESOURCE_LOCK', 'RETRY_LATER', 'CHANGES_REQUESTED',
         'awaiting_approval', 'proposed', 'superseded', 'queued', 'running',
       ].includes(status)) return 'warn';
       if (['PENDING', 'draft'].includes(status)) return 'neutral';
@@ -7120,12 +7143,14 @@ def ui() -> str:
         STATUSES.map((status) => [status, state.tasksByStatus[status].length])
       );
       const total = allTasks().length;
+      const blocked = (counts.BLOCKED_BY_RESOURCE_LOCK || 0) + (counts.NEEDS_HUMAN || 0) + (counts.RETRY_LATER || 0);
       const items = [
         ['Total', total, '全部任务'],
-        ['Created', counts.CREATED, '尚未启动'],
-        ['In progress', counts.QUEUED + counts.RUNNING, '排队或运行中'],
-        ['Succeeded', counts.SUCCEEDED, '已完成'],
-        ['Failed', counts.FAILED, '失败'],
+        ['Created', counts.CREATED || 0, '尚未启动'],
+        ['In progress', (counts.QUEUED || 0) + (counts.RUNNING || 0), '排队或运行中'],
+        ['Blocked / retry', blocked, '资源锁、人工或稍后重试'],
+        ['Succeeded', counts.SUCCEEDED || 0, '已完成'],
+        ['Failed', counts.FAILED || 0, '失败'],
       ];
       document.querySelector('#summary-panel').innerHTML = items.map(([label, value, note]) => `
         <article class="panel summary-card">
@@ -7375,7 +7400,7 @@ def ui() -> str:
     }
 
     function taskStatusPriority(status) {
-      const order = ['FAILED', 'RETRY_LATER', 'BLOCKED_BY_RESOURCE_LOCK', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
+      const order = STATUSES;
       const index = order.indexOf(status);
       return index === -1 ? order.length : index;
     }
@@ -7439,7 +7464,7 @@ def ui() -> str:
     }
 
     function renderWorkItemTaskGroupCounts(group) {
-      const statuses = ['FAILED', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
+      const statuses = STATUSES;
       return `
         <span class="badge primary-soft">${escapeHtml(group.tasks.length)} tasks</span>
         ${statuses.filter((status) => group.countsByStatus[status]).map((status) => `
@@ -7968,6 +7993,7 @@ def ui() -> str:
       if (!overview) return renderEmptyWorkItemDetail();
       const progress = overview.progress || {};
       const signal = overview.scheduling_signal || {};
+      const activeLocksHtml = renderResourceLocks(overview.activeLocks || overview.active_locks || []);
       document.querySelector('#work-item-overview').innerHTML = `
         <div class="work-item-module-header">
           <div>
@@ -7993,7 +8019,9 @@ def ui() -> str:
           <div class="detail-item"><small class="muted">Process Phase</small><div>${escapeHtml(progress.current_process_phase || '-')}</div></div>
           <div class="detail-item"><small class="muted">Ready Steps</small><div>${escapeHtml((signal.ready_step_ids || []).length)}</div></div>
           <div class="detail-item"><small class="muted">Failed Tasks</small><div>${escapeHtml((overview.failed_tasks || []).length)}</div></div>
+          <div class="detail-item"><small class="muted">Active Locks</small><div>${escapeHtml((overview.activeLocks || overview.active_locks || []).length)}</div></div>
         </div>
+        ${activeLocksHtml}
         <div class="callout row spread">
           <div>
             <strong>拆分任务列表</strong>
@@ -8543,6 +8571,9 @@ def ui() -> str:
       const blockingReasons = entry.blocking_reasons || entry.blockingReasons || [];
       const executionState = executionRunTaskState(task.id);
       if (status === 'SUCCEEDED') return { key: 'succeeded', label: '已完成', badge: 'ok', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (status === 'BLOCKED_BY_RESOURCE_LOCK' || (entry.locks || []).length) return { key: 'resource_blocked', label: '等待资源锁', badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (status === 'NEEDS_HUMAN' || status === 'WAITING_FOR_APPROVAL') return { key: 'gate_blocked', label: '等待人工审批', badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (status === 'RETRY_LATER') return { key: 'retry_later', label: '稍后重试', badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (status === 'RUNNING' || status === 'QUEUED') return { key: 'running', label: '执行中', badge: 'primary-soft', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (executionState?.blockedReason) return { key: `execution_${executionWaitingCategory(executionState.blockedReason)}`, label: `已纳入执行 · ${executionWaitingLabel(executionState.blockedReason)}`, badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (executionState?.included && status === 'CREATED') return { key: 'execution_scheduled', label: '已纳入执行 · 等待调度', badge: 'primary-soft', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
@@ -8553,7 +8584,7 @@ def ui() -> str:
     }
 
     function materializedDependencyCounts(entries) {
-      const counts = { ready: 0, dependency_blocked: 0, gate_blocked: 0, running: 0, succeeded: 0, execution_dependencies: 0, execution_human: 0, execution_resource: 0, execution_capacity: 0, execution_scheduled: 0, other: 0 };
+      const counts = { ready: 0, dependency_blocked: 0, gate_blocked: 0, resource_blocked: 0, retry_later: 0, running: 0, succeeded: 0, execution_dependencies: 0, execution_human: 0, execution_resource: 0, execution_capacity: 0, execution_scheduled: 0, other: 0 };
       (entries || []).forEach((entry) => {
         const key = materializedDependencyState(entry).key;
         counts[key] = (counts[key] || 0) + 1;
@@ -8572,7 +8603,9 @@ def ui() -> str:
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">Ready 可启动</small><div>${escapeHtml(counts.ready)}</div></div>
             <div class="detail-item"><small class="muted">依赖阻塞</small><div>${escapeHtml(counts.dependency_blocked)}</div></div>
-            <div class="detail-item"><small class="muted">等待人工</small><div>${escapeHtml(counts.gate_blocked)}</div></div>
+            <div class="detail-item"><small class="muted">等待资源锁</small><div>${escapeHtml(counts.resource_blocked + counts.execution_resource)}</div></div>
+            <div class="detail-item"><small class="muted">等待人工</small><div>${escapeHtml(counts.gate_blocked + counts.execution_human)}</div></div>
+            <div class="detail-item"><small class="muted">稍后重试</small><div>${escapeHtml(counts.retry_later)}</div></div>
             <div class="detail-item"><small class="muted">执行中</small><div>${escapeHtml(counts.running)}</div></div>
             <div class="detail-item"><small class="muted">已完成</small><div>${escapeHtml(counts.succeeded)}</div></div>
           </div>
@@ -8695,6 +8728,7 @@ def ui() -> str:
             <span class="badge ${materializedDependencyState(entry).badge}">${escapeHtml(materializedDependencyState(entry).label)}</span>
           </div>
           ${renderMaterializedTaskDependencies(entry)}
+          ${renderResourceLocks(entry.locks || [])}
           <div class="work-item-rich-text muted">${renderDisplayText(entry.plan_step?.description || '')}</div>
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">WorkPackage</small><div class="workflow-table-mono">${escapeHtml(entry.executionPackageId || '-')}</div></div>
@@ -9058,6 +9092,7 @@ def ui() -> str:
               <div class="detail-item"><small class="muted">Locks</small><div>${escapeHtml((entry.locks || []).length)}</div></div>
             </div>
             ${(entry.blocking_reasons || []).length ? `<div class="work-item-rich-text">${renderRichListItems(entry.blocking_reasons)}</div>` : ''}
+            ${renderResourceLocks(entry.locks || [])}
           </article>
         `).join('')
         : '<p class="muted">暂无执行映射。</p>';
@@ -9931,6 +9966,67 @@ def ui() -> str:
       return taskFailureFallback || genericTaskFailureFallback;
     }
 
+    function resourceLockValue(lock, camelKey, snakeKey) {
+      return lock?.[camelKey] ?? lock?.[snakeKey] ?? null;
+    }
+
+    function renderResourceLocks(locks) {
+      if (!Array.isArray(locks) || !locks.length) return '';
+      return `
+        <div class="callout stack">
+          <strong>Resource locks</strong>
+          <div class="artifact-list">
+            ${locks.map((lock) => {
+              const resourceKey = resourceLockValue(lock, 'resourceKey', 'resource_key') || '-';
+              const holderType = resourceLockValue(lock, 'holderType', 'holder_type') || '-';
+              const holderId = resourceLockValue(lock, 'holderId', 'holder_id') || '-';
+              const taskId = resourceLockValue(lock, 'taskId', 'task_id') || '-';
+              const workflowRunId = resourceLockValue(lock, 'workflowRunId', 'workflow_run_id') || '-';
+              const expiresAt = resourceLockValue(lock, 'expiresAt', 'expires_at') || '-';
+              return `
+                <article class="artifact stage-card">
+                  <div class="row">
+                    <strong class="workflow-table-mono">${escapeHtml(resourceKey)}</strong>
+                    <span class="badge ${badgeClass(lock.status || 'active')}">${escapeHtml(lock.mode || '-')} · ${escapeHtml(lock.status || '-')}</span>
+                  </div>
+                  <div class="detail-grid">
+                    <div class="detail-item"><small class="muted">Holder</small><div>${escapeHtml(holderType)} · ${escapeHtml(shortId(holderId))}</div></div>
+                    <div class="detail-item"><small class="muted">Task</small><div>${escapeHtml(shortId(taskId))}</div></div>
+                    <div class="detail-item"><small class="muted">Workflow Run</small><div>${escapeHtml(shortId(workflowRunId))}</div></div>
+                    <div class="detail-item"><small class="muted">Expires</small><div>${escapeHtml(expiresAt)}</div></div>
+                  </div>
+                  ${lock.metadata ? `<pre class="log-content">${escapeHtml(formatPayload(lock.metadata))}</pre>` : ''}
+                </article>
+              `;
+            }).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderResourceLockBlocking(detail) {
+      const task = detail.task || {};
+      const blocking = detail.resourceLockBlocking || detail.resource_lock_blocking || null;
+      if (task.status !== 'BLOCKED_BY_RESOURCE_LOCK' && !blocking) return '';
+      const resourceKey = blocking?.resource_key || blocking?.resourceKey || blocking?.requested_resource_key || blocking?.requestedResourceKey || '-';
+      const blockingTaskId = blocking?.blocking_task_id || blocking?.blockingTaskId || blocking?.conflicting_task_id || blocking?.conflictingTaskId || '-';
+      const conflictReason = blocking?.conflict_reason || blocking?.conflictReason || blocking?.reason || blocking?.message || 'resource_lock_conflict';
+      const expiresAt = blocking?.expires_at || blocking?.expiresAt || blocking?.lock_expires_at || blocking?.lockExpiresAt || '-';
+      return `
+        <div class="callout warn stack">
+          <strong>Blocked by resource lock</strong>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Resource</small><div class="workflow-table-mono">${escapeHtml(resourceKey)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking task</small><div>${escapeHtml(shortId(blockingTaskId))}</div></div>
+            <div class="detail-item"><small class="muted">Conflict reason</small><div>${escapeHtml(conflictReason)}</div></div>
+            <div class="detail-item"><small class="muted">Lock expires</small><div>${escapeHtml(expiresAt)}</div></div>
+          </div>
+          <p class="muted">下一步：等待锁释放后重试该任务，或重新运行 start-ready 调度。</p>
+          ${blocking ? `<details><summary>Resource lock payload</summary><pre class="log-content">${escapeHtml(formatPayload(blocking))}</pre></details>` : ''}
+        </div>
+      `;
+    }
+
     function eventSummary(event) {
       const payload = event.payload || {};
       if (event.type === 'TASK_FAILED' && payload.reason) {
@@ -10676,6 +10772,8 @@ def ui() -> str:
       const failureHtml = failureReason ? `
         <div class="callout bad"><strong>失败原因：</strong>${escapeHtml(failureReason)}</div>
       ` : '';
+      const resourceLockBlockingHtml = renderResourceLockBlocking(detail);
+      const resourceLocksHtml = renderResourceLocks(detail.activeLocks || detail.active_locks || []);
       const eventsHtml = events.length
         ? events.map(renderEvent).join('')
         : '<p class="muted">暂无事件。</p>';
@@ -10702,6 +10800,8 @@ def ui() -> str:
         </div>
         <p>${escapeHtml(task.description)}</p>
         ${failureHtml}
+        ${resourceLockBlockingHtml}
+        ${resourceLocksHtml}
         ${humanGatesHtml}
         ${deliveryReportHtml}
         ${workItemsHtml}
@@ -14436,9 +14536,9 @@ async def fire_project_automation_rule(
 async def create_project_task(
     project_id: str,
     request: CreateTaskRequest,
+    http_request: Request,
     repository: RepositoryDep,
     settings: SettingsDep,
-    temporal_client: TemporalClientDep,
 ) -> TaskResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -14462,6 +14562,7 @@ async def create_project_task(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     if request.auto_start:
+        temporal_client = await resolve_temporal_client_for_ready(http_request)
         try:
             await start_existing_task_workflow(
                 task_id=task.id,
@@ -14604,6 +14705,8 @@ def get_task(
             to_workflow_node_run_response(node_run) for node_run in detail.workflow_node_runs
         ],
         work_items=work_items,
+        active_locks=[to_resource_lock_response(lock) for lock in repository.list_active_resource_locks_for_task(task_id)],
+        resource_lock_blocking=resource_lock_blocking_from_task_detail(detail),
     )
 
 

@@ -1141,6 +1141,8 @@ class TaskWorkItemMembershipResponse(BaseModel):
 
 
 class TaskDetailResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
     task: TaskResponse
     events: list[TaskEventResponse]
     artifacts: list[ArtifactResponse]
@@ -1148,6 +1150,8 @@ class TaskDetailResponse(BaseModel):
     workflow_runs: list[WorkflowRunResponse] = Field(default_factory=list)
     workflow_node_runs: list[WorkflowNodeRunResponse] = Field(default_factory=list)
     work_items: list[TaskWorkItemMembershipResponse] = Field(default_factory=list)
+    active_locks: list[ResourceLockResponse] = Field(default_factory=list, alias="activeLocks")
+    resource_lock_blocking: dict[str, Any] | None = Field(default=None, alias="resourceLockBlocking")
 
 
 class PatchQueueResponse(BaseModel):

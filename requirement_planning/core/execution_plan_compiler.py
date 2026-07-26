@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict, deque
 from dataclasses import replace
+import json
 from typing import Any, Iterable, cast
 
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
@@ -39,6 +40,39 @@ SPEC_FREEZE_MUST_NOT_MODIFY = (
     "approved repository method signatures",
 )
 _HIGH_RISK_CAPABILITIES = {"database_schema", "auth", "ci_config", "release", "deployment"}
+_DEPENDENCY_MANIFEST_NAMES = {
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "requirements.txt",
+    "pyproject.toml",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "cargo.toml",
+    "cargo.lock",
+    "go.mod",
+    "go.sum",
+}
+_DEPENDENCY_TEXT_TERMS = (
+    "add dependency",
+    "install dependency",
+    "update dependency",
+    "upgrade dependency",
+    "bump dependency",
+    "new dependency",
+    "modify package.json",
+    "package manager",
+    "npm install",
+    "pnpm add",
+    "yarn add",
+    "pip install",
+    "依赖",
+    "安装依赖",
+    "新增依赖",
+    "更新依赖",
+)
 _SHARED_CONTRACT_TERMS = ("api", "contract", "schema", "migration", "migrations", "models", "database", "db")
 _SHARED_CONTRACT_AREAS = {"db", "database", "api", "ui", "shared_api_contract"}
 _VERIFICATION_TERMS = ("verify", "verification", "test", "tests", "validation", "验收", "验证", "测试")
@@ -141,6 +175,7 @@ def execution_plan_to_wire(plan: ExecutionPlanDraft) -> dict[str, Any]:
                 "workflowId": package.workflow_id,
                 "affectedPaths": list(package.affected_paths),
                 "requiredCapabilities": list(package.required_capabilities),
+                "resourceLockHints": [dict(hint) for hint in package.resource_lock_hints],
                 "humanGateRequired": package.human_gate_required,
                 "dependencies": list(package.dependencies),
                 "parallelGroup": package.parallel_group,
@@ -204,6 +239,7 @@ def execution_plan_from_wire(payload: dict[str, Any]) -> ExecutionPlanDraft:
                 workflow_id=_optional_str(package.get("workflowId")),
                 affected_paths=[str(path) for path in package.get("affectedPaths") or []],
                 required_capabilities=[str(capability) for capability in package.get("requiredCapabilities") or []],
+                resource_lock_hints=[dict(hint) for hint in package.get("resourceLockHints") or [] if isinstance(hint, dict)],
                 human_gate_required=bool(package.get("humanGateRequired", False)),
                 dependencies=[str(dependency) for dependency in package.get("dependencies") or []],
                 parallel_group=_optional_str(package.get("parallelGroup")),
@@ -261,6 +297,11 @@ def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
             raise ExecutionPlanSchemaError("executionPlan package id is required")
         if package_id in package_ids:
             raise ExecutionPlanSchemaError(f"duplicate executionPlan package id: {package_id}")
+        resource_lock_hints = package.get("resourceLockHints", [])
+        if not isinstance(resource_lock_hints, list):
+            raise ExecutionPlanSchemaError("executionPlan package resourceLockHints must be a list")
+        if any(not isinstance(hint, dict) for hint in resource_lock_hints):
+            raise ExecutionPlanSchemaError("executionPlan package resourceLockHints must contain objects")
         package_ids.add(package_id)
     for wave in payload["waves"]:
         if not isinstance(wave, dict):
@@ -602,8 +643,9 @@ def _topologically_order_steps(steps: list[PlanStepDraft]) -> list[PlanStepDraft
 def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
     hints = _automation_hints(step)
     affected_paths = _dedupe(_paths_from_hints(step, hints))
-    capabilities = _dedupe(_capabilities_from_hints(hints))
     role = _role_for_step(step)
+    capabilities = _dedupe(_capabilities_from_hints(step, hints, affected_paths, role))
+    resource_lock_hints = _resource_lock_hints_from_hints(step, hints, affected_paths, role)
     return WorkPackageDraft(
         id=f"pkg-{_slug(step.id)}",
         title=step.title,
@@ -614,6 +656,7 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
         workflow_id=None,
         affected_paths=affected_paths,
         required_capabilities=capabilities,
+        resource_lock_hints=resource_lock_hints,
         human_gate_required=step.human_gate_required,
         dependencies=[],
         parallel_group=None,
@@ -685,19 +728,103 @@ def _paths_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> list[str]:
     return paths
 
 
-def _capabilities_from_hints(hints: dict[str, Any]) -> list[str]:
+def _capabilities_from_hints(
+    step: PlanStepDraft,
+    hints: dict[str, Any],
+    affected_paths: list[str],
+    role: WorkPackageRole,
+) -> list[str]:
     capabilities: list[str] = []
     for item in hints.get("requiredCapabilities") or []:
         if item:
-            capabilities.append(str(item))
+            capability = str(item)
+            if capability != "dependencies" or _dependency_capability_applies_to_step(step, affected_paths, role, hints):
+                capabilities.append(capability)
     for item in hints.get("resourceLockHints") or []:
         if isinstance(item, dict):
             value = item.get("capability") or item.get("name") or item.get("value")
         else:
             value = item
         if value:
-            capabilities.append(str(value))
+            capability = str(value)
+            if capability != "dependencies" or _dependency_capability_applies_to_step(step, affected_paths, role, hints):
+                capabilities.append(capability)
     return capabilities
+
+
+def _resource_lock_hints_from_hints(
+    step: PlanStepDraft,
+    hints: dict[str, Any],
+    affected_paths: list[str],
+    role: WorkPackageRole,
+) -> list[dict[str, Any]]:
+    lock_hints: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for item in hints.get("resourceLockHints") or []:
+        if isinstance(item, dict):
+            hint = dict(item)
+        elif item:
+            hint = {"capability": str(item)}
+        else:
+            continue
+        capability = str(hint.get("capability") or hint.get("name") or hint.get("value") or "").strip()
+        if capability == "dependencies" and not _dependency_capability_applies_to_step(step, affected_paths, role, hints):
+            continue
+        key = json.dumps(hint, sort_keys=True, ensure_ascii=False, default=str)
+        if key in seen:
+            continue
+        seen.add(key)
+        lock_hints.append(hint)
+    return lock_hints
+
+
+def _dependency_capability_applies_to_step(
+    step: PlanStepDraft,
+    affected_paths: list[str],
+    role: WorkPackageRole,
+    hints: dict[str, Any],
+) -> bool:
+    if _step_touches_dependency_manifest(affected_paths):
+        return True
+    metadata = step.metadata or {}
+    explicit_role = str(metadata.get("workPackageRole") or metadata.get("role") or role or "").lower()
+    task_type = str(step.suggested_task_type or metadata.get("taskType") or metadata.get("task_type") or "").lower()
+    if any(term in explicit_role for term in ("dependency", "dependencies", "package")):
+        return True
+    if any(term in task_type for term in ("dependency", "dependencies", "package")):
+        return True
+    text = "\n".join(
+        str(part)
+        for part in (
+            step.id,
+            step.title,
+            step.description,
+            step.expected_output,
+            step.suggested_task_type,
+            metadata.get("expectedOutput"),
+            metadata.get("instructions"),
+        )
+        if part
+    ).lower()
+    if any(term in text for term in _DEPENDENCY_TEXT_TERMS):
+        return True
+    isolation = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
+    hint_paths = _paths_from_hints(step, hints)
+    for item in isolation.get("affectedPaths") or isolation.get("affected_paths") or []:
+        if item:
+            hint_paths.append(str(item))
+    return _step_touches_dependency_manifest(hint_paths)
+
+
+def _step_touches_dependency_manifest(paths: Iterable[str]) -> bool:
+    for path in paths:
+        normalized = str(path).replace("\\", "/").lower().strip()
+        filename = normalized.rsplit("/", 1)[-1]
+        if filename in _DEPENDENCY_MANIFEST_NAMES:
+            return True
+        if filename.startswith("requirements") and filename.endswith(".txt"):
+            return True
+    return False
 
 
 def _isolation_mode_from_hints(hints: dict[str, Any]) -> WorkPackageIsolationMode:

@@ -210,9 +210,13 @@ _RULES: tuple[_Rule, ...] = (
             "pyproject",
             "package.json",
             "lockfile",
-            "pip",
-            "npm",
-            "依赖",
+            "pip install",
+            "npm install",
+            "pnpm add",
+            "yarn add",
+            "安装依赖",
+            "新增依赖",
+            "更新依赖",
         ),
         areas=("dependencies",),
         paths=(
@@ -596,15 +600,23 @@ _STEP_MATCH_TERMS: dict[str, tuple[str, ...]] = {
     "database": ("db", "database", "schema", "migration", "model", "数据", "数据库", "迁移"),
     "auth": ("auth", "permission", "access", "security", "权限", "认证", "安全"),
     "dependencies": (
-        "dependency",
-        "dependencies",
+        "dependency update",
+        "dependency upgrade",
+        "update dependency",
+        "upgrade dependency",
+        "bump dependency",
+        "add dependency",
         "requirements",
         "pyproject",
         "package.json",
         "lockfile",
-        "pip",
-        "npm",
-        "依赖",
+        "pip install",
+        "npm install",
+        "pnpm add",
+        "yarn add",
+        "安装依赖",
+        "新增依赖",
+        "更新依赖",
     ),
     "ci_config": ("ci", "github actions", "workflow", "流水线"),
     "release": ("release", "deploy", "deployment", "发布", "部署"),
@@ -679,7 +691,9 @@ def _step_matches_path_hint(step: PlanStepDraft, hint: AffectedPathHint) -> bool
 
 def _step_matches_capability(step: PlanStepDraft, hint: CapabilityLockHint) -> bool:
     metadata = step.metadata or {}
-    if metadata.get("workPackageRole") in {"contract", "spec"} or metadata.get("role") in {"contract", "spec"}:
+    if hint.capability != "dependencies" and (
+        metadata.get("workPackageRole") in {"contract", "spec"} or metadata.get("role") in {"contract", "spec"}
+    ):
         return True
     text = _step_text(step)
     return _matches_any(text, _CAPABILITY_MATCH_TERMS.get(hint.capability, (hint.capability,)))

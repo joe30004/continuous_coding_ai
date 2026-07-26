@@ -1011,7 +1011,86 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
 
 
 
-def test_repository_parallelization_policy_recommends_spec_freeze_for_high_risk_capability(sqlite_path):
+def test_repository_preview_execution_plan_serializes_same_wave_resource_conflicts(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Conflicting packages")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    refreshed = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    assert refreshed is not None
+    execution_plan = dict(refreshed.plan.raw_plan["executionPlan"])
+    execution_plan["packages"] = [
+        {
+            "id": "pkg-deps-a",
+            "title": "Update dependency A",
+            "description": "Change package manifest.",
+            "sourceStepIds": ["scene"],
+            "role": "implementation",
+            "taskType": "code",
+            "workflowId": None,
+            "affectedPaths": [],
+            "requiredCapabilities": ["dependencies"],
+            "resourceLockHints": [{"capability": "dependencies", "reason": "Manifest A"}],
+            "humanGateRequired": False,
+            "dependencies": [],
+            "parallelGroup": "wave-1",
+            "isolationMode": "none",
+            "metadata": {"sourceStepOrder": 1},
+        },
+        {
+            "id": "pkg-deps-b",
+            "title": "Update dependency B",
+            "description": "Change package manifest too.",
+            "sourceStepIds": ["movement"],
+            "role": "implementation",
+            "taskType": "code",
+            "workflowId": None,
+            "affectedPaths": [],
+            "requiredCapabilities": ["dependencies"],
+            "resourceLockHints": [{"capability": "dependencies", "reason": "Manifest B"}],
+            "humanGateRequired": False,
+            "dependencies": [],
+            "parallelGroup": "wave-1",
+            "isolationMode": "none",
+            "metadata": {"sourceStepOrder": 2},
+        },
+    ]
+    execution_plan["waves"] = [
+        {"id": "wave-1", "index": 1, "packageIds": ["pkg-deps-a", "pkg-deps-b"], "maxParallelism": 2}
+    ]
+    execution_plan["dependencyEdges"] = []
+    execution_plan["conflictEdges"] = []
+    raw_plan = dict(refreshed.plan.raw_plan)
+    raw_plan["executionPlan"] = execution_plan
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id, mode="execution_plan")
+    result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+
+    assert any("same_wave_resource_lock_conflict" in warning for warning in preview.warnings)
+    conflict_dependencies = [
+        dependency for dependency in preview.task_dependencies if dependency.dependency_type == "conflict_serialization"
+    ]
+    assert len(conflict_dependencies) == 1
+    assert conflict_dependencies[0].metadata["resourceKey"] == f"capability:{project.id}:dependencies"
+    persisted_dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
+    assert len(persisted_dependencies) == 1
+    assert persisted_dependencies[0].dependency_type == "conflict_serialization"
+    assert persisted_dependencies[0].metadata["reason"] == "same_wave_resource_lock_conflict"
+    assert result.created is True
+    assert len(result.task_ids) == 2
+    assert approved.plan.id == detail.plan.id
+
+
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
     work_item = repository.create_work_item(project_id=project.id, title="Database schema change")

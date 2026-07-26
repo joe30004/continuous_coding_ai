@@ -169,15 +169,40 @@ def test_work_package_wording_does_not_trigger_dependency_capability():
     assert "dependencies" not in {hint.capability for hint in bundle.capability_lock_hints}
 
 
+def test_dependency_manifest_wording_triggers_dependency_capability():
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(title="Add package.json dependency", description="Run npm install and update package-lock.json."),
+        PlanningContext(),
+        RequirementAnalysis(
+            normalized_goal="Add rendering dependency",
+            in_scope=[],
+            out_of_scope=[],
+            assumptions=[],
+            unclear_points=[],
+            acceptance_criteria=[],
+            risk_signals=[],
+            suggested_context_needs=[],
+        ),
+        _complexity(),
+        default_planning_policy(),
+    )
+
+    assert "dependencies" in {hint.capability for hint in bundle.capability_lock_hints}
+
+
 
 def test_apply_prediction_hints_scopes_paths_and_capabilities_to_matching_steps():
     predictions = AutomationPredictionBundle(
-        affected_areas=[AffectedAreaHint(area="frontend"), AffectedAreaHint(area="db")],
+        affected_areas=[AffectedAreaHint(area="frontend"), AffectedAreaHint(area="db"), AffectedAreaHint(area="dependencies")],
         affected_paths=[
             AffectedPathHint(path="frontend/src/**", area="frontend"),
             AffectedPathHint(path="app/db/**", area="db"),
+            AffectedPathHint(path="package.json", area="dependencies"),
         ],
-        capability_lock_hints=[CapabilityLockHint(capability="database_schema", reason="Schema change")],
+        capability_lock_hints=[
+            CapabilityLockHint(capability="database_schema", reason="Schema change"),
+            CapabilityLockHint(capability="dependencies", reason="Manifest change"),
+        ],
         human_gate_hints=[HumanGateHint(stage="before_execution", reason="Review schema impact")],
         verification=[VerificationHint(strategy="migration", reason="Schema change")],
         requires_human_review=True,
@@ -205,6 +230,14 @@ def test_apply_prediction_hints_scopes_paths_and_capabilities_to_matching_steps(
                     expected_output="Schema updated.",
                     acceptance_criteria=["Reviewed"],
                 ),
+                PlanStepDraft(
+                    id="step-deps",
+                    title="Add rendering dependency",
+                    description="Update package.json and package-lock.json.",
+                    order=3,
+                    expected_output="Dependency installed.",
+                    acceptance_criteria=["Reviewed"],
+                ),
             ],
         ),
     )
@@ -213,11 +246,15 @@ def test_apply_prediction_hints_scopes_paths_and_capabilities_to_matching_steps(
     ui_hints = updated.decomposition.steps[0].metadata[AUTOMATION_IMPACT_HINTS_KEY]
     db_step = updated.decomposition.steps[1]
     db_hints = db_step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
+    deps_step = updated.decomposition.steps[2]
+    deps_hints = deps_step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
 
     assert [item["path"] for item in ui_hints["affectedPaths"]] == ["frontend/src/**"]
     assert ui_hints["requiredCapabilities"] == []
     assert db_hints["requiredCapabilities"] == ["database_schema"]
+    assert deps_hints["requiredCapabilities"] == ["dependencies"]
     assert db_step.human_gate_required is True
+    assert deps_step.human_gate_required is True
     assert updated.human_gates
 
 

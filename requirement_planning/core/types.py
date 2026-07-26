@@ -211,6 +211,7 @@ class WorkPackageDraft:
     workflow_id: str | None = None
     affected_paths: list[str] = field(default_factory=list)
     required_capabilities: list[str] = field(default_factory=list)
+    resource_lock_hints: list[dict[str, Any]] = field(default_factory=list)
     human_gate_required: bool = False
     dependencies: list[str] = field(default_factory=list)
     parallel_group: str | None = None

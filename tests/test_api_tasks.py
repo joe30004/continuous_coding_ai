@@ -27,6 +27,7 @@ from app.db.repository import (
     TASK_STATUS_QUEUED,
     TASK_STATUS_RETRY_LATER,
     TASK_STATUS_RUNNING,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_SUCCEEDED,
     WORKFLOW_RUN_RETRY_LATER,
     TaskRepository,
@@ -678,7 +679,9 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert materialized["created"] is True
     assert len(materialized["task_ids"]) == len(detail["steps"])
     assert materialized["links"]
-    assert len([link for link in materialized["links"] if link["link_type"] == "step_task"]) == len(detail["steps"])
+    step_links = [link for link in materialized["links"] if link["plan_step_id"] is not None]
+    assert len(step_links) == len(detail["steps"])
+    assert all(link["materialization_key"] for link in step_links)
 
     repeat_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
@@ -2720,6 +2723,42 @@ def test_ready_reports_fresh_worker(sqlite_path):
     assert body["checks"]["worker"]["last_seen_at"]
 
 
+def test_task_detail_includes_resource_lock_blocking_context(sqlite_path):
+    client = build_client(sqlite_path)
+    project, task = create_project_task(client, title="Blocked lock", description="Wait for dependency lock")
+    repository = TaskRepository(sqlite_path)
+    repository.update_task_status(task["id"], TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK)
+    lock = repository.acquire_resource_lock(
+        project_id=project["id"],
+        resource_key=f"capability:{project['id']}:dependencies",
+        holder_type="task_workflow",
+        holder_id="workflow-blocker",
+        task_id=task["id"],
+        workflow_run_id=None,
+        metadata={"reason": "dependency install"},
+    )
+    repository.append_event(
+        task["id"],
+        "TASK_BLOCKED_BY_RESOURCE_LOCK",
+        "Blocked by resource lock",
+        {
+            "resource_key": lock.resource_key,
+            "blocking_task_id": "blocking-task-1",
+            "conflict_reason": "exact_key_exclusive_conflict",
+            "expires_at": lock.expires_at,
+        },
+    )
+
+    response = client.get(f"/tasks/{task['id']}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["task"]["status"] == TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK
+    assert body["activeLocks"][0]["resource_key"] == lock.resource_key
+    assert body["resourceLockBlocking"]["resource_key"] == lock.resource_key
+    assert body["resourceLockBlocking"]["blocking_task_id"] == "blocking-task-1"
+
+
 def test_ui_prototype_renders(sqlite_path):
     client = build_client(sqlite_path)
 
@@ -2784,6 +2823,12 @@ def test_ui_prototype_renders(sqlite_path):
     assert "RUNNING" in response.text
     assert "SUCCEEDED" in response.text
     assert "FAILED" in response.text
+    assert "RETRY_LATER" in response.text
+    assert "BLOCKED_BY_RESOURCE_LOCK" in response.text
+    assert "NEEDS_HUMAN" in response.text
+    assert "renderResourceLocks" in response.text
+    assert "renderResourceLockBlocking" in response.text
+    assert "Blocked by resource lock" in response.text
     assert "Worker" in response.text
     assert "/ready" in response.text
     assert "/projects/${state.selectedProjectId}/tasks?status=" in response.text
