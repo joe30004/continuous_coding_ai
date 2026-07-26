@@ -1214,6 +1214,7 @@ def ui() -> str:
       border: 1px solid rgb(226 232 240 / 0.9);
       border-radius: 0.85rem;
       box-shadow: var(--shadow);
+      min-width: 0;
       padding: 0.85rem;
     }
     .status-grid, .summary-grid {
@@ -1320,12 +1321,17 @@ def ui() -> str:
     .task-board {
       display: grid;
       gap: 0.65rem;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      overflow-x: visible;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(220px, 1fr);
+      grid-template-columns: none;
+      overflow-x: auto;
       padding-bottom: 0.2rem;
     }
     .task-board--work-items {
+      grid-auto-flow: row;
+      grid-auto-columns: auto;
       grid-template-columns: minmax(0, 1fr);
+      overflow-x: visible;
     }
     .work-item-task-group {
       background: rgb(248 250 252 / 0.82);
@@ -2133,7 +2139,10 @@ def ui() -> str:
       .workflow-dag-editor,
       .task-page-layout { grid-template-columns: 1fr; }
       .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .task-board { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); }
+      .task-board {
+        grid-auto-columns: minmax(220px, 1fr);
+        grid-template-columns: none;
+      }
       .workflow-dag-canvas { min-height: 30rem; }
     }
     @media (max-width: 900px) {
