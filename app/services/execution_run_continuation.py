@@ -15,6 +15,9 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED,
     TaskRecord,
     TaskRepository,
     WorkItemPlanExecutionRunRecord,
@@ -43,7 +46,7 @@ def _selected_task_records(repository: TaskRepository, task_ids: list[str]) -> l
     return tasks
 
 
-def _selected_task_snapshot(tasks: list[TaskRecord]) -> dict[str, list[str]]:
+def _selected_task_snapshot(tasks: list[TaskRecord]) -> dict[str, Any]:
     running: list[str] = []
     succeeded: list[str] = []
     failed: list[str] = []
@@ -81,23 +84,109 @@ def _blocked_task_detail(item: Any) -> dict[str, Any]:
     }
 
 
-def _failed_selected_task(tasks: list[TaskRecord], execution: WorkItemPlanExecutionRunRecord) -> TaskRecord | None:
+def _selected_terminal_result(
+    tasks: list[TaskRecord],
+    selected_task_ids: list[str],
+    execution: WorkItemPlanExecutionRunRecord,
+) -> tuple[str | None, dict[str, Any] | None, str | None]:
+    selected_task_ids = list(dict.fromkeys(selected_task_ids))
+    if not selected_task_ids:
+        return None, None, None
+    tasks_by_id = {task.id: task for task in tasks}
     execution_started_task_ids = {
         *execution.last_batch_task_ids,
         *execution.running_task_ids,
         *execution.succeeded_task_ids,
     }
-    for task in tasks:
-        if task.status in {TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
-            return task
-        if task.status == TASK_STATUS_FAILED and (task.workflow_id or task.id in execution_started_task_ids):
-            return task
+    succeeded_task_ids: list[str] = []
+    failed_task_ids: list[str] = []
+    pending_task_ids: list[str] = []
+    for task_id in selected_task_ids:
+        task = tasks_by_id.get(task_id)
+        status = task.status if task else None
+        if status == TASK_STATUS_SUCCEEDED:
+            succeeded_task_ids.append(task_id)
+        elif status is None or status in {TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
+            failed_task_ids.append(task_id)
+        elif status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER}:
+            if task.workflow_id or task_id in execution_started_task_ids:
+                failed_task_ids.append(task_id)
+            else:
+                pending_task_ids.append(task_id)
+        else:
+            pending_task_ids.append(task_id)
+
+    if succeeded_task_ids and not failed_task_ids and not pending_task_ids:
+        return WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED, None, "selected_tasks_succeeded"
+    if failed_task_ids:
+        status = (
+            WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED
+            if succeeded_task_ids
+            else WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED
+        )
+        reason = "selected tasks partially failed" if succeeded_task_ids else "selected task failed"
+        return (
+            status,
+            {
+                "reason": reason,
+                "task_id": failed_task_ids[0],
+                "failed_task_ids": failed_task_ids,
+                "succeeded_task_ids": succeeded_task_ids,
+            },
+            "selected_tasks_partial_failed" if succeeded_task_ids else "selected_task_failed",
+        )
+    return None, None, None
+
+
+def _finalize_execution_run(
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+    terminal_status: str,
+    error: dict[str, Any] | None,
+) -> WorkItemPlanExecutionRunRecord | None:
+    if terminal_status == WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED:
+        return repository.complete_work_item_plan_execution_run(work_item_id, plan_id)
+    if terminal_status == WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED:
+        return repository.partial_fail_work_item_plan_execution_run(work_item_id, plan_id, error=error)
+    if terminal_status == WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED:
+        return repository.fail_work_item_plan_execution_run(work_item_id, plan_id, error=error)
     return None
 
 
-def _all_selected_succeeded(tasks: list[TaskRecord], selected_task_ids: list[str]) -> bool:
-    statuses_by_id = {task.id: task.status for task in tasks}
-    return bool(selected_task_ids) and all(statuses_by_id.get(task_id) == TASK_STATUS_SUCCEEDED for task_id in selected_task_ids)
+def _refresh_and_finalize_selected_execution_run(
+    *,
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+    selected_task_ids: list[str],
+    execution: WorkItemPlanExecutionRunRecord,
+    trigger: str,
+    snapshot_overrides: dict[str, Any] | None = None,
+) -> tuple[WorkItemPlanExecutionRunRecord | None, str | None]:
+    selected_tasks = _selected_task_records(repository, selected_task_ids)
+    snapshot = _selected_task_snapshot(selected_tasks)
+    if snapshot_overrides:
+        snapshot.update(snapshot_overrides)
+    terminal_status, error, reason = _selected_terminal_result(selected_tasks, selected_task_ids, execution)
+    if error is not None:
+        error = {**error, "trigger": trigger}
+    refreshed = repository.update_work_item_plan_execution_snapshot(
+        work_item_id,
+        plan_id,
+        **snapshot,
+        last_error=error,
+    )
+    if terminal_status is None:
+        return refreshed, None
+    finalized = _finalize_execution_run(
+        repository,
+        work_item_id,
+        plan_id,
+        terminal_status,
+        error,
+    )
+    return finalized or refreshed or execution, reason
 
 
 def _inactive_result(
@@ -158,45 +247,25 @@ async def continue_work_item_plan_execution_run(
             execution=execution,
         )
 
-    selected_tasks = _selected_task_records(repository, selected_task_ids)
-    failed_task = _failed_selected_task(selected_tasks, execution)
-    if failed_task is not None:
-        refreshed = repository.update_work_item_plan_execution_snapshot(
-            work_item_id,
-            plan_id,
-            **_selected_task_snapshot(selected_tasks),
-            last_error={"reason": "selected task failed", "task_id": failed_task.id, "trigger": trigger},
-        )
-        failed = repository.fail_work_item_plan_execution_run(
-            work_item_id,
-            plan_id,
-            error={"reason": "selected task failed", "task_id": failed_task.id, "trigger": trigger},
-        )
+    refreshed, terminal_reason = _refresh_and_finalize_selected_execution_run(
+        repository=repository,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        selected_task_ids=selected_task_ids,
+        execution=execution,
+        trigger=trigger,
+    )
+    if terminal_reason is not None:
         return ExecutionRunContinuationResult(
             project_id=project_id,
             work_item_id=work_item_id,
             plan_id=plan_id,
             triggered=True,
-            reason="selected_task_failed",
+            reason=terminal_reason,
             started_task_ids=[],
-            execution=failed or refreshed or execution,
+            execution=refreshed or execution,
         )
-    if _all_selected_succeeded(selected_tasks, selected_task_ids):
-        refreshed = repository.update_work_item_plan_execution_snapshot(
-            work_item_id,
-            plan_id,
-            **_selected_task_snapshot(selected_tasks),
-        )
-        completed = repository.complete_work_item_plan_execution_run(work_item_id, plan_id)
-        return ExecutionRunContinuationResult(
-            project_id=project_id,
-            work_item_id=work_item_id,
-            plan_id=plan_id,
-            triggered=True,
-            reason="selected_tasks_succeeded",
-            started_task_ids=[],
-            execution=completed or refreshed or execution,
-        )
+    execution = refreshed or execution
 
     result = await start_ready_materialized_work_item_tasks(
         project_id=project_id,
@@ -210,30 +279,20 @@ async def continue_work_item_plan_execution_run(
         start_mode=(execution.start_mode or "enqueue") if temporal_client is not None else "enqueue",
         task_ids=selected_task_ids,
     )
-    selected_tasks = _selected_task_records(repository, selected_task_ids)
-    snapshot = _selected_task_snapshot(selected_tasks)
-    snapshot.update(
-        {
+    refreshed, terminal_reason = _refresh_and_finalize_selected_execution_run(
+        repository=repository,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        selected_task_ids=selected_task_ids,
+        execution=execution,
+        trigger=trigger,
+        snapshot_overrides={
             "last_batch_task_ids": [task.task_id for task in result.started],
             "blocked_task_ids": [item.task_id for item in result.blocked],
             "blocked_task_details": [_blocked_task_detail(item) for item in result.blocked],
             "skipped_task_ids": [item.task_id for item in result.skipped],
-        }
+        },
     )
-    refreshed = repository.update_work_item_plan_execution_snapshot(
-        work_item_id,
-        plan_id,
-        **snapshot,
-    )
-    failed_task = _failed_selected_task(selected_tasks, refreshed or execution)
-    if failed_task is not None:
-        refreshed = repository.fail_work_item_plan_execution_run(
-            work_item_id,
-            plan_id,
-            error={"reason": "selected task failed", "task_id": failed_task.id, "trigger": trigger},
-        ) or refreshed
-    elif _all_selected_succeeded(selected_tasks, selected_task_ids):
-        refreshed = repository.complete_work_item_plan_execution_run(work_item_id, plan_id) or refreshed
 
     started_task_ids = [task.task_id for task in result.started]
     return ExecutionRunContinuationResult(
@@ -246,6 +305,34 @@ async def continue_work_item_plan_execution_run(
         execution=refreshed or execution,
         start_result=result,
     )
+
+
+def refresh_service_scheduler_execution_run_terminal_state(
+    *,
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+    trigger: str,
+) -> WorkItemPlanExecutionRunRecord | None:
+    execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
+    if execution is None:
+        return None
+    if execution.mode != WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER:
+        return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    if execution.status not in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+        return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    selected_task_ids = list(dict.fromkeys(execution.selected_task_ids))
+    if not selected_task_ids:
+        return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    refreshed, _terminal_reason = _refresh_and_finalize_selected_execution_run(
+        repository=repository,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        selected_task_ids=selected_task_ids,
+        execution=execution,
+        trigger=trigger,
+    )
+    return refreshed or execution
 
 
 async def continue_execution_runs_for_task(

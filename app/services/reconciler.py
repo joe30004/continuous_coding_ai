@@ -367,6 +367,8 @@ async def reconcile_once(
             try:
                 if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):
                     continue
+                if repository.is_work_item_plan_service_scheduler_execution_run_present(candidate.work_item_id, candidate.plan_id):
+                    continue
                 result = await start_ready_materialized_work_item_tasks(
                     project_id=candidate.project_id,
                     work_item_id=candidate.work_item_id,

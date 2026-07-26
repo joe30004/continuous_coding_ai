@@ -179,7 +179,10 @@ from app.platform_nodes.runtime_limits import (
     write_runtime_limits,
 )
 from app.services.backlog_scheduler import run_backlog_scheduler_once
-from app.services.execution_run_continuation import continue_work_item_plan_execution_run
+from app.services.execution_run_continuation import (
+    continue_work_item_plan_execution_run,
+    refresh_service_scheduler_execution_run_terminal_state,
+)
 from app.services.materialized_dag_scheduler import (
     StartMaterializedPlanConflictError,
     StartMaterializedPlanNotFoundError,
@@ -13284,7 +13287,12 @@ def get_project_work_item_plan_execution_status(
     repository: RepositoryDep,
 ) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
-    execution = repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    execution = refresh_service_scheduler_execution_run_terminal_state(
+        repository=repository,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        trigger="api_execution_status",
+    )
     if execution is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
     return to_work_item_plan_execution_response(execution)
@@ -13305,7 +13313,11 @@ async def cancel_project_work_item_plan_execution(
     execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
     if execution is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
-    if execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES and execution.workflow_id:
+    if (
+        execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+        and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT
+        and execution.workflow_id
+    ):
         handle = temporal_client.get_workflow_handle(execution.workflow_id)
         cancel = getattr(handle, "cancel", None)
         if cancel is not None:

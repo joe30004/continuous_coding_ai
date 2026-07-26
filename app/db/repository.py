@@ -254,6 +254,7 @@ WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST = "fail_fast"
 WORK_ITEM_PLAN_EXECUTION_STATUS_RUNNING = "running"
 WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED = "completed"
 WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED = "failed"
+WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED = "partial_failed"
 WORK_ITEM_PLAN_EXECUTION_STATUS_BLOCKED = "blocked"
 WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING = "cancelling"
 WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED = "cancelled"
@@ -265,6 +266,7 @@ WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES = {
 WORK_ITEM_PLAN_EXECUTION_TERMINAL_STATUSES = {
     WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
 }
 
@@ -5099,6 +5101,14 @@ class TaskRepository:
             and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
         )
 
+    def is_work_item_plan_service_scheduler_execution_run_present(self, work_item_id: str, plan_id: str) -> bool:
+        execution = self.get_work_item_plan_execution_run(work_item_id, plan_id)
+        return bool(
+            execution
+            and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
+            and execution.selected_task_ids
+        )
+
     def start_work_item_plan_execution_run(
         self,
         *,
@@ -5264,6 +5274,22 @@ class TaskRepository:
             refresh_counts=True,
         )
 
+    def partial_fail_work_item_plan_execution_run(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> WorkItemPlanExecutionRunRecord | None:
+        return self._update_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            status=WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED,
+            completed_at=current_timestamp(),
+            last_error=error,
+            refresh_counts=True,
+        )
+
     def block_work_item_plan_execution_run(
         self,
         work_item_id: str,
@@ -5349,13 +5375,70 @@ class TaskRepository:
                 last_error=last_error if last_error is not None else existing.last_error,
             )
             if refresh_counts:
-                record = replace(record, counts=self._work_item_plan_execution_counts_in_connection(connection, work_item_id, plan_id))
+                counts = (
+                    self._work_item_plan_execution_counts_for_task_ids_in_connection(
+                        connection,
+                        record.selected_task_ids,
+                    )
+                    if record.selected_task_ids
+                    else self._work_item_plan_execution_counts_in_connection(connection, work_item_id, plan_id)
+                )
+                record = replace(record, counts=counts)
             raw_plan["executionRun"] = _work_item_plan_execution_run_to_payload(record)
             connection.execute(
                 "UPDATE work_item_plans SET raw_plan_json = ?, updated_at = ? WHERE id = ? AND work_item_id = ?",
                 (_json_dumps_any(raw_plan), now, plan_id, work_item_id),
             )
         return record
+
+    def _empty_work_item_plan_execution_counts(self) -> dict[str, int]:
+        return {
+            "total": 0,
+            "running": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "blocked": 0,
+            "pending": 0,
+        }
+
+    def _accumulate_work_item_plan_execution_count(self, counts: dict[str, int], status: str) -> None:
+        counts["total"] += 1
+        if status in {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING}:
+            counts["running"] += 1
+        elif status == TASK_STATUS_SUCCEEDED:
+            counts["succeeded"] += 1
+        elif status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
+            counts["failed"] += 1
+        elif status in TASK_BLOCKED_STATUSES:
+            counts["blocked"] += 1
+        else:
+            counts["pending"] += 1
+
+    def _work_item_plan_execution_counts_for_task_ids_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        task_ids: list[str],
+    ) -> dict[str, int]:
+        counts = self._empty_work_item_plan_execution_counts()
+        selected_task_ids = list(dict.fromkeys(_string_list(task_ids)))
+        if not selected_task_ids:
+            return counts
+        placeholders = ", ".join("?" for _ in selected_task_ids)
+        rows = connection.execute(
+            f"""
+            SELECT id, status
+            FROM tasks
+            WHERE id IN ({placeholders})
+            """,
+            tuple(selected_task_ids),
+        ).fetchall()
+        status_by_id = {str(row["id"]): str(row["status"]) for row in rows}
+        for task_id in selected_task_ids:
+            self._accumulate_work_item_plan_execution_count(
+                counts,
+                status_by_id.get(task_id, TASK_STATUS_FAILED),
+            )
+        return counts
 
     def _work_item_plan_execution_counts_in_connection(
         self,
@@ -5373,28 +5456,12 @@ class TaskRepository:
             """,
             (work_item_id, plan_id),
         ).fetchall()
-        counts = {
-            "total": 0,
-            "running": 0,
-            "succeeded": 0,
-            "failed": 0,
-            "blocked": 0,
-            "pending": 0,
-        }
+        counts = self._empty_work_item_plan_execution_counts()
         for row in rows:
             count = int(row["task_count"] or 0)
             status = row["status"]
-            counts["total"] += count
-            if status in {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING}:
-                counts["running"] += count
-            elif status == TASK_STATUS_SUCCEEDED:
-                counts["succeeded"] += count
-            elif status in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_DEAD_LETTER, TASK_STATUS_CANCELLED}:
-                counts["failed"] += count
-            elif status in TASK_BLOCKED_STATUSES:
-                counts["blocked"] += count
-            else:
-                counts["pending"] += count
+            for _ in range(count):
+                self._accumulate_work_item_plan_execution_count(counts, status)
         return counts
 
     def get_work_item_plan_detail(
@@ -10790,16 +10857,17 @@ class TaskRepository:
             ).fetchall()
         packages = [_work_item_execution_package_from_row(row) for row in package_rows]
         task_status_by_id = {row["id"]: row["status"] for row in task_rows}
-        active_executions: dict[tuple[str, str], WorkItemPlanExecutionRunRecord] = {}
+        visible_executions: dict[tuple[str, str], WorkItemPlanExecutionRunRecord] = {}
         for row in plan_rows:
             raw_plan = _decode_json(row["raw_plan_json"]) or {}
             execution = _work_item_plan_execution_run_from_payload(row["work_item_id"], row["id"], raw_plan.get("executionRun"))
             if (
                 execution is not None
                 and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
-                and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+                and execution.selected_task_ids
+                and execution.status in (WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES | WORK_ITEM_PLAN_EXECUTION_TERMINAL_STATUSES)
             ):
-                active_executions[(execution.work_item_id, execution.plan_id)] = execution
+                visible_executions[(execution.work_item_id, execution.plan_id)] = execution
         packages_by_key = {
             (package.work_item_id, package.plan_id, package.package_id): package
             for package in packages
@@ -10843,7 +10911,7 @@ class TaskRepository:
             parallel_group = execution_hints.get("parallelGroup") if isinstance(execution_hints, dict) else None
             lane_size = lane_sizes.get((package.plan_id, package.wave_id, parallel_group), 1)
             normalized_group = str(parallel_group or "").lower()
-            execution = active_executions.get((link.work_item_id, link.plan_id))
+            execution = visible_executions.get((link.work_item_id, link.plan_id))
             blocked_detail: dict[str, Any] | None = None
             included_in_execution = False
             execution_run_identifier: str | None = None

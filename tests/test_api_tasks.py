@@ -73,9 +73,13 @@ class RecordingWorkflowHandle:
     def __init__(self, workflow_id: str) -> None:
         self.workflow_id = workflow_id
         self.signals = []
+        self.cancelled = False
 
     async def signal(self, *args):
         self.signals.append(args)
+
+    async def cancel(self):
+        self.cancelled = True
 
 
 class RecordingTemporalClient:
@@ -1152,6 +1156,64 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
     assert persisted.selected_task_ids == selected_ids
     assert persisted.blocked_task_details == execution["blockedTaskDetails"]
     assert persisted.start_mode == "enqueue"
+
+
+def test_service_scheduler_execution_cancel_stops_future_auto_start_without_temporal_cancel(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Cancel Bulk Start Project", "repo_path": "/repo/cancel-bulk-start"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Cancel scheduler", "description": "Stop future starts."},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize").json()
+    repository = TaskRepository(sqlite_path)
+    context = repository.get_work_item_execution_context(work_item["id"], plan_id)
+    assert context is not None
+    first_step = context.steps[0]
+    second_step = context.steps[1]
+    upstream_link = next(link for link in context.task_links if link.plan_step_id == first_step.id)
+    downstream_link = next(link for link in context.task_links if link.plan_step_id == second_step.id)
+    selected_ids = [upstream_link.task_id, downstream_link.task_id]
+
+    start_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution-runs",
+        json={"taskIds": selected_ids, "startMode": "enqueue"},
+    )
+    assert start_response.status_code == 200
+    assert start_response.json()["execution"]["mode"] == "service_scheduler"
+
+    cancel_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/cancel"
+    )
+
+    assert cancel_response.status_code == 200
+    cancelled = cancel_response.json()
+    assert cancelled["status"] == "cancelled"
+    assert temporal.handles == {}
+    repository.update_task_status(upstream_link.task_id, TASK_STATUS_SUCCEEDED)
+    status_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/status"
+    )
+    assert status_response.status_code == 200
+    assert status_response.json()["status"] == "cancelled"
+    downstream = repository.get_task(downstream_link.task_id)
+    assert downstream is not None
+    assert downstream.status == TASK_STATUS_CREATED
+    assert repository.get_workflow_start_outbox(downstream_link.task_id) is None
+    task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=200")
+    downstream_summary = next(task for task in task_list_response.json() if task["id"] == downstream_link.task_id)
+    assert downstream_summary["parallelStatus"]["includedInExecution"] is True
+    assert downstream_summary["parallelStatus"]["executionStatus"] == "cancelled"
 
 
 def test_project_work_item_task_retry_resets_and_starts_failed_materialized_task(sqlite_path):

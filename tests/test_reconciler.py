@@ -386,6 +386,56 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
 
 
 @pytest.mark.asyncio
+async def test_reconciler_skips_cancelled_service_scheduler_execution_run(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Implement scheduler missed continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream_task_ids = [
+        dependency.downstream_task_id
+        for dependency in materialized.task_dependencies
+        if dependency.upstream_task_id == upstream.task_id
+    ]
+    selected_task_ids = [upstream.task_id, *downstream_task_ids]
+    repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="service_scheduler",
+        workflow_id=f"service-scheduler-{work_item.id}-{detail.plan.id}",
+        selected_task_ids=selected_task_ids,
+        start_mode="enqueue",
+    )
+    repository.cancel_work_item_plan_execution_run(
+        work_item.id,
+        detail.plan.id,
+        error={"reason": "test cancelled"},
+    )
+    repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=RecordingTemporalClient(),
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.continuation_plans_scanned == 1
+    assert result.continuations_enqueued == 0
+    for task_id in downstream_task_ids:
+        assert repository.get_task(task_id).status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(task_id) is None
+
+
+@pytest.mark.asyncio
 async def test_reconciler_skips_materialized_continuation_when_auto_execution_disabled(sqlite_path, tmp_path):
     limits_path = tmp_path / "runtime_limits.yaml"
     limits_path.write_text(

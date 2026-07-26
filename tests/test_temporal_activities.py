@@ -3,6 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from app.config import Settings
 from app.db.connection import open_connection
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
@@ -29,6 +30,7 @@ from app.db.repository import (
 from app.graph.schemas import GraphArtifact, GraphResult
 from app.graph.task_graph import GraphStepEvent
 from app.platform_nodes.builtins import platform
+from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.temporal_app import activities
 from app.work_item_human_gate_config import HumanGatePolicyConfig
 
@@ -425,6 +427,147 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
     assert execution.selected_task_ids == selected_task_ids
     events = repository.get_task_detail(upstream.task_id).events
     assert events[-1].type == "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED"
+
+
+def _create_dependent_materialized_execution_run(sqlite_path: str):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Implement scheduler continuation")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    upstream_step = approved.steps[0]
+    downstream_step = approved.steps[1]
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plan_steps SET dependencies_json = ? WHERE id = ?",
+            (f'["{upstream_step.step_key}"]', downstream_step.id),
+        )
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream_task_ids = [
+        dependency.downstream_task_id
+        for dependency in materialized.task_dependencies
+        if dependency.upstream_task_id == upstream.task_id
+    ]
+    selected_task_ids = [upstream.task_id, downstream_task_ids[0]]
+    unselected_task_ids = [task_id for task_id in materialized.task_ids if task_id not in selected_task_ids]
+    execution = repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="service_scheduler",
+        workflow_id=f"service-scheduler-{work_item.id}-{detail.plan.id}",
+        selected_task_ids=selected_task_ids,
+        start_mode="enqueue",
+    )
+    return repository, work_item, detail.plan.id, upstream.task_id, downstream_task_ids[0], selected_task_ids, unselected_task_ids, execution
+
+
+async def test_execution_run_completes_from_selected_task_ids_only(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, selected_task_ids, unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_upstream_succeeded",
+    )
+    repository.ack_workflow_start_outbox(
+        task_id=downstream_task_id,
+        workflow_id=f"task-{downstream_task_id}",
+        workflow_run_id=None,
+    )
+    repository.update_task_status(downstream_task_id, TASK_STATUS_SUCCEEDED)
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_downstream_succeeded",
+    )
+
+    assert result.reason == "selected_tasks_succeeded"
+    assert result.execution is not None
+    assert result.execution.status == "completed"
+    assert result.execution.counts == {
+        "total": len(selected_task_ids),
+        "running": 0,
+        "succeeded": len(selected_task_ids),
+        "failed": 0,
+        "blocked": 0,
+        "pending": 0,
+    }
+    for task_id in unselected_task_ids:
+        assert repository.get_task(task_id).status == TASK_STATUS_CREATED
+
+
+async def test_execution_run_fails_before_any_selected_success(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, execution = _create_dependent_materialized_execution_run(sqlite_path)
+    repository.update_work_item_plan_execution_snapshot(
+        work_item.id,
+        plan_id,
+        last_batch_task_ids=[upstream_task_id],
+    )
+    repository.update_task_status(upstream_task_id, TASK_STATUS_FAILED)
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_selected_failed",
+    )
+
+    assert execution.status == "running"
+    assert result.reason == "selected_task_failed"
+    assert result.execution is not None
+    assert result.execution.status == "failed"
+    assert result.execution.last_error["task_id"] == upstream_task_id
+    assert repository.get_workflow_start_outbox(downstream_task_id) is None
+
+
+async def test_execution_run_partial_fails_after_selected_success(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_upstream_succeeded",
+    )
+    repository.ack_workflow_start_outbox(
+        task_id=downstream_task_id,
+        workflow_id=f"task-{downstream_task_id}",
+        workflow_run_id=None,
+    )
+    repository.update_task_status(downstream_task_id, TASK_STATUS_FAILED)
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_downstream_failed",
+    )
+
+    assert result.reason == "selected_tasks_partial_failed"
+    assert result.execution is not None
+    assert result.execution.status == "partial_failed"
+    assert result.execution.completed_at is not None
+    assert result.execution.counts["succeeded"] == 1
+    assert result.execution.counts["failed"] == 1
 
 
 async def test_finalize_task_skips_materialized_continuation_when_auto_execution_disabled(sqlite_path, monkeypatch):
