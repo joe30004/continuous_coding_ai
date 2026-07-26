@@ -20,6 +20,10 @@ from app.api.schemas import (
     BacklogItemResponse,
     BulkStartMaterializedPlanExecutionRunRequest,
     BulkStartMaterializedPlanExecutionRunResponse,
+    BatchDeleteTaskFailureResponse,
+    BatchDeleteTasksCountsResponse,
+    BatchDeleteTasksRequest,
+    BatchDeleteTasksResponse,
     BatchStartTaskFailureResponse,
     BatchStartTasksCountsResponse,
     BatchStartTasksRequest,
@@ -81,12 +85,12 @@ from app.api.schemas import (
     StartTaskResponse,
     TaskDetailResponse,
     TaskEventResponse,
-    TaskWorkItemMembershipResponse,
     TaskPipelineStepResponse,
     TaskResponse,
     TaskSummary,
     TaskTemplatePipelineStepResponse,
     TaskTemplateResponse,
+    TaskWorkItemMembershipResponse,
     TemplateTaskStartResponse,
     UpdateBackendProfilesRequest,
     UpdateHumanGatePolicyConfigRequest,
@@ -175,6 +179,7 @@ from app.platform_nodes.runtime_limits import (
     write_runtime_limits,
 )
 from app.services.backlog_scheduler import run_backlog_scheduler_once
+from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.services.materialized_dag_scheduler import (
     StartMaterializedPlanConflictError,
     StartMaterializedPlanNotFoundError,
@@ -362,6 +367,7 @@ def to_task_summary(task, parallel_status=None) -> TaskSummary:
         title=task.title,
         status=task.status,
         workflow_id=task.workflow_id,
+        workflow_run_id=task.workflow_run_id,
         workflow_definition_id=task.workflow_definition_id,
         workflow_definition_version=task.workflow_definition_version,
         workflow_definition_sha256=task.workflow_definition_sha256,
@@ -2782,6 +2788,7 @@ def ui() -> str:
               <div class="task-batch-actions">
                 <button id="select-visible-created-tasks" type="button" class="secondary">选择当前可见 CREATED</button>
                 <button id="batch-start-selected-tasks" type="button" disabled>启动所选</button>
+                <button id="batch-delete-selected-tasks" type="button" class="secondary danger" disabled>删除所选</button>
                 <button id="clear-selected-tasks" type="button" class="secondary" disabled>清空选择</button>
               </div>
             </div>
@@ -3260,6 +3267,7 @@ def ui() -> str:
       selectedTaskDetail: null,
       selectedTaskHumanGates: [],
       batchStarting: false,
+      batchDeleting: false,
       selectedDeliveryReport: null,
       workItems: [],
       workItemSearch: '',
@@ -7211,6 +7219,10 @@ def ui() -> str:
       return task.status === 'CREATED' && !task.workflow_id;
     }
 
+    function isTaskDeletable(task) {
+      return task.status === 'CREATED' && !task.workflow_id && !task.workflow_run_id;
+    }
+
     function taskCard(task) {
       const selected = task.id === state.selectedTaskId ? 'selected' : '';
       const runtimeText = task.workflow_id ? 'Temporal 已创建' : '尚未启动';
@@ -7218,12 +7230,17 @@ def ui() -> str:
         ? `${task.workflow_definition_id}@${task.workflow_definition_version}`
         : '默认 Workflow';
       const canBatchStart = isTaskBatchStartable(task);
+      const canDelete = isTaskDeletable(task);
+      const canBatchSelect = canBatchStart || canDelete;
       const checked = state.selectedTaskIds.has(task.id) ? 'checked' : '';
-      const selectControl = canBatchStart
-        ? `<label class="task-select-control" title="选择用于批量启动" data-task-select-wrapper>
+      const selectControl = canBatchSelect
+        ? `<label class="task-select-control" title="选择用于批量启动或删除" data-task-select-wrapper>
              <input type="checkbox" data-task-select data-task-select-id="${escapeHtml(task.id)}" ${checked} />
              <span class="sr-only">选择任务</span>
            </label>`
+        : '';
+      const deleteControl = canDelete
+        ? `<button type="button" class="secondary danger" data-task-delete data-task-delete-id="${escapeHtml(task.id)}" title="删除任务">删除</button>`
         : '';
       return `
         <article class="task-card ${selected}" data-task-id="${escapeHtml(task.id)}" role="button" tabindex="0">
@@ -7232,7 +7249,10 @@ def ui() -> str:
               ${selectControl}
               <strong title="${escapeHtml(task.title)}">${escapeHtml(task.title)}</strong>
             </div>
-            <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
+            <div class="row">
+              ${deleteControl}
+              <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status)}</span>
+            </div>
           </div>
           <div class="task-meta">
             <small class="muted task-meta-line"><span>更新</span><span>${escapeHtml(task.updated_at)}</span></small>
@@ -7416,22 +7436,29 @@ def ui() -> str:
     }
 
     function pruneSelectedTaskIds() {
-      const startableIds = new Set((state.tasksByStatus.CREATED || []).filter(isTaskBatchStartable).map((task) => task.id));
+      const selectableIds = new Set(
+        (state.tasksByStatus.CREATED || [])
+          .filter((task) => isTaskBatchStartable(task) || isTaskDeletable(task))
+          .map((task) => task.id)
+      );
       Array.from(state.selectedTaskIds).forEach((taskId) => {
-        if (!startableIds.has(taskId)) state.selectedTaskIds.delete(taskId);
+        if (!selectableIds.has(taskId)) state.selectedTaskIds.delete(taskId);
       });
     }
 
     function renderTaskBatchBar() {
       const selectedCount = state.selectedTaskIds.size;
+      const batchBusy = state.batchStarting || state.batchDeleting;
       const label = document.querySelector('#task-batch-selection-label');
       if (label) label.textContent = `已选择 ${selectedCount} 个 CREATED 任务`;
       const startButton = document.querySelector('#batch-start-selected-tasks');
+      const deleteButton = document.querySelector('#batch-delete-selected-tasks');
       const clearButton = document.querySelector('#clear-selected-tasks');
       const selectVisibleButton = document.querySelector('#select-visible-created-tasks');
-      if (startButton) startButton.disabled = selectedCount === 0 || state.batchStarting;
-      if (clearButton) clearButton.disabled = selectedCount === 0 || state.batchStarting;
-      if (selectVisibleButton) selectVisibleButton.disabled = state.batchStarting || visibleCreatedTaskIds().length === 0;
+      if (startButton) startButton.disabled = selectedCount === 0 || batchBusy;
+      if (deleteButton) deleteButton.disabled = selectedCount === 0 || batchBusy;
+      if (clearButton) clearButton.disabled = selectedCount === 0 || batchBusy;
+      if (selectVisibleButton) selectVisibleButton.disabled = batchBusy || visibleCreatedTaskIds().length === 0;
     }
 
     function renderBoard() {
@@ -7453,6 +7480,12 @@ def ui() -> str:
         input.addEventListener('change', (event) => {
           event.stopPropagation();
           toggleTaskSelection(input.dataset.taskSelectId, input.checked);
+        });
+      });
+      document.querySelectorAll('[data-task-delete]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          deleteTaskById(button.dataset.taskDeleteId);
         });
       });
       renderTaskBatchBar();
@@ -9724,28 +9757,76 @@ def ui() -> str:
       return 'PENDING';
     }
 
-    function failureReasonFromDetail(detail) {
-      const events = [...(detail.events || [])].reverse();
-      for (const event of events) {
-        const payload = event.payload || {};
-        if (event.type === 'TASK_FAILED' && payload.reason) {
-          return `Task failed: ${payload.reason}`;
-        }
-        if (event.type === 'GRAPH_STEP_FAILED') {
-          const prefix = payload.error_type ? `${payload.error_type}: ` : '';
-          const message = payload.error || event.message;
-          return `${eventStage(event) || 'Graph step'} failed: ${prefix}${message}`;
-        }
-        if (event.type === 'VERIFY_FAILED') {
-          if (payload.accepted || payload.allowed_exit_code || payload.stage_status === 'SKIPPED') {
-            continue;
-          }
-          const command = payload.command || 'verify command';
-          const exitCode = payload.exit_code ?? 'unknown';
-          return `Verification failed: ${command} exited with ${exitCode}`;
-        }
+    function errorReason(error) {
+      if (!error || typeof error !== 'object') return '';
+      if (typeof error.reason === 'string' && error.reason.trim()) return error.reason.trim();
+      if (typeof error.error === 'string' && error.error.trim()) {
+        const prefix = typeof error.error_type === 'string' && error.error_type.trim() ? `${error.error_type.trim()}: ` : '';
+        return `${prefix}${error.error.trim()}`;
       }
       return '';
+    }
+
+    function isGenericTemporalFailureReason(reason) {
+      return ['activity task failed', 'task failed: activity task failed'].includes(
+        String(reason || '').trim().toLowerCase().replace(/\s+/g, ' '),
+      );
+    }
+
+    function graphStepFailureReason(event) {
+      const payload = event.payload || {};
+      const message = payload.error || event.message;
+      if (!message) return '';
+      const prefix = payload.error_type ? `${payload.error_type}: ` : '';
+      return `${eventStage(event) || 'Graph step'} failed: ${prefix}${message}`;
+    }
+
+    function verificationFailureReason(event) {
+      const payload = event.payload || {};
+      if (payload.accepted || payload.allowed_exit_code || payload.stage_status === 'SKIPPED') {
+        return '';
+      }
+      const command = payload.command || 'verify command';
+      const exitCode = payload.exit_code ?? 'unknown';
+      return `Verification failed: ${command} exited with ${exitCode}`;
+    }
+
+    function failureReasonFromDetail(detail) {
+      const events = [...(detail.events || [])].reverse();
+      let taskFailureFallback = '';
+      let genericTaskFailureFallback = '';
+      for (const event of events) {
+        const payload = event.payload || {};
+        if (event.type === 'GRAPH_STEP_FAILED') {
+          const reason = graphStepFailureReason(event);
+          if (reason) return reason;
+        }
+        if (event.type === 'VERIFY_FAILED') {
+          const reason = verificationFailureReason(event);
+          if (reason) return reason;
+        }
+        if (event.type === 'TASK_FAILED' && payload.reason) {
+          const reason = `Task failed: ${payload.reason}`;
+          if (isGenericTemporalFailureReason(payload.reason)) {
+            genericTaskFailureFallback = genericTaskFailureFallback || reason;
+          } else {
+            taskFailureFallback = taskFailureFallback || reason;
+          }
+        }
+      }
+      const failedNodeRuns = [...(detail.workflow_node_runs || [])].reverse();
+      for (const run of failedNodeRuns) {
+        if (run.status !== 'FAILED') continue;
+        const reason = errorReason(run.error);
+        if (reason) return `${run.node_id || 'Workflow node'} failed: ${reason}`;
+      }
+      const failedWorkflowRuns = [...(detail.workflow_runs || [])].reverse();
+      for (const run of failedWorkflowRuns) {
+        if (run.status !== 'FAILED') continue;
+        const reason = errorReason(run.error);
+        if (reason && !isGenericTemporalFailureReason(reason)) return `Workflow failed: ${reason}`;
+      }
+      return taskFailureFallback || genericTaskFailureFallback;
     }
 
     function eventSummary(event) {
@@ -11103,6 +11184,16 @@ def ui() -> str:
       return `${preview}${suffix}${guidance}`;
     }
 
+    function batchDeletedTaskIds(result) {
+      return result.deletedTaskIds || result.deleted_task_ids || [];
+    }
+
+    function batchDeleteFailurePreview(failed) {
+      const preview = failed.slice(0, 3).map((item) => `${item.taskId || item.task_id}: ${item.message}`).join('；');
+      const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
+      return `${preview}${suffix}`;
+    }
+
     async function startSelectedTasks() {
       if (!state.selectedProjectId) {
         showMessage('请先创建或选择项目。', 'warn');
@@ -11170,24 +11261,39 @@ def ui() -> str:
       }
     }
 
-    async function deleteSelectedTask() {
-      if (!state.selectedTaskId) return;
-      const task = state.selectedTaskDetail?.task;
-      const taskLabel = task?.title || state.selectedTaskId;
+    function clearSelectedTaskDetailIfNeeded(taskId) {
+      if (state.selectedTaskId !== taskId) return;
+      state.selectedTaskId = null;
+      state.selectedTaskDetail = null;
+      state.selectedTaskHumanGates = [];
+      renderEmptyTaskDetail();
+      if (state.route === 'task-detail') location.hash = '#/tasks';
+    }
+
+    async function refreshSelectedTaskDetailAfterBatch(taskIds, deletedIds) {
+      if (!state.selectedTaskId || !taskIds.includes(state.selectedTaskId)) return;
+      if (deletedIds.includes(state.selectedTaskId)) {
+        clearSelectedTaskDetailIfNeeded(state.selectedTaskId);
+        return;
+      }
+      try {
+        await selectTask(state.selectedTaskId, { navigateToDetail: false });
+      } catch (refreshError) {
+        clearSelectedTaskDetailIfNeeded(state.selectedTaskId);
+      }
+    }
+
+    async function deleteTaskById(taskId, { taskLabel = taskId, detailButton = null } = {}) {
+      if (!taskId) return;
       if (!window.confirm(`删除任务「${taskLabel}」？该操作不可恢复。`)) return;
       clearMessage();
-      const taskId = state.selectedTaskId;
-      const button = document.querySelector('#delete-task-button');
-      if (button) button.disabled = true;
+      if (detailButton) detailButton.disabled = true;
       try {
         await api(`/tasks/${encodeURIComponent(taskId)}`, { method: 'DELETE' });
-        state.selectedTaskId = null;
-        state.selectedTaskDetail = null;
-        state.selectedTaskHumanGates = [];
-        renderEmptyTaskDetail();
+        state.selectedTaskIds.delete(taskId);
+        clearSelectedTaskDetailIfNeeded(taskId);
         showMessage('任务已删除。', 'ok');
         await loadBoard();
-        if (state.route === 'task-detail') location.hash = '#/tasks';
       } catch (error) {
         showMessage(`任务删除失败：${error.message}`, error.status === 409 ? 'warn' : 'bad');
         await loadBoard();
@@ -11195,12 +11301,59 @@ def ui() -> str:
           try {
             await selectTask(taskId, { navigateToDetail: false });
           } catch (refreshError) {
-            state.selectedTaskId = null;
-            state.selectedTaskDetail = null;
-            state.selectedTaskHumanGates = [];
-            renderEmptyTaskDetail();
+            clearSelectedTaskDetailIfNeeded(taskId);
           }
         }
+      } finally {
+        if (detailButton) detailButton.disabled = false;
+      }
+    }
+
+    async function deleteSelectedTask() {
+      if (!state.selectedTaskId) return;
+      const task = state.selectedTaskDetail?.task;
+      const taskLabel = task?.title || state.selectedTaskId;
+      await deleteTaskById(state.selectedTaskId, {
+        taskLabel,
+        detailButton: document.querySelector('#delete-task-button'),
+      });
+    }
+
+    async function deleteSelectedTasks() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const taskIds = Array.from(state.selectedTaskIds);
+      if (!taskIds.length) {
+        showMessage('请先选择要删除的 CREATED 任务。', 'warn');
+        return;
+      }
+      if (!window.confirm(`将删除 ${taskIds.length} 个所选任务；不能删除的任务将保留。继续？`)) return;
+      clearMessage();
+      state.batchDeleting = true;
+      renderTaskBatchBar();
+      try {
+        const result = await api(`/projects/${state.selectedProjectId}/tasks/delete`, {
+          method: 'POST',
+          body: JSON.stringify({ taskIds }),
+        });
+        const deletedIds = batchDeletedTaskIds(result);
+        const failed = result.failed || [];
+        deletedIds.forEach((taskId) => state.selectedTaskIds.delete(taskId));
+        if (failed.length) {
+          const preview = batchDeleteFailurePreview(failed);
+          showMessage(`批量删除完成：已删除 ${deletedIds.length} 个，失败 ${failed.length} 个。${preview}`, deletedIds.length ? 'warn' : 'bad');
+        } else {
+          showMessage(`已批量删除 ${deletedIds.length} 个任务。`, 'ok');
+        }
+        await loadBoard();
+        await refreshSelectedTaskDetailAfterBatch(taskIds, deletedIds);
+      } catch (error) {
+        showMessage(`批量删除失败：${error.message}`, error.status === 409 ? 'warn' : 'bad');
+      } finally {
+        state.batchDeleting = false;
+        renderTaskBatchBar();
       }
     }
 
@@ -11355,6 +11508,7 @@ def ui() -> str:
       bindRequired('#task-template-quick-form', 'submit', createTaskFromTemplate);
       bindRequired('#select-visible-created-tasks', 'click', selectVisibleCreatedTasks);
       bindRequired('#batch-start-selected-tasks', 'click', startSelectedTasks);
+      bindRequired('#batch-delete-selected-tasks', 'click', deleteSelectedTasks);
       bindRequired('#clear-selected-tasks', 'click', clearSelectedTasks);
       bindRequired('#task-template-form', 'submit', saveTaskTemplate);
       bindRequired('#reset-task-template-form', 'click', resetTaskTemplateForm);
@@ -12734,13 +12888,15 @@ def list_project_work_item_plan_approvals(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/human-gates/{gate_stage}/approve",
     response_model=PlanningApprovalRecordResponse,
 )
-def approve_project_work_item_plan_gate(
+async def approve_project_work_item_plan_gate(
     project_id: str,
     work_item_id: str,
     plan_id: str,
     gate_stage: str,
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
 ) -> PlanningApprovalRecordResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
@@ -12753,6 +12909,18 @@ def approve_project_work_item_plan_gate(
         )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    try:
+        await continue_work_item_plan_execution_run(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            trigger="human_gate_approved",
+        )
+    except Exception:
+        pass
     return to_planning_approval_record_response(record)
 
 
@@ -12760,12 +12928,14 @@ def approve_project_work_item_plan_gate(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/spec-freeze/approve",
     response_model=PlanningApprovalRecordResponse,
 )
-def approve_project_work_item_plan_spec_freeze(
+async def approve_project_work_item_plan_spec_freeze(
     project_id: str,
     work_item_id: str,
     plan_id: str,
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
 ) -> PlanningApprovalRecordResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
@@ -12780,6 +12950,18 @@ def approve_project_work_item_plan_spec_freeze(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    try:
+        await continue_work_item_plan_execution_run(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            trigger="spec_freeze_approved",
+        )
+    except Exception:
+        pass
     return to_planning_approval_record_response(record)
 
 
@@ -13157,26 +13339,19 @@ async def bulk_start_project_work_item_plan_execution_run(
             selected_task_ids=includable_task_ids,
             start_mode=request.start_mode,
         )
-        result = await start_ready_materialized_work_item_tasks(
+        continuation = await continue_work_item_plan_execution_run(
             project_id=project_id,
             work_item_id=work_item_id,
             plan_id=plan_id,
-            requested_by="api_bulk_execution_run",
             repository=repository,
             settings=settings,
             temporal_client=temporal_client,
-            max_parallel=request.max_parallel,
-            start_mode=request.start_mode,
-            task_ids=requested_task_ids,
+            trigger="api_bulk_execution_run",
         )
-        refreshed = repository.update_work_item_plan_execution_snapshot(
-            work_item_id,
-            plan_id,
-            last_batch_task_ids=[task.task_id for task in result.started],
-            blocked_task_ids=[item.task_id for item in result.blocked],
-            skipped_task_ids=[item.task_id for item in result.skipped],
-        )
-        execution = refreshed or execution
+        if continuation.start_result is None:
+            raise WorkItemPlanConflictError(continuation.reason or "Execution run was not continued")
+        result = continuation.start_result
+        execution = continuation.execution or execution
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except (WorkItemPlanConflictError, StartMaterializedPlanConflictError) as exc:
@@ -14330,6 +14505,78 @@ def delete_task(task_id: str, repository: RepositoryDep) -> Response:
     except TaskDeleteConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post("/projects/{project_id}/tasks/delete", response_model=BatchDeleteTasksResponse)
+def batch_delete_project_tasks(
+    project_id: str,
+    request: BatchDeleteTasksRequest,
+    repository: RepositoryDep,
+) -> BatchDeleteTasksResponse:
+    project = repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    requested_task_ids = list(dict.fromkeys(request.task_ids))
+    deleted_task_ids: list[str] = []
+    failed: list[BatchDeleteTaskFailureResponse] = []
+
+    for task_id in requested_task_ids:
+        task = repository.get_task(task_id)
+        if task is None:
+            failed.append(
+                BatchDeleteTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Task not found",
+                )
+            )
+            continue
+        if task.project_id != project_id:
+            failed.append(
+                BatchDeleteTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_in_project",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Task not found in project",
+                )
+            )
+            continue
+        try:
+            repository.delete_task(task_id)
+        except TaskNotFoundError as exc:
+            failed.append(
+                BatchDeleteTaskFailureResponse(
+                    taskId=task_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message=str(exc),
+                )
+            )
+        except TaskDeleteConflictError as exc:
+            failed.append(
+                BatchDeleteTaskFailureResponse(
+                    taskId=task_id,
+                    code="conflict",
+                    statusCode=status.HTTP_409_CONFLICT,
+                    message=str(exc),
+                )
+            )
+        else:
+            deleted_task_ids.append(task_id)
+
+    return BatchDeleteTasksResponse(
+        projectId=project_id,
+        requestedTaskIds=requested_task_ids,
+        deletedTaskIds=deleted_task_ids,
+        failed=failed,
+        counts=BatchDeleteTasksCountsResponse(
+            requested=len(requested_task_ids),
+            deleted=len(deleted_task_ids),
+            failed=len(failed),
+        ),
+    )
 
 
 @router.post("/projects/{project_id}/tasks/start", response_model=BatchStartTasksResponse)

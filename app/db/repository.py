@@ -5821,6 +5821,48 @@ class TaskRepository:
             ).fetchall()
         return [str(row["id"]) for row in rows]
 
+    def list_active_service_scheduler_execution_runs(
+        self,
+        *,
+        limit: int = 50,
+    ) -> list[MaterializedPlanReadyCandidate]:
+        limit = max(1, min(int(limit), 200))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT work_items.project_id, plans.work_item_id, plans.id AS plan_id, plans.raw_plan_json
+                FROM work_item_plans AS plans
+                JOIN work_items ON work_items.id = plans.work_item_id
+                WHERE plans.status = ?
+                ORDER BY plans.updated_at ASC, plans.id ASC
+                """,
+                (WORK_ITEM_PLAN_STATUS_MATERIALIZED,),
+            ).fetchall()
+        candidates: list[MaterializedPlanReadyCandidate] = []
+        for row in rows:
+            work_item_id = str(row["work_item_id"])
+            plan_id = str(row["plan_id"])
+            raw_plan = _decode_json(row["raw_plan_json"]) or {}
+            execution = _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
+            if execution is None:
+                continue
+            if execution.mode != WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER:
+                continue
+            if execution.status not in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+                continue
+            if not execution.selected_task_ids:
+                continue
+            candidates.append(
+                MaterializedPlanReadyCandidate(
+                    project_id=str(row["project_id"]),
+                    work_item_id=work_item_id,
+                    plan_id=plan_id,
+                )
+            )
+            if len(candidates) >= limit:
+                break
+        return candidates
+
     def list_materialized_plans_with_ready_continuations(
         self,
         *,

@@ -8,6 +8,7 @@ from app.db.connection import open_connection
 from app.db.repository import (
     BACKLOG_STATUS_DEAD_LETTER,
     BACKLOG_STATUS_QUEUED,
+    TASK_STATUS_CREATED,
     TASK_STATUS_DEAD_LETTER,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
@@ -340,6 +341,21 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
         )
     materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
     upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
+    downstream_task_ids = [
+        dependency.downstream_task_id
+        for dependency in materialized.task_dependencies
+        if dependency.upstream_task_id == upstream.task_id
+    ]
+    selected_task_ids = [upstream.task_id, *downstream_task_ids]
+    unselected_task_ids = [task_id for task_id in materialized.task_ids if task_id not in selected_task_ids]
+    repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="service_scheduler",
+        workflow_id=f"service-scheduler-{work_item.id}-{detail.plan.id}",
+        selected_task_ids=selected_task_ids,
+        start_mode="enqueue",
+    )
     repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
     temporal = RecordingTemporalClient()
 
@@ -357,10 +373,16 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
         if repository.get_workflow_start_outbox(link.task_id) is not None
     ]
     assert len(enqueued_links) == 1
+    assert enqueued_links[0].task_id in downstream_task_ids
     outbox = repository.get_workflow_start_outbox(enqueued_links[0].task_id)
     assert outbox is not None
     assert outbox.status == WORKFLOW_START_OUTBOX_PENDING
     assert repository.get_task(enqueued_links[0].task_id).status == TASK_STATUS_QUEUED
+    for task_id in unselected_task_ids:
+        task = repository.get_task(task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(task_id) is None
 
 
 @pytest.mark.asyncio

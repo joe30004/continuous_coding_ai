@@ -994,6 +994,7 @@ class TaskSummary(BaseModel):
     title: str
     status: str
     workflow_id: str | None
+    workflow_run_id: str | None
     workflow_definition_id: str | None
     workflow_definition_version: str | None
     workflow_definition_sha256: str | None
@@ -1197,6 +1198,47 @@ class BatchStartTasksResponse(BaseModel):
     failed: list[BatchStartTaskFailureResponse] = Field(default_factory=list)
     counts: BatchStartTasksCountsResponse
     dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class BatchDeleteTasksRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_ids: list[str] = Field(min_length=1, max_length=100)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_aliases(cls, data: object) -> object:
+        if isinstance(data, dict):
+            normalized = dict(data)
+            if "taskIds" in normalized and "task_ids" not in normalized:
+                normalized["task_ids"] = normalized["taskIds"]
+            return normalized
+        return data
+
+
+class BatchDeleteTaskFailureResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    code: str
+    status_code: int = Field(alias="statusCode")
+    message: str
+
+
+class BatchDeleteTasksCountsResponse(BaseModel):
+    requested: int
+    deleted: int
+    failed: int
+
+
+class BatchDeleteTasksResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    project_id: str = Field(alias="projectId")
+    requested_task_ids: list[str] = Field(alias="requestedTaskIds")
+    deleted_task_ids: list[str] = Field(alias="deletedTaskIds")
+    failed: list[BatchDeleteTaskFailureResponse] = Field(default_factory=list)
+    counts: BatchDeleteTasksCountsResponse
 
 
 class TemplateTaskStartResponse(BaseModel):

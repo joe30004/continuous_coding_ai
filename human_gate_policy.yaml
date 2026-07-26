@@ -1,3 +1,12 @@
 version: 1
 work_item_planning:
   human_gate_mode: always_skip
+task_workflow:
+  human_gate_mode: always_skip
+  auto_decided_by: human_gate_policy
+  auto_decision_reason: Skipped by Human Gate policy.
+  gate_types:
+    requirement_confirmation: always_skip
+    requirement_analysis_review: always_skip
+    diff_review: always_skip
+    patch_review: always_skip

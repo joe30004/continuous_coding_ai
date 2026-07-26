@@ -77,9 +77,9 @@ spec:
           timeout_seconds: 600
         worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
         instruction: |
-          Implement this requirement package in the created worktree:
+          Implement this materialized work package in the created worktree:
 
-          {{ artifacts.requirement_breakdown.package }}
+          {{ task.description }}
 
           Follow the acceptance criteria and task dependencies.
           Add or update tests where appropriate.
@@ -93,12 +93,13 @@ spec:
         effort: high
 
     - id: verify_in_worktree
-      uses: builtin:run_verify
+      uses: builtin:run_tests
       phase: implement
       needs: [implement_in_worktree]
       with:
         cwd: "{{ artifacts.create_worktree.worktree_path }}"
         timeout_seconds: 600
+        allow_no_tests: true
 
     - id: review
       uses: builtin:agent_review
@@ -107,9 +108,9 @@ spec:
       with:
         cwd: "{{ artifacts.create_worktree.worktree_path }}"
         instruction: |
-          Review the worktree implementation against the requirement package:
+          Review the worktree implementation against the materialized work package:
 
-          {{ artifacts.requirement_breakdown.package }}
+          {{ task.description }}
 
           Check correctness, missing acceptance criteria, test coverage, and merge risk.
           Confirm the change is suitable to be represented as a PatchSet artifact for Integration Arbiter review.

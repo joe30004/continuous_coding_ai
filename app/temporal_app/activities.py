@@ -8,6 +8,7 @@ from temporalio import activity
 from app.config import get_settings
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
+    APPROVAL_STATUS_PENDING,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     FULL_VERIFICATION_STATUS_FAILED,
     FULL_VERIFICATION_STATUS_PASSED,
@@ -16,6 +17,7 @@ from app.db.repository import (
     INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
     INTEGRATION_RUN_STATUS_PASSED,
     INTEGRATION_RUN_STATUS_RUNNING,
+    NODE_RUN_FAILED,
     PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
     PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
     PATCH_APPLY_ATTEMPT_STATUS_REJECTED,
@@ -67,10 +69,8 @@ from app.platform_nodes.runtime_limits import (
     allows_materialized_work_item_auto_execution,
     resolve_runtime_limits,
 )
-from app.services.materialized_dag_scheduler import (
-    select_ready_materialized_work_item_tasks,
-    start_ready_materialized_work_item_tasks,
-)
+from app.services.execution_run_continuation import continue_execution_runs_for_task
+from app.services.materialized_dag_scheduler import select_ready_materialized_work_item_tasks
 from app.services.patch_queue import build_integration_arbiter_report
 from app.work_item_human_gate_config import (
     resolve_human_gate_policy_config,
@@ -1411,6 +1411,11 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
             "Released resource locks",
             {"released_count": released_count, "reason": reason, "locks": locks},
         )
+        continuation = await _enqueue_materialized_plan_continuations_for_task(
+            repository,
+            task_id,
+            trigger="resource_lock_released",
+        )
     except Exception as exc:
         log_exception(
             logger,
@@ -1427,7 +1432,7 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
         released_count=released_count,
         duration_ms=_duration_ms(started_at),
     )
-    return {"released_count": released_count, "reason": reason, "locks": locks}
+    return {"released_count": released_count, "reason": reason, "locks": locks, "continuation": continuation}
 
 
 def _run_task_graph_for_workflow_run(
@@ -2206,9 +2211,9 @@ def _latest_human_gate_artifact(repository: TaskRepository, workflow_run_id: str
     return human_gate_artifacts[-1] if human_gate_artifacts else None
 
 
-def _auto_human_gate_decision_payload(approval_request) -> dict | None:
+def _human_gate_decision_payload(approval_request) -> dict | None:
     metadata = approval_request.metadata or {}
-    if approval_request.status != APPROVAL_STATUS_APPROVED or metadata.get("auto_decided") is not True:
+    if approval_request.status == APPROVAL_STATUS_PENDING:
         return None
     return {
         "type": "human_gate_decision",
@@ -2218,7 +2223,7 @@ def _auto_human_gate_decision_payload(approval_request) -> dict | None:
         "action": approval_request.status,
         "reason": approval_request.decision_reason,
         "decided_by": approval_request.approved_by,
-        "auto_decided": True,
+        "auto_decided": metadata.get("auto_decided") is True,
     }
 
 
@@ -2333,13 +2338,24 @@ async def complete_pipeline_step(result: dict) -> dict:
                 "artifact_id": artifact.id,
                 "node_id": (artifact.payload or {}).get("node_id"),
             }
-            auto_decision = _auto_human_gate_decision_payload(approval_request)
-            if auto_decision is not None:
-                human_gate["auto_decision"] = auto_decision
+            decision = _human_gate_decision_payload(approval_request)
+            if decision is not None:
+                human_gate["auto_decision"] = decision
+                auto_decided = decision.get("auto_decided") is True
+                event_type = (
+                    "PIPELINE_STEP_HUMAN_GATE_AUTO_APPROVED"
+                    if auto_decided
+                    else "PIPELINE_STEP_HUMAN_GATE_ALREADY_DECIDED"
+                )
+                message = (
+                    "Pipeline step human gate auto-approved"
+                    if auto_decided
+                    else "Pipeline step human gate already decided"
+                )
                 repository.append_event(
                     task_id,
-                    "PIPELINE_STEP_HUMAN_GATE_AUTO_APPROVED",
-                    f"Pipeline step human gate auto-approved: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}",
+                    event_type,
+                    f"{message}: {workflow_run.pipeline_step_name or workflow_run.pipeline_step_order}",
                     {
                         "workflow_run_id": workflow_run_id,
                         "pipeline_step_order": workflow_run.pipeline_step_order,
@@ -2348,8 +2364,10 @@ async def complete_pipeline_step(result: dict) -> dict:
                         "artifact_id": artifact.id,
                         "approval_request_id": approval_request.id,
                         "gate_type": human_gate["gate_type"],
+                        "approval_status": approval_request.status,
+                        "auto_decided": auto_decided,
                     },
-                    idempotency_key=f"human-gate-auto-approved:{workflow_run_id}:{artifact.id}:{approval_request.id}",
+                    idempotency_key=f"human-gate-decision-available:{workflow_run_id}:{artifact.id}:{approval_request.id}:{approval_request.status}",
                 )
             else:
                 repository.update_task_status(task_id, TASK_STATUS_WAITING_FOR_APPROVAL)
@@ -2455,7 +2473,12 @@ async def resolve_human_gate_decision(task_id: str, human_gate: dict, decision: 
             result,
             idempotency_key=f"human-gate-approved:{approval_request_id}",
         )
-        return {**result, "continue": True}
+        continuation = await _enqueue_materialized_plan_continuations_for_task(
+            repository,
+            task_id,
+            trigger="human_gate_approved",
+        )
+        return {**result, "continue": True, "continuation": continuation}
 
     repository.update_task_status(task_id, TASK_STATUS_NEEDS_HUMAN)
     repository.mark_workflow_run_needs_human(workflow_run_id, {"human_gate": result})
@@ -2473,80 +2496,64 @@ async def resolve_human_gate_decision(task_id: str, human_gate: dict, decision: 
         result,
         idempotency_key=f"human-gate-needs-human:{approval_request_id}",
     )
-    return {**result, "continue": False, "status": TASK_STATUS_NEEDS_HUMAN}
+    continuation = await _enqueue_materialized_plan_continuations_for_task(
+        repository,
+        task_id,
+        trigger="human_gate_needs_human",
+    )
+    return {**result, "continue": False, "status": TASK_STATUS_NEEDS_HUMAN, "continuation": continuation}
 
 
 async def _enqueue_materialized_plan_continuations_for_task(
     repository: TaskRepository,
     task_id: str,
+    *,
+    trigger: str = "auto_continuation",
 ) -> dict[str, Any]:
-    links = repository.list_materialized_task_links_for_task(task_id)
-    plan_keys: list[tuple[str, str, str]] = []
-    seen: set[tuple[str, str, str]] = set()
-    for link in links:
-        work_item = repository.get_work_item(link.work_item_id)
-        if work_item is None:
-            continue
-        key = (work_item.project_id, link.work_item_id, link.plan_id)
-        if key in seen:
-            continue
-        seen.add(key)
-        plan_keys.append(key)
-    if not plan_keys:
-        return {"plan_count": 0, "enqueued_task_ids": [], "errors": []}
+    try:
+        links = repository.list_materialized_task_links_for_task(task_id)
+    except Exception as exc:  # noqa: BLE001 - continuation must not undo the triggering state change.
+        return {"plan_count": 0, "triggered_plan_count": 0, "enqueued_task_ids": [], "errors": [str(exc)]}
+    if not links:
+        return {"plan_count": 0, "triggered_plan_count": 0, "enqueued_task_ids": [], "errors": []}
 
-    settings = get_settings()
-    runtime_limits = resolve_runtime_limits(settings)
-    if not allows_materialized_work_item_auto_execution(runtime_limits):
-        return {
-            "plan_count": len(plan_keys),
-            "enqueued_task_ids": [],
-            "errors": [],
-            "skipped": "task_auto_execution_disabled",
-        }
+    try:
+        settings = get_settings()
+        runtime_limits = resolve_runtime_limits(settings)
+        if not allows_materialized_work_item_auto_execution(runtime_limits):
+            return {
+                "plan_count": len({(link.work_item_id, link.plan_id) for link in links}),
+                "triggered_plan_count": 0,
+                "enqueued_task_ids": [],
+                "errors": [],
+                "skipped": "task_auto_execution_disabled",
+            }
 
-    enqueued_task_ids: list[str] = []
-    errors: list[str] = []
-    for project_id, work_item_id, plan_id in plan_keys:
-        if repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
-            continue
-        context = repository.get_work_item_execution_context(work_item_id, plan_id)
-        downstream_task_ids = [] if context is None else [
-            dependency.downstream_task_id
-            for dependency in context.task_dependencies
-            if dependency.upstream_task_id == task_id
-        ]
-        if not downstream_task_ids:
-            continue
-        try:
-            result = await start_ready_materialized_work_item_tasks(
-                project_id=project_id,
-                work_item_id=work_item_id,
-                plan_id=plan_id,
-                requested_by="auto_continuation",
-                repository=repository,
-                settings=settings,
-                temporal_client=None,
-                start_mode="enqueue",
-                task_ids=downstream_task_ids,
-            )
-        except Exception as exc:  # noqa: BLE001 - continuation must not undo task finalization.
-            errors.append(f"{work_item_id}:{plan_id}:{exc}")
-            continue
-        enqueued_task_ids.extend(started.task_id for started in result.started)
-    payload = {
-        "plan_count": len(plan_keys),
-        "enqueued_task_ids": enqueued_task_ids,
-        "errors": errors,
-    }
-    if enqueued_task_ids or errors:
-        repository.append_event(
-            task_id,
-            "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED",
-            "Materialized plan continuation evaluated after task success",
-            payload,
-            idempotency_key=f"materialized-continuation:{task_id}:{','.join(enqueued_task_ids) or 'none'}",
+        payload = await continue_execution_runs_for_task(
+            task_id=task_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=None,
+            trigger=trigger,
         )
+    except Exception as exc:  # noqa: BLE001 - continuation must not undo the triggering state change.
+        payload = {
+            "plan_count": len({(link.work_item_id, link.plan_id) for link in links}),
+            "triggered_plan_count": 0,
+            "enqueued_task_ids": [],
+            "errors": [str(exc)],
+        }
+    if payload.get("enqueued_task_ids") or payload.get("errors"):
+        try:
+            repository.append_event(
+                task_id,
+                "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED",
+                "Materialized plan execution run continuation evaluated",
+                payload,
+                idempotency_key=f"materialized-continuation:{task_id}:{','.join(payload.get('enqueued_task_ids') or []) or 'none'}",
+            )
+        except Exception as exc:  # noqa: BLE001 - event logging must not undo the triggering state change.
+            payload.setdefault("errors", []).append(str(exc))
     return payload
 
 
@@ -2579,7 +2586,11 @@ async def finalize_pipeline_task(task_id: str, results: list[dict]) -> dict:
             "Pipeline task completed successfully",
             event_payload,
         )
-        continuation = await _enqueue_materialized_plan_continuations_for_task(repository, task_id)
+        continuation = await _enqueue_materialized_plan_continuations_for_task(
+            repository,
+            task_id,
+            trigger="pipeline_task_succeeded",
+        )
         finalized = {
             "task_id": task_id,
             "status": TASK_STATUS_SUCCEEDED,
@@ -2649,20 +2660,29 @@ async def finalize_task(result: dict) -> dict:
                 "artifact_id": artifact.id,
                 "node_id": (artifact.payload or {}).get("node_id"),
             }
-            auto_decision = _auto_human_gate_decision_payload(approval_request)
-            if auto_decision is not None:
-                human_gate["auto_decision"] = auto_decision
+            decision = _human_gate_decision_payload(approval_request)
+            if decision is not None:
+                human_gate["auto_decision"] = decision
+                auto_decided = decision.get("auto_decided") is True
+                event_type = "TASK_HUMAN_GATE_AUTO_APPROVED" if auto_decided else "TASK_HUMAN_GATE_ALREADY_DECIDED"
+                message = (
+                    "Task workflow human gate auto-approved"
+                    if auto_decided
+                    else "Task workflow human gate already decided"
+                )
                 repository.append_event(
                     task_id,
-                    "TASK_HUMAN_GATE_AUTO_APPROVED",
-                    "Task workflow human gate auto-approved",
+                    event_type,
+                    message,
                     {
                         "workflow_run_id": workflow_run.id,
                         "artifact_id": artifact.id,
                         "approval_request_id": approval_request.id,
                         "gate_type": human_gate["gate_type"],
+                        "approval_status": approval_request.status,
+                        "auto_decided": auto_decided,
                     },
-                    idempotency_key=f"human-gate-auto-approved:{workflow_run.id}:{artifact.id}:{approval_request.id}",
+                    idempotency_key=f"human-gate-decision-available:{workflow_run.id}:{artifact.id}:{approval_request.id}:{approval_request.status}",
                 )
             else:
                 repository.update_task_status(task_id, TASK_STATUS_WAITING_FOR_APPROVAL)
@@ -2701,7 +2721,11 @@ async def finalize_task(result: dict) -> dict:
                 "Task workflow completed successfully",
                 {"artifact_count": result.get("artifact_count", 0)},
             )
-            continuation = await _enqueue_materialized_plan_continuations_for_task(repository, task_id)
+            continuation = await _enqueue_materialized_plan_continuations_for_task(
+                repository,
+                task_id,
+                trigger="task_succeeded",
+            )
             finalized_result = {**result, "continuation": continuation}
         else:
             repository.update_task_status(task_id, TASK_STATUS_FAILED)
@@ -2719,7 +2743,12 @@ async def finalize_task(result: dict) -> dict:
                 "Task graph returned a failed status",
                 result,
             )
-            finalized_result = result
+            continuation = await _enqueue_materialized_plan_continuations_for_task(
+                repository,
+                task_id,
+                trigger="task_failed",
+            )
+            finalized_result = {**result, "continuation": continuation}
     except Exception as exc:
         log_exception(
             logger,
@@ -2793,6 +2822,71 @@ async def mark_task_blocked_by_resource_lock(task_id: str, conflict_payload: dic
     }
 
 
+def _task_failure_reason_from_error(error: dict | None) -> str | None:
+    if not isinstance(error, dict):
+        return None
+    reason = error.get("reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason.strip()
+    message = error.get("error")
+    if isinstance(message, str) and message.strip():
+        error_type = error.get("error_type")
+        if isinstance(error_type, str) and error_type.strip():
+            return f"{error_type.strip()}: {message.strip()}"
+        return message.strip()
+    return None
+
+
+def _graph_failure_reason_from_event(event) -> str | None:
+    if event.type != "GRAPH_STEP_FAILED":
+        return None
+    payload = event.payload or {}
+    message = payload.get("error") or event.message
+    if not isinstance(message, str) or not message.strip():
+        return None
+    prefix = payload.get("error_type")
+    stage = payload.get("stage") or "Graph step"
+    reason = f"{prefix}: {message.strip()}" if isinstance(prefix, str) and prefix.strip() else message.strip()
+    return f"{stage} failed: {reason}"
+
+
+def _is_generic_temporal_failure_reason(reason: str) -> bool:
+    normalized = " ".join(reason.strip().lower().split())
+    return normalized in {
+        "activity task failed",
+        "task failed: activity task failed",
+    }
+
+
+def _specific_failure_reason_from_detail(detail) -> str | None:
+    for event in reversed(detail.events):
+        reason = _graph_failure_reason_from_event(event)
+        if reason:
+            return reason
+    for node_run in reversed(detail.workflow_node_runs):
+        if node_run.status != NODE_RUN_FAILED:
+            continue
+        reason = _task_failure_reason_from_error(node_run.error)
+        if reason:
+            return reason
+    for workflow_run in reversed(detail.workflow_runs):
+        if workflow_run.status != WORKFLOW_RUN_FAILED:
+            continue
+        reason = _task_failure_reason_from_error(workflow_run.error)
+        if reason and not _is_generic_temporal_failure_reason(reason):
+            return reason
+    return None
+
+
+def _effective_task_failure_reason(repository: TaskRepository, task_id: str, reason: str) -> str:
+    if not _is_generic_temporal_failure_reason(reason):
+        return reason
+    detail = repository.get_task_detail(task_id)
+    if detail is None:
+        return reason
+    return _specific_failure_reason_from_detail(detail) or reason
+
+
 @activity.defn
 async def mark_task_failed(task_id: str, reason: str) -> None:
     started_at = time.monotonic()
@@ -2800,17 +2894,23 @@ async def mark_task_failed(task_id: str, reason: str) -> None:
     try:
         repository = TaskRepository()
         _require_task(repository, task_id)
+        effective_reason = _effective_task_failure_reason(repository, task_id, reason)
         repository.update_task_status(task_id, TASK_STATUS_FAILED)
         workflow_run = repository.get_latest_workflow_run_for_task(task_id)
         if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
-            repository.fail_workflow_run(workflow_run.id, {"reason": reason})
+            repository.fail_workflow_run(workflow_run.id, {"reason": effective_reason})
         repository.fail_backlog_item_for_task(
             task_id,
-            reason=reason,
-            error={"reason": reason},
+            reason=effective_reason,
+            error={"reason": effective_reason},
             workflow_run_id=workflow_run.id if workflow_run else None,
         )
-        repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": reason})
+        repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": effective_reason})
+        await _enqueue_materialized_plan_continuations_for_task(
+            repository,
+            task_id,
+            trigger="task_failed",
+        )
     except Exception as exc:
         log_exception(
             logger,

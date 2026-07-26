@@ -27,6 +27,7 @@ from app.platform_nodes.runtime_limits import (
     allows_materialized_work_item_auto_execution,
     resolve_runtime_limits,
 )
+from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
 from app.temporal_app.workflows import TaskWorkflow
 
@@ -331,11 +332,37 @@ async def reconcile_once(
 
     if auto_execution_enabled:
         try:
+            execution_run_candidates = repository.list_active_service_scheduler_execution_runs(limit=50)
+        except Exception as exc:  # noqa: BLE001 - skip execution-run recovery this iteration only.
+            execution_run_candidates = []
+            errors.append(f"Execution run continuation candidate listing failed: {exc}")
+        for candidate in execution_run_candidates:
+            continuation_plans_scanned += 1
+            try:
+                result = await continue_work_item_plan_execution_run(
+                    project_id=candidate.project_id,
+                    work_item_id=candidate.work_item_id,
+                    plan_id=candidate.plan_id,
+                    repository=repository,
+                    settings=settings,
+                    temporal_client=temporal_client,
+                    trigger="reconciler",
+                )
+                continuations_enqueued += len(result.started_task_ids or [])
+            except Exception as exc:  # noqa: BLE001 - missed-trigger recovery must isolate per-plan failures.
+                errors.append(
+                    f"Execution run continuation failed for {candidate.work_item_id}:{candidate.plan_id}: {exc}"
+                )
+
+        try:
             candidates = repository.list_materialized_plans_with_ready_continuations(limit=50)
         except Exception as exc:  # noqa: BLE001 - skip continuation recovery this iteration only.
             candidates = []
             errors.append(f"Continuation candidate listing failed: {exc}")
+        execution_run_keys = {(candidate.work_item_id, candidate.plan_id) for candidate in execution_run_candidates}
         for candidate in candidates:
+            if (candidate.work_item_id, candidate.plan_id) in execution_run_keys:
+                continue
             continuation_plans_scanned += 1
             try:
                 if repository.is_work_item_plan_parent_execution_active(candidate.work_item_id, candidate.plan_id):

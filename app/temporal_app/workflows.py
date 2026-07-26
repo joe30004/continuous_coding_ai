@@ -67,11 +67,12 @@ class TaskWorkflow:
     async def _wait_for_human_gate_decision(self, task_id: str, plan: dict, approval_request_id: str) -> dict:
         interval = _lock_heartbeat_interval_from_plan(plan)
         while approval_request_id not in self._human_gate_decisions:
-            ready = await workflow.wait_condition(
-                lambda approval_request_id=approval_request_id: approval_request_id in self._human_gate_decisions,
-                timeout=interval,
-            )
-            if not ready:
+            try:
+                await workflow.wait_condition(
+                    lambda approval_request_id=approval_request_id: approval_request_id in self._human_gate_decisions,
+                    timeout=interval,
+                )
+            except asyncio.TimeoutError:
                 await self._heartbeat_locks(task_id, plan, "human_gate_wait")
         return self._human_gate_decisions.pop(approval_request_id)
 

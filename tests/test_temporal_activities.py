@@ -8,8 +8,10 @@ from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_PENDING,
+    APPROVAL_STATUS_REJECTED,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_CREATED,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_QUEUED,
@@ -391,6 +393,16 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
         for dependency in materialized.task_dependencies
         if dependency.upstream_task_id == upstream.task_id
     ]
+    selected_task_ids = [upstream.task_id, *downstream_task_ids]
+    unselected_task_ids = [task_id for task_id in materialized.task_ids if task_id not in selected_task_ids]
+    repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="service_scheduler",
+        workflow_id=f"service-scheduler-{work_item.id}-{detail.plan.id}",
+        selected_task_ids=selected_task_ids,
+        start_mode="enqueue",
+    )
     patch_activity_repository(monkeypatch, sqlite_path)
 
     result = await activities.finalize_task(
@@ -403,6 +415,14 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
     for task_id in enqueued_task_ids:
         assert repository.get_task(task_id).status == TASK_STATUS_QUEUED
         assert repository.get_workflow_start_outbox(task_id) is not None
+    for task_id in unselected_task_ids:
+        task = repository.get_task(task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(task_id) is None
+    execution = repository.get_work_item_plan_execution_run(work_item.id, detail.plan.id)
+    assert execution is not None
+    assert execution.selected_task_ids == selected_task_ids
     events = repository.get_task_detail(upstream.task_id).events
     assert events[-1].type == "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED"
 
@@ -841,6 +861,44 @@ async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypat
     assert detail.events[-1].type == "TASK_FAILED"
     assert detail.events[-1].payload == {"reason": "boom"}
 
+
+async def test_mark_task_failed_uses_specific_graph_failure_for_generic_temporal_reason(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.append_event(
+        task.id,
+        "GRAPH_STEP_FAILED",
+        "Graph step failed: EXPLORE",
+        {
+            "stage": "EXPLORE",
+            "error_type": "RuntimeError",
+            "error": "explore failed",
+        },
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task failed")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    expected_reason = "EXPLORE failed: RuntimeError: explore failed"
+    assert detail.events[-1].type == "TASK_FAILED"
+    assert detail.events[-1].payload == {"reason": expected_reason}
+    assert repository.get_workflow_run(workflow_run.id).error == {"reason": expected_reason}
+
+
+async def test_mark_task_failed_preserves_generic_temporal_reason_without_specific_failure(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task failed")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-1].type == "TASK_FAILED"
+    assert detail.events[-1].payload == {"reason": "Activity task failed"}
 
 async def test_mark_task_running_missing_task_raises_value_error(sqlite_path, monkeypatch):
     patch_activity_repository(monkeypatch, sqlite_path)
@@ -1679,6 +1737,7 @@ async def test_complete_pipeline_step_creates_human_gate_approval(sqlite_path, m
     )
 
     assert result["human_gate"]["gate_type"] == "design_review"
+    assert "auto_decision" not in result["human_gate"]
     assert retry_result["human_gate"]["approval_request_id"] == result["human_gate"]["approval_request_id"]
     detail = repository.get_task_detail(task.id)
     assert detail is not None
@@ -1820,6 +1879,170 @@ async def test_complete_pipeline_step_creates_manual_intervention_gate(sqlite_pa
     ]
 
 
+async def test_complete_pipeline_step_uses_existing_approved_human_gate_decision(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Review diff",
+        pipeline_steps=[
+            {
+                "step_key": "diff_review",
+                "step_name": "Diff review",
+                "workflow_id": "diff_review_with_human_gate",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_human_gate_policy_config",
+        lambda settings=None: HumanGatePolicyConfig.model_validate(
+            {"task_workflow": {"human_gate_mode": "always_require"}}
+        ),
+    )
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认代码变更",
+        stage="PLAN",
+        payload={
+            "gate_type": "diff_review",
+            "title": "确认代码变更",
+            "prompt": "请审核本次代码变更和测试结果，确认是否允许创建 PR。",
+            "risk_level": "high",
+            "node_id": "diff_review_gate",
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        started["workflow_run_id"],
+    ).record_artifact_completed(artifact)
+    waiting = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+    approval_request_id = waiting["human_gate"]["approval_request_id"]
+    repository.approve_approval_request(
+        approval_request_id,
+        approved_by="ui",
+        reason="Looks good.",
+    )
+
+    decided = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+    decision_result = await activities.resolve_human_gate_decision(
+        task.id,
+        decided["human_gate"],
+        decided["human_gate"]["auto_decision"],
+    )
+
+    decision = decided["human_gate"]["auto_decision"]
+    assert decision["action"] == APPROVAL_STATUS_APPROVED
+    assert decision["decided_by"] == "ui"
+    assert decision["reason"] == "Looks good."
+    assert decision["auto_decided"] is False
+    assert decision_result["continue"] is True
+    assert repository.get_task(task.id).status == TASK_STATUS_RUNNING
+    assert repository.get_workflow_run(started["workflow_run_id"]).status == WORKFLOW_RUN_RUNNING
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-2].type == "PIPELINE_STEP_HUMAN_GATE_ALREADY_DECIDED"
+    assert detail.events[-1].type == "HUMAN_GATE_APPROVED"
+
+
+async def test_complete_pipeline_step_uses_existing_changes_requested_human_gate_decision(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline",
+        "Review diff",
+        pipeline_steps=[
+            {
+                "step_key": "diff_review",
+                "step_name": "Diff review",
+                "workflow_id": "diff_review_with_human_gate",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_human_gate_policy_config",
+        lambda settings=None: HumanGatePolicyConfig.model_validate(
+            {"task_workflow": {"human_gate_mode": "always_require"}}
+        ),
+    )
+    started = await activities.start_pipeline_step(task.id, 1, [])
+    artifact = graph_artifact(
+        artifact_type="HUMAN_GATE_REQUEST",
+        name="确认代码变更",
+        stage="PLAN",
+        payload={
+            "gate_type": "diff_review",
+            "title": "确认代码变更",
+            "prompt": "请审核本次代码变更和测试结果，确认是否允许创建 PR。",
+            "risk_level": "high",
+            "node_id": "diff_review_gate",
+        },
+    )
+    activities.GraphProgressRecorder(
+        repository,
+        task.id,
+        started["workflow_run_id"],
+    ).record_artifact_completed(artifact)
+    waiting = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+    approval_request_id = waiting["human_gate"]["approval_request_id"]
+    repository.request_changes_approval_request(
+        approval_request_id,
+        requested_by="reviewer",
+        reason="Please revise.",
+    )
+
+    decided = await activities.complete_pipeline_step(
+        {
+            "task_id": task.id,
+            "workflow_run_id": started["workflow_run_id"],
+            "status": TASK_STATUS_WAITING_FOR_APPROVAL,
+            "artifact_count": 1,
+        }
+    )
+    decision_result = await activities.resolve_human_gate_decision(
+        task.id,
+        decided["human_gate"],
+        decided["human_gate"]["auto_decision"],
+    )
+
+    decision = decided["human_gate"]["auto_decision"]
+    assert decision["action"] == APPROVAL_STATUS_CHANGES_REQUESTED
+    assert decision["decided_by"] == "reviewer"
+    assert decision["reason"] == "Please revise."
+    assert decision["auto_decided"] is False
+    assert decision_result["continue"] is False
+    assert repository.get_task(task.id).status == TASK_STATUS_NEEDS_HUMAN
+    assert repository.get_workflow_run(started["workflow_run_id"]).status == WORKFLOW_RUN_NEEDS_HUMAN
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-2].type == "PIPELINE_STEP_HUMAN_GATE_ALREADY_DECIDED"
+    assert detail.events[-1].type == "HUMAN_GATE_NEEDS_HUMAN"
+
+
 async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task(
@@ -1864,6 +2087,17 @@ async def test_resolve_human_gate_decision_updates_task_status(sqlite_path, monk
     assert changes["continue"] is False
     assert repository.get_task(task.id).status == TASK_STATUS_NEEDS_HUMAN
     assert repository.get_workflow_run(second.id).status == WORKFLOW_RUN_NEEDS_HUMAN
+
+    third = repository.create_workflow_run_for_task_step(task_id=task.id, step_order=1, input={}, status=WORKFLOW_RUN_RUNNING)
+    rejected = await activities.resolve_human_gate_decision(
+        task.id,
+        {"approval_request_id": "approval-3", "workflow_run_id": third.id},
+        {"action": APPROVAL_STATUS_REJECTED, "reason": "stop"},
+    )
+
+    assert rejected["continue"] is False
+    assert repository.get_task(task.id).status == TASK_STATUS_NEEDS_HUMAN
+    assert repository.get_workflow_run(third.id).status == WORKFLOW_RUN_NEEDS_HUMAN
 
 
 async def test_finalize_pipeline_task_references_latest_delivery_report(sqlite_path, monkeypatch):

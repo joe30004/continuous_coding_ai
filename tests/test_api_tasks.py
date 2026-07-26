@@ -2657,14 +2657,21 @@ def test_ui_prototype_renders(sqlite_path):
     assert "item.addEventListener('keydown'" in response.text
     assert "<button type=\"button\" class=\"task-card" not in response.text
     assert "batch-start-selected-tasks" in response.text
+    assert "batch-delete-selected-tasks" in response.text
     assert "select-visible-created-tasks" in response.text
     assert "clear-selected-tasks" in response.text
     assert "startSelectedTasks" in response.text
+    assert "deleteSelectedTasks" in response.text
     assert "batchStartedTaskIds" in response.text
     assert "batchFailurePreview" in response.text
     assert "batchHasDependencyFailures" in response.text
+    assert "batchDeletedTaskIds" in response.text
+    assert "batchDeleteFailurePreview" in response.text
+    assert "data-task-delete" in response.text
+    assert "data-task-delete-id" in response.text
     assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”" in response.text
     assert "/projects/${state.selectedProjectId}/tasks/start" in response.text
+    assert "/projects/${state.selectedProjectId}/tasks/delete" in response.text
     assert "taskIds" in response.text
     assert "dryRun: true" in response.text
     assert "暂不可启动任务" in response.text
@@ -3085,6 +3092,70 @@ def test_ui_work_item_text_uses_readable_rich_text_renderer(sqlite_path):
     assert "white-space: normal;" in response.text
     assert "<div class=\"workflow-table-description workflow-table-clamp work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in response.text
     assert "<div class=\"work-item-rich-text\">${renderDisplayText(step.description)}</div>" in response.text
+
+
+def test_ui_embedded_script_prefers_specific_failure_reason(sqlite_path, tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required to evaluate the embedded UI script")
+    client = build_client(sqlite_path)
+
+    response = client.get("/ui")
+
+    assert response.status_code == 200
+    script_match = re.search(r"<script>(?P<script>.*?)</script>", response.text, flags=re.S)
+    assert script_match is not None
+    helper_match = re.search(
+        r"(?P<script>function errorReason\(error\).*?)\n    function eventSummary\(event\)",
+        script_match.group("script"),
+        flags=re.S,
+    )
+    assert helper_match is not None
+    harness = """
+function eventStage(event) {
+  return event.payload?.stage || event.payload?.graph_stage || event.payload?.step || null;
+}
+"""
+    assertions = """
+const graphThenGeneric = failureReasonFromDetail({
+  events: [
+    { type: 'GRAPH_STEP_FAILED', message: 'Graph step failed: EXPLORE', payload: { stage: 'EXPLORE', error_type: 'RuntimeError', error: 'explore failed' } },
+    { type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } },
+  ],
+  workflow_runs: [],
+  workflow_node_runs: [],
+});
+if (graphThenGeneric !== 'EXPLORE failed: RuntimeError: explore failed') {
+  throw new Error(`unexpected graph reason: ${graphThenGeneric}`);
+}
+const nodeThenGeneric = failureReasonFromDetail({
+  events: [{ type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } }],
+  workflow_runs: [],
+  workflow_node_runs: [
+    { status: 'FAILED', node_id: 'agent', error: { error_type: 'RuntimeError', error: 'agent crashed' } },
+  ],
+});
+if (nodeThenGeneric !== 'agent failed: RuntimeError: agent crashed') {
+  throw new Error(`unexpected node reason: ${nodeThenGeneric}`);
+}
+const genericOnly = failureReasonFromDetail({
+  events: [{ type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } }],
+  workflow_runs: [],
+  workflow_node_runs: [],
+});
+if (genericOnly !== 'Task failed: Activity task failed') {
+  throw new Error(`unexpected generic reason: ${genericOnly}`);
+}
+"""
+    script_path = tmp_path / "ui-failure-reason.js"
+    script_path.write_text(harness + helper_match.group("script") + assertions, encoding="utf-8")
+    result = subprocess.run(
+        [node, str(script_path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_ui_embedded_script_is_valid_javascript(sqlite_path, tmp_path):
@@ -4004,6 +4075,153 @@ def test_project_tasks_batch_start_empty_task_ids_returns_422(sqlite_path):
     )
 
     assert response.status_code == 422
+
+
+
+def test_project_tasks_batch_delete_deletes_selected_created_tasks(sqlite_path):
+    client = build_client(sqlite_path)
+    project, first = create_project_task(client, title="Delete Batch One")
+    second_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Delete Batch Two", "description": "Second selected task"},
+    )
+    assert second_response.status_code == 201
+    second = second_response.json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/delete",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["projectId"] == project["id"]
+    assert body["requestedTaskIds"] == [first["id"], second["id"]]
+    assert body["deletedTaskIds"] == [first["id"], second["id"]]
+    assert body["failed"] == []
+    assert body["counts"] == {"requested": 2, "deleted": 2, "failed": 0}
+    assert TaskRepository(sqlite_path).get_task(first["id"]) is None
+    assert TaskRepository(sqlite_path).get_task(second["id"]) is None
+
+
+
+def test_project_tasks_batch_delete_reports_partial_conflicts(sqlite_path):
+    client = build_client(sqlite_path)
+    project, first = create_project_task(client, title="Delete Partial")
+    second_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Already queued", "description": "Cannot delete after start"},
+    )
+    assert second_response.status_code == 201
+    second = second_response.json()
+    TaskRepository(sqlite_path).update_task_status(second["id"], TASK_STATUS_QUEUED)
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/delete",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deletedTaskIds"] == [first["id"]]
+    assert body["counts"] == {"requested": 2, "deleted": 1, "failed": 1}
+    assert body["failed"] == [
+        {
+            "taskId": second["id"],
+            "code": "conflict",
+            "statusCode": 409,
+            "message": "Only CREATED tasks with no workflow execution can be deleted",
+        }
+    ]
+    assert TaskRepository(sqlite_path).get_task(first["id"]) is None
+    assert TaskRepository(sqlite_path).get_task(second["id"]).status == TASK_STATUS_QUEUED
+
+
+
+def test_project_tasks_batch_delete_rejects_cross_project_task(sqlite_path):
+    client = build_client(sqlite_path)
+    first_project, first = create_project_task(client, title="Delete Scope A")
+    _, second = create_project_task(client, title="Delete Scope B")
+
+    response = client.post(
+        f"/projects/{first_project['id']}/tasks/delete",
+        json={"taskIds": [first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deletedTaskIds"] == [first["id"]]
+    assert body["failed"] == [
+        {
+            "taskId": second["id"],
+            "code": "not_in_project",
+            "statusCode": 404,
+            "message": "Task not found in project",
+        }
+    ]
+    assert TaskRepository(sqlite_path).get_task(first["id"]) is None
+    assert TaskRepository(sqlite_path).get_task(second["id"]).status == TASK_STATUS_CREATED
+
+
+
+def test_project_tasks_batch_delete_reports_missing_task(sqlite_path):
+    client = build_client(sqlite_path)
+    project, task = create_project_task(client, title="Delete Missing")
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/delete",
+        json={"taskIds": [task["id"], "missing-task"]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["deletedTaskIds"] == [task["id"]]
+    assert body["counts"] == {"requested": 2, "deleted": 1, "failed": 1}
+    assert body["failed"] == [
+        {
+            "taskId": "missing-task",
+            "code": "not_found",
+            "statusCode": 404,
+            "message": "Task not found",
+        }
+    ]
+    assert TaskRepository(sqlite_path).get_task(task["id"]) is None
+
+
+
+def test_project_tasks_batch_delete_empty_task_ids_returns_422(sqlite_path):
+    client = build_client(sqlite_path)
+    project, _ = create_project_task(client, title="Delete Empty")
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/delete",
+        json={"taskIds": []},
+    )
+
+    assert response.status_code == 422
+
+
+
+def test_project_tasks_batch_delete_deduplicates_task_ids(sqlite_path):
+    client = build_client(sqlite_path)
+    project, first = create_project_task(client, title="Delete Dedup One")
+    second_response = client.post(
+        f"/projects/{project['id']}/tasks",
+        json={"title": "Delete Dedup Two", "description": "Second selected task"},
+    )
+    assert second_response.status_code == 201
+    second = second_response.json()
+
+    response = client.post(
+        f"/projects/{project['id']}/tasks/delete",
+        json={"taskIds": [first["id"], first["id"], second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["requestedTaskIds"] == [first["id"], second["id"]]
+    assert body["deletedTaskIds"] == [first["id"], second["id"]]
+    assert body["counts"] == {"requested": 2, "deleted": 2, "failed": 0}
 
 
 
