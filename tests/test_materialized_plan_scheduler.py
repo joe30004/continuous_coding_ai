@@ -7,22 +7,22 @@ from app.db.connection import open_connection
 from app.db.repository import (
     APPROVAL_STATUS_PENDING,
     RESOURCE_LOCK_EXCLUSIVE,
-    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CREATED,
     TASK_STATUS_SUCCEEDED,
     TaskRepository,
 )
-from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY
 from app.services.materialized_dag_scheduler import (
-    REASON_DRY_RUN,
     REASON_CODE_CAPACITY_FULL,
+    REASON_DRY_RUN,
     REASON_HUMAN_GATE_PENDING,
+    REASON_HUMAN_GATE_REQUIRED,
     REASON_PARALLELISM_LIMIT_REACHED,
     REASON_PREDICTED_RESOURCE_CONFLICT,
     REASON_UNSATISFIED_DEPENDENCY,
     select_ready_materialized_work_item_tasks,
     start_ready_materialized_work_item_tasks,
 )
+from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY
 
 
 class RecordingWorkflowHandle:
@@ -210,6 +210,93 @@ async def test_materialized_scheduler_max_parallel_and_dry_run_do_not_mutate(sql
         assert task is not None
         assert task.status == TASK_STATUS_CREATED
         assert task.workflow_id is None
+
+
+@pytest.mark.asyncio
+async def test_materialized_scheduler_task_human_gate_policy_skip_allows_start(sqlite_path, tmp_path):
+    repository, project, work_item, approved, result = _materialized_plan(sqlite_path)
+    link = next(record.link for record in repository.list_materialized_plan_task_readiness(work_item.id, approved.plan.id) if not record.unsatisfied_dependencies)
+    metadata = dict(link.metadata or {})
+    metadata["humanGateRequired"] = True
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_task_links SET metadata_json = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), link.id),
+        )
+    policy_path = tmp_path / "human_gate_policy.yaml"
+    policy_path.write_text(
+        """
+version: 1
+work_item_planning:
+  human_gate_mode: always_skip
+task_workflow:
+  human_gate_mode: always_skip
+  auto_decided_by: test_policy
+  auto_decision_reason: Skipped in tests.
+  gate_types:
+    diff_review: always_skip
+""".strip(),
+        encoding="utf-8",
+    )
+    temporal = RecordingTemporalClient()
+
+    scheduled = await start_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        requested_by="test",
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path, human_gate_policy_config_path=str(policy_path)),
+        temporal_client=temporal,
+        max_parallel=1,
+    )
+
+    assert link.task_id in [task.task_id for task in scheduled.started]
+    assert all(item.task_id != link.task_id or item.reason != REASON_HUMAN_GATE_REQUIRED for item in scheduled.blocked)
+
+
+@pytest.mark.asyncio
+async def test_materialized_scheduler_task_human_gate_policy_based_blocks_high_risk(sqlite_path, tmp_path):
+    repository, project, work_item, approved, result = _materialized_plan(sqlite_path)
+    link = next(record.link for record in repository.list_materialized_plan_task_readiness(work_item.id, approved.plan.id) if not record.unsatisfied_dependencies)
+    metadata = dict(link.metadata or {})
+    metadata["humanGateRequired"] = True
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_task_links SET metadata_json = ? WHERE id = ?",
+            (json.dumps(metadata, ensure_ascii=False), link.id),
+        )
+    policy_path = tmp_path / "human_gate_policy.yaml"
+    policy_path.write_text(
+        """
+version: 1
+work_item_planning:
+  human_gate_mode: always_skip
+task_workflow:
+  human_gate_mode: policy_based
+  auto_decided_by: test_policy
+  auto_decision_reason: Skipped in tests.
+  gate_types:
+    diff_review: always_require
+""".strip(),
+        encoding="utf-8",
+    )
+    temporal = RecordingTemporalClient()
+
+    scheduled = await start_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        requested_by="test",
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path, human_gate_policy_config_path=str(policy_path)),
+        temporal_client=temporal,
+        max_parallel=1,
+    )
+
+    blocked = next(item for item in scheduled.blocked if item.task_id == link.task_id)
+    assert blocked.reason == REASON_HUMAN_GATE_REQUIRED
+    assert link.task_id not in [task.task_id for task in scheduled.started]
 
 
 @pytest.mark.asyncio

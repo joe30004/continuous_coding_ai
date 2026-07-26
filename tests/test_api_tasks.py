@@ -2792,10 +2792,19 @@ def test_ui_prototype_renders(sqlite_path):
     assert "item.addEventListener('keydown'" in response.text
     assert "<button type=\"button\" class=\"task-card" not in response.text
     assert "batch-start-selected-tasks" in response.text
+    assert "batch-start-selected-tasks-as-dag" in response.text
     assert "batch-delete-selected-tasks" in response.text
     assert "select-visible-created-tasks" in response.text
+    assert "select-current-work-item-dag-tasks" in response.text
     assert "clear-selected-tasks" in response.text
     assert "startSelectedTasks" in response.text
+    assert "startSelectedTasksAsDagExecutionRun" in response.text
+    assert "selectCurrentWorkItemDagTasks" in response.text
+    assert "selectedDagExecutionContext" in response.text
+    assert "taskPlanId" in response.text
+    assert "/execution-runs" in response.text
+    assert "startMode: 'enqueue'" in response.text
+    assert "按 DAG 启动所选" in response.text
     assert "deleteSelectedTasks" in response.text
     assert "batchStartedTaskIds" in response.text
     assert "batchFailurePreview" in response.text

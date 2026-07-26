@@ -2835,7 +2835,9 @@ def ui() -> str:
               <span id="task-batch-selection-label" class="muted">已选择 0 个 CREATED 任务</span>
               <div class="task-batch-actions">
                 <button id="select-visible-created-tasks" type="button" class="secondary">选择当前可见 CREATED</button>
+                <button id="select-current-work-item-dag-tasks" type="button" class="secondary" disabled>选择当前 WorkItem DAG CREATED</button>
                 <button id="batch-start-selected-tasks" type="button" disabled>启动所选</button>
+                <button id="batch-start-selected-tasks-as-dag" type="button" class="secondary" disabled>按 DAG 启动所选</button>
                 <button id="batch-delete-selected-tasks" type="button" class="secondary danger" disabled>删除所选</button>
                 <button id="clear-selected-tasks" type="button" class="secondary" disabled>清空选择</button>
               </div>
@@ -7404,6 +7406,20 @@ def ui() -> str:
         || null;
     }
 
+    function taskPlanId(task) {
+      const memberships = task.workItems || task.work_items || [];
+      const firstMembership = Array.isArray(memberships) ? memberships[0] : null;
+      const membershipLink = firstMembership?.link || null;
+      const parallelStatus = taskParallelStatus(task);
+      return parallelStatus?.planId
+        || parallelStatus?.plan_id
+        || membershipLink?.plan_id
+        || membershipLink?.planId
+        || firstMembership?.plan_id
+        || firstMembership?.planId
+        || null;
+    }
+
     function workItemLookup() {
       return new Map(state.workItems.map((item) => [item.id, item]));
     }
@@ -7536,6 +7552,58 @@ def ui() -> str:
       return tasks.filter(isTaskBatchStartable).map((task) => task.id);
     }
 
+    function selectedTaskObjects() {
+      const selectedIds = new Set(state.selectedTaskIds);
+      return allTasks().filter((task) => selectedIds.has(task.id));
+    }
+
+    function currentWorkItemDagCreatedTaskIds() {
+      if (!state.selectedTaskWorkItemId || state.selectedTaskWorkItemId === 'ALL') return [];
+      const candidates = allTasks().filter((task) => (
+        isTaskBatchStartable(task)
+        && taskWorkItemId(task) === state.selectedTaskWorkItemId
+        && taskPlanId(task)
+      ));
+      const planIds = [...new Set(candidates.map(taskPlanId))];
+      if (planIds.length !== 1) return [];
+      return candidates.map((task) => task.id);
+    }
+
+    function selectedDagExecutionContext() {
+      const tasks = selectedTaskObjects();
+      if (!tasks.length) {
+        return { ok: false, message: '请先选择要作为 DAG 执行的 CREATED 任务。' };
+      }
+      if (state.selectedTaskIds.size !== tasks.length) {
+        return { ok: false, message: '部分所选任务不在当前看板数据中，请刷新后重试。' };
+      }
+      const notStartable = tasks.filter((task) => !isTaskBatchStartable(task));
+      if (notStartable.length) {
+        return { ok: false, message: '只能选择尚未启动的 CREATED 任务作为 DAG 执行。' };
+      }
+      const contexts = tasks.map((task) => ({
+        task,
+        taskId: task.id,
+        workItemId: taskWorkItemId(task),
+        planId: taskPlanId(task),
+      }));
+      if (contexts.some((item) => !item.workItemId || !item.planId)) {
+        return { ok: false, message: '所选任务中包含非物化 WorkItem Plan 任务，无法作为 DAG 执行启动。' };
+      }
+      const workItemIds = [...new Set(contexts.map((item) => item.workItemId))];
+      const planIds = [...new Set(contexts.map((item) => item.planId))];
+      if (workItemIds.length !== 1 || planIds.length !== 1) {
+        return { ok: false, message: '请只选择同一个已物化 WorkItem Plan 下的 CREATED 任务后再按 DAG 启动。' };
+      }
+      return {
+        ok: true,
+        workItemId: workItemIds[0],
+        planId: planIds[0],
+        taskIds: contexts.map((item) => item.taskId),
+        workItem: state.workItems.find((item) => item.id === workItemIds[0]) || null,
+      };
+    }
+
     function pruneSelectedTaskIds() {
       const selectableIds = new Set(
         (state.tasksByStatus.CREATED || [])
@@ -7553,13 +7621,23 @@ def ui() -> str:
       const label = document.querySelector('#task-batch-selection-label');
       if (label) label.textContent = `已选择 ${selectedCount} 个 CREATED 任务`;
       const startButton = document.querySelector('#batch-start-selected-tasks');
+      const dagStartButton = document.querySelector('#batch-start-selected-tasks-as-dag');
       const deleteButton = document.querySelector('#batch-delete-selected-tasks');
       const clearButton = document.querySelector('#clear-selected-tasks');
       const selectVisibleButton = document.querySelector('#select-visible-created-tasks');
+      const selectWorkItemDagButton = document.querySelector('#select-current-work-item-dag-tasks');
+      const dagContext = selectedCount ? selectedDagExecutionContext() : { ok: false, message: '请选择同一个已物化 WorkItem Plan 下的 CREATED 任务' };
       if (startButton) startButton.disabled = selectedCount === 0 || batchBusy;
+      if (dagStartButton) {
+        dagStartButton.disabled = selectedCount === 0 || batchBusy || !dagContext.ok;
+        dagStartButton.title = dagContext.ok ? '将所选任务作为同一个 WorkItem Plan 的 DAG execution run 启动' : dagContext.message;
+      }
       if (deleteButton) deleteButton.disabled = selectedCount === 0 || batchBusy;
       if (clearButton) clearButton.disabled = selectedCount === 0 || batchBusy;
       if (selectVisibleButton) selectVisibleButton.disabled = batchBusy || visibleCreatedTaskIds().length === 0;
+      if (selectWorkItemDagButton) {
+        selectWorkItemDagButton.disabled = batchBusy || currentWorkItemDagCreatedTaskIds().length === 0;
+      }
     }
 
     function renderBoard() {
@@ -11380,6 +11458,20 @@ def ui() -> str:
       renderBoard();
     }
 
+    function selectCurrentWorkItemDagTasks() {
+      if (!state.selectedTaskWorkItemId || state.selectedTaskWorkItemId === 'ALL') {
+        showMessage('请先在 TASK WorkItem 过滤器中选择一个具体 WorkItem。', 'warn');
+        return;
+      }
+      const taskIds = currentWorkItemDagCreatedTaskIds();
+      if (!taskIds.length) {
+        showMessage('当前 WorkItem 没有可选择的 CREATED DAG 任务。', 'warn');
+        return;
+      }
+      taskIds.forEach((taskId) => state.selectedTaskIds.add(taskId));
+      renderBoard();
+    }
+
     function clearSelectedTasks() {
       state.selectedTaskIds.clear();
       renderBoard();
@@ -11410,6 +11502,28 @@ def ui() -> str:
       const preview = failed.slice(0, 3).map((item) => `${item.taskId || item.task_id}: ${item.message}`).join('；');
       const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
       return `${preview}${suffix}`;
+    }
+
+    function executionRunStartResult(result) {
+      return result.startResult || result.start_result || {};
+    }
+
+    function executionRunSelectedTaskIds(result) {
+      const execution = result.execution || {};
+      return execution.selectedTaskIds || execution.selected_task_ids || [];
+    }
+
+    function summarizeDagExecutionRunStart(result, selectedCount) {
+      const startResult = executionRunStartResult(result);
+      const startedIds = startResult.startedTaskIds || startResult.started_task_ids || [];
+      const blocked = startResult.blocked || [];
+      const skipped = startResult.skipped || [];
+      const execution = result.execution || {};
+      const executionId = execution.executionRunId || execution.execution_run_id || '';
+      const executionText = executionId ? ` execution ${shortId(executionId)}` : '';
+      const blockedText = blocked.length ? `，${blocked.length} 个等待依赖/调度条件` : '';
+      const skippedText = skipped.length ? `，${skipped.length} 个已跳过` : '';
+      return `已创建 DAG 执行${executionText}：纳入 ${selectedCount} 个所选任务，已启动 ${startedIds.length} 个 ready 任务${blockedText}${skippedText}。`;
     }
 
     async function startSelectedTasks() {
@@ -11456,6 +11570,46 @@ def ui() -> str:
         }
       } catch (error) {
         showMessage(`批量启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      } finally {
+        state.batchStarting = false;
+        renderTaskBatchBar();
+      }
+    }
+
+    async function startSelectedTasksAsDagExecutionRun() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const context = selectedDagExecutionContext();
+      if (!context.ok) {
+        showMessage(context.message, 'warn');
+        return;
+      }
+      const workItemLabel = context.workItem?.title
+        ? `${context.workItem.title} (${shortId(context.workItemId)})`
+        : shortId(context.workItemId);
+      if (!window.confirm(`将把 ${context.taskIds.length} 个所选 CREATED 任务作为 WorkItem「${workItemLabel}」Plan ${shortId(context.planId)} 的 DAG 执行启动。调度器会立即启动 ready 任务，并在依赖满足后继续启动所选下游任务。继续？`)) return;
+      clearMessage();
+      state.batchStarting = true;
+      renderTaskBatchBar();
+      try {
+        const result = await api(`/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(context.workItemId)}/plans/${encodeURIComponent(context.planId)}/execution-runs`, {
+          method: 'POST',
+          body: JSON.stringify({ taskIds: context.taskIds, startMode: 'enqueue' }),
+        });
+        const selectedIds = executionRunSelectedTaskIds(result);
+        selectedIds.forEach((taskId) => state.selectedTaskIds.delete(taskId));
+        showMessage(
+          summarizeDagExecutionRunStart(result, selectedIds.length || context.taskIds.length),
+          (executionRunStartResult(result).startedTaskIds || executionRunStartResult(result).started_task_ids || []).length ? 'ok' : 'warn',
+        );
+        await loadBoard();
+        if (state.selectedTaskId && context.taskIds.includes(state.selectedTaskId)) {
+          await selectTask(state.selectedTaskId, { navigateToDetail: false });
+        }
+      } catch (error) {
+        showMessage(`DAG 执行启动失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
         state.batchStarting = false;
         renderTaskBatchBar();
@@ -11725,7 +11879,9 @@ def ui() -> str:
       });
       bindRequired('#task-template-quick-form', 'submit', createTaskFromTemplate);
       bindRequired('#select-visible-created-tasks', 'click', selectVisibleCreatedTasks);
+      bindRequired('#select-current-work-item-dag-tasks', 'click', selectCurrentWorkItemDagTasks);
       bindRequired('#batch-start-selected-tasks', 'click', startSelectedTasks);
+      bindRequired('#batch-start-selected-tasks-as-dag', 'click', startSelectedTasksAsDagExecutionRun);
       bindRequired('#batch-delete-selected-tasks', 'click', deleteSelectedTasks);
       bindRequired('#clear-selected-tasks', 'click', clearSelectedTasks);
       bindRequired('#task-template-form', 'submit', saveTaskTemplate);

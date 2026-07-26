@@ -29,6 +29,7 @@ from app.services.task_starter import (
     enqueue_existing_task_workflow_start,
     start_existing_task_workflow,
 )
+from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import (
     materialized_hints_to_isolation_plan,
     normalize_materialized_execution_hints,
@@ -198,6 +199,11 @@ def _skip_reason_for_task(task: TaskRecord) -> str:
     return REASON_NOT_STARTABLE_STATUS
 
 
+def _task_workflow_human_gate_always_skipped(settings: Settings) -> bool:
+    policy_config = resolve_human_gate_policy_config(settings)
+    return policy_config.task_workflow.human_gate_mode == "always_skip"
+
+
 def _task_locks(
     repository: TaskRepository,
     project_id: str,
@@ -336,6 +342,7 @@ def select_ready_materialized_work_item_tasks(
         code=active_bucket_counts.get("code", 0),
         docs_tests=active_bucket_counts.get("docs_tests", 0),
     )
+    task_workflow_human_gate_always_skipped = _task_workflow_human_gate_always_skipped(settings)
     pending_gate_stages = repository.list_pending_required_work_item_plan_human_gates(
         work_item_id,
         plan_id,
@@ -391,7 +398,12 @@ def select_ready_materialized_work_item_tasks(
         if record.unsatisfied_dependencies:
             blocked.append(_blocked_by_dependencies(task.id, record.unsatisfied_dependencies))
             continue
-        if hints and bool(hints.get("humanGateRequired")) and not _task_is_phase06_artifact(hints):
+        if (
+            hints
+            and bool(hints.get("humanGateRequired"))
+            and not _task_is_phase06_artifact(hints)
+            and not task_workflow_human_gate_always_skipped
+        ):
             blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
             continue
         bucket = task_execution_bucket_for_materialized_hints(hints)
