@@ -23,11 +23,19 @@ from app.services.reconciler import reconcile_once
 
 
 class FakeWorkflowHandle:
-    def __init__(self, run_id: str | None = "run-id", status: str | None = None) -> None:
+    def __init__(
+        self,
+        run_id: str | None = "run-id",
+        status: str | None = None,
+        describe_exc: Exception | None = None,
+    ) -> None:
         self.run_id = run_id
         self.status = status
+        self.describe_exc = describe_exc
 
     async def describe(self):
+        if self.describe_exc is not None:
+            raise self.describe_exc
         return self
 
 
@@ -39,11 +47,13 @@ class RecordingTemporalClient:
         existing_run_id: str | None = None,
         describe_run_ids: list[str | None] | None = None,
         describe_statuses: dict[str, str] | None = None,
+        describe_exc: Exception | None = None,
     ) -> None:
         self.exc = exc
         self.existing_run_id = existing_run_id
         self.describe_run_ids = list(describe_run_ids or [])
         self.describe_statuses = describe_statuses or {}
+        self.describe_exc = describe_exc
         self.calls = []
 
     async def start_workflow(self, *args, **kwargs):
@@ -57,8 +67,13 @@ class RecordingTemporalClient:
             return FakeWorkflowHandle(
                 self.describe_run_ids.pop(0),
                 self.describe_statuses.get(workflow_id),
+                self.describe_exc,
             )
-        return FakeWorkflowHandle(run_id or self.existing_run_id, self.describe_statuses.get(workflow_id))
+        return FakeWorkflowHandle(
+            run_id or self.existing_run_id,
+            self.describe_statuses.get(workflow_id),
+            self.describe_exc,
+        )
 
 
 @pytest.mark.asyncio
@@ -106,6 +121,34 @@ async def test_reconciler_starts_pending_outbox_and_repairs_backlog(sqlite_path)
 
 
 @pytest.mark.asyncio
+async def test_reconciler_starts_pending_outbox_without_describing_missing_workflow(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    repository.prepare_task_start(
+        task.id,
+        workflow_id=f"task-{task.id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient(describe_exc=RuntimeError("workflow not found"))
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.started == 1
+    assert result.acked == 1
+    assert result.failed == 0
+    outbox = repository.get_workflow_start_outbox(task.id)
+    assert outbox is not None
+    assert outbox.status == WORKFLOW_START_OUTBOX_ACKED
+    assert outbox.temporal_run_id == "started-run-id"
+    assert repository.get_task(task.id).status == TASK_STATUS_QUEUED
+    assert len(temporal.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_reconciler_recovers_already_started_workflow_from_describe(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run workflow")
@@ -116,7 +159,7 @@ async def test_reconciler_recovers_already_started_workflow_from_describe(sqlite
     )
     temporal = RecordingTemporalClient(
         exc=WorkflowAlreadyStartedError("already-started-workflow", "TaskWorkflow"),
-        describe_run_ids=[None, "existing-run-id"],
+        describe_run_ids=["existing-run-id"],
     )
 
     result = await reconcile_once(

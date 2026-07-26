@@ -242,19 +242,21 @@ async def reconcile_once(
             break
 
         try:
-            _description, existing_run_id = await _describe_workflow(temporal_client, item.workflow_id)
-            run_id = existing_run_id
-            if run_id is None and item.status in {
-                WORKFLOW_START_OUTBOX_PENDING,
-                WORKFLOW_START_OUTBOX_STARTING,
-                WORKFLOW_START_OUTBOX_FAILED,
-            }:
+            run_id = item.temporal_run_id
+            if run_id is None:
                 run_id = await _start_outbox_workflow(
                     item=item,
                     repository=repository,
                     temporal_client=temporal_client,
                 )
                 started += 1
+            else:
+                _description, existing_run_id = await _describe_workflow(
+                    temporal_client,
+                    item.workflow_id,
+                    run_id=run_id,
+                )
+                run_id = existing_run_id or run_id
 
             repository.ack_workflow_start_outbox(
                 task_id=item.task_id,

@@ -8,10 +8,11 @@ from app.config import get_settings, resolve_app_path
 @contextmanager
 def open_connection(sqlite_path: str | None = None) -> Iterator[sqlite3.Connection]:
     path = resolve_app_path(sqlite_path or get_settings().sqlite_path)
-    connection = sqlite3.connect(path)
+    connection = sqlite3.connect(path, timeout=30.0)
     connection.row_factory = sqlite3.Row
     try:
         connection.execute("PRAGMA foreign_keys=ON")
+        connection.execute("PRAGMA busy_timeout=30000")
         connection.execute("PRAGMA journal_mode=WAL")
         yield connection
         connection.commit()
