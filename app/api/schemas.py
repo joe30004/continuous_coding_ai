@@ -549,6 +549,14 @@ class StartReadyMaterializedPlanRequest(BaseModel):
     dry_run: bool = Field(default=False, alias="dryRun")
 
 
+class BulkStartMaterializedPlanExecutionRunRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_ids: list[str] = Field(alias="taskIds", min_length=1)
+    max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
+    start_mode: Literal["direct", "enqueue"] = Field(default="enqueue", alias="startMode")
+
+
 class WorkItemPlanExecutionStartRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -585,6 +593,8 @@ class WorkItemPlanExecutionRunResponse(BaseModel):
     blocked_task_ids: list[str] = Field(default_factory=list, alias="blockedTaskIds")
     skipped_task_ids: list[str] = Field(default_factory=list, alias="skippedTaskIds")
     last_batch_task_ids: list[str] = Field(default_factory=list, alias="lastBatchTaskIds")
+    selected_task_ids: list[str] = Field(default_factory=list, alias="selectedTaskIds")
+    start_mode: str | None = Field(default=None, alias="startMode")
     counts: dict[str, int] = Field(default_factory=dict)
     last_error: dict[str, Any] | None = Field(default=None, alias="lastError")
     attempt: int = 1
@@ -674,6 +684,13 @@ class StartReadyMaterializedPlanResponse(BaseModel):
         alias="predictedConflicts",
     )
     dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class BulkStartMaterializedPlanExecutionRunResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    execution: WorkItemPlanExecutionRunResponse
+    start_result: StartReadyMaterializedPlanResponse = Field(alias="startResult")
 
 
 class ResourceLockResponse(BaseModel):

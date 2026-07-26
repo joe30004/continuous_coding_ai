@@ -18,6 +18,8 @@ from app.api.schemas import (
     AutomationRuleResponse,
     BackendProfilesResponse,
     BacklogItemResponse,
+    BulkStartMaterializedPlanExecutionRunRequest,
+    BulkStartMaterializedPlanExecutionRunResponse,
     BatchStartTaskFailureResponse,
     BatchStartTasksCountsResponse,
     BatchStartTasksRequest,
@@ -135,7 +137,9 @@ from app.db.repository import (
     SCHEDULER_FIRING_SUCCEEDED,
     STARTABLE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
+    WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+    WORK_ITEM_PLAN_STATUS_MATERIALIZED,
     RuntimeComponentHealth,
     TaskDeleteConflictError,
     TaskNotFoundError,
@@ -480,6 +484,8 @@ def to_work_item_plan_execution_response(execution) -> WorkItemPlanExecutionRunR
         blocked_task_ids=execution.blocked_task_ids,
         skipped_task_ids=execution.skipped_task_ids,
         last_batch_task_ids=execution.last_batch_task_ids,
+        selected_task_ids=execution.selected_task_ids,
+        start_mode=execution.start_mode,
         counts=execution.counts,
         last_error=execution.last_error,
         attempt=execution.attempt,
@@ -580,6 +586,10 @@ def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedP
         predicted_conflicts=[conflict.__dict__ for conflict in result.predicted_conflicts],
         dry_run=result.dry_run,
     )
+
+
+def _dedupe_task_ids(task_ids: list[str]) -> list[str]:
+    return list(dict.fromkeys(task_id for task_id in task_ids if task_id))
 
 
 def to_task_template_response(template, repository: TaskRepository) -> TaskTemplateResponse:
@@ -13095,6 +13105,92 @@ async def retry_project_work_item_plan_execution(
         repository.fail_work_item_plan_execution_run(work_item_id, plan_id, error={"reason": str(exc)})
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     return to_work_item_plan_execution_response(execution)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution-runs",
+    response_model=BulkStartMaterializedPlanExecutionRunResponse,
+)
+async def bulk_start_project_work_item_plan_execution_run(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: BulkStartMaterializedPlanExecutionRunRequest,
+) -> BulkStartMaterializedPlanExecutionRunResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    requested_task_ids = _dedupe_task_ids(request.task_ids)
+    if not requested_task_ids:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="taskIds must contain at least one task id")
+    detail = repository.get_work_item_plan_detail(work_item_id, plan_id)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Work item plan not found: {plan_id}")
+    if detail.plan.status != WORK_ITEM_PLAN_STATUS_MATERIALIZED:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Work item plan is not materialized")
+
+    readiness = repository.list_materialized_plan_task_readiness(work_item_id, plan_id)
+    records_by_task_id = {record.task.id: record for record in readiness}
+    invalid_task_ids = [task_id for task_id in requested_task_ids if task_id not in records_by_task_id]
+    if invalid_task_ids:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Task is not part of the materialized plan: {invalid_task_ids[0]}",
+        )
+    includable_task_ids = [
+        task_id
+        for task_id in requested_task_ids
+        if records_by_task_id[task_id].task.status in STARTABLE_STATUSES and not records_by_task_id[task_id].task.workflow_id
+    ]
+    if not includable_task_ids:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="No selected tasks can be included in execution")
+
+    workflow_id = f"service-scheduler-{work_item_id}-{plan_id}"
+    try:
+        execution = repository.start_work_item_plan_execution_run(
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
+            workflow_id=workflow_id,
+            max_parallel=request.max_parallel,
+            selected_task_ids=includable_task_ids,
+            start_mode=request.start_mode,
+        )
+        result = await start_ready_materialized_work_item_tasks(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            requested_by="api_bulk_execution_run",
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            max_parallel=request.max_parallel,
+            start_mode=request.start_mode,
+            task_ids=requested_task_ids,
+        )
+        refreshed = repository.update_work_item_plan_execution_snapshot(
+            work_item_id,
+            plan_id,
+            last_batch_task_ids=[task.task_id for task in result.started],
+            blocked_task_ids=[item.task_id for item in result.blocked],
+            skipped_task_ids=[item.task_id for item in result.skipped],
+        )
+        execution = refreshed or execution
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (WorkItemPlanConflictError, StartMaterializedPlanConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except StartMaterializedPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return BulkStartMaterializedPlanExecutionRunResponse(
+        execution=to_work_item_plan_execution_response(execution),
+        start_result=to_start_ready_materialized_plan_response(result),
+    )
 
 
 @router.post(

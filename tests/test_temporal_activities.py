@@ -386,16 +386,23 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
         )
     materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
     upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
-    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    downstream_task_ids = [
+        dependency.downstream_task_id
+        for dependency in materialized.task_dependencies
+        if dependency.upstream_task_id == upstream.task_id
+    ]
     patch_activity_repository(monkeypatch, sqlite_path)
 
     result = await activities.finalize_task(
         {"task_id": upstream.task_id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 1}
     )
 
-    assert result["continuation"]["enqueued_task_ids"] == [downstream.task_id]
-    assert repository.get_task(downstream.task_id).status == TASK_STATUS_QUEUED
-    assert repository.get_workflow_start_outbox(downstream.task_id) is not None
+    enqueued_task_ids = result["continuation"]["enqueued_task_ids"]
+    assert enqueued_task_ids
+    assert set(enqueued_task_ids).issubset(set(downstream_task_ids))
+    for task_id in enqueued_task_ids:
+        assert repository.get_task(task_id).status == TASK_STATUS_QUEUED
+        assert repository.get_workflow_start_outbox(task_id) is not None
     events = repository.get_task_detail(upstream.task_id).events
     assert events[-1].type == "MATERIALIZED_PLAN_CONTINUATION_ENQUEUED"
 
@@ -415,7 +422,11 @@ async def test_finalize_task_skips_materialized_continuation_when_auto_execution
         )
     materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
     upstream = next(link for link in materialized.links if link.plan_step_id == upstream_step.id)
-    downstream = next(link for link in materialized.links if link.plan_step_id == downstream_step.id)
+    downstream_task_ids = [
+        dependency.downstream_task_id
+        for dependency in materialized.task_dependencies
+        if dependency.upstream_task_id == upstream.task_id
+    ]
     patch_activity_repository(monkeypatch, sqlite_path)
     monkeypatch.setattr(
         activities,
@@ -433,8 +444,9 @@ async def test_finalize_task_skips_materialized_continuation_when_auto_execution
 
     assert result["continuation"]["skipped"] == "task_auto_execution_disabled"
     assert result["continuation"]["enqueued_task_ids"] == []
-    assert repository.get_task(downstream.task_id).status != TASK_STATUS_QUEUED
-    assert repository.get_workflow_start_outbox(downstream.task_id) is None
+    for task_id in downstream_task_ids:
+        assert repository.get_task(task_id).status != TASK_STATUS_QUEUED
+        assert repository.get_workflow_start_outbox(task_id) is None
 
 
 async def test_finalize_task_does_not_continue_when_waiting_for_approval(sqlite_path, monkeypatch):

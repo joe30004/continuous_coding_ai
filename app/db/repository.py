@@ -580,6 +580,8 @@ class WorkItemPlanExecutionRunRecord:
     blocked_task_ids: list[str]
     skipped_task_ids: list[str]
     last_batch_task_ids: list[str]
+    selected_task_ids: list[str]
+    start_mode: str | None
     last_error: dict[str, Any] | None
     attempt: int
     counts: dict[str, int]
@@ -1873,6 +1875,8 @@ def _work_item_plan_execution_run_from_payload(
         blocked_task_ids=_string_list(payload.get("blockedTaskIds")),
         skipped_task_ids=_string_list(payload.get("skippedTaskIds")),
         last_batch_task_ids=_string_list(payload.get("lastBatchTaskIds")),
+        selected_task_ids=_string_list(payload.get("selectedTaskIds")),
+        start_mode=payload.get("startMode") if isinstance(payload.get("startMode"), str) else None,
         last_error=payload.get("lastError") if isinstance(payload.get("lastError"), dict) else None,
         attempt=int(payload.get("attempt") or 1),
         counts=payload.get("counts") if isinstance(payload.get("counts"), dict) else {},
@@ -1896,6 +1900,8 @@ def _work_item_plan_execution_run_to_payload(record: WorkItemPlanExecutionRunRec
         "blockedTaskIds": record.blocked_task_ids,
         "skippedTaskIds": record.skipped_task_ids,
         "lastBatchTaskIds": record.last_batch_task_ids,
+        "selectedTaskIds": record.selected_task_ids,
+        "startMode": record.start_mode,
         "lastError": record.last_error,
         "attempt": record.attempt,
         "counts": record.counts,
@@ -5080,11 +5086,16 @@ class TaskRepository:
         failure_policy: str = WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST,
         max_parallel: int | None = None,
         force_new_attempt: bool = False,
+        selected_task_ids: list[str] | None = None,
+        start_mode: str | None = None,
     ) -> WorkItemPlanExecutionRunRecord:
         if mode not in {WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT, WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER}:
             raise WorkItemPlanConflictError(f"Unsupported plan execution mode: {mode}")
+        if start_mode is not None and start_mode not in {"direct", "enqueue"}:
+            raise WorkItemPlanConflictError(f"Unsupported plan execution start mode: {start_mode}")
         if failure_policy != WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST:
             raise WorkItemPlanConflictError(f"Unsupported plan execution failure policy: {failure_policy}")
+        requested_selected_task_ids = list(dict.fromkeys(_string_list(selected_task_ids)))
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -5099,6 +5110,22 @@ class TaskRepository:
             raw_plan = _decode_json(row["raw_plan_json"]) or {}
             existing = _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
             if existing and existing.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+                if existing.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER and mode == existing.mode and not force_new_attempt:
+                    merged_selected_task_ids = list(
+                        dict.fromkeys([*existing.selected_task_ids, *requested_selected_task_ids])
+                    )
+                    record = replace(
+                        existing,
+                        max_parallel=_positive_int(max_parallel) or existing.max_parallel,
+                        selected_task_ids=merged_selected_task_ids,
+                        start_mode=start_mode or existing.start_mode,
+                    )
+                    raw_plan["executionRun"] = _work_item_plan_execution_run_to_payload(record)
+                    connection.execute(
+                        "UPDATE work_item_plans SET raw_plan_json = ?, updated_at = ? WHERE id = ? AND work_item_id = ?",
+                        (_json_dumps_any(raw_plan), now, plan_id, work_item_id),
+                    )
+                    return record
                 if existing.mode == mode and existing.workflow_id == workflow_id and not force_new_attempt:
                     return existing
                 raise WorkItemPlanConflictError("Work item plan execution is already active")
@@ -5121,6 +5148,8 @@ class TaskRepository:
                 blocked_task_ids=[],
                 skipped_task_ids=[],
                 last_batch_task_ids=[],
+                selected_task_ids=requested_selected_task_ids,
+                start_mode=start_mode,
                 last_error=None,
                 attempt=attempt,
                 counts={},
@@ -5160,6 +5189,8 @@ class TaskRepository:
         blocked_task_ids: list[str] | None = None,
         skipped_task_ids: list[str] | None = None,
         last_batch_task_ids: list[str] | None = None,
+        selected_task_ids: list[str] | None = None,
+        start_mode: str | None = None,
         last_error: dict[str, Any] | None = None,
     ) -> WorkItemPlanExecutionRunRecord | None:
         return self._update_work_item_plan_execution_run(
@@ -5171,6 +5202,8 @@ class TaskRepository:
             blocked_task_ids=blocked_task_ids,
             skipped_task_ids=skipped_task_ids,
             last_batch_task_ids=last_batch_task_ids,
+            selected_task_ids=selected_task_ids,
+            start_mode=start_mode,
             last_error=last_error,
             refresh_counts=True,
         )
@@ -5252,6 +5285,8 @@ class TaskRepository:
         blocked_task_ids: list[str] | None = None,
         skipped_task_ids: list[str] | None = None,
         last_batch_task_ids: list[str] | None = None,
+        selected_task_ids: list[str] | None = None,
+        start_mode: str | None = None,
         last_error: dict[str, Any] | None = None,
         refresh_counts: bool = False,
     ) -> WorkItemPlanExecutionRunRecord | None:
@@ -5280,6 +5315,8 @@ class TaskRepository:
                 blocked_task_ids=_string_list(blocked_task_ids) if blocked_task_ids is not None else existing.blocked_task_ids,
                 skipped_task_ids=_string_list(skipped_task_ids) if skipped_task_ids is not None else existing.skipped_task_ids,
                 last_batch_task_ids=_string_list(last_batch_task_ids) if last_batch_task_ids is not None else existing.last_batch_task_ids,
+                selected_task_ids=_string_list(selected_task_ids) if selected_task_ids is not None else existing.selected_task_ids,
+                start_mode=start_mode if start_mode is not None else existing.start_mode,
                 last_error=last_error if last_error is not None else existing.last_error,
             )
             if refresh_counts:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -279,6 +280,7 @@ def select_ready_materialized_work_item_tasks(
     repository: TaskRepository,
     settings: Settings,
     max_parallel: int | None = None,
+    task_ids: Sequence[str] | None = None,
 ) -> MaterializedPlanReadySelection:
     if max_parallel is not None and max_parallel < 1:
         raise StartMaterializedPlanConflictError("max_parallel must be at least 1")
@@ -293,6 +295,9 @@ def select_ready_materialized_work_item_tasks(
         raise StartMaterializedPlanConflictError("Work item plan is not materialized")
 
     readiness = repository.list_materialized_plan_task_readiness(work_item_id, plan_id)
+    if task_ids is not None:
+        requested_task_ids = set(dict.fromkeys(task_ids))
+        readiness = [record for record in readiness if record.task.id in requested_task_ids]
     effective_max_parallel = repository.resolve_materialized_plan_max_parallel(
         work_item_id,
         plan_id,
@@ -486,6 +491,7 @@ async def start_ready_materialized_work_item_tasks(
     max_parallel: int | None = None,
     dry_run: bool = False,
     start_mode: str = "direct",
+    task_ids: Sequence[str] | None = None,
 ) -> StartMaterializedPlanResult:
     del requested_by
     if start_mode not in {"direct", "enqueue"}:
@@ -500,6 +506,7 @@ async def start_ready_materialized_work_item_tasks(
         repository=repository,
         settings=settings,
         max_parallel=max_parallel,
+        task_ids=task_ids,
     )
 
     if dry_run:

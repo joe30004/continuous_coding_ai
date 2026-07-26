@@ -1052,6 +1052,74 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert [item["reason"] for item in body["blocked"]].count("parallelism_limit_reached") == dry_body["remainingReadyCount"]
 
 
+def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Bulk Start Project", "repo_path": "/repo/bulk-start"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={
+            "title": "Implement scheduler",
+            "description": "Start ready tasks.",
+        },
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+    repository = TaskRepository(sqlite_path)
+    context = repository.get_work_item_execution_context(work_item["id"], plan_id)
+    assert context is not None
+    assert len(context.steps) >= 2
+    first_step = context.steps[0]
+    second_step = context.steps[1]
+    upstream_link = next(link for link in context.task_links if link.plan_step_id == first_step.id)
+    downstream_link = next(link for link in context.task_links if link.plan_step_id == second_step.id)
+    selected_ids = [upstream_link.task_id, downstream_link.task_id]
+    unselected_ids = [task_id for task_id in materialized["task_ids"] if task_id not in selected_ids]
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution-runs",
+        json={"taskIds": selected_ids, "startMode": "enqueue", "maxParallel": 10},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    execution = body["execution"]
+    start_result = body["startResult"]
+    assert execution["mode"] == "service_scheduler"
+    assert execution["selectedTaskIds"] == selected_ids
+    assert execution["startMode"] == "enqueue"
+    assert execution["lastBatchTaskIds"] == [upstream_link.task_id]
+    assert start_result["startedTaskIds"] == [upstream_link.task_id]
+    assert {item["taskId"] for item in start_result["blocked"]} == {downstream_link.task_id}
+    assert start_result["blocked"][0]["reason"] == "unsatisfied_dependency"
+    upstream_task = repository.get_task(upstream_link.task_id)
+    downstream_task = repository.get_task(downstream_link.task_id)
+    assert upstream_task is not None
+    assert downstream_task is not None
+    assert upstream_task.status == TASK_STATUS_QUEUED
+    assert upstream_task.workflow_id == f"task-{upstream_link.task_id}"
+    assert downstream_task.status == TASK_STATUS_CREATED
+    assert downstream_task.workflow_id is None
+    for task_id in unselected_ids:
+        task = repository.get_task(task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert task.workflow_id is None
+    persisted = repository.get_work_item_plan_execution_run(work_item["id"], plan_id)
+    assert persisted is not None
+    assert persisted.selected_task_ids == selected_ids
+    assert persisted.start_mode == "enqueue"
+
+
 def test_project_work_item_task_retry_resets_and_starts_failed_materialized_task(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")

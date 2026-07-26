@@ -203,6 +203,8 @@ def _plan_execution_payload(record) -> dict[str, Any] | None:
         "blocked_task_ids": record.blocked_task_ids,
         "skipped_task_ids": record.skipped_task_ids,
         "last_batch_task_ids": record.last_batch_task_ids,
+        "selected_task_ids": record.selected_task_ids,
+        "start_mode": record.start_mode,
         "last_error": record.last_error,
         "attempt": record.attempt,
         "counts": record.counts,
@@ -2508,6 +2510,14 @@ async def _enqueue_materialized_plan_continuations_for_task(
     for project_id, work_item_id, plan_id in plan_keys:
         if repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
             continue
+        context = repository.get_work_item_execution_context(work_item_id, plan_id)
+        downstream_task_ids = [] if context is None else [
+            dependency.downstream_task_id
+            for dependency in context.task_dependencies
+            if dependency.upstream_task_id == task_id
+        ]
+        if not downstream_task_ids:
+            continue
         try:
             result = await start_ready_materialized_work_item_tasks(
                 project_id=project_id,
@@ -2518,6 +2528,7 @@ async def _enqueue_materialized_plan_continuations_for_task(
                 settings=settings,
                 temporal_client=None,
                 start_mode="enqueue",
+                task_ids=downstream_task_ids,
             )
         except Exception as exc:  # noqa: BLE001 - continuation must not undo task finalization.
             errors.append(f"{work_item_id}:{plan_id}:{exc}")

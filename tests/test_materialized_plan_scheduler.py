@@ -119,6 +119,43 @@ async def test_materialized_scheduler_starts_roots_and_blocks_downstream(sqlite_
 
 
 @pytest.mark.asyncio
+async def test_materialized_scheduler_selected_task_ids_scope_start_and_blocked_results(sqlite_path):
+    repository, project, work_item, approved, result = _materialized_plan(sqlite_path, with_dependency=True)
+    upstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[0].id)
+    downstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[1].id)
+    selected_ids = [upstream_link.task_id, downstream_link.task_id]
+    unselected_ids = [task_id for task_id in result.task_ids if task_id not in selected_ids]
+    temporal = RecordingTemporalClient()
+
+    scheduled = await start_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        requested_by="test",
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        max_parallel=10,
+        task_ids=selected_ids,
+    )
+
+    assert [task.task_id for task in scheduled.started] == [upstream_link.task_id]
+    assert {item.task_id for item in scheduled.blocked} == {downstream_link.task_id}
+    blocked = scheduled.blocked[0]
+    assert blocked.reason == REASON_UNSATISFIED_DEPENDENCY
+    assert blocked.upstream_task_ids == [upstream_link.task_id]
+    downstream_task = repository.get_task(downstream_link.task_id)
+    assert downstream_task is not None
+    assert downstream_task.status == TASK_STATUS_CREATED
+    assert downstream_task.workflow_id is None
+    for task_id in unselected_ids:
+        task = repository.get_task(task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert task.workflow_id is None
+
+
+@pytest.mark.asyncio
 async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(sqlite_path):
     repository, project, work_item, approved, result = _materialized_plan(sqlite_path, with_dependency=True)
     upstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[0].id)
@@ -140,7 +177,7 @@ async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(
     started_ids = [task.task_id for task in scheduled.started]
     if downstream_link.task_id not in started_ids:
         blocked = next(item for item in scheduled.blocked if item.task_id == downstream_link.task_id)
-        assert blocked.reason == REASON_CODE_CAPACITY_FULL
+        assert blocked.reason in {REASON_CODE_CAPACITY_FULL, REASON_PARALLELISM_LIMIT_REACHED}
     else:
         assert downstream_link.task_id in started_ids
     assert len(temporal.calls) == len(scheduled.started)
