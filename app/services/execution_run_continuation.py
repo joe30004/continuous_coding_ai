@@ -69,6 +69,18 @@ def _selected_task_snapshot(tasks: list[TaskRecord]) -> dict[str, list[str]]:
     }
 
 
+def _blocked_task_detail(item: Any) -> dict[str, Any]:
+    return {
+        "taskId": item.task_id,
+        "reason": item.reason,
+        "upstreamTaskIds": item.upstream_task_ids,
+        "gateStages": item.gate_stages,
+        "resourceKey": item.resource_key,
+        "conflictingTaskId": item.conflicting_task_id,
+        "conflictReason": item.conflict_reason,
+    }
+
+
 def _failed_selected_task(tasks: list[TaskRecord], execution: WorkItemPlanExecutionRunRecord) -> TaskRecord | None:
     execution_started_task_ids = {
         *execution.last_batch_task_ids,
@@ -204,6 +216,7 @@ async def continue_work_item_plan_execution_run(
         {
             "last_batch_task_ids": [task.task_id for task in result.started],
             "blocked_task_ids": [item.task_id for item in result.blocked],
+            "blocked_task_details": [_blocked_task_detail(item) for item in result.blocked],
             "skipped_task_ids": [item.task_id for item in result.skipped],
         }
     )

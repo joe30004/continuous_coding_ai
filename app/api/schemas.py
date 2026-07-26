@@ -579,6 +579,7 @@ class WorkItemPlanExecutionRunResponse(BaseModel):
 
     work_item_id: str = Field(alias="workItemId")
     plan_id: str = Field(alias="planId")
+    execution_run_id: str | None = Field(default=None, alias="executionRunId")
     mode: str
     workflow_id: str | None = Field(default=None, alias="workflowId")
     workflow_run_id: str | None = Field(default=None, alias="workflowRunId")
@@ -591,6 +592,7 @@ class WorkItemPlanExecutionRunResponse(BaseModel):
     succeeded_task_ids: list[str] = Field(default_factory=list, alias="succeededTaskIds")
     failed_task_ids: list[str] = Field(default_factory=list, alias="failedTaskIds")
     blocked_task_ids: list[str] = Field(default_factory=list, alias="blockedTaskIds")
+    blocked_task_details: list[BlockedMaterializedTaskResponse] = Field(default_factory=list, alias="blockedTaskDetails")
     skipped_task_ids: list[str] = Field(default_factory=list, alias="skippedTaskIds")
     last_batch_task_ids: list[str] = Field(default_factory=list, alias="lastBatchTaskIds")
     selected_task_ids: list[str] = Field(default_factory=list, alias="selectedTaskIds")
@@ -984,6 +986,17 @@ class TaskParallelStatusResponse(BaseModel):
     role: str | None = None
     lane_size: int | None = Field(default=None, alias="laneSize")
     is_parallel_candidate: bool = Field(default=False, alias="isParallelCandidate")
+    included_in_execution: bool = Field(default=False, alias="includedInExecution")
+    execution_run_id: str | None = Field(default=None, alias="executionRunId")
+    execution_status: str | None = Field(default=None, alias="executionStatus")
+    execution_attempt: int | None = Field(default=None, alias="executionAttempt")
+    ready: bool | None = None
+    blocked_reason: str | None = Field(default=None, alias="blockedReason")
+    waiting_for_task_ids: list[str] | None = Field(default=None, alias="waitingForTaskIds")
+    gate_stages: list[str] | None = Field(default=None, alias="gateStages")
+    resource_key: str | None = Field(default=None, alias="resourceKey")
+    conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
+    conflict_reason: str | None = Field(default=None, alias="conflictReason")
 
 
 class TaskSummary(BaseModel):

@@ -472,10 +472,15 @@ def to_materialize_work_item_plan_response(
     )
 
 
+def execution_run_id(execution) -> str:
+    return execution.workflow_id or f"{execution.work_item_id}:{execution.plan_id}:attempt-{execution.attempt}"
+
+
 def to_work_item_plan_execution_response(execution) -> WorkItemPlanExecutionRunResponse:
     return WorkItemPlanExecutionRunResponse(
         work_item_id=execution.work_item_id,
         plan_id=execution.plan_id,
+        execution_run_id=execution_run_id(execution),
         mode=execution.mode,
         workflow_id=execution.workflow_id,
         workflow_run_id=execution.workflow_run_id,
@@ -488,6 +493,7 @@ def to_work_item_plan_execution_response(execution) -> WorkItemPlanExecutionRunR
         succeeded_task_ids=execution.succeeded_task_ids,
         failed_task_ids=execution.failed_task_ids,
         blocked_task_ids=execution.blocked_task_ids,
+        blocked_task_details=execution.blocked_task_details,
         skipped_task_ids=execution.skipped_task_ids,
         last_batch_task_ids=execution.last_batch_task_ids,
         selected_task_ids=execution.selected_task_ids,
@@ -3284,6 +3290,7 @@ def ui() -> str:
       selectedWorkItemStructure: null,
       selectedWorkItemExecutionPlan: null,
       selectedWorkItemExecutionMap: null,
+      selectedWorkItemExecutionRun: null,
       selectedWorkItemDeliveryReport: null,
       workItemActionPending: false,
       planningJob: null,
@@ -7196,12 +7203,61 @@ def ui() -> str:
       };
     }
 
+    function executionWaitingCategory(reason) {
+      const text = String(reason || '').toLowerCase();
+      if (!text) return 'scheduled';
+      if (text === 'unsatisfied_dependency') return 'dependencies';
+      if (text.includes('human_gate') || text.includes('approval')) return 'human';
+      if (text.includes('resource_lock') || text.includes('resource_conflict')) return 'resource';
+      if (text.includes('capacity') || text === 'parallelism_limit_reached') return 'capacity';
+      return 'other';
+    }
+
+    function executionWaitingLabel(reason) {
+      const category = executionWaitingCategory(reason);
+      if (category === 'dependencies') return '等待依赖';
+      if (category === 'human') return '等待 human gate';
+      if (category === 'resource') return '等待资源锁';
+      if (category === 'capacity') return '等待并发槽位';
+      if (category === 'scheduled') return '等待调度';
+      return materializedStartReasonLabel(reason);
+    }
+
+    function executionTaskIdList(value) {
+      return Array.isArray(value) ? value.filter(Boolean) : [];
+    }
+
+    function executionRunTaskState(taskId) {
+      const execution = state.selectedWorkItemExecutionRun;
+      if (!execution || !taskId) return null;
+      const selectedTaskIds = new Set(executionTaskIdList(execution.selectedTaskIds || execution.selected_task_ids));
+      if (!selectedTaskIds.has(taskId)) return null;
+      const blockedDetails = executionTaskIdList(execution.blockedTaskDetails || execution.blocked_task_details);
+      const blocked = blockedDetails.find((item) => (item.taskId || item.task_id) === taskId) || null;
+      return {
+        included: true,
+        executionRunId: execution.executionRunId || execution.execution_run_id || execution.workflowId || execution.workflow_id || null,
+        status: execution.status || null,
+        blocked,
+        blockedReason: blocked?.reason || null,
+      };
+    }
+
     function renderTaskParallelStatus(task) {
       const parallelStatus = task.parallelStatus || task.parallel_status;
       if (!parallelStatus) return '';
       const packageText = parallelStatus.packageTitle || parallelStatus.workPackageId || 'WorkPackage';
       const laneText = parallelStatus.parallelGroup || 'ungrouped';
       const laneSize = parallelStatus.laneSize || 1;
+      const includedInExecution = Boolean(parallelStatus.includedInExecution || parallelStatus.included_in_execution);
+      const blockedReason = parallelStatus.blockedReason || parallelStatus.blocked_reason || null;
+      const executionRunId = parallelStatus.executionRunId || parallelStatus.execution_run_id || null;
+      const executionBadges = includedInExecution ? `
+            <span class="badge primary-soft">已纳入执行</span>
+            <span class="badge ${blockedReason ? 'warn' : 'neutral'}">${escapeHtml(blockedReason ? executionWaitingLabel(blockedReason) : (parallelStatus.ready ? 'Ready 可启动' : '等待调度'))}</span>` : '';
+      const executionLine = includedInExecution && executionRunId
+        ? ` · execution ${escapeHtml(shortId(executionRunId))}`
+        : '';
       return `
         <div class="task-parallel-meta" title="同一 Wave/Lane 仅表示候选并行分组；实际启动仍受依赖、human gate、资源锁和最大并行数限制。">
           <div class="task-parallel-badges">
@@ -7209,8 +7265,9 @@ def ui() -> str:
             <span class="badge neutral">Group ${escapeHtml(laneText)}</span>
             ${parallelStatus.role ? `<span class="badge neutral">role ${escapeHtml(parallelStatus.role)}</span>` : ''}
             ${parallelStatus.isParallelCandidate ? '<span class="badge ok">parallel candidate</span>' : ''}
+            ${executionBadges}
           </div>
-          <small class="muted task-parallel-line">${escapeHtml(packageText)}${laneSize > 1 ? ` · lane ${escapeHtml(laneSize)} tasks` : ''}</small>
+          <small class="muted task-parallel-line">${escapeHtml(packageText)}${laneSize > 1 ? ` · lane ${escapeHtml(laneSize)} tasks` : ''}${executionLine}</small>
         </div>
       `;
     }
@@ -7650,6 +7707,7 @@ def ui() -> str:
       state.selectedWorkItemStructure = null;
       state.selectedWorkItemExecutionPlan = null;
       state.selectedWorkItemExecutionMap = null;
+      state.selectedWorkItemExecutionRun = null;
       state.selectedWorkItemDeliveryReport = null;
       state.workItemActionPending = false;
       resetWorkItemPlanGenerationStream();
@@ -8245,6 +8303,40 @@ def ui() -> str:
       `;
     }
 
+    function renderExecutionRunProgressSummary(execution) {
+      if (!execution) return '';
+      const selectedTaskIds = executionTaskIdList(execution.selectedTaskIds || execution.selected_task_ids);
+      if (!selectedTaskIds.length) return '';
+      const blockedDetails = executionTaskIdList(execution.blockedTaskDetails || execution.blocked_task_details);
+      const waiting = { dependencies: 0, human: 0, resource: 0, capacity: 0, other: 0 };
+      blockedDetails.forEach((item) => {
+        const category = executionWaitingCategory(item.reason);
+        waiting[category] = (waiting[category] || 0) + 1;
+      });
+      const running = executionTaskIdList(execution.runningTaskIds || execution.running_task_ids).length;
+      const succeeded = executionTaskIdList(execution.succeededTaskIds || execution.succeeded_task_ids).length;
+      const failed = executionTaskIdList(execution.failedTaskIds || execution.failed_task_ids).length;
+      const total = selectedTaskIds.length;
+      const statusText = execution.status ? ` · ${execution.status}` : '';
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>执行计划进度${escapeHtml(statusText)}</strong>
+            <p class="muted">已纳入执行的任务会保持原主状态；未 ready 的 CREATED 任务按依赖和调度条件自动续跑。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">已完成</small><div>${escapeHtml(succeeded)} / ${escapeHtml(total)}</div></div>
+            <div class="detail-item"><small class="muted">执行中</small><div>${escapeHtml(running)}</div></div>
+            <div class="detail-item"><small class="muted">失败</small><div>${escapeHtml(failed)}</div></div>
+            <div class="detail-item"><small class="muted">等待依赖</small><div>${escapeHtml(waiting.dependencies || 0)}</div></div>
+            <div class="detail-item"><small class="muted">等待 human gate</small><div>${escapeHtml(waiting.human || 0)}</div></div>
+            <div class="detail-item"><small class="muted">等待资源锁</small><div>${escapeHtml(waiting.resource || 0)}</div></div>
+            <div class="detail-item"><small class="muted">等待并发槽位</small><div>${escapeHtml(waiting.capacity || 0)}</div></div>
+          </div>
+        </div>
+      `;
+    }
+
     function renderWorkItemMaterializedTasks() {
       const target = document.querySelector('#work-item-materialized-tasks');
       if (!target) return;
@@ -8285,6 +8377,7 @@ def ui() -> str:
             <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
           </div>
           ${autoStartErrorCallout}
+          ${renderExecutionRunProgressSummary(state.selectedWorkItemExecutionRun)}
           <div class="callout stack">
             <div>
               <strong>Ready 任务启动</strong>
@@ -8445,8 +8538,11 @@ def ui() -> str:
       const upstreamSatisfied = Number(summary.upstreamSatisfied ?? summary.upstream_satisfied ?? 0);
       const upstreamUnsatisfied = Number(summary.upstreamUnsatisfied ?? summary.upstream_unsatisfied ?? 0);
       const blockingReasons = entry.blocking_reasons || entry.blockingReasons || [];
+      const executionState = executionRunTaskState(task.id);
       if (status === 'SUCCEEDED') return { key: 'succeeded', label: '已完成', badge: 'ok', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (status === 'RUNNING' || status === 'QUEUED') return { key: 'running', label: '执行中', badge: 'primary-soft', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (executionState?.blockedReason) return { key: `execution_${executionWaitingCategory(executionState.blockedReason)}`, label: `已纳入执行 · ${executionWaitingLabel(executionState.blockedReason)}`, badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
+      if (executionState?.included && status === 'CREATED') return { key: 'execution_scheduled', label: '已纳入执行 · 等待调度', badge: 'primary-soft', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (upstreamUnsatisfied > 0) return { key: 'dependency_blocked', label: `等待依赖 ${upstreamSatisfied}/${upstreamTotal}`, badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (blockingReasons.some((reason) => String(reason).toLowerCase().includes('human'))) return { key: 'gate_blocked', label: '等待人工审批', badge: 'warn', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
       if (status === 'CREATED') return { key: 'ready', label: upstreamTotal ? `Ready ${upstreamSatisfied}/${upstreamTotal}` : 'Ready 可启动', badge: 'ok', upstreamTotal, upstreamSatisfied, upstreamUnsatisfied };
@@ -8454,7 +8550,7 @@ def ui() -> str:
     }
 
     function materializedDependencyCounts(entries) {
-      const counts = { ready: 0, dependency_blocked: 0, gate_blocked: 0, running: 0, succeeded: 0, other: 0 };
+      const counts = { ready: 0, dependency_blocked: 0, gate_blocked: 0, running: 0, succeeded: 0, execution_dependencies: 0, execution_human: 0, execution_resource: 0, execution_capacity: 0, execution_scheduled: 0, other: 0 };
       (entries || []).forEach((entry) => {
         const key = materializedDependencyState(entry).key;
         counts[key] = (counts[key] || 0) + 1;
@@ -9069,21 +9165,24 @@ def ui() -> str:
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
-        const [detail, approvals, structure, executionPlan] = await Promise.all([
+        const [detail, approvals, structure, executionPlan, executionRun] = await Promise.all([
           api(`${base}/plans/${encodedPlanId}`),
           api(`${base}/plans/${encodedPlanId}/approvals`),
           api(`${base}/plans/${encodedPlanId}/structure`),
           optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`),
+          optionalApi(`${base}/plans/${encodedPlanId}/execution/status`),
         ]);
         state.selectedWorkItemPlanDetail = detail;
         state.selectedWorkItemApprovals = approvals;
         state.selectedWorkItemStructure = structure;
         state.selectedWorkItemExecutionPlan = executionPlan;
+        state.selectedWorkItemExecutionRun = executionRun;
       } else {
         state.selectedWorkItemPlanDetail = null;
         state.selectedWorkItemApprovals = [];
         state.selectedWorkItemStructure = null;
         state.selectedWorkItemExecutionPlan = null;
+        state.selectedWorkItemExecutionRun = null;
       }
       const executionMapPath = planId ? `${base}/execution-map?plan_id=${encodeURIComponent(planId)}` : `${base}/execution-map`;
       state.selectedWorkItemExecutionMap = await optionalApi(executionMapPath);

@@ -578,6 +578,7 @@ class WorkItemPlanExecutionRunRecord:
     succeeded_task_ids: list[str]
     failed_task_ids: list[str]
     blocked_task_ids: list[str]
+    blocked_task_details: list[dict[str, Any]]
     skipped_task_ids: list[str]
     last_batch_task_ids: list[str]
     selected_task_ids: list[str]
@@ -702,6 +703,17 @@ class TaskParallelStatusRecord:
     role: str | None
     lane_size: int | None
     is_parallel_candidate: bool
+    included_in_execution: bool = False
+    execution_run_id: str | None = None
+    execution_status: str | None = None
+    execution_attempt: int | None = None
+    ready: bool | None = None
+    blocked_reason: str | None = None
+    waiting_for_task_ids: list[str] | None = None
+    gate_stages: list[str] | None = None
+    resource_key: str | None = None
+    conflicting_task_id: str | None = None
+    conflict_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1533,6 +1545,16 @@ def _string_list(value: Any) -> list[str]:
     return [item for item in value if isinstance(item, str)]
 
 
+def _dict_list(value: Any) -> list[dict[str, Any]]:
+    if not isinstance(value, list):
+        return []
+    return [dict(item) for item in value if isinstance(item, dict)]
+
+
+def _execution_run_id(record: WorkItemPlanExecutionRunRecord) -> str:
+    return record.workflow_id or f"{record.work_item_id}:{record.plan_id}:attempt-{record.attempt}"
+
+
 def _bounded_json_dumps(value: dict[str, Any] | None) -> str | None:
     return json.dumps(_bound_json(value), ensure_ascii=False) if value is not None else None
 
@@ -1873,6 +1895,7 @@ def _work_item_plan_execution_run_from_payload(
         succeeded_task_ids=_string_list(payload.get("succeededTaskIds")),
         failed_task_ids=_string_list(payload.get("failedTaskIds")),
         blocked_task_ids=_string_list(payload.get("blockedTaskIds")),
+        blocked_task_details=_dict_list(payload.get("blockedTaskDetails")),
         skipped_task_ids=_string_list(payload.get("skippedTaskIds")),
         last_batch_task_ids=_string_list(payload.get("lastBatchTaskIds")),
         selected_task_ids=_string_list(payload.get("selectedTaskIds")),
@@ -1898,6 +1921,7 @@ def _work_item_plan_execution_run_to_payload(record: WorkItemPlanExecutionRunRec
         "succeededTaskIds": record.succeeded_task_ids,
         "failedTaskIds": record.failed_task_ids,
         "blockedTaskIds": record.blocked_task_ids,
+        "blockedTaskDetails": record.blocked_task_details,
         "skippedTaskIds": record.skipped_task_ids,
         "lastBatchTaskIds": record.last_batch_task_ids,
         "selectedTaskIds": record.selected_task_ids,
@@ -5146,6 +5170,7 @@ class TaskRepository:
                 succeeded_task_ids=[],
                 failed_task_ids=[],
                 blocked_task_ids=[],
+                blocked_task_details=[],
                 skipped_task_ids=[],
                 last_batch_task_ids=[],
                 selected_task_ids=requested_selected_task_ids,
@@ -5187,6 +5212,7 @@ class TaskRepository:
         succeeded_task_ids: list[str] | None = None,
         failed_task_ids: list[str] | None = None,
         blocked_task_ids: list[str] | None = None,
+        blocked_task_details: list[dict[str, Any]] | None = None,
         skipped_task_ids: list[str] | None = None,
         last_batch_task_ids: list[str] | None = None,
         selected_task_ids: list[str] | None = None,
@@ -5200,6 +5226,7 @@ class TaskRepository:
             succeeded_task_ids=succeeded_task_ids,
             failed_task_ids=failed_task_ids,
             blocked_task_ids=blocked_task_ids,
+            blocked_task_details=blocked_task_details,
             skipped_task_ids=skipped_task_ids,
             last_batch_task_ids=last_batch_task_ids,
             selected_task_ids=selected_task_ids,
@@ -5283,6 +5310,7 @@ class TaskRepository:
         succeeded_task_ids: list[str] | None = None,
         failed_task_ids: list[str] | None = None,
         blocked_task_ids: list[str] | None = None,
+        blocked_task_details: list[dict[str, Any]] | None = None,
         skipped_task_ids: list[str] | None = None,
         last_batch_task_ids: list[str] | None = None,
         selected_task_ids: list[str] | None = None,
@@ -5313,6 +5341,7 @@ class TaskRepository:
                 succeeded_task_ids=_string_list(succeeded_task_ids) if succeeded_task_ids is not None else existing.succeeded_task_ids,
                 failed_task_ids=_string_list(failed_task_ids) if failed_task_ids is not None else existing.failed_task_ids,
                 blocked_task_ids=_string_list(blocked_task_ids) if blocked_task_ids is not None else existing.blocked_task_ids,
+                blocked_task_details=_dict_list(blocked_task_details) if blocked_task_details is not None else existing.blocked_task_details,
                 skipped_task_ids=_string_list(skipped_task_ids) if skipped_task_ids is not None else existing.skipped_task_ids,
                 last_batch_task_ids=_string_list(last_batch_task_ids) if last_batch_task_ids is not None else existing.last_batch_task_ids,
                 selected_task_ids=_string_list(selected_task_ids) if selected_task_ids is not None else existing.selected_task_ids,
@@ -10745,7 +10774,32 @@ class TaskRepository:
                 """,
                 tuple(plan_ids),
             ).fetchall()
+            task_rows = connection.execute(
+                f"""
+                SELECT id, status FROM tasks
+                WHERE id IN ({placeholders})
+                """,
+                tuple(task_ids),
+            ).fetchall()
+            plan_rows = connection.execute(
+                f"""
+                SELECT id, work_item_id, raw_plan_json FROM work_item_plans
+                WHERE id IN ({plan_placeholders})
+                """,
+                tuple(plan_ids),
+            ).fetchall()
         packages = [_work_item_execution_package_from_row(row) for row in package_rows]
+        task_status_by_id = {row["id"]: row["status"] for row in task_rows}
+        active_executions: dict[tuple[str, str], WorkItemPlanExecutionRunRecord] = {}
+        for row in plan_rows:
+            raw_plan = _decode_json(row["raw_plan_json"]) or {}
+            execution = _work_item_plan_execution_run_from_payload(row["work_item_id"], row["id"], raw_plan.get("executionRun"))
+            if (
+                execution is not None
+                and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
+                and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+            ):
+                active_executions[(execution.work_item_id, execution.plan_id)] = execution
         packages_by_key = {
             (package.work_item_id, package.plan_id, package.package_id): package
             for package in packages
@@ -10789,6 +10843,28 @@ class TaskRepository:
             parallel_group = execution_hints.get("parallelGroup") if isinstance(execution_hints, dict) else None
             lane_size = lane_sizes.get((package.plan_id, package.wave_id, parallel_group), 1)
             normalized_group = str(parallel_group or "").lower()
+            execution = active_executions.get((link.work_item_id, link.plan_id))
+            blocked_detail: dict[str, Any] | None = None
+            included_in_execution = False
+            execution_run_identifier: str | None = None
+            execution_status: str | None = None
+            execution_attempt: int | None = None
+            ready: bool | None = None
+            if execution is not None and task_id in set(execution.selected_task_ids):
+                included_in_execution = True
+                execution_run_identifier = _execution_run_id(execution)
+                execution_status = execution.status
+                execution_attempt = execution.attempt
+                blocked_detail_by_task_id = {
+                    str(detail.get("taskId")): detail
+                    for detail in execution.blocked_task_details
+                    if isinstance(detail.get("taskId"), str)
+                }
+                blocked_detail = blocked_detail_by_task_id.get(task_id)
+                if blocked_detail is not None:
+                    ready = False
+                elif task_status_by_id.get(task_id) == TASK_STATUS_CREATED:
+                    ready = True
             statuses[task_id] = TaskParallelStatusRecord(
                 work_item_id=link.work_item_id,
                 plan_id=link.plan_id,
@@ -10799,6 +10875,25 @@ class TaskRepository:
                 role=package.role or self._role_from_link_type(link.link_type),
                 lane_size=lane_size,
                 is_parallel_candidate=lane_size > 1 and normalized_group not in {"", "ungrouped", "unassigned"},
+                included_in_execution=included_in_execution,
+                execution_run_id=execution_run_identifier,
+                execution_status=execution_status,
+                execution_attempt=execution_attempt,
+                ready=ready,
+                blocked_reason=(str(blocked_detail.get("reason")) if blocked_detail and blocked_detail.get("reason") else None),
+                waiting_for_task_ids=_string_list(blocked_detail.get("upstreamTaskIds")) if blocked_detail else None,
+                gate_stages=_string_list(blocked_detail.get("gateStages")) if blocked_detail else None,
+                resource_key=(str(blocked_detail.get("resourceKey")) if blocked_detail and blocked_detail.get("resourceKey") else None),
+                conflicting_task_id=(
+                    str(blocked_detail.get("conflictingTaskId"))
+                    if blocked_detail and blocked_detail.get("conflictingTaskId")
+                    else None
+                ),
+                conflict_reason=(
+                    str(blocked_detail.get("conflictReason"))
+                    if blocked_detail and blocked_detail.get("conflictReason")
+                    else None
+                ),
             )
         return statuses
 

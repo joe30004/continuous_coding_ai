@@ -1101,6 +1101,18 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
     assert start_result["startedTaskIds"] == [upstream_link.task_id]
     assert {item["taskId"] for item in start_result["blocked"]} == {downstream_link.task_id}
     assert start_result["blocked"][0]["reason"] == "unsatisfied_dependency"
+    assert execution["executionRunId"] == f"service-scheduler-{work_item['id']}-{plan_id}"
+    assert {item["taskId"] for item in execution["blockedTaskDetails"]} == {downstream_link.task_id}
+    blocked_detail = execution["blockedTaskDetails"][0]
+    assert blocked_detail["reason"] == "unsatisfied_dependency"
+    assert blocked_detail["upstreamTaskIds"] == [upstream_link.task_id]
+    status_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/status"
+    )
+    assert status_response.status_code == 200
+    execution_status = status_response.json()
+    assert execution_status["selectedTaskIds"] == selected_ids
+    assert execution_status["blockedTaskDetails"] == execution["blockedTaskDetails"]
     upstream_task = repository.get_task(upstream_link.task_id)
     downstream_task = repository.get_task(downstream_link.task_id)
     assert upstream_task is not None
@@ -1114,9 +1126,31 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
         assert task is not None
         assert task.status == TASK_STATUS_CREATED
         assert task.workflow_id is None
+    task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=200")
+    assert task_list_response.status_code == 200
+    created_tasks = task_list_response.json()
+    downstream_summary = next(task for task in created_tasks if task["id"] == downstream_link.task_id)
+    downstream_parallel = downstream_summary["parallelStatus"]
+    assert downstream_summary["status"] == TASK_STATUS_CREATED
+    assert downstream_parallel["includedInExecution"] is True
+    assert downstream_parallel["executionRunId"] == execution["executionRunId"]
+    assert downstream_parallel["executionStatus"] == "running"
+    assert downstream_parallel["blockedReason"] == "unsatisfied_dependency"
+    assert downstream_parallel["waitingForTaskIds"] == [upstream_link.task_id]
+    assert downstream_parallel["ready"] is False
+    for task_id in unselected_ids:
+        unselected_summary = next((task for task in created_tasks if task["id"] == task_id), None)
+        if unselected_summary is not None and unselected_summary.get("parallelStatus"):
+            assert unselected_summary["parallelStatus"].get("includedInExecution") is False
+    queued_task_list_response = client.get(f"/projects/{project['id']}/tasks?status=QUEUED&limit=200")
+    assert queued_task_list_response.status_code == 200
+    queued_summary = next(task for task in queued_task_list_response.json() if task["id"] == upstream_link.task_id)
+    assert queued_summary["parallelStatus"]["includedInExecution"] is True
+    assert queued_summary["parallelStatus"]["executionRunId"] == execution["executionRunId"]
     persisted = repository.get_work_item_plan_execution_run(work_item["id"], plan_id)
     assert persisted is not None
     assert persisted.selected_task_ids == selected_ids
+    assert persisted.blocked_task_details == execution["blockedTaskDetails"]
     assert persisted.start_mode == "enqueue"
 
 
@@ -3036,6 +3070,14 @@ def test_ui_prototype_renders(sqlite_path):
     assert "parallelStatus" in response.text
     assert "renderTaskParallelStatus" in response.text
     assert "task-parallel-meta" in response.text
+    assert "selectedWorkItemExecutionRun" in response.text
+    assert "/execution/status" in response.text
+    assert "includedInExecution" in response.text
+    assert "blockedReason" in response.text
+    assert "已纳入执行" in response.text
+    assert "等待依赖" in response.text
+    assert "等待资源锁" in response.text
+    assert "等待并发槽位" in response.text
     assert "taskBoardView" in response.text
     assert "renderTaskBoardViewToggle" in response.text
     assert "renderWorkItemGroupedBoard" in response.text
