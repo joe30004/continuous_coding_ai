@@ -8373,6 +8373,31 @@ def ui() -> str:
       `;
     }
 
+    function renderParallelizationDiagnostics(diagnostics) {
+      if (!diagnostics) return '';
+      const waveSizes = diagnostics.waveSizes || diagnostics.wave_sizes || [];
+      const bottlenecks = diagnostics.bottlenecks || [];
+      const suggestions = diagnostics.suggestions || [];
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>Plan parallelization diagnostics / 并行诊断</strong>
+            <p class="muted">解释编译后的 Wave 宽度、利用率，以及哪些依赖/资源/人工门禁限制了并行。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Max parallelism</small><div>${escapeHtml(diagnostics.maxParallelism ?? '-')}</div></div>
+            <div class="detail-item"><small class="muted">Wave sizes</small><div>${escapeHtml(waveSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Utilization</small><div>${escapeHtml(diagnostics.parallelismUtilization ?? '-')}</div></div>
+            <div class="detail-item"><small class="muted">Critical path</small><div>${escapeHtml(diagnostics.criticalPathLength ?? '-')}</div></div>
+            <div class="detail-item"><small class="muted">Hard / Soft deps</small><div>${escapeHtml(`${diagnostics.hardDependencyCount ?? 0} / ${diagnostics.softDependencyCount ?? 0}`)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking conflicts</small><div>${escapeHtml(diagnostics.blockingConflictCount ?? 0)}</div></div>
+          </div>
+          ${bottlenecks.length ? `<details open><summary>Bottlenecks / 瓶颈</summary>${renderRichListItems(bottlenecks.map((item) => `${item.type || 'bottleneck'}: ${item.message || item.reason || ''}`))}</details>` : ''}
+          ${suggestions.length ? `<details open><summary>Suggestions / 优化建议</summary>${renderRichListItems(suggestions.map((item) => `${item.type || 'suggestion'}: ${item.message || ''}`))}</details>` : ''}
+        </div>
+      `;
+    }
+
     function renderWorkItemMaterializationPreview() {
       const target = document.querySelector('#work-item-materialization-preview');
       if (!target) return;
@@ -8400,6 +8425,7 @@ def ui() -> str:
       const taskSpecs = preview.task_specs || [];
       const dependencies = preview.dependencies || [];
       const warnings = preview.warnings || [];
+      const diagnostics = preview.parallelizationDiagnostics || preview.parallelization_diagnostics || preview.parallelization_policy?.parallelizationDiagnostics || null;
       target.innerHTML = `
         <section class="work-item-module work-item-module--soft">
           <div class="work-item-module-header">
@@ -8415,6 +8441,7 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml(dependencies.length)}</div></div>
             <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml(warnings.length)}</div></div>
           </div>
+          ${renderParallelizationDiagnostics(diagnostics)}
           ${renderMaterializationPreviewParallelBoard(taskSpecs)}
           ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
             <li>${escapeHtml(dependency.upstream_task_key || dependency.source_upstream_plan_step_id || '-')} → ${escapeHtml(dependency.downstream_task_key || dependency.source_downstream_plan_step_id || '-')} <span class="muted">${escapeHtml(dependency.dependency_type || '')}</span></li>
@@ -13397,6 +13424,11 @@ def preview_project_work_item_plan_materialization(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     policy = plan.parallelization_policy
+    parallelization_diagnostics = None
+    if isinstance(plan.execution_plan, dict):
+        diagnostics = plan.execution_plan.get("parallelizationDiagnostics")
+        if isinstance(diagnostics, dict):
+            parallelization_diagnostics = diagnostics
     parallelization_policy = {
         "schemaVersion": policy.schema_version,
         "strategy": policy.strategy,
@@ -13410,6 +13442,7 @@ def preview_project_work_item_plan_materialization(
         "fallbackStrategy": policy.fallback_strategy,
         "materializationOnly": policy.materialization_only,
         "autoExecution": policy.auto_execution,
+        "parallelizationDiagnostics": parallelization_diagnostics,
     }
     return PreviewWorkItemPlanMaterializationResponse(
         task_specs=[
@@ -13452,6 +13485,7 @@ def preview_project_work_item_plan_materialization(
         materialization_only=policy.materialization_only,
         auto_execution=policy.auto_execution,
         parallelization_policy=parallelization_policy,
+        parallelization_diagnostics=parallelization_diagnostics,
     )
 
 

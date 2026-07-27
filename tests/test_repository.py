@@ -755,7 +755,8 @@ def test_repository_parallelization_policy_recommends_execution_plan_for_large_p
     assert preview.execution_plan is not None
     assert preview.execution_plan["schemaVersion"] == 1
     assert len(preview.task_specs) == len(preview.execution_plan["packages"])
-    assert all(spec.link_type == "work_package_task" for spec in preview.task_specs)
+    assert any(spec.link_type == "work_package_task" for spec in preview.task_specs)
+    assert {"integration_task", "verification_task"}.issubset({spec.link_type for spec in preview.task_specs})
     assert all(spec.work_package_id for spec in preview.task_specs)
     assert all(":package:" in spec.materialization_key for spec in preview.task_specs)
     policy = preview.parallelization_policy
@@ -943,6 +944,15 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
             "reason": "Integrate after implementation",
         },
         {
+            "upstreamPackageId": "pkg-combined",
+            "downstreamPackageId": "pkg-verification",
+            "type": "soft_order",
+            "hardness": "soft",
+            "sourceStepDependency": None,
+            "reason": "Keep original order as a non-blocking hint",
+            "metadata": {"testEdge": "soft"},
+        },
+        {
             "upstreamPackageId": "pkg-integration",
             "downstreamPackageId": "pkg-verification",
             "type": "finish_to_start",
@@ -990,8 +1000,11 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
         requested_max_parallel=3,
     ) == 2
     assert repository.resolve_materialized_plan_max_parallel(work_item.id, detail.plan.id) == 2
+    preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id, mode="execution_plan")
+    assert not any(dependency.dependency_type == "soft_order" for dependency in preview.task_dependencies)
     dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
     assert len(dependencies) == 2
+    assert not any(dependency.dependency_type == "soft_order" for dependency in dependencies)
     assert any(
         dependency.upstream_task_id == combined.task_id
         and dependency.downstream_task_id == integration.task_id

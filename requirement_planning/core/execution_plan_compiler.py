@@ -6,10 +6,13 @@ import json
 from typing import Any, Iterable, cast
 
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
+from .parallelization_diagnostics import build_parallelization_diagnostics
+from .parallelization_optimizer import optimize_execution_plan_parallelism
 from .planning_policy import default_planning_policy
 from .types import (
     AcceptanceTestSkeletonDraft,
     ConflictSeverity,
+    DependencyHardness,
     ExecutionDependencyType,
     ExecutionPlanConflictEdge,
     ExecutionPlanDependencyEdge,
@@ -109,7 +112,6 @@ def compile_execution_plan(
     dependency_edges = _dependency_edges_for_packages(ordered_steps, packages)
     conflict_edges, serialization_edges = _conflict_edges_for_packages(packages)
     dependency_edges = _dedupe_dependency_edges([*dependency_edges, *serialization_edges])
-    packages = _apply_package_dependencies(packages, dependency_edges)
     max_parallelism = _compute_max_parallelism(plan, packages, resolved_policy)
     policy_decision = spec_freeze_policy_for_plan(plan, packages, max_parallelism=max_parallelism)
     spec_freeze: SpecFreezeDraft | None = None
@@ -124,15 +126,27 @@ def compile_execution_plan(
             acceptance_test_skeleton=acceptance_test_skeleton,
         )
         dependency_edges = _dedupe_dependency_edges(dependency_edges)
-        packages = _apply_package_dependencies(packages, dependency_edges)
-    waves, packages = _compute_waves(packages, dependency_edges, max_parallelism)
+    optimization = optimize_execution_plan_parallelism(
+        packages,
+        dependency_edges,
+        conflict_edges,
+        plan,
+        resolved_policy,
+    )
+    packages = optimization.packages
+    dependency_edges = _dedupe_dependency_edges(optimization.edges)
+    conflict_edges = optimization.conflict_edges
+    packages = _apply_package_dependencies(packages, dependency_edges)
+    waves, packages = _pack_parallel_waves(packages, dependency_edges, conflict_edges, max_parallelism)
     packages, dependency_edges, integration = _inject_integration_packages(packages, dependency_edges, waves)
     if integration.required:
         if spec_freeze is not None:
             packages = _apply_spec_reference_to_packages(packages, spec_freeze)
         dependency_edges = _dedupe_dependency_edges(dependency_edges)
         packages = _apply_package_dependencies(packages, dependency_edges)
-        waves, packages = _compute_waves(packages, dependency_edges, max_parallelism)
+        waves, packages = _pack_parallel_waves(packages, dependency_edges, conflict_edges, max_parallelism)
+    diagnostics = build_parallelization_diagnostics(packages, dependency_edges, conflict_edges, waves, max_parallelism)
+    diagnostics.update(optimization.diagnostics)
     return ExecutionPlanDraft(
         schema_version=EXECUTION_PLAN_SCHEMA_VERSION,
         strategy="execution_plan",
@@ -146,15 +160,20 @@ def compile_execution_plan(
         downgrade_reasons=[],
         spec_freeze=spec_freeze,
         acceptance_test_skeleton=acceptance_test_skeleton,
+        metadata={"parallelizationDiagnostics": diagnostics},
     )
 
 
 def execution_plan_to_wire(plan: ExecutionPlanDraft) -> dict[str, Any]:
+    metadata = dict(plan.metadata)
+    diagnostics = metadata.get("parallelizationDiagnostics")
     return {
         "schemaVersion": plan.schema_version,
         "strategy": plan.strategy,
         "planId": plan.plan_id,
         "maxParallelism": plan.max_parallelism,
+        "metadata": metadata,
+        "parallelizationDiagnostics": diagnostics if isinstance(diagnostics, dict) else None,
         "waves": [
             {
                 "id": wave.id,
@@ -191,6 +210,8 @@ def execution_plan_to_wire(plan: ExecutionPlanDraft) -> dict[str, Any]:
                 "type": edge.type,
                 "sourceStepDependency": edge.source_step_dependency,
                 "reason": edge.reason,
+                "hardness": edge.hardness,
+                "metadata": dict(edge.metadata),
             }
             for edge in plan.dependency_edges
         ],
@@ -255,6 +276,8 @@ def execution_plan_from_wire(payload: dict[str, Any]) -> ExecutionPlanDraft:
                 type=cast(ExecutionDependencyType, str(edge.get("type") or "finish_to_start")),
                 source_step_dependency=_optional_str(edge.get("sourceStepDependency")),
                 reason=str(edge.get("reason") or ""),
+                hardness=cast(DependencyHardness, str(edge.get("hardness") or "hard")),
+                metadata=dict(edge.get("metadata") or {}),
             )
             for edge in payload["dependencyEdges"]
         ],
@@ -273,6 +296,7 @@ def execution_plan_from_wire(payload: dict[str, Any]) -> ExecutionPlanDraft:
             verification_package_id=_optional_str(payload.get("integration", {}).get("verificationPackageId")),
         ),
         downgrade_reasons=[str(reason) for reason in payload.get("downgradeReasons") or []],
+        metadata=_execution_plan_metadata_from_wire(payload),
     )
 
 
@@ -319,6 +343,12 @@ def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
         downstream = edge.get("downstreamPackageId")
         if upstream not in package_ids or downstream not in package_ids:
             raise ExecutionPlanSchemaError("executionPlan dependency edge references unknown package")
+        hardness = edge.get("hardness", "hard")
+        if hardness not in {"hard", "soft"}:
+            raise ExecutionPlanSchemaError("executionPlan dependency edge hardness must be hard or soft")
+        metadata = edge.get("metadata", {})
+        if metadata is not None and not isinstance(metadata, dict):
+            raise ExecutionPlanSchemaError("executionPlan dependency edge metadata must be an object")
     for edge in payload["conflictEdges"]:
         if not isinstance(edge, dict):
             raise ExecutionPlanSchemaError("executionPlan conflictEdges must be objects")
@@ -326,6 +356,15 @@ def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
         right = edge.get("rightPackageId")
         if left not in package_ids or right not in package_ids:
             raise ExecutionPlanSchemaError("executionPlan conflict edge references unknown package")
+
+
+def _execution_plan_metadata_from_wire(payload: dict[str, Any]) -> dict[str, Any]:
+    metadata = dict(payload.get("metadata") or {})
+    diagnostics = payload.get("parallelizationDiagnostics")
+    if isinstance(diagnostics, dict):
+        metadata.setdefault("parallelizationDiagnostics", diagnostics)
+    return metadata
+
 
 
 def spec_freeze_policy_for_plan(
@@ -944,47 +983,69 @@ def _compute_max_parallelism(
     return max(1, min(max(values), max(1, implementation_count or len(packages))))
 
 
+def _pack_parallel_waves(
+    packages: list[WorkPackageDraft],
+    edges: list[ExecutionPlanDependencyEdge],
+    conflict_edges: list[ExecutionPlanConflictEdge],
+    max_parallelism: int,
+) -> tuple[list[ExecutionWaveDraft], list[WorkPackageDraft]]:
+    package_by_id = {package.id: package for package in packages}
+    hard_edges = [
+        edge
+        for edge in edges
+        if _edge_is_hard(edge)
+        and edge.upstream_package_id in package_by_id
+        and edge.downstream_package_id in package_by_id
+    ]
+    upstream_by_package: dict[str, set[str]] = {package.id: set() for package in packages}
+    for edge in hard_edges:
+        upstream_by_package[edge.downstream_package_id].add(edge.upstream_package_id)
+    unscheduled = {package.id for package in packages}
+    scheduled: set[str] = set()
+    waves: list[ExecutionWaveDraft] = []
+    package_to_wave: dict[str, str] = {}
+    limit = max(1, max_parallelism)
+    while unscheduled:
+        ready = sorted(
+            [package_id for package_id in unscheduled if upstream_by_package[package_id] <= scheduled],
+            key=lambda package_id: _wave_package_priority(package_by_id[package_id], hard_edges),
+        )
+        if not ready:
+            raise ExecutionPlanCompilerError("WorkPackage dependencies contain a cycle")
+        selected: list[str] = []
+        deferred: list[str] = []
+        for package_id in ready:
+            if len(selected) >= limit:
+                break
+            candidate = package_by_id[package_id]
+            if any(not _packages_can_share_wave(candidate, package_by_id[selected_id], conflict_edges) for selected_id in selected):
+                deferred.append(package_id)
+                continue
+            selected.append(package_id)
+        if not selected:
+            selected = [ready[0]]
+        wave_id = f"wave-{len(waves)}"
+        waves.append(
+            ExecutionWaveDraft(
+                id=wave_id,
+                index=len(waves),
+                package_ids=selected,
+                max_parallelism=limit,
+            )
+        )
+        for package_id in selected:
+            package_to_wave[package_id] = wave_id
+            unscheduled.remove(package_id)
+            scheduled.add(package_id)
+    return [*waves], [replace(package, parallel_group=package_to_wave.get(package.id)) for package in packages]
+
+
 def _compute_waves(
     packages: list[WorkPackageDraft],
     edges: list[ExecutionPlanDependencyEdge],
     max_parallelism: int,
 ) -> tuple[list[ExecutionWaveDraft], list[WorkPackageDraft]]:
-    package_by_id = {package.id: package for package in packages}
-    indegree = {package.id: 0 for package in packages}
-    downstream: dict[str, list[str]] = defaultdict(list)
-    for edge in edges:
-        if edge.upstream_package_id not in package_by_id or edge.downstream_package_id not in package_by_id:
-            continue
-        downstream[edge.upstream_package_id].append(edge.downstream_package_id)
-        indegree[edge.downstream_package_id] += 1
-    order_key = {package.id: _package_order(package) for package in packages}
-    current = sorted([package_id for package_id, value in indegree.items() if value == 0], key=lambda item: order_key[item])
-    waves: list[ExecutionWaveDraft] = []
-    package_to_wave: dict[str, str] = {}
-    while current:
-        wave_id = f"wave-{len(waves)}"
-        wave_packages = list(current)
-        waves.append(
-            ExecutionWaveDraft(
-                id=wave_id,
-                index=len(waves),
-                package_ids=wave_packages,
-                max_parallelism=max(1, min(len(wave_packages), max_parallelism)),
-            )
-        )
-        for package_id in wave_packages:
-            package_to_wave[package_id] = wave_id
-        next_ids: list[str] = []
-        for package_id in wave_packages:
-            for child_id in sorted(downstream[package_id], key=lambda item: order_key[item]):
-                indegree[child_id] -= 1
-                if indegree[child_id] == 0:
-                    next_ids.append(child_id)
-        current = sorted(next_ids, key=lambda item: order_key[item])
-    if sum(len(wave.package_ids) for wave in waves) != len(packages):
-        raise ExecutionPlanCompilerError("WorkPackage dependencies contain a cycle")
-    packages = [replace(package, parallel_group=package_to_wave.get(package.id)) for package in packages]
-    return waves, packages
+    return _pack_parallel_waves(packages, edges, [], max_parallelism)
 
 
 def _inject_integration_packages(
@@ -992,13 +1053,11 @@ def _inject_integration_packages(
     edges: list[ExecutionPlanDependencyEdge],
     waves: list[ExecutionWaveDraft],
 ) -> tuple[list[WorkPackageDraft], list[ExecutionPlanDependencyEdge], ExecutionPlanIntegrationDraft]:
-    parallel_implementation_ids: list[str] = []
+    del waves
     package_by_id = {package.id: package for package in packages}
-    for wave in waves:
-        implementation_ids = [package_id for package_id in wave.package_ids if package_by_id[package_id].role == "implementation"]
-        if len(implementation_ids) >= 2:
-            parallel_implementation_ids.extend(implementation_ids)
-    parallel_implementation_ids = _dedupe(parallel_implementation_ids)
+    if "pkg-integration" in package_by_id or "pkg-verification" in package_by_id:
+        return packages, edges, ExecutionPlanIntegrationDraft(required=False)
+    parallel_implementation_ids = _independent_implementation_package_ids(packages, edges)
     if len(parallel_implementation_ids) < 2:
         return packages, edges, ExecutionPlanIntegrationDraft(required=False)
     first_parallel_metadata = dict(package_by_id[parallel_implementation_ids[0]].metadata)
@@ -1039,7 +1098,7 @@ def _inject_integration_packages(
             ExecutionPlanDependencyEdge(
                 upstream_package_id=package_id,
                 downstream_package_id=integration.id,
-                type="finish_to_start",
+                type="integration",
                 reason="Parallel implementation packages converge before integration.",
             )
         )
@@ -1047,7 +1106,7 @@ def _inject_integration_packages(
         ExecutionPlanDependencyEdge(
             upstream_package_id=integration.id,
             downstream_package_id=verification.id,
-            type="finish_to_start",
+            type="verification",
             reason="Verification runs after integration.",
         )
     )
@@ -1059,12 +1118,107 @@ def _inject_integration_packages(
     )
 
 
+def _independent_implementation_package_ids(
+    packages: list[WorkPackageDraft],
+    edges: list[ExecutionPlanDependencyEdge],
+) -> list[str]:
+    implementation_ids = [package.id for package in packages if package.role == "implementation"]
+    if len(implementation_ids) < 2:
+        return []
+    hard_reachability = _hard_reachability(edges, set(implementation_ids))
+    independent: list[str] = []
+    for package_id in implementation_ids:
+        if any(
+            package_id in hard_reachability.get(other_id, set()) or other_id in hard_reachability.get(package_id, set())
+            for other_id in independent
+        ):
+            continue
+        independent.append(package_id)
+    return independent if len(independent) >= 2 else []
+
+
+def _hard_reachability(edges: list[ExecutionPlanDependencyEdge], package_ids: set[str]) -> dict[str, set[str]]:
+    downstream: dict[str, list[str]] = defaultdict(list)
+    for edge in _hard_dependency_edges(edges):
+        downstream[edge.upstream_package_id].append(edge.downstream_package_id)
+    reachability = {package_id: set() for package_id in package_ids}
+    for package_id in package_ids:
+        queue = deque(downstream.get(package_id, []))
+        while queue:
+            child_id = queue.popleft()
+            if child_id in reachability[package_id]:
+                continue
+            reachability[package_id].add(child_id)
+            queue.extend(downstream.get(child_id, []))
+    return reachability
+
+
+def _wave_package_priority(
+    package: WorkPackageDraft,
+    hard_edges: list[ExecutionPlanDependencyEdge],
+) -> tuple[int, int, tuple[int, str]]:
+    role_priority = {"spec": 0, "contract": 0, "implementation": 2, "verification": 3, "integration": 4}
+    if package.role == "verification" and package.task_type == "acceptance_test_skeleton":
+        role_value = 1
+    else:
+        role_value = role_priority.get(package.role, 5)
+    fan_out = sum(1 for edge in hard_edges if edge.upstream_package_id == package.id)
+    return (role_value, -fan_out, _package_order(package))
+
+
+def _packages_can_share_wave(
+    left: WorkPackageDraft,
+    right: WorkPackageDraft,
+    conflict_edges: list[ExecutionPlanConflictEdge],
+) -> bool:
+    for conflict in conflict_edges:
+        if conflict.severity != "blocking":
+            continue
+        if {conflict.left_package_id, conflict.right_package_id} == {left.id, right.id}:
+            return False
+    return not _resource_hints_conflict(left, right)
+
+
+def _resource_hints_conflict(left: WorkPackageDraft, right: WorkPackageDraft) -> bool:
+    left_hints = [_resource_hint_key(hint) for hint in left.resource_lock_hints]
+    right_hints = [_resource_hint_key(hint) for hint in right.resource_lock_hints]
+    if any(left_key and left_key == right_key for left_key in left_hints for right_key in right_hints):
+        return True
+    if _path_overlap(_hint_paths(left.resource_lock_hints), _hint_paths(right.resource_lock_hints)):
+        return True
+    return False
+
+
+def _resource_hint_key(hint: dict[str, Any]) -> str | None:
+    value = hint.get("resource_key") or hint.get("resourceKey") or hint.get("capability") or hint.get("name") or hint.get("value")
+    if value is None:
+        return None
+    return str(value).strip().lower() or None
+
+
+def _hint_paths(hints: list[dict[str, Any]]) -> list[str]:
+    paths: list[str] = []
+    for hint in hints:
+        value = hint.get("path") or hint.get("glob") or hint.get("resourcePath") or hint.get("resource_path")
+        if value:
+            paths.append(str(value))
+    return paths
+
+
+def _edge_is_hard(edge: ExecutionPlanDependencyEdge) -> bool:
+    return edge.hardness == "hard" and edge.type != "soft_order"
+
+
+def _hard_dependency_edges(edges: list[ExecutionPlanDependencyEdge]) -> list[ExecutionPlanDependencyEdge]:
+    return [edge for edge in edges if _edge_is_hard(edge)]
+
+
 def _apply_package_dependencies(
     packages: list[WorkPackageDraft],
     edges: list[ExecutionPlanDependencyEdge],
 ) -> list[WorkPackageDraft]:
     dependencies_by_package: dict[str, list[str]] = defaultdict(list)
-    for edge in edges:
+    for edge in _hard_dependency_edges(edges):
         dependencies_by_package[edge.downstream_package_id].append(edge.upstream_package_id)
     return [replace(package, dependencies=_dedupe(dependencies_by_package.get(package.id, []))) for package in packages]
 

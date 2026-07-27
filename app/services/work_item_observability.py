@@ -101,7 +101,24 @@ class WorkItemObservabilityService:
             "next_action": self._next_action(context, progress, blocking_approvals),
             "scheduling_signal": self.scheduling_signal_from_context(context, step_states),
             "recovery_actions": self.recovery_actions_from_context(context, step_states),
+            "parallelization": self._parallelization_summary(context),
         }
+
+    def _parallelization_summary(self, context: WorkItemExecutionContext) -> dict[str, Any] | None:
+        plan = context.current_plan
+        if plan is None or not isinstance(plan.raw_plan, dict):
+            return None
+        execution_plan = plan.raw_plan.get("executionPlan")
+        if not isinstance(execution_plan, dict):
+            return None
+        diagnostics = execution_plan.get("parallelizationDiagnostics")
+        if not isinstance(diagnostics, dict):
+            return None
+        return {
+            "diagnostics": diagnostics,
+            "suggestions": diagnostics.get("suggestions") if isinstance(diagnostics.get("suggestions"), list) else [],
+        }
+
 
     def plan_structure(
         self,

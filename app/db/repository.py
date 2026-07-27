@@ -987,6 +987,11 @@ class TaskMaterializationPlan:
     acceptance_test_skeleton: dict[str, Any] | None = None
 
 
+
+def _execution_plan_edge_materializes_as_task_dependency(edge: dict[str, Any]) -> bool:
+    return str(edge.get("hardness") or "hard") == "hard" and str(edge.get("type") or "finish_to_start") != "soft_order"
+
+
 def _task_materialization_spec_order(spec: TaskMaterializationSpec) -> tuple[int, str]:
     order = None
     if isinstance(spec.isolation_hints, dict):
@@ -3391,9 +3396,12 @@ class TaskRepository:
             upstream = str(edge.get("upstreamPackageId") or "")
             downstream = str(edge.get("downstreamPackageId") or "")
             dependency_type = str(edge.get("type") or "finish_to_start")
+            edge_metadata = edge.get("metadata") if isinstance(edge.get("metadata"), dict) else {}
             metadata = {
+                **edge_metadata,
                 "sourceStepDependency": edge.get("sourceStepDependency"),
                 "reason": edge.get("reason"),
+                "hardness": edge.get("hardness") or "hard",
             }
             connection.execute(
                 """
@@ -4412,7 +4420,12 @@ class TaskRepository:
                 upstream_package_id=str(edge.get("upstreamPackageId") or ""),
                 downstream_package_id=str(edge.get("downstreamPackageId") or ""),
                 dependency_type=str(edge.get("type") or "finish_to_start"),
-                metadata={"sourceStepDependency": edge.get("sourceStepDependency"), "reason": edge.get("reason")},
+                metadata={
+                    **(edge.get("metadata") if isinstance(edge.get("metadata"), dict) else {}),
+                    "sourceStepDependency": edge.get("sourceStepDependency"),
+                    "reason": edge.get("reason"),
+                    "hardness": edge.get("hardness") or "hard",
+                },
                 created_at=created_at,
             )
             for edge in execution_plan.get("dependencyEdges") or []
@@ -7336,7 +7349,7 @@ class TaskRepository:
         )
         task_dependencies: list[TaskDependencySpec] = []
         for edge in execution_plan.get("dependencyEdges") or []:
-            if not isinstance(edge, dict):
+            if not isinstance(edge, dict) or not _execution_plan_edge_materializes_as_task_dependency(edge):
                 continue
             upstream_package_id = str(edge.get("upstreamPackageId") or "")
             downstream_package_id = str(edge.get("downstreamPackageId") or "")
@@ -7352,6 +7365,7 @@ class TaskRepository:
                 upstream_source_step_id = step_by_key[source_dependency_key].id
             if downstream_spec.source_plan_step_ids:
                 downstream_source_step_id = downstream_spec.source_plan_step_ids[0]
+            edge_metadata = edge.get("metadata") if isinstance(edge.get("metadata"), dict) else {}
             task_dependencies.append(
                 TaskDependencySpec(
                     upstream_task_key=upstream_spec.materialization_key,
@@ -7361,11 +7375,13 @@ class TaskRepository:
                     source_downstream_plan_step_id=downstream_source_step_id,
                     source_plan_step_dependency=source_dependency_key,
                     metadata={
+                        **edge_metadata,
                         "materializationMode": "execution_plan",
                         "upstreamPackageId": upstream_package_id,
                         "downstreamPackageId": downstream_package_id,
                         "reason": edge.get("reason"),
                         "sourceStepDependency": source_dependency_key,
+                        "hardness": edge.get("hardness") or "hard",
                     },
                 )
             )

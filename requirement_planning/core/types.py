@@ -35,7 +35,16 @@ HumanGateStage = Literal[
 ExecutionPlanStrategy = Literal["execution_plan"]
 WorkPackageRole = Literal["spec", "contract", "implementation", "integration", "verification"]
 WorkPackageIsolationMode = Literal["none", "branch_recommended", "worktree_recommended", "worktree_required"]
-ExecutionDependencyType = Literal["finish_to_start", "conflict_serialization"]
+DependencyHardness = Literal["hard", "soft"]
+ExecutionDependencyType = Literal[
+    "finish_to_start",
+    "conflict_serialization",
+    "contract",
+    "soft_order",
+    "integration",
+    "verification",
+    "resource_serialization",
+]
 ConflictSeverity = Literal["info", "warning", "blocking"]
 
 HUMAN_GATE_STAGES: tuple[HumanGateStage, ...] = (
@@ -190,6 +199,8 @@ class ExecutionPlanDependencyEdge:
     type: ExecutionDependencyType = "finish_to_start"
     source_step_dependency: str | None = None
     reason: str = ""
+    hardness: DependencyHardness = "hard"
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -284,6 +295,7 @@ class ExecutionPlanDraft:
     downgrade_reasons: list[str] = field(default_factory=list)
     spec_freeze: SpecFreezeDraft | None = None
     acceptance_test_skeleton: AcceptanceTestSkeletonDraft | None = None
+    metadata: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -258,6 +258,87 @@ def test_execution_plan_wire_preserves_resource_lock_hints():
     assert execution_plan_to_wire(round_tripped) == wire
 
 
+def test_execution_plan_wire_defaults_old_edges_to_hard_and_preserves_metadata():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan([_step("one", order=1), _step("two", order=2, dependencies=["one"])]),
+            plan_id="plan-1",
+        )
+    )
+    edge = wire["dependencyEdges"][0]
+    edge.pop("hardness", None)
+    edge.pop("metadata", None)
+
+    round_tripped = execution_plan_from_wire(wire)
+    round_tripped_edge = execution_plan_to_wire(round_tripped)["dependencyEdges"][0]
+
+    assert round_tripped_edge["hardness"] == "hard"
+    assert round_tripped_edge["metadata"] == {}
+
+
+def test_execution_plan_wire_rejects_invalid_edge_hardness():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan([_step("one", order=1), _step("two", order=2, dependencies=["one"])]),
+            plan_id="plan-1",
+        )
+    )
+    wire["dependencyEdges"][0]["hardness"] = "maybe"
+
+    with pytest.raises(ExecutionPlanSchemaError):
+        validate_execution_plan_wire(wire)
+
+
+def test_compile_execution_plan_softens_contractable_implementation_chain():
+    plan = _plan(
+        [
+            _step("impl-a", order=1, title="Implement panel A"),
+            _step("impl-b", order=2, title="Implement panel B", dependencies=["impl-a"]),
+            _step("impl-c", order=3, title="Implement panel C", dependencies=["impl-b"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    package_ids = {package["id"] for package in wire["packages"]}
+    soft_edges = [edge for edge in wire["dependencyEdges"] if edge["hardness"] == "soft"]
+    hard_dependencies_by_package = {package["id"]: set(package["dependencies"]) for package in wire["packages"]}
+
+    assert "pkg-lightweight-contract" in package_ids
+    assert {edge["type"] for edge in soft_edges} == {"soft_order"}
+    assert hard_dependencies_by_package["pkg-impl-b"] == {"pkg-lightweight-contract"}
+    assert hard_dependencies_by_package["pkg-impl-c"] == {"pkg-lightweight-contract"}
+    assert any(set(wave["packageIds"]) >= {"pkg-impl-a", "pkg-impl-b", "pkg-impl-c"} for wave in wire["waves"])
+    assert wire["parallelizationDiagnostics"]["lightweightContract"]["created"] is True
+
+
+def test_compile_execution_plan_keeps_true_blockers_hard():
+    plan = _plan(
+        [
+            _step("db", order=1, title="Implement database migration", affected_paths=["db/migrations/001.py"], capabilities=["database_schema"]),
+            _step("api", order=2, title="Implement API model", dependencies=["db"], affected_paths=["app/api/schema.py"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert not any(edge["hardness"] == "soft" for edge in wire["dependencyEdges"])
+    assert "pkg-lightweight-contract" not in {package["id"] for package in wire["packages"]}
+
+
+def test_compile_execution_plan_packs_ready_packages_to_max_parallelism():
+    plan = _plan([_step(f"impl-{index}", order=index, title=f"Implement part {index}") for index in range(5)], size="L")
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    implementation_wave_sizes = [
+        len([package_id for package_id in wave["packageIds"] if package_id.startswith("pkg-impl-")])
+        for wave in wire["waves"]
+    ]
+
+    assert max(implementation_wave_sizes) <= wire["maxParallelism"]
+    assert wire["maxParallelism"] == 4
+    assert 4 in implementation_wave_sizes
+
+
 def test_execution_plan_filters_broad_dependency_capability_from_unrelated_step():
     plan = _plan(
         [

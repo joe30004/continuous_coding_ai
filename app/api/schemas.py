@@ -522,6 +522,7 @@ class PreviewWorkItemPlanMaterializationResponse(BaseModel):
     materialization_only: bool
     auto_execution: bool
     parallelization_policy: dict[str, Any]
+    parallelization_diagnostics: dict[str, Any] | None = Field(default=None, alias="parallelizationDiagnostics")
 
 
 class MaterializeWorkItemPlanResponse(BaseModel):
@@ -760,6 +761,7 @@ class WorkItemOverviewResponse(BaseModel):
     next_action: str
     scheduling_signal: PlanningSchedulingSignalResponse | None = None
     recovery_actions: list[WorkItemRecoveryActionResponse] = Field(default_factory=list)
+    parallelization: dict[str, Any] | None = None
 
 
 class WorkItemListSummaryResponse(BaseModel):
