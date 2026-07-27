@@ -1160,6 +1160,8 @@ async def plan_task_execution(task_id: str) -> dict:
             max_paths=max_predicted_paths,
             case_sensitive=path_case_sensitive,
         )
+        if materialized_hints and task_isolation.get("owned_paths"):
+            predicted_paths = []
         resource_locks = _resource_locks_for_isolation(
             context.project.id,
             task_isolation,

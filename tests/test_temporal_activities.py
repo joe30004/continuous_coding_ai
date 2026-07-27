@@ -282,6 +282,62 @@ spec:
     assert f"capability:{task.project_id}:release" in keys
 
 
+async def test_plan_task_execution_uses_owned_paths_for_materialized_package_locks(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: owned-path-workflow
+  version: 1
+  name: Owned Path Workflow
+spec:
+  entrypoint: implement
+  isolation:
+    task_type: code
+    code_modification: true
+    affected_paths:
+      - frontend/src/**
+  nodes:
+    - id: implement
+      uses: builtin:intake
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Owned package",
+        "Use frontend/src/** but own frontend/src/panel-a.tsx",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "owned-path-workflow",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "executionPlan": {"workPackageId": "pkg-ui"},
+                        "isolationHints": {
+                            "affectedPaths": ["frontend/src/**"],
+                            "ownedPaths": ["frontend/src/panel-a.tsx"],
+                            "readOnlyPaths": ["frontend/src/shared/types.ts"],
+                        },
+                        "humanGateRequired": False,
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    keys = {lock["resource_key"] for lock in result["resource_locks"]}
+    assert result["task_isolation"]["owned_paths"] == ["frontend/src/panel-a.tsx"]
+    assert f"path:{task.project_id}:frontend/src/panel-a.tsx" in keys
+    assert f"path:{task.project_id}:frontend/src/**" not in keys
+    assert f"path:{task.project_id}:frontend/src/shared/types.ts" not in keys
+
+
 async def test_acquire_code_write_lock_rolls_back_acquired_locks_on_conflict(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     first_task = repository.create_task("First", "Implement first")

@@ -294,6 +294,7 @@ def normalize_materialized_execution_hints(payload: dict[str, Any] | None) -> di
         payload = materialized
     isolation_payload = payload.get("isolationHints") if isinstance(payload.get("isolationHints"), dict) else {}
     execution_plan = payload.get("executionPlan") if isinstance(payload.get("executionPlan"), dict) else {}
+    execution_metadata = execution_plan.get("metadata") if isinstance(execution_plan.get("metadata"), dict) else {}
     affected_paths = _list_from_payload(isolation_payload, "affectedPaths", "affected_paths")
     required_capabilities = _list_from_payload(
         isolation_payload,
@@ -307,12 +308,20 @@ def normalize_materialized_execution_hints(payload: dict[str, Any] | None) -> di
         "resourceLockHints",
         "resource_lock_hints",
     )
+    owned_paths = _list_from_payload(isolation_payload, "ownedPaths", "owned_paths") or _list_from_payload(execution_metadata, "ownedPaths", "owned_paths")
+    read_only_paths = _list_from_payload(isolation_payload, "readOnlyPaths", "read_only_paths") or _list_from_payload(execution_metadata, "readOnlyPaths", "read_only_paths")
+    integration_only_paths = _list_from_payload(isolation_payload, "integrationOnlyPaths", "integration_only_paths") or _list_from_payload(execution_metadata, "integrationOnlyPaths", "integration_only_paths")
+    must_not_modify = _list_from_payload(isolation_payload, "mustNotModify", "must_not_modify") or _list_from_payload(execution_metadata, "mustNotModify", "must_not_modify")
     normalized: dict[str, Any] = {
         "executionPlan": dict(execution_plan),
         "isolationHints": {
             "affectedPaths": list(affected_paths),
             "requiredCapabilities": [str(item) for item in required_capabilities],
             "resourceLockHints": list(resource_lock_hints),
+            "ownedPaths": list(owned_paths),
+            "readOnlyPaths": list(read_only_paths),
+            "integrationOnlyPaths": list(integration_only_paths),
+            "mustNotModify": list(must_not_modify),
             "worktreeRequired": _bool_from_payload(isolation_payload, "worktreeRequired", "worktree_required"),
             "branchRecommended": _bool_from_payload(isolation_payload, "branchRecommended", "branch_recommended"),
         },
@@ -340,6 +349,8 @@ def materialized_hints_to_isolation_plan(
         base["source"] = base.get("source") or "workflow_yaml"
         return base
     isolation_hints = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
+    execution_plan = hints.get("executionPlan") if isinstance(hints.get("executionPlan"), dict) else {}
+    execution_metadata = execution_plan.get("metadata") if isinstance(execution_plan.get("metadata"), dict) else {}
     affected_paths = _list_from_payload(isolation_hints, "affectedPaths", "affected_paths")
     capabilities = _list_from_payload(
         isolation_hints,
@@ -349,13 +360,25 @@ def materialized_hints_to_isolation_plan(
         "capability_locks",
     )
     resource_lock_hints = _list_from_payload(isolation_hints, "resourceLockHints", "resource_lock_hints")
+    owned_paths = _list_from_payload(isolation_hints, "ownedPaths", "owned_paths") or _list_from_payload(execution_metadata, "ownedPaths", "owned_paths")
+    read_only_paths = _list_from_payload(isolation_hints, "readOnlyPaths", "read_only_paths") or _list_from_payload(execution_metadata, "readOnlyPaths", "read_only_paths")
+    integration_only_paths = _list_from_payload(isolation_hints, "integrationOnlyPaths", "integration_only_paths") or _list_from_payload(execution_metadata, "integrationOnlyPaths", "integration_only_paths")
+    must_not_modify = _list_from_payload(isolation_hints, "mustNotModify", "must_not_modify") or _list_from_payload(execution_metadata, "mustNotModify", "must_not_modify")
     if affected_paths:
         base["affected_paths"] = list(affected_paths)
+    if owned_paths:
+        base["owned_paths"] = list(owned_paths)
+    if read_only_paths:
+        base["read_only_paths"] = list(read_only_paths)
+    if integration_only_paths:
+        base["integration_only_paths"] = list(integration_only_paths)
+    if must_not_modify:
+        base["must_not_modify"] = list(must_not_modify)
     if capabilities:
         base["capability_locks"] = [str(item) for item in capabilities]
     if resource_lock_hints:
         base["resource_lock_hints"] = list(resource_lock_hints)
-    if affected_paths or resource_lock_hints or capabilities:
+    if affected_paths or owned_paths or resource_lock_hints or capabilities:
         base["code_modification"] = True
         base["task_type"] = "code"
     if bool(hints.get("humanGateRequired")):
@@ -379,10 +402,12 @@ def task_execution_bucket_for_materialized_hints(hints: dict[str, Any] | None) -
     ).lower()
     role = str((normalized or {}).get("workPackageRole") or (metadata or {}).get("role") or "").lower()
     affected_paths = [str(path) for path in isolation.get("affected_paths") or []]
+    owned_paths = [str(path) for path in isolation.get("owned_paths") or []]
+    lock_domain_paths = owned_paths or affected_paths
     capability_locks = [str(lock) for lock in isolation.get("capability_locks") or []]
     resource_lock_hints = list(isolation.get("resource_lock_hints") or [])
     has_exclusive_resource = bool(capability_locks or resource_lock_hints)
-    paths_are_docs_tests = bool(affected_paths) and all(_is_doc_or_test_path(path) for path in affected_paths)
+    paths_are_docs_tests = bool(lock_domain_paths) and all(_is_doc_or_test_path(path) for path in lock_domain_paths)
     doc_test_types = {
         "acceptance_test_skeleton",
         "doc",
@@ -395,7 +420,7 @@ def task_execution_bucket_for_materialized_hints(hints: dict[str, Any] | None) -
     }
     if paths_are_docs_tests and not has_exclusive_resource:
         return "docs_tests"
-    if task_type in doc_test_types and not has_exclusive_resource and not affected_paths:
+    if task_type in doc_test_types and not has_exclusive_resource and not lock_domain_paths:
         return "docs_tests"
     if bool(isolation.get("code_modification")) or has_exclusive_resource:
         return "code"
@@ -454,15 +479,32 @@ def resource_locks_for_isolation_plan(
             lock["capability"] = capability
         resource_locks.append(lock)
     if bool(isolation.get("code_modification")) and path_module_locks_enabled:
-        resource_locks.extend(
-            path_lock_specs_for_paths(
-                [*(isolation.get("affected_paths") or []), *list(predicted_paths)],
-                project_id=project_id,
-                module_lock_roots=module_lock_roots,
-                exact_path_locks=exact_path_locks,
-                case_sensitive=case_sensitive,
+        owned_paths = list(isolation.get("owned_paths") or [])
+        if owned_paths:
+            for raw_path in owned_paths:
+                normalized = normalize_repo_path(raw_path, case_sensitive=case_sensitive)
+                if normalized is None:
+                    continue
+                resource_locks.append(
+                    {
+                        "resource_key": f"path:{project_id}:{normalized}",
+                        "mode": RESOURCE_LOCK_EXCLUSIVE,
+                        "reason": "owned_path",
+                        "lock_type": "path",
+                        "path_pattern": normalized,
+                        "source_paths": [normalized],
+                    }
+                )
+        else:
+            resource_locks.extend(
+                path_lock_specs_for_paths(
+                    [*(isolation.get("affected_paths") or []), *list(predicted_paths)],
+                    project_id=project_id,
+                    module_lock_roots=module_lock_roots,
+                    exact_path_locks=exact_path_locks,
+                    case_sensitive=case_sensitive,
+                )
             )
-        )
     deduped: dict[str, dict[str, Any]] = {}
     for lock in resource_locks:
         resource_key = str(lock.get("resource_key") or "")

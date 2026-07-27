@@ -937,6 +937,10 @@ class TaskMaterializationSpec:
     affected_paths: list[Any] | None = None
     required_capabilities: list[str] | None = None
     resource_lock_hints: list[Any] | None = None
+    owned_paths: list[Any] | None = None
+    read_only_paths: list[Any] | None = None
+    integration_only_paths: list[Any] | None = None
+    must_not_modify: list[Any] | None = None
     isolation_hints: dict[str, Any] | None = None
     human_gate_required: bool = False
     verification_strategy: list[Any] | None = None
@@ -1000,6 +1004,13 @@ def _task_materialization_spec_order(spec: TaskMaterializationSpec) -> tuple[int
         if isinstance(metadata, dict):
             order = metadata.get("sourceStepOrder")
     return (int(order) if isinstance(order, int) else 10_000, spec.work_package_id or spec.materialization_key)
+
+
+def _copy_package_ownership_metadata(metadata: dict[str, Any], target: dict[str, Any]) -> None:
+    for key in ("ownedPaths", "readOnlyPaths", "integrationOnlyPaths", "mustNotModify"):
+        value = metadata.get(key)
+        if isinstance(value, list):
+            target[key] = list(value)
 
 
 def _first_resource_lock_conflict(
@@ -6935,6 +6946,14 @@ class TaskRepository:
             isolation_hints["requiredCapabilities"] = list(spec.required_capabilities)
         if spec.resource_lock_hints is not None:
             isolation_hints["resourceLockHints"] = list(spec.resource_lock_hints)
+        if spec.owned_paths is not None:
+            isolation_hints["ownedPaths"] = list(spec.owned_paths)
+        if spec.read_only_paths is not None:
+            isolation_hints["readOnlyPaths"] = list(spec.read_only_paths)
+        if spec.integration_only_paths is not None:
+            isolation_hints["integrationOnlyPaths"] = list(spec.integration_only_paths)
+        if spec.must_not_modify is not None:
+            isolation_hints["mustNotModify"] = list(spec.must_not_modify)
         execution_hints["isolationHints"] = isolation_hints
         execution_hints["humanGateRequired"] = bool(spec.human_gate_required)
         execution_hints["workPackageId"] = spec.work_package_id
@@ -6976,15 +6995,17 @@ class TaskRepository:
             execution_plan_payload["specVersion"] = spec_freeze.get("version")
         if metadata:
             execution_plan_payload["metadata"] = metadata
+        isolation_hints = {
+            "affectedPaths": list(package.get("affectedPaths") or []),
+            "requiredCapabilities": [str(item) for item in package.get("requiredCapabilities") or []],
+            "resourceLockHints": list(package.get("resourceLockHints") or []),
+            "worktreeRequired": bool(package.get("worktreeRequired", False)),
+            "branchRecommended": bool(package.get("branchRecommended", False)),
+        }
+        _copy_package_ownership_metadata(metadata, isolation_hints)
         return {
             "executionPlan": execution_plan_payload,
-            "isolationHints": {
-                "affectedPaths": list(package.get("affectedPaths") or []),
-                "requiredCapabilities": [str(item) for item in package.get("requiredCapabilities") or []],
-                "resourceLockHints": list(package.get("resourceLockHints") or []),
-                "worktreeRequired": bool(package.get("worktreeRequired", False)),
-                "branchRecommended": bool(package.get("branchRecommended", False)),
-            },
+            "isolationHints": isolation_hints,
             "humanGateRequired": bool(package.get("humanGateRequired", False)),
             "workPackageId": package_id,
             "workPackageRole": package.get("role"),
@@ -7045,6 +7066,9 @@ class TaskRepository:
             )
         if package.get("affectedPaths"):
             parts.append("Affected paths: " + ", ".join(str(path) for path in package.get("affectedPaths") or []))
+        metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+        if metadata.get("ownedPaths"):
+            parts.append("Owned paths: " + ", ".join(str(path) for path in metadata.get("ownedPaths") or []))
         if package.get("requiredCapabilities"):
             parts.append(
                 "Required capabilities: "
@@ -7333,6 +7357,10 @@ class TaskRepository:
                 affected_paths=list(package.get("affectedPaths") or []),
                 required_capabilities=[str(item) for item in package.get("requiredCapabilities") or []],
                 resource_lock_hints=list(package.get("resourceLockHints") or []),
+                owned_paths=list(package_metadata.get("ownedPaths") or []),
+                read_only_paths=list(package_metadata.get("readOnlyPaths") or []),
+                integration_only_paths=list(package_metadata.get("integrationOnlyPaths") or []),
+                must_not_modify=list(package_metadata.get("mustNotModify") or []),
                 isolation_hints=isolation_hints,
                 human_gate_required=bool(package.get("humanGateRequired", False)),
                 verification_strategy=verification_strategy,
@@ -7490,6 +7518,10 @@ class TaskRepository:
                     "affectedPaths": list(spec.affected_paths or []),
                     "requiredCapabilities": list(spec.required_capabilities or []),
                     "resourceLockHints": list(spec.resource_lock_hints or []),
+                    "ownedPaths": list(spec.owned_paths or []),
+                    "readOnlyPaths": list(spec.read_only_paths or []),
+                    "integrationOnlyPaths": list(spec.integration_only_paths or []),
+                    "mustNotModify": list(spec.must_not_modify or []),
                 },
                 "humanGateRequired": bool(spec.human_gate_required),
                 "workPackageId": spec.work_package_id,

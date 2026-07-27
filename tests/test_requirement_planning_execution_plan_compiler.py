@@ -44,6 +44,7 @@ def _step(
     resource_lock_hints: list[dict[str, object]] | None = None,
     role: str | None = None,
     human_gate_required: bool = False,
+    ownership_metadata: dict[str, object] | None = None,
 ) -> PlanStepDraft:
     metadata = {}
     if affected_paths is not None or capabilities is not None or resource_lock_hints is not None:
@@ -54,6 +55,18 @@ def _step(
             "resourceLockHints": resource_lock_hints or [],
             "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
         }
+    if ownership_metadata:
+        target = metadata.setdefault(
+            AUTOMATION_IMPACT_HINTS_KEY,
+            {
+                "schemaVersion": 1,
+                "affectedPaths": [{"path": path} for path in affected_paths or []],
+                "requiredCapabilities": capabilities or [],
+                "resourceLockHints": resource_lock_hints or [],
+                "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
+            },
+        )
+        target.update(ownership_metadata)
     if role is not None:
         metadata["workPackageRole"] = role
     return PlanStepDraft(
@@ -211,6 +224,65 @@ def test_compile_execution_plan_keeps_broad_path_conflicts_advisory():
     assert not any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
     assert {"pkg-ui-a", "pkg-ui-b"}.issubset(set(wire["waves"][0]["packageIds"]))
 
+
+def test_compile_execution_plan_uses_owned_paths_for_blocking_conflicts():
+    plan = _plan(
+        [
+            _step("ui-a", order=1, affected_paths=["frontend/src/**"], ownership_metadata={"ownedPaths": ["frontend/src/panel-a.tsx"]}),
+            _step("ui-b", order=2, affected_paths=["frontend/src/**"], ownership_metadata={"ownedPaths": ["frontend/src/panel-b.tsx"]}),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    packages = {package["id"]: package for package in wire["packages"]}
+
+    assert packages["pkg-ui-a"]["metadata"]["ownedPaths"] == ["frontend/src/panel-a.tsx"]
+    assert packages["pkg-ui-b"]["metadata"]["ownedPaths"] == ["frontend/src/panel-b.tsx"]
+    assert not any(edge["severity"] == "blocking" for edge in wire["conflictEdges"])
+    assert not any("frontend/src/**" == hint.get("path") for package in packages.values() for hint in package["resourceLockHints"])
+
+
+def test_compile_execution_plan_blocks_same_owned_file():
+    plan = _plan(
+        [
+            _step("ui-a", order=1, affected_paths=["frontend/src/shared/widget.tsx"]),
+            _step("ui-b", order=2, affected_paths=["frontend/src/shared/widget.tsx"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert any(edge["severity"] == "blocking" and "own overlapping path" in edge["reason"] for edge in wire["conflictEdges"])
+    assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_read_only_overlap_does_not_block():
+    plan = _plan(
+        [
+            _step("producer", order=1, affected_paths=["app/services/catalog.py"]),
+            _step(
+                "consumer",
+                order=2,
+                affected_paths=["app/services/catalog.py"],
+                role="verification",
+                ownership_metadata={"readOnlyPaths": ["app/services/catalog.py"]},
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert not any(edge["severity"] == "blocking" for edge in wire["conflictEdges"])
+
+
+def test_compile_execution_plan_manifest_lockfile_defaults_must_not_modify():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(_plan([_step("impl", order=1, affected_paths=["package-lock.json"])]), plan_id="plan-1")
+    )
+
+    package = next(package for package in wire["packages"] if package["id"] == "pkg-impl")
+    assert package["metadata"]["mustNotModify"] == ["package-lock.json"]
+    assert package["metadata"]["ownedPaths"] == []
 
 
 def test_compile_execution_plan_honors_metadata_role_before_text_heuristics():

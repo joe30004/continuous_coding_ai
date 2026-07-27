@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -46,6 +47,56 @@ _BLOCKING_TERMS = (
 )
 _CONTRACTABLE_ROLES = {"implementation", "verification"}
 _HIGH_RISK_CAPABILITIES = {"database_schema", "auth", "ci_config", "release", "deployment"}
+_DEPENDENCY_MANIFEST_NAMES = {
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "requirements.txt",
+    "pyproject.toml",
+    "poetry.lock",
+    "pipfile",
+    "pipfile.lock",
+    "cargo.toml",
+    "cargo.lock",
+    "go.mod",
+    "go.sum",
+}
+_DEPENDENCY_TEXT_TERMS = (
+    "add dependency",
+    "install dependency",
+    "update dependency",
+    "upgrade dependency",
+    "bump dependency",
+    "new dependency",
+    "modify package.json",
+    "package manager",
+    "npm install",
+    "pnpm add",
+    "yarn add",
+    "pip install",
+    "依赖",
+    "安装依赖",
+    "新增依赖",
+    "更新依赖",
+)
+_ENTRYPOINT_ROUTE_TERMS = (
+    "app.",
+    "/app.",
+    "route",
+    "routes",
+    "router",
+    "entrypoint",
+    "main.",
+    "index.",
+)
+_READ_ONLY_ROLES = {"spec", "contract", "verification"}
+_OWNERSHIP_METADATA_KEYS = (
+    "ownedPaths",
+    "readOnlyPaths",
+    "integrationOnlyPaths",
+    "mustNotModify",
+)
 _SKIP_MESSAGES = {
     "non_contractable_role": "Only implementation/verification ordering that can proceed from a shared contract may be softened.",
     "human_gate_required": "A package requires a human gate, so the dependency must remain hard.",
@@ -63,6 +114,89 @@ class ParallelizationOptimizationResult:
     edges: list[ExecutionPlanDependencyEdge]
     conflict_edges: list[ExecutionPlanConflictEdge]
     diagnostics: dict[str, Any]
+
+
+def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
+    metadata = dict(package.metadata)
+    explicit_owned = "ownedPaths" in metadata or "owned_paths" in metadata
+    explicit_read_only = "readOnlyPaths" in metadata or "read_only_paths" in metadata
+    explicit_integration_only = "integrationOnlyPaths" in metadata or "integration_only_paths" in metadata
+    explicit_must_not_modify = "mustNotModify" in metadata or "must_not_modify" in metadata
+
+    read_only_paths = _metadata_paths(metadata, "readOnlyPaths", "read_only_paths")
+    integration_only_paths = _metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths")
+    must_not_modify = _metadata_paths(metadata, "mustNotModify", "must_not_modify")
+    owned_paths = _metadata_paths(metadata, "ownedPaths", "owned_paths")
+
+    manifest_paths = [path for path in package.affected_paths if _dependency_manifest_path(path)]
+    dependency_package = _dependency_or_config_package(package)
+    if manifest_paths and not dependency_package:
+        must_not_modify = _dedupe([*must_not_modify, *manifest_paths])
+    elif manifest_paths and dependency_package and not explicit_owned:
+        owned_paths = _dedupe([*owned_paths, *manifest_paths])
+
+    if not explicit_owned:
+        excluded = {_normalize_path(path) for path in [*read_only_paths, *integration_only_paths, *must_not_modify]}
+        inferred_owned: list[str] = []
+        inferred_read_only: list[str] = []
+        inferred_integration_only: list[str] = []
+        for path in package.affected_paths:
+            normalized = _normalize_path(path)
+            if not normalized or normalized in excluded:
+                continue
+            if _broad_path(path):
+                if package.role in _READ_ONLY_ROLES and not explicit_read_only:
+                    inferred_read_only.append(path)
+                continue
+            if _entrypoint_or_route_path(path) and package.role != "integration":
+                if not explicit_integration_only:
+                    inferred_integration_only.append(path)
+                continue
+            if package.role in _READ_ONLY_ROLES:
+                if not explicit_read_only:
+                    inferred_read_only.append(path)
+                continue
+            inferred_owned.append(path)
+        owned_paths = _dedupe([*owned_paths, *inferred_owned])
+        read_only_paths = _dedupe([*read_only_paths, *inferred_read_only])
+        integration_only_paths = _dedupe([*integration_only_paths, *inferred_integration_only])
+
+    metadata["ownedPaths"] = owned_paths
+    metadata["readOnlyPaths"] = read_only_paths
+    metadata["integrationOnlyPaths"] = integration_only_paths
+    if not must_not_modify and metadata.get("specFreezeId"):
+        must_not_modify = ["approved endpoint names", "approved status names", "approved repository method signatures"]
+    metadata["mustNotModify"] = must_not_modify
+    metadata["parallelizable"] = bool(metadata.get("parallelizable", _parallelizable_by_default(package, owned_paths)))
+    metadata.setdefault("parallelizationRationale", _parallelization_rationale(package, owned_paths, read_only_paths, must_not_modify))
+
+    resource_lock_hints = _merge_resource_lock_hints(
+        package.resource_lock_hints,
+        resource_locks_from_owned_paths(owned_paths, package.required_capabilities),
+    )
+    return replace(package, metadata=metadata, resource_lock_hints=resource_lock_hints)
+
+
+def resource_locks_from_owned_paths(
+    owned_paths: Iterable[str],
+    required_capabilities: Iterable[str],
+) -> list[dict[str, Any]]:
+    hints: list[dict[str, Any]] = []
+    capabilities = {str(item).strip() for item in required_capabilities if str(item).strip()}
+    if "dependencies" not in capabilities:
+        for path in _dedupe(path for path in owned_paths if path and not _broad_path(path)):
+            hints.append(
+                {
+                    "resourceKey": f"path:{path}",
+                    "path": path,
+                    "mode": "exclusive",
+                    "reason": "owned_path",
+                    "lockType": "path",
+                }
+            )
+    for capability in sorted(capabilities & _HIGH_RISK_CAPABILITIES):
+        hints.append({"capability": capability, "reason": "required_capability"})
+    return _merge_resource_lock_hints(hints)
 
 
 def optimize_execution_plan_parallelism(
@@ -245,15 +379,15 @@ def _skip_reason_for_edge(
         return "human_gate_required"
     if upstream.metadata.get("riskLevel") == "high" or downstream.metadata.get("riskLevel") == "high":
         return "high_risk_package"
-    if frozenset((upstream.id, downstream.id)) in blocking_pairs:
-        return "blocking_conflict"
     shared_capabilities = set(upstream.required_capabilities) | set(downstream.required_capabilities)
     if shared_capabilities & _HIGH_RISK_CAPABILITIES:
         return "high_risk_capability"
     if _has_blocking_terms(upstream) or _has_blocking_terms(downstream):
         return "blocking_artifact"
-    if _same_exact_path(upstream.affected_paths, downstream.affected_paths):
+    if _same_exact_path(_owned_paths(upstream), _owned_paths(downstream)):
         return "same_exact_path"
+    if frozenset((upstream.id, downstream.id)) in blocking_pairs:
+        return "blocking_conflict"
     return None
 
 
@@ -294,6 +428,10 @@ def _build_contract_package(
                     "role": package.role,
                     "sourceStepIds": list(package.source_step_ids),
                     "affectedPaths": list(package.affected_paths),
+                    "ownedPaths": _owned_paths(package),
+                    "readOnlyPaths": _metadata_paths(package.metadata, "readOnlyPaths", "read_only_paths"),
+                    "integrationOnlyPaths": _metadata_paths(package.metadata, "integrationOnlyPaths", "integration_only_paths"),
+                    "mustNotModify": _metadata_paths(package.metadata, "mustNotModify", "must_not_modify"),
                 }
                 for package in packages
             ],
@@ -353,7 +491,103 @@ def _shared_paths(packages: list[WorkPackageDraft]) -> list[str]:
 
 
 def _normalize_path(path: str) -> str:
-    return path.replace("\\", "/").strip().strip("/").lower()
+    normalized = path.replace("\\", "/").strip().strip("/").lower()
+    for suffix in ("/**", "/*"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+    return normalized
+
+
+def _broad_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").strip().strip("/").lower()
+    return normalized.endswith("/**") or normalized.endswith("/*") or any(char in normalized for char in "?[]")
+
+
+def _metadata_paths(metadata: dict[str, Any], *keys: str) -> list[str]:
+    for key in keys:
+        value = metadata.get(key)
+        if isinstance(value, (list, tuple, set)):
+            return _dedupe(str(item) for item in value if item)
+    return []
+
+
+def _owned_paths(package: WorkPackageDraft) -> list[str]:
+    owned = _metadata_paths(package.metadata, "ownedPaths", "owned_paths")
+    if owned:
+        return owned
+    return [path for path in package.affected_paths if path and not _broad_path(path)]
+
+
+def _merge_resource_lock_hints(*hint_groups: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    result: list[dict[str, Any]] = []
+    for hints in hint_groups:
+        for hint in hints or []:
+            if not isinstance(hint, dict):
+                continue
+            key = str(sorted((str(k), str(v)) for k, v in hint.items()))
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append(dict(hint))
+    return result
+
+
+def _parallelizable_by_default(package: WorkPackageDraft, owned_paths: list[str]) -> bool:
+    if package.human_gate_required:
+        return False
+    if set(package.required_capabilities) & _HIGH_RISK_CAPABILITIES:
+        return False
+    if package.metadata.get("riskLevel") == "high":
+        return False
+    if package.role in _READ_ONLY_ROLES:
+        return True
+    return bool(owned_paths) or not package.affected_paths
+
+
+def _parallelization_rationale(
+    package: WorkPackageDraft,
+    owned_paths: list[str],
+    read_only_paths: list[str],
+    must_not_modify: list[str],
+) -> str:
+    if owned_paths:
+        return "Owns explicit paths; shared affected paths remain advisory."
+    if read_only_paths:
+        return "Reads affected paths without claiming write ownership."
+    if must_not_modify:
+        return "Shared manifest or contract paths are marked must-not-modify."
+    if package.affected_paths:
+        return "Affected paths are broad or shared and require ownership refinement before locking."
+    return "No write ownership inferred."
+
+
+def _dependency_manifest_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").lower().strip().strip("/")
+    if _broad_path(normalized):
+        return False
+    filename = normalized.rsplit("/", 1)[-1]
+    return filename in _DEPENDENCY_MANIFEST_NAMES or (filename.startswith("requirements") and filename.endswith(".txt"))
+
+
+def _dependency_or_config_package(package: WorkPackageDraft) -> bool:
+    capabilities = {str(item).lower() for item in package.required_capabilities}
+    if capabilities & {"dependencies", "dependency", "package_install", "config", "configuration"}:
+        return True
+    text = " ".join(
+        str(part)
+        for part in (package.id, package.title, package.description, package.task_type or "", package.role)
+        if part
+    ).lower()
+    return any(term in text for term in _DEPENDENCY_TEXT_TERMS) or any(
+        term in text for term in ("dependency", "dependencies", "package", "config", "configuration")
+    )
+
+
+def _entrypoint_or_route_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").strip().strip("/").lower()
+    filename = normalized.rsplit("/", 1)[-1]
+    return any(term in normalized for term in _ENTRYPOINT_ROUTE_TERMS) or filename in {"main.py", "main.ts", "main.tsx", "index.ts", "index.tsx", "app.py", "app.ts", "app.tsx"}
 
 
 def _package_order_key(package: WorkPackageDraft) -> tuple[int, str]:

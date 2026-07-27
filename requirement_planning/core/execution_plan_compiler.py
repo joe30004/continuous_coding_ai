@@ -7,7 +7,7 @@ from typing import Any, Iterable, cast
 
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
 from .parallelization_diagnostics import build_parallelization_diagnostics
-from .parallelization_optimizer import optimize_execution_plan_parallelism
+from .parallelization_optimizer import infer_package_ownership, optimize_execution_plan_parallelism
 from .planning_policy import default_planning_policy
 from .types import (
     AcceptanceTestSkeletonDraft,
@@ -108,7 +108,7 @@ def compile_execution_plan(
 ) -> ExecutionPlanDraft:
     resolved_policy = policy or default_planning_policy()
     ordered_steps = _topologically_order_steps(plan.decomposition.steps)
-    packages = [_package_from_step(step) for step in ordered_steps]
+    packages = [infer_package_ownership(_package_from_step(step)) for step in ordered_steps]
     dependency_edges = _dependency_edges_for_packages(ordered_steps, packages)
     conflict_edges, serialization_edges = _conflict_edges_for_packages(packages)
     dependency_edges = _dedupe_dependency_edges([*dependency_edges, *serialization_edges])
@@ -580,7 +580,8 @@ def _apply_spec_reference_to_packages(
             metadata.setdefault("specFreezeId", spec_freeze.id)
             metadata.setdefault("specVersion", spec_freeze.version)
             metadata.setdefault("allowedContractChanges", [])
-            metadata.setdefault("mustNotModify", list(SPEC_FREEZE_MUST_NOT_MODIFY))
+            if not metadata.get("mustNotModify"):
+                metadata["mustNotModify"] = list(SPEC_FREEZE_MUST_NOT_MODIFY)
         result.append(replace(package, metadata=metadata))
     return result
 
@@ -685,6 +686,13 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
     role = _role_for_step(step)
     capabilities = _dedupe(_capabilities_from_hints(step, hints, affected_paths, role))
     resource_lock_hints = _resource_lock_hints_from_hints(step, hints, affected_paths, role)
+    metadata = {
+        "sourceStepOrder": step.order,
+        "riskLevel": step.risk_level,
+        "verificationStrategy": list(step.verification_strategy),
+        "affectedAreas": list(step.affected_areas),
+    }
+    metadata.update(_ownership_metadata_from_hints(step, hints))
     return WorkPackageDraft(
         id=f"pkg-{_slug(step.id)}",
         title=step.title,
@@ -700,12 +708,7 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
         dependencies=[],
         parallel_group=None,
         isolation_mode=_isolation_mode_from_hints(hints),
-        metadata={
-            "sourceStepOrder": step.order,
-            "riskLevel": step.risk_level,
-            "verificationStrategy": list(step.verification_strategy),
-            "affectedAreas": list(step.affected_areas),
-        },
+        metadata=metadata,
     )
 
 
@@ -737,6 +740,38 @@ def _automation_hints(step: PlanStepDraft) -> dict[str, Any]:
         "taskSplit": metadata.get("taskSplit") or metadata.get("task_split"),
     }
     return {key: value for key, value in direct.items() if value is not None}
+
+
+def _ownership_metadata_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> dict[str, Any]:
+    metadata = step.metadata or {}
+    isolation = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
+    result: dict[str, Any] = {}
+    for target, names in {
+        "ownedPaths": ("ownedPaths", "owned_paths"),
+        "readOnlyPaths": ("readOnlyPaths", "read_only_paths"),
+        "integrationOnlyPaths": ("integrationOnlyPaths", "integration_only_paths"),
+        "mustNotModify": ("mustNotModify", "must_not_modify"),
+    }.items():
+        for source in (hints, isolation, metadata):
+            for name in names:
+                value = source.get(name) if isinstance(source, dict) else None
+                if isinstance(value, list):
+                    result[target] = _dedupe(str(item) for item in value if item)
+                    break
+            if target in result:
+                break
+    for target, names in {
+        "parallelizable": ("parallelizable",),
+        "parallelizationRationale": ("parallelizationRationale", "parallelization_rationale"),
+    }.items():
+        for source in (hints, isolation, metadata):
+            for name in names:
+                if isinstance(source, dict) and name in source:
+                    result[target] = source.get(name)
+                    break
+            if target in result:
+                break
+    return result
 
 
 def _merge_hint_dicts(hints: Iterable[dict[str, Any]]) -> dict[str, Any]:
@@ -928,22 +963,44 @@ def _conflict_edges_for_packages(
 
 def _conflict_for_pair(left: WorkPackageDraft, right: WorkPackageDraft) -> ExecutionPlanConflictEdge | None:
     shared_capabilities = sorted(set(left.required_capabilities) & set(right.required_capabilities))
+    if shared_capabilities and set(shared_capabilities) & _HIGH_RISK_CAPABILITIES:
+        return ExecutionPlanConflictEdge(
+            left_package_id=left.id,
+            right_package_id=right.id,
+            reason=f"Both packages require high-risk capability: {', '.join(shared_capabilities)}.",
+            severity="blocking",
+        )
+    owned_overlap = _path_overlap(_owned_paths(left), _owned_paths(right))
+    if owned_overlap:
+        return ExecutionPlanConflictEdge(
+            left_package_id=left.id,
+            right_package_id=right.id,
+            reason=f"Both packages own overlapping path: {owned_overlap}.",
+            severity="blocking",
+        )
+    manifest_overlap = _path_overlap(_manifest_paths(left), _manifest_paths(right))
+    if manifest_overlap and not (_dependency_or_config_package(left) and _dependency_or_config_package(right)):
+        return ExecutionPlanConflictEdge(
+            left_package_id=left.id,
+            right_package_id=right.id,
+            reason=f"Manifest/lockfile path requires serialized ownership: {manifest_overlap}.",
+            severity="blocking",
+        )
+    overlap = _path_overlap(_writable_affected_paths(left), _writable_affected_paths(right))
+    if overlap:
+        severity: ConflictSeverity = "blocking" if _contract_path(overlap) else "warning"
+        return ExecutionPlanConflictEdge(
+            left_package_id=left.id,
+            right_package_id=right.id,
+            reason=f"Both packages may touch shared broad affected path: {overlap}.",
+            severity=severity,
+        )
     if shared_capabilities:
-        severity: ConflictSeverity = "blocking" if set(shared_capabilities) & _HIGH_RISK_CAPABILITIES else "warning"
         return ExecutionPlanConflictEdge(
             left_package_id=left.id,
             right_package_id=right.id,
             reason=f"Both packages require capability: {', '.join(shared_capabilities)}.",
-            severity=severity,
-        )
-    overlap = _path_overlap(left.affected_paths, right.affected_paths)
-    if overlap:
-        severity = "blocking" if _contract_path(overlap) else "warning"
-        return ExecutionPlanConflictEdge(
-            left_package_id=left.id,
-            right_package_id=right.id,
-            reason=f"Both packages may update shared path: {overlap}.",
-            severity=severity,
+            severity="warning",
         )
     if left.human_gate_required and right.human_gate_required:
         return ExecutionPlanConflictEdge(
@@ -1110,7 +1167,7 @@ def _inject_integration_packages(
             reason="Verification runs after integration.",
         )
     )
-    next_packages = _apply_package_dependencies([*packages, integration, verification], next_edges)
+    next_packages = _apply_package_dependencies([*packages, infer_package_ownership(integration), infer_package_ownership(verification)], next_edges)
     return next_packages, next_edges, ExecutionPlanIntegrationDraft(
         required=True,
         integration_package_id=integration.id,
@@ -1177,6 +1234,60 @@ def _packages_can_share_wave(
         if {conflict.left_package_id, conflict.right_package_id} == {left.id, right.id}:
             return False
     return not _resource_hints_conflict(left, right)
+
+
+def _metadata_path_list(package: WorkPackageDraft, key: str) -> list[str]:
+    value = package.metadata.get(key)
+    if isinstance(value, list):
+        return _dedupe(str(item) for item in value if item)
+    return []
+
+
+def _owned_paths(package: WorkPackageDraft) -> list[str]:
+    return _metadata_path_list(package, "ownedPaths")
+
+
+def _read_only_paths(package: WorkPackageDraft) -> list[str]:
+    return _metadata_path_list(package, "readOnlyPaths")
+
+
+def _integration_only_paths(package: WorkPackageDraft) -> list[str]:
+    return _metadata_path_list(package, "integrationOnlyPaths")
+
+
+def _must_not_modify_paths(package: WorkPackageDraft) -> list[str]:
+    return _metadata_path_list(package, "mustNotModify")
+
+
+def _writable_affected_paths(package: WorkPackageDraft) -> list[str]:
+    read_only = {_normalize_path(path) for path in [*_read_only_paths(package), *_integration_only_paths(package), *_must_not_modify_paths(package)]}
+    return [path for path in package.affected_paths if _normalize_path(path) not in read_only]
+
+
+def _manifest_paths(package: WorkPackageDraft) -> list[str]:
+    return [path for path in [*package.affected_paths, *_owned_paths(package), *_must_not_modify_paths(package)] if _dependency_manifest_path(path)]
+
+
+def _dependency_manifest_path(path: str) -> bool:
+    normalized = str(path).replace("\\", "/").lower().strip().strip("/")
+    if _broad_path(normalized):
+        return False
+    filename = normalized.rsplit("/", 1)[-1]
+    return filename in _DEPENDENCY_MANIFEST_NAMES or (filename.startswith("requirements") and filename.endswith(".txt"))
+
+
+def _dependency_or_config_package(package: WorkPackageDraft) -> bool:
+    capabilities = {str(item).lower() for item in package.required_capabilities}
+    if capabilities & {"dependencies", "dependency", "package_install", "config", "configuration"}:
+        return True
+    text = " ".join(
+        str(part)
+        for part in (package.id, package.title, package.description, package.task_type or "", package.role)
+        if part
+    ).lower()
+    return any(term in text for term in _DEPENDENCY_TEXT_TERMS) or any(
+        term in text for term in ("dependency", "dependencies", "package", "config", "configuration")
+    )
 
 
 def _resource_hints_conflict(left: WorkPackageDraft, right: WorkPackageDraft) -> bool:
