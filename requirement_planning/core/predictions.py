@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, field, replace
 import re
-from typing import Any, Iterable, cast
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
+from typing import Any, cast
 
 from .human_gate_policy import merge_human_gates
 from .planning_policy import default_planning_policy
@@ -360,7 +361,16 @@ def build_rule_prediction_bundle(
         )
 
     task_split = TaskSplitHint()
-    if complexity.size in ("L", "XL") or complexity.dimension_scores.get("deliverySpan", 0) >= 3:
+    frontend_like = _keyword_matches(text, _STEP_MATCH_TERMS["frontend"])
+    if complexity.size == "M" and frontend_like:
+        task_split = TaskSplitHint(
+            recommended=True,
+            reason="Medium frontend work should be split into contract-first parallel implementation packages.",
+            max_parallel_tasks=4,
+            suggested_task_type="multi_task",
+            confidence=0.75,
+        )
+    elif complexity.size in ("L", "XL") or complexity.dimension_scores.get("deliverySpan", 0) >= 3:
         task_split = TaskSplitHint(
             recommended=True,
             reason=f"{complexity.size} plan size or delivery-span score suggests multi-task materialization.",
@@ -567,6 +577,10 @@ def prediction_bundle_to_automation_impact_hints(bundle: AutomationPredictionBun
         "schemaVersion": AUTOMATION_IMPACT_HINTS_SCHEMA_VERSION,
         "affectedAreas": [asdict(item) for item in bundle.affected_areas],
         "affectedPaths": [asdict(item) for item in bundle.affected_paths],
+        "ownedPaths": [],
+        "readOnlyPaths": [],
+        "integrationOnlyPaths": [],
+        "mustNotModify": [],
         "requiredCapabilities": [item.capability for item in bundle.capability_lock_hints],
         "resourceLockHints": [asdict(item) for item in bundle.capability_lock_hints],
         "isolationHints": asdict(bundle.isolation),
@@ -578,6 +592,66 @@ def prediction_bundle_to_automation_impact_hints(bundle: AutomationPredictionBun
         "requiresHumanReview": bundle.requires_human_review,
         "sources": list(bundle.sources),
     }
+
+
+_LIST_MERGE_KEYS = {
+    "affectedAreas",
+    "affectedPaths",
+    "ownedPaths",
+    "readOnlyPaths",
+    "integrationOnlyPaths",
+    "mustNotModify",
+    "requiredCapabilities",
+    "resourceLockHints",
+    "humanGateHints",
+    "verificationStrategy",
+    "verificationHints",
+    "conflicts",
+    "sources",
+}
+_OVERRIDE_KEYS = {
+    "ownedPaths",
+    "readOnlyPaths",
+    "integrationOnlyPaths",
+    "mustNotModify",
+    "resourceLockHints",
+    "taskSplit",
+    "parallelizable",
+    "parallelizationRationale",
+}
+
+
+def _dedupe_json_like(values: Iterable[Any]) -> list[Any]:
+    seen: set[str] = set()
+    result: list[Any] = []
+    for value in values:
+        key = str(sorted(value.items())) if isinstance(value, dict) else str(value)
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(value)
+    return result
+
+
+def _merge_automation_impact_hints(existing: Any, predicted: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(existing, dict):
+        return predicted
+    merged = dict(predicted)
+    for key, value in existing.items():
+        if key == "schemaVersion":
+            continue
+        if key in _LIST_MERGE_KEYS and isinstance(value, list):
+            predicted_value = merged.get(key)
+            if key in _OVERRIDE_KEYS:
+                merged[key] = _dedupe_json_like(value)
+            elif isinstance(predicted_value, list):
+                merged[key] = _dedupe_json_like([*predicted_value, *value])
+            else:
+                merged[key] = _dedupe_json_like(value)
+        elif key in _OVERRIDE_KEYS or key not in merged:
+            merged[key] = value
+    merged["schemaVersion"] = AUTOMATION_IMPACT_HINTS_SCHEMA_VERSION
+    return merged
 
 
 def _risk_rank(risk: RiskLevel) -> int:
@@ -736,7 +810,11 @@ def apply_prediction_hints_to_plan(draft: PlanDraft, predictions: AutomationPred
         step_areas = _dedupe_strings([hint.area for hint in step_predictions.affected_areas])
         verification_strategy = _dedupe_strings([hint.strategy for hint in step_predictions.verification])
         metadata = dict(step.metadata or {})
-        metadata[AUTOMATION_IMPACT_HINTS_KEY] = prediction_bundle_to_automation_impact_hints(step_predictions)
+        predicted_hints = prediction_bundle_to_automation_impact_hints(step_predictions)
+        metadata[AUTOMATION_IMPACT_HINTS_KEY] = _merge_automation_impact_hints(
+            metadata.get(AUTOMATION_IMPACT_HINTS_KEY),
+            predicted_hints,
+        )
         steps.append(
             replace(
                 step,

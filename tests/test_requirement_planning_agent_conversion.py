@@ -136,7 +136,45 @@ def test_plan_draft_nested_payload_converts_to_core_dataclasses():
     assert plan.human_gates[0].related_step_ids == ["step-1"]
 
 
-def test_prediction_hints_schema_and_conversion_accept_camel_case_agent_payload():
+def test_agent_step_automation_impact_hints_survive_conversion():
+    payload = {
+        "requirement_summary": "Build frontend panel",
+        "decomposition": {
+            "strategy": "process_phase",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "title": "Implement frontend panel",
+                    "description": "Build the panel.",
+                    "order": 1,
+                    "expected_output": "Panel implemented.",
+                    "metadata": {
+                        "workPackageRole": "implementation",
+                        "automationImpactHints": {
+                            "schemaVersion": 1,
+                            "taskSplit": {"recommended": True, "maxParallelTasks": 4},
+                            "affectedPaths": [{"path": "frontend/src/panel.tsx", "area": "frontend"}],
+                            "ownedPaths": ["frontend/src/panel.tsx"],
+                            "readOnlyPaths": ["frontend/src/shared/**"],
+                            "mustNotModify": ["frontend/package.json"],
+                            "resourceLockHints": [],
+                        },
+                    },
+                }
+            ],
+        },
+    }
+
+    validate_json_schema_instance(payload, PLAN_DRAFT_SCHEMA)
+    plan = plan_draft_from_payload(payload, _complexity())
+    hints = plan.decomposition.steps[0].metadata["automationImpactHints"]
+
+    assert hints["ownedPaths"] == ["frontend/src/panel.tsx"]
+    assert hints["readOnlyPaths"] == ["frontend/src/shared/**"]
+    assert hints["mustNotModify"] == ["frontend/package.json"]
+    assert hints["resourceLockHints"] == []
+
+
     payload = canonicalize_payload(
         {
             "requirementSummary": "Build runtime",

@@ -6,8 +6,8 @@ from requirement_planning.core import (
     PlanStepDraft,
     RequirementAnalysis,
     RequirementInput,
-    build_rule_prediction_bundle,
     apply_prediction_hints_to_plan,
+    build_rule_prediction_bundle,
     default_planning_policy,
     merge_prediction_bundles,
 )
@@ -19,7 +19,9 @@ from requirement_planning.core.predictions import (
     CapabilityLockHint,
     HumanGateHint,
     IsolationHint,
+    TaskSplitHint,
     VerificationHint,
+    prediction_bundle_to_automation_impact_hints,
 )
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
 
@@ -83,6 +85,28 @@ def test_rule_prediction_bundle_derives_advisory_areas_paths_capabilities_and_ga
     assert "rule" in bundle.sources
 
 
+def test_prediction_bundle_to_automation_impact_hints_emits_stable_ownership_shape():
+    hints = prediction_bundle_to_automation_impact_hints(
+        AutomationPredictionBundle(
+            affected_paths=[AffectedPathHint(path="frontend/src/**", area="frontend")],
+            task_split=TaskSplitHint(recommended=True, max_parallel_tasks=4, suggested_task_type="multi_task"),
+            sources=["rule"],
+        )
+    )
+
+    assert {
+        "taskSplit",
+        "affectedPaths",
+        "ownedPaths",
+        "readOnlyPaths",
+        "mustNotModify",
+        "resourceLockHints",
+    } <= set(hints)
+    assert hints["ownedPaths"] == []
+    assert hints["readOnlyPaths"] == []
+    assert hints["mustNotModify"] == []
+
+
 def test_apply_prediction_hints_to_plan_adds_versioned_step_metadata_without_execution_side_effects():
     predictions = AutomationPredictionBundle(
         affected_areas=[AffectedAreaHint(area="db")],
@@ -124,6 +148,55 @@ def test_apply_prediction_hints_to_plan_adds_versioned_step_metadata_without_exe
     assert impact_hints["requiresHumanReview"] is True
 
 
+def test_apply_prediction_hints_to_plan_preserves_explicit_automation_ownership_hints():
+    predictions = AutomationPredictionBundle(
+        affected_areas=[AffectedAreaHint(area="frontend")],
+        affected_paths=[AffectedPathHint(path="frontend/src/**", area="frontend")],
+        verification=[VerificationHint(strategy="ui", reason="Frontend change")],
+        task_split=TaskSplitHint(recommended=True, max_parallel_tasks=2, suggested_task_type="multi_task"),
+        sources=["rule"],
+    )
+    explicit_hints = {
+        "schemaVersion": 1,
+        "affectedPaths": [{"path": "frontend/src/panel.tsx", "area": "frontend"}],
+        "ownedPaths": ["frontend/src/panel.tsx"],
+        "readOnlyPaths": ["frontend/src/shared/**"],
+        "mustNotModify": ["frontend/package.json"],
+        "resourceLockHints": [],
+        "taskSplit": {"recommended": True, "max_parallel_tasks": 4, "suggested_task_type": "multi_task"},
+        "sources": ["rule_generator"],
+    }
+    draft = PlanDraft(
+        requirement_summary="Update frontend",
+        complexity=_complexity(),
+        decomposition=PlanDecomposition(
+            strategy="process_phase",
+            steps=[
+                PlanStepDraft(
+                    id="step-ui",
+                    title="Implement frontend panel",
+                    description="Update the browser UI.",
+                    order=1,
+                    expected_output="UI updated.",
+                    acceptance_criteria=["Reviewed"],
+                    metadata={AUTOMATION_IMPACT_HINTS_KEY: explicit_hints},
+                )
+            ],
+        ),
+    )
+
+    updated = apply_prediction_hints_to_plan(draft, predictions)
+    hints = updated.decomposition.steps[0].metadata[AUTOMATION_IMPACT_HINTS_KEY]
+
+    assert hints["ownedPaths"] == ["frontend/src/panel.tsx"]
+    assert hints["readOnlyPaths"] == ["frontend/src/shared/**"]
+    assert hints["mustNotModify"] == ["frontend/package.json"]
+    assert hints["taskSplit"]["max_parallel_tasks"] == 4
+    assert [item["path"] for item in hints["affectedPaths"]] == ["frontend/src/**", "frontend/src/panel.tsx"]
+    assert set(hints["sources"]) == {"rule", "rule_generator"}
+    assert updated.decomposition.steps[0].verification_strategy == ["ui"]
+
+
 def test_ui_prediction_does_not_imply_api_path_without_api_terms():
     bundle = build_rule_prediction_bundle(
         RequirementInput(title="Change settings page button", description="Update frontend UI copy."),
@@ -146,6 +219,30 @@ def test_ui_prediction_does_not_imply_api_path_without_api_terms():
     assert "frontend/src/**" in paths
     assert "app/api/**" not in paths
 
+
+
+def test_medium_frontend_prediction_recommends_parallel_task_split():
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(title="Add dashboard page", description="Build frontend UI page and component tests."),
+        PlanningContext(),
+        RequirementAnalysis(
+            normalized_goal="Add dashboard page",
+            in_scope=["frontend UI"],
+            out_of_scope=[],
+            assumptions=[],
+            unclear_points=[],
+            acceptance_criteria=[],
+            risk_signals=["workflow_or_system_impact", "advanced_verification_needed"],
+            suggested_context_needs=["verification"],
+        ),
+        _complexity("M"),
+        default_planning_policy(),
+    )
+
+    assert bundle.task_split.recommended is True
+    assert bundle.task_split.max_parallel_tasks is not None
+    assert bundle.task_split.max_parallel_tasks >= 3
+    assert bundle.task_split.suggested_task_type == "multi_task"
 
 
 def test_work_package_wording_does_not_trigger_dependency_capability():

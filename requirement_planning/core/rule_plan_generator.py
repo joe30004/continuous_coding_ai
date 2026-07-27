@@ -1,4 +1,7 @@
+from typing import Any
+
 from .localization import PlanningMessages, planning_messages, resolve_planning_language
+from .predictions import AUTOMATION_IMPACT_HINTS_KEY, AUTOMATION_IMPACT_HINTS_SCHEMA_VERSION
 from .strategy_selector import select_strategy
 from .types import (
     ComplexityAssessment,
@@ -110,6 +113,225 @@ def _s_steps(analysis: RequirementAnalysis, messages: PlanningMessages) -> list[
             dependencies=["step-2"],
         ),
     ]
+
+
+_FRONTEND_TERMS = (
+    "frontend",
+    "front-end",
+    "ui",
+    "browser",
+    "page",
+    "component",
+    "route shell",
+    "renderer",
+    "前端",
+    "页面",
+    "组件",
+    "按钮",
+)
+
+_FRONTEND_MANIFESTS = (
+    "frontend/package.json",
+    "frontend/package-lock.json",
+    "frontend/yarn.lock",
+    "frontend/pnpm-lock.yaml",
+)
+
+
+def _analysis_text(analysis: RequirementAnalysis) -> str:
+    parts = [
+        analysis.normalized_goal,
+        *analysis.in_scope,
+        *analysis.acceptance_criteria,
+        *analysis.risk_signals,
+        *analysis.suggested_context_needs,
+    ]
+    return "\n".join(str(part) for part in parts if part).lower()
+
+
+def _is_frontend_requirement(analysis: RequirementAnalysis) -> bool:
+    text = _analysis_text(analysis)
+    return any(term in text for term in _FRONTEND_TERMS)
+
+
+def _hint_path(path: str, *, area: str = "frontend", reason: str = "Medium frontend contract-first decomposition.") -> dict[str, Any]:
+    return {
+        "path": path,
+        "area": area,
+        "source": "rule_generator",
+        "confidence": 0.75,
+        "reason": reason,
+    }
+
+
+def _frontend_automation_hints(
+    *,
+    role: str,
+    affected_paths: list[str],
+    owned_paths: list[str] | None = None,
+    read_only_paths: list[str] | None = None,
+    must_not_modify: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "schemaVersion": AUTOMATION_IMPACT_HINTS_SCHEMA_VERSION,
+        "taskSplit": {
+            "recommended": True,
+            "reason": "Medium frontend work is decomposed into contract-first parallel packages.",
+            "max_parallel_tasks": 4,
+            "maxParallelTasks": 4,
+            "suggested_task_type": "multi_task",
+            "suggestedTaskType": "multi_task",
+            "source": "rule_generator",
+            "confidence": 0.75,
+        },
+        "affectedAreas": [
+            {
+                "area": "frontend",
+                "source": "rule_generator",
+                "confidence": 0.75,
+                "reason": "Medium frontend contract-first decomposition.",
+            }
+        ],
+        "affectedPaths": [_hint_path(path) for path in affected_paths],
+        "ownedPaths": list(owned_paths or []),
+        "readOnlyPaths": list(read_only_paths or []),
+        "mustNotModify": list(must_not_modify or _FRONTEND_MANIFESTS),
+        "resourceLockHints": [],
+        "requiredCapabilities": [],
+        "verificationStrategy": [],
+        "verificationHints": [],
+        "conflicts": [],
+        "requiresHumanReview": False,
+        "sources": ["rule_generator"],
+        "parallelizable": role in {"implementation", "verification"},
+        "parallelizationRationale": "Contract-first frontend package with explicit path ownership boundaries.",
+    }
+
+
+def _frontend_metadata(
+    role: str,
+    *,
+    affected_paths: list[str],
+    owned_paths: list[str] | None = None,
+    read_only_paths: list[str] | None = None,
+    must_not_modify: list[str] | None = None,
+) -> dict[str, object]:
+    return {
+        "workPackageRole": role,
+        AUTOMATION_IMPACT_HINTS_KEY: _frontend_automation_hints(
+            role=role,
+            affected_paths=affected_paths,
+            owned_paths=owned_paths,
+            read_only_paths=read_only_paths,
+            must_not_modify=must_not_modify,
+        ),
+    }
+
+
+def _m_frontend_parallel_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) -> PlanDecomposition:
+    phases = _process_phases(messages)
+    implementation_step_ids = ["step-2", "step-3", "step-4", "step-5"]
+    steps = [
+        _step(
+            1,
+            "冻结前端共享契约" if messages.default_acceptance_criteria.startswith("已") else "Freeze frontend shared contract",
+            "定义验收边界、接口草图、状态模型和并行实现包之间的 owned/read-only 路径边界。",
+            "已形成可供 route shell、状态逻辑、渲染组件和测试骨架并行使用的共享契约。",
+            analysis,
+            messages,
+            process_phase_id="process-2",
+            metadata=_frontend_metadata(
+                "contract",
+                affected_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/**"],
+                owned_paths=["DOCS/implementation-contracts/frontend-workitem.md"],
+                read_only_paths=["frontend/src/**"],
+            ),
+        ),
+        _step(
+            2,
+            "实现前端路由与页面外壳" if messages.default_acceptance_criteria.startswith("已") else "Implement frontend route and page shell",
+            "搭建页面/路由外壳和入口组件，遵守共享契约，不修改状态引擎、渲染细节或依赖清单。",
+            "页面外壳可挂载并暴露约定的 contract integration points。",
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata=_frontend_metadata(
+                "implementation",
+                affected_paths=["frontend/src/routes/**", "frontend/src/pages/**", "frontend/src/app/**"],
+                owned_paths=["frontend/src/routes/**", "frontend/src/pages/**", "frontend/src/app/**"],
+                read_only_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/components/**", "frontend/src/state/**"],
+            ),
+        ),
+        _step(
+            3,
+            "实现前端状态与交互逻辑" if messages.default_acceptance_criteria.startswith("已") else "Implement frontend state and interaction logic",
+            "实现客户端状态、hooks、交互模型和数据适配，遵守共享契约，不依赖其他实现包完成。",
+            "状态和交互逻辑按契约提供稳定接口，可被页面和渲染组件集成。",
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata=_frontend_metadata(
+                "implementation",
+                affected_paths=["frontend/src/state/**", "frontend/src/hooks/**", "frontend/src/lib/**"],
+                owned_paths=["frontend/src/state/**", "frontend/src/hooks/**", "frontend/src/lib/**"],
+                read_only_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/routes/**", "frontend/src/components/**"],
+            ),
+        ),
+        _step(
+            4,
+            "实现前端组件与渲染骨架" if messages.default_acceptance_criteria.startswith("已") else "Implement frontend components and renderer scaffold",
+            "实现组件、渲染骨架和展示层结构，遵守共享契约，不修改路由外壳、状态引擎或依赖清单。",
+            "组件和渲染骨架可通过契约接入页面与状态逻辑。",
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-1"],
+            risk_level="medium",
+            metadata=_frontend_metadata(
+                "implementation",
+                affected_paths=["frontend/src/components/**", "frontend/src/renderers/**", "frontend/src/styles/**"],
+                owned_paths=["frontend/src/components/**", "frontend/src/renderers/**", "frontend/src/styles/**"],
+                read_only_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/routes/**", "frontend/src/state/**"],
+            ),
+        ),
+        _step(
+            5,
+            "补充前端测试骨架" if messages.default_acceptance_criteria.startswith("已") else "Add frontend test skeleton",
+            "根据共享契约补充单元、组件或端到端测试骨架，可与实现包并行准备。",
+            "测试骨架覆盖契约中的关键验收路径，并等待最终集成验证。",
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=["step-1"],
+            metadata=_frontend_metadata(
+                "verification",
+                affected_paths=["frontend/src/**/*.test.*", "frontend/tests/**", "frontend/e2e/**"],
+                owned_paths=["frontend/src/**/*.test.*", "frontend/tests/**", "frontend/e2e/**"],
+                read_only_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/routes/**", "frontend/src/state/**", "frontend/src/components/**"],
+            ),
+        ),
+        _step(
+            6,
+            "集成并验证前端交付" if messages.default_acceptance_criteria.startswith("已") else "Integrate and verify frontend delivery",
+            "集成并验证并行实现包，确认路由、状态、渲染组件和测试骨架协同满足验收标准。",
+            "前端交付完成最终集成和验证，必要的修复已回流到对应 owned path。",
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=implementation_step_ids,
+            metadata=_frontend_metadata(
+                "integration",
+                affected_paths=["frontend/src/**", "frontend/tests/**", "frontend/e2e/**"],
+                owned_paths=[],
+                read_only_paths=["frontend/src/**", "frontend/tests/**", "frontend/e2e/**", "DOCS/implementation-contracts/frontend-workitem.md"],
+            ),
+        ),
+    ]
+    return PlanDecomposition(strategy="process_phase", process_phases=phases, steps=steps)
 
 
 def _m_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) -> PlanDecomposition:
@@ -295,7 +517,7 @@ def generate_rule_plan(
     elif strategy == "steps_only":
         decomposition = PlanDecomposition(strategy=strategy, steps=_s_steps(analysis, messages))
     elif strategy == "process_phase":
-        decomposition = _m_decomposition(analysis, messages)
+        decomposition = _m_frontend_parallel_decomposition(analysis, messages) if _is_frontend_requirement(analysis) else _m_decomposition(analysis, messages)
     elif strategy == "delivery_then_process_phase":
         decomposition = _l_decomposition(analysis, messages)
     elif strategy == "multi_delivery_phase":

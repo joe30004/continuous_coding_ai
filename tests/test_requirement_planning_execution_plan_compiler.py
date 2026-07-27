@@ -10,11 +10,13 @@ from requirement_planning.core import (
     FinalPlan,
     PlanDecomposition,
     PlanStepDraft,
+    RequirementInput,
     ValidationResult,
     compile_execution_plan,
     default_planning_policy,
     execution_plan_from_wire,
     execution_plan_to_wire,
+    plan_requirement_rule_only,
     should_compile_execution_plan,
     validate_execution_plan_wire,
 )
@@ -24,7 +26,11 @@ from requirement_planning.core.execution_plan_compiler import (
     _dedupe_dependency_edges,
     _pack_parallel_waves,
 )
-from requirement_planning.core.types import COMPLEXITY_DIMENSIONS, ExecutionPlanDependencyEdge, WorkPackageDraft
+from requirement_planning.core.types import (
+    COMPLEXITY_DIMENSIONS,
+    ExecutionPlanDependencyEdge,
+    WorkPackageDraft,
+)
 
 
 def _complexity(size: str = "L") -> ComplexityAssessment:
@@ -408,7 +414,39 @@ def test_compile_execution_plan_conservative_mode_skips_lightweight_contract_tra
     assert any(edge["hardness"] == "hard" and edge["type"] == "finish_to_start" for edge in wire["dependencyEdges"])
 
 
-def test_compile_execution_plan_maximize_safe_uses_full_safe_capacity():
+def test_maximize_safe_medium_frontend_plan_has_parallel_implementation_wave():
+    plan = plan_requirement_rule_only(
+        RequirementInput(
+            title="Add frontend dashboard page",
+            description="Build a frontend UI page with API workflow wiring and e2e verification.",
+            metadata={"planningLanguage": "en-US"},
+        )
+    )
+    policy = replace(default_planning_policy(), parallelization_mode="maximize_safe")
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-frontend", policy=policy))
+    diagnostics = wire["parallelizationDiagnostics"]
+    implementation_ids = {package["id"] for package in wire["packages"] if package["role"] == "implementation"}
+    wave_index_by_package = _wave_index_by_package(wire)
+    implementation_wave_ids = {
+        wave["id"]
+        for wave in wire["waves"]
+        if len(set(wave["packageIds"]) & implementation_ids) >= 2
+    }
+    final_package_ids = {package["id"] for package in wire["packages"] if package["role"] in {"integration", "verification"}}
+
+    assert wire["parallelizationMode"] == "maximize_safe"
+    assert max(wire["afterOptimization"]["waveSizes"]) > 1
+    assert diagnostics["maxWaveSize"] > 1
+    assert implementation_wave_ids
+    assert "linear_hard_dependency_chain" not in {item["type"] for item in diagnostics["bottlenecks"]}
+    assert all(
+        wave_index_by_package[impl_id] < wave_index_by_package[final_id]
+        for impl_id in implementation_ids
+        for final_id in final_package_ids
+    )
+
+
     plan = _plan(
         [
             _step("one", order=1, title="Implement one"),

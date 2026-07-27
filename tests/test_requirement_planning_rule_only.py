@@ -97,7 +97,50 @@ def test_rule_only_generation_validates_representative_sizes():
         assert validate_plan(plan).ok is True
 
 
-def test_rule_only_large_plans_use_dag_dependencies_and_compile_execution_plan():
+def test_medium_frontend_rule_only_generates_contract_first_parallel_steps():
+    plan = plan_requirement_rule_only(
+        RequirementInput(
+            title="Add frontend dashboard page",
+            description="Build a frontend UI page with API workflow wiring and e2e verification.",
+            metadata={"planningLanguage": "en-US"},
+        )
+    )
+
+    steps = {step.id: step for step in plan.decomposition.steps}
+    implementation_steps = [step for step in plan.decomposition.steps if step.metadata.get("workPackageRole") == "implementation"]
+    final_step = plan.decomposition.steps[-1]
+
+    assert plan.complexity.size == "M"
+    assert plan.decomposition.strategy == "process_phase"
+    assert steps["step-1"].metadata["workPackageRole"] == "contract"
+    assert len(implementation_steps) >= 2
+    assert all(step.dependencies == ["step-1"] for step in implementation_steps)
+    assert all(
+        other.id not in step.dependencies
+        for step in implementation_steps
+        for other in implementation_steps
+    )
+    assert final_step.metadata["workPackageRole"] == "integration"
+    assert set(final_step.dependencies) >= {step.id for step in implementation_steps}
+
+    required_hint_keys = {
+        "taskSplit",
+        "affectedPaths",
+        "ownedPaths",
+        "readOnlyPaths",
+        "mustNotModify",
+        "resourceLockHints",
+    }
+    for step in plan.decomposition.steps:
+        hints = step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
+        assert required_hint_keys <= set(hints)
+        assert hints["taskSplit"]["recommended"] is True
+        assert "frontend/package.json" in hints["mustNotModify"]
+    for step in implementation_steps:
+        hints = step.metadata[AUTOMATION_IMPACT_HINTS_KEY]
+        assert "frontend/package.json" not in hints["ownedPaths"]
+
+
     l_plan = plan_requirement_rule_only(
         RequirementInput(title="Add database workflow recovery", description="database migration lock recovery workflow api")
     )
