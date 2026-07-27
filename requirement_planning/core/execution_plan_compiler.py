@@ -1070,13 +1070,11 @@ def _pack_parallel_waves(
         if not ready:
             raise ExecutionPlanCompilerError("WorkPackage dependencies contain a cycle")
         selected: list[str] = []
-        deferred: list[str] = []
         for package_id in ready:
             if len(selected) >= limit:
                 break
             candidate = package_by_id[package_id]
             if any(not _packages_can_share_wave(candidate, package_by_id[selected_id], conflict_edges) for selected_id in selected):
-                deferred.append(package_id)
                 continue
             selected.append(package_id)
         if not selected:
@@ -1291,20 +1289,36 @@ def _dependency_or_config_package(package: WorkPackageDraft) -> bool:
 
 
 def _resource_hints_conflict(left: WorkPackageDraft, right: WorkPackageDraft) -> bool:
-    left_hints = [_resource_hint_key(hint) for hint in left.resource_lock_hints]
-    right_hints = [_resource_hint_key(hint) for hint in right.resource_lock_hints]
-    if any(left_key and left_key == right_key for left_key in left_hints for right_key in right_hints):
-        return True
-    if _path_overlap(_hint_paths(left.resource_lock_hints), _hint_paths(right.resource_lock_hints)):
-        return True
+    for left_hint in left.resource_lock_hints:
+        for right_hint in right.resource_lock_hints:
+            if not _resource_hint_modes_conflict(_resource_hint_mode(left_hint), _resource_hint_mode(right_hint)):
+                continue
+            left_key = _resource_hint_key(left_hint)
+            right_key = _resource_hint_key(right_hint)
+            if left_key and left_key == right_key:
+                return True
+            if _path_overlap(_hint_paths([left_hint]), _hint_paths([right_hint])):
+                return True
     return False
+
+
+def _resource_hint_mode(hint: dict[str, Any]) -> str:
+    return "shared" if str(hint.get("mode") or "").strip().lower() == "shared" else "exclusive"
+
+
+def _resource_hint_modes_conflict(left_mode: str, right_mode: str) -> bool:
+    return left_mode != "shared" or right_mode != "shared"
 
 
 def _resource_hint_key(hint: dict[str, Any]) -> str | None:
     value = hint.get("resource_key") or hint.get("resourceKey") or hint.get("capability") or hint.get("name") or hint.get("value")
     if value is None:
         return None
-    return str(value).strip().lower() or None
+    normalized = str(value).replace("\\", "/").strip().strip("/").lower()
+    for suffix in ("/**", "/*"):
+        if normalized.endswith(suffix):
+            normalized = normalized[: -len(suffix)]
+    return normalized or None
 
 
 def _hint_paths(hints: list[dict[str, Any]]) -> list[str]:
@@ -1313,6 +1327,13 @@ def _hint_paths(hints: list[dict[str, Any]]) -> list[str]:
         value = hint.get("path") or hint.get("glob") or hint.get("resourcePath") or hint.get("resource_path")
         if value:
             paths.append(str(value))
+            continue
+        resource_key = hint.get("resource_key") or hint.get("resourceKey")
+        if resource_key is None:
+            continue
+        key = str(resource_key).strip()
+        if key.lower().startswith("path:"):
+            paths.append(key.split(":", 1)[1])
     return paths
 
 

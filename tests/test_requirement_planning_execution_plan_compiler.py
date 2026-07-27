@@ -12,16 +12,19 @@ from requirement_planning.core import (
     PlanStepDraft,
     ValidationResult,
     compile_execution_plan,
+    default_planning_policy,
     execution_plan_from_wire,
     execution_plan_to_wire,
     should_compile_execution_plan,
     validate_execution_plan_wire,
 )
 from requirement_planning.core.execution_plan_compiler import (
+    ExecutionPlanCompilerError,
     ExecutionPlanSchemaError,
     _dedupe_dependency_edges,
+    _pack_parallel_waves,
 )
-from requirement_planning.core.types import COMPLEXITY_DIMENSIONS, ExecutionPlanDependencyEdge
+from requirement_planning.core.types import COMPLEXITY_DIMENSIONS, ExecutionPlanDependencyEdge, WorkPackageDraft
 
 
 def _complexity(size: str = "L") -> ComplexityAssessment:
@@ -45,17 +48,24 @@ def _step(
     role: str | None = None,
     human_gate_required: bool = False,
     ownership_metadata: dict[str, object] | None = None,
+    max_parallel_tasks: int | None = 2,
 ) -> PlanStepDraft:
     metadata = {}
     if affected_paths is not None or capabilities is not None or resource_lock_hints is not None:
+        task_split = {"recommended": True}
+        if max_parallel_tasks is not None:
+            task_split["max_parallel_tasks"] = max_parallel_tasks
         metadata[AUTOMATION_IMPACT_HINTS_KEY] = {
             "schemaVersion": 1,
             "affectedPaths": [{"path": path} for path in affected_paths or []],
             "requiredCapabilities": capabilities or [],
             "resourceLockHints": resource_lock_hints or [],
-            "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
+            "taskSplit": task_split,
         }
     if ownership_metadata:
+        task_split = {"recommended": True}
+        if max_parallel_tasks is not None:
+            task_split["max_parallel_tasks"] = max_parallel_tasks
         target = metadata.setdefault(
             AUTOMATION_IMPACT_HINTS_KEY,
             {
@@ -63,7 +73,7 @@ def _step(
                 "affectedPaths": [{"path": path} for path in affected_paths or []],
                 "requiredCapabilities": capabilities or [],
                 "resourceLockHints": resource_lock_hints or [],
-                "taskSplit": {"recommended": True, "max_parallel_tasks": 2},
+                "taskSplit": task_split,
             },
         )
         target.update(ownership_metadata)
@@ -88,6 +98,31 @@ def _plan(steps: list[PlanStepDraft], size: str = "L") -> FinalPlan:
         requirement_summary="Compile execution plan",
         complexity=_complexity(size),
         decomposition=PlanDecomposition(strategy="delivery_then_process_phase", steps=steps),
+    )
+
+
+def _wave_index_by_package(wire: dict[str, object]) -> dict[str, int]:
+    return {
+        package_id: index
+        for index, wave in enumerate(wire["waves"])
+        for package_id in wave["packageIds"]
+    }
+
+
+def _edge_exists(
+    wire: dict[str, object],
+    upstream: str,
+    downstream: str,
+    *,
+    edge_type: str | None = None,
+    hardness: str | None = None,
+) -> bool:
+    return any(
+        edge["upstreamPackageId"] == upstream
+        and edge["downstreamPackageId"] == downstream
+        and (edge_type is None or edge["type"] == edge_type)
+        and (hardness is None or edge["hardness"] == hardness)
+        for edge in wire["dependencyEdges"]
     )
 
 
@@ -138,6 +173,7 @@ def test_compile_execution_plan_injects_integration_and_verification_for_paralle
     )
 
     wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wave_index_by_package = _wave_index_by_package(wire)
 
     assert wire["integration"] == {
         "required": True,
@@ -146,7 +182,14 @@ def test_compile_execution_plan_injects_integration_and_verification_for_paralle
     }
     package_ids = {package["id"] for package in wire["packages"]}
     assert {"pkg-integration", "pkg-verification"}.issubset(package_ids)
-    assert any(edge["upstreamPackageId"] == "pkg-integration" and edge["downstreamPackageId"] == "pkg-verification" for edge in wire["dependencyEdges"])
+    implementation_ids = [package["id"] for package in wire["packages"] if package["role"] == "implementation"]
+    assert all(
+        _edge_exists(wire, package_id, "pkg-integration", edge_type="integration", hardness="hard")
+        for package_id in implementation_ids
+    )
+    assert _edge_exists(wire, "pkg-integration", "pkg-verification", edge_type="verification", hardness="hard")
+    assert all(wave_index_by_package[package_id] < wave_index_by_package["pkg-integration"] for package_id in implementation_ids)
+    assert wave_index_by_package["pkg-integration"] < wave_index_by_package["pkg-verification"]
 
 
 def test_compile_execution_plan_detects_path_and_capability_conflicts():
@@ -158,10 +201,12 @@ def test_compile_execution_plan_detects_path_and_capability_conflicts():
     )
 
     wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wave_index_by_package = _wave_index_by_package(wire)
 
     assert wire["conflictEdges"]
     assert wire["conflictEdges"][0]["severity"] == "blocking"
     assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+    assert wave_index_by_package["pkg-migration-a"] != wave_index_by_package["pkg-migration-b"]
 
 
 def test_compile_execution_plan_injects_spec_freeze_before_high_risk_implementation():
@@ -638,6 +683,140 @@ def test_compile_execution_plan_packs_ready_packages_to_max_parallelism():
     assert max(implementation_wave_sizes) <= wire["maxParallelism"]
     assert wire["maxParallelism"] == 4
     assert 4 in implementation_wave_sizes
+
+
+def test_compile_execution_plan_packs_five_ready_packages_into_three_then_two():
+    plan = _plan(
+        [
+            _step(
+                f"impl-{index}",
+                order=index,
+                title=f"Implement part {index}",
+                affected_paths=[f"app/part_{index}.py"],
+                max_parallel_tasks=3,
+            )
+            for index in range(5)
+        ],
+        size="L",
+    )
+
+    policy = replace(default_planning_policy(), default_execution_plan_parallelism=(("S", 2), ("M", 2), ("L", 3), ("XL", 6)))
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1", policy=policy))
+    implementation_wave_sizes = [
+        len([package_id for package_id in wave["packageIds"] if package_id.startswith("pkg-impl-")])
+        for wave in wire["waves"]
+        if any(package_id.startswith("pkg-impl-") for package_id in wave["packageIds"])
+    ]
+
+    assert wire["maxParallelism"] == 3
+    assert implementation_wave_sizes == [3, 2]
+    assert all(len(wave["packageIds"]) <= wire["maxParallelism"] for wave in wire["waves"])
+
+
+def test_compile_execution_plan_separates_exclusive_resource_hint_conflicts_across_waves():
+    plan = _plan(
+        [
+            _step(
+                "cache-writer-a",
+                order=1,
+                title="Implement cache writer A",
+                affected_paths=["app/cache/a.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:shared-cache", "mode": "exclusive"}],
+            ),
+            _step(
+                "cache-writer-b",
+                order=2,
+                title="Implement cache writer B",
+                affected_paths=["app/cache/b.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:shared-cache", "mode": "exclusive"}],
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wave_index_by_package = _wave_index_by_package(wire)
+
+    assert wave_index_by_package["pkg-cache-writer-a"] != wave_index_by_package["pkg-cache-writer-b"]
+
+
+def test_compile_execution_plan_allows_shared_resource_hints_in_same_wave():
+    plan = _plan(
+        [
+            _step(
+                "cache-reader-a",
+                order=1,
+                title="Implement cache reader A",
+                affected_paths=["app/cache/read_a.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:read-cache", "mode": "shared"}],
+            ),
+            _step(
+                "cache-reader-b",
+                order=2,
+                title="Implement cache reader B",
+                affected_paths=["app/cache/read_b.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:read-cache", "mode": "shared"}],
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wave_index_by_package = _wave_index_by_package(wire)
+
+    assert wave_index_by_package["pkg-cache-reader-a"] == wave_index_by_package["pkg-cache-reader-b"]
+
+
+def test_compile_execution_plan_separates_exclusive_shared_resource_hint_conflict():
+    plan = _plan(
+        [
+            _step(
+                "cache-writer",
+                order=1,
+                title="Implement cache writer",
+                affected_paths=["app/cache/write.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:mixed-cache", "mode": "exclusive"}],
+            ),
+            _step(
+                "cache-reader",
+                order=2,
+                title="Implement cache reader",
+                affected_paths=["app/cache/read.py"],
+                resource_lock_hints=[{"resourceKey": "capability:test:mixed-cache", "mode": "shared"}],
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wave_index_by_package = _wave_index_by_package(wire)
+
+    assert wave_index_by_package["pkg-cache-writer"] != wave_index_by_package["pkg-cache-reader"]
+
+
+def test_pack_parallel_waves_detects_hard_dependency_cycle():
+    packages = [
+        WorkPackageDraft(
+            id="pkg-a",
+            title="A",
+            description="Do A",
+            source_step_ids=["a"],
+            role="implementation",
+            task_type="implementation",
+        ),
+        WorkPackageDraft(
+            id="pkg-b",
+            title="B",
+            description="Do B",
+            source_step_ids=["b"],
+            role="implementation",
+            task_type="implementation",
+        ),
+    ]
+    edges = [
+        ExecutionPlanDependencyEdge(upstream_package_id="pkg-a", downstream_package_id="pkg-b"),
+        ExecutionPlanDependencyEdge(upstream_package_id="pkg-b", downstream_package_id="pkg-a"),
+    ]
+
+    with pytest.raises(ExecutionPlanCompilerError, match="cycle"):
+        _pack_parallel_waves(packages, edges, [], max_parallelism=2)
 
 
 def test_execution_plan_filters_broad_dependency_capability_from_unrelated_step():
