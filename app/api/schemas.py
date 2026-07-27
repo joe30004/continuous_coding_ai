@@ -1194,6 +1194,17 @@ class StartTaskResponse(BaseModel):
     status: str
 
 
+class CancelTaskRequest(BaseModel):
+    reason: str | None = None
+
+
+class CancelTaskResponse(BaseModel):
+    task_id: str
+    workflow_id: str | None
+    workflow_run_id: str | None
+    status: str
+
+
 class BatchStartTasksRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

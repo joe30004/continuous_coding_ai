@@ -3,6 +3,7 @@ from datetime import timedelta
 
 from temporalio import workflow
 from temporalio.common import RetryPolicy
+from temporalio.exceptions import CancelledError as TemporalCancelledError
 
 from app.temporal_app.project_agent_scheduling import DEFAULT_WAKEUP_SECONDS, clamp_wakeup_seconds
 
@@ -227,6 +228,15 @@ class TaskWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
             return result
+        except (asyncio.CancelledError, TemporalCancelledError):
+            release_reason = "cancelled"
+            await workflow.execute_activity(
+                "mark_task_cancelled",
+                args=[task_id, {"reason": "cancelled by temporal", "source": "workflow", "temporal_status": "CANCELLED"}],
+                start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                retry_policy=SHORT_RETRY,
+            )
+            raise
         except Exception as exc:
             release_reason = "failed"
             await workflow.execute_activity(

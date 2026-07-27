@@ -18,8 +18,6 @@ from app.api.schemas import (
     AutomationRuleResponse,
     BackendProfilesResponse,
     BacklogItemResponse,
-    BulkStartMaterializedPlanExecutionRunRequest,
-    BulkStartMaterializedPlanExecutionRunResponse,
     BatchDeleteTaskFailureResponse,
     BatchDeleteTasksCountsResponse,
     BatchDeleteTasksRequest,
@@ -29,6 +27,10 @@ from app.api.schemas import (
     BatchStartTasksRequest,
     BatchStartTasksResponse,
     BuiltinNodeResponse,
+    BulkStartMaterializedPlanExecutionRunRequest,
+    BulkStartMaterializedPlanExecutionRunResponse,
+    CancelTaskRequest,
+    CancelTaskResponse,
     ClarifyWorkItemPlanRequest,
     CreateAutomationRuleRequest,
     CreateBacklogItemRequest,
@@ -140,6 +142,7 @@ from app.db.repository import (
     APPROVAL_STATUS_REJECTED,
     SCHEDULER_FIRING_SUCCEEDED,
     STARTABLE_STATUSES,
+    TASK_CANCELLABLE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
@@ -3504,6 +3507,7 @@ def ui() -> str:
     function badgeClass(status) {
       if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED', 'approved', 'materialized', 'succeeded'].includes(status)) return 'ok';
       if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'rejected', 'EXPIRED'].includes(status)) return 'bad';
+      if (['CANCELLED', 'cancelled'].includes(status)) return 'neutral';
       if ([
         'stale', 'QUEUED', 'RUNNING', 'CREATED', 'STARTED', 'SKIPPED',
         'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'BLOCKED_BY_RESOURCE_LOCK', 'RETRY_LATER', 'CHANGES_REQUESTED',
@@ -11024,6 +11028,8 @@ def ui() -> str:
       const artifacts = detail.artifacts || [];
       const canStart = task.status === 'CREATED' && !task.workflow_id;
       const canDelete = task.status === 'CREATED' && !task.workflow_id && !task.workflow_run_id;
+      const cancellableStatuses = new Set(['QUEUED', 'RUNNING', 'WAITING_FOR_APPROVAL', 'BLOCKED_BY_RESOURCE_LOCK']);
+      const canCancel = cancellableStatuses.has(task.status) && Boolean(task.workflow_id || task.workflow_run_id);
       const workerBlocked = task.status === 'QUEUED' && state.workerStatus !== 'ok';
       const helper = workerBlocked
         ? '任务已排队，但未检测到可用 worker，可能会停留在 QUEUED。'
@@ -11033,8 +11039,12 @@ def ui() -> str:
       const deleteHelper = canDelete
         ? '未启动任务可删除，删除后不可恢复。'
         : '只有 CREATED 且没有 workflow metadata 的任务可以删除。';
+      const cancelHelper = canCancel
+        ? '该任务正在执行或等待执行，可以请求终止 Temporal workflow。'
+        : '只有已启动且未结束的任务可以终止。';
       const startDisabled = canStart ? '' : 'disabled';
       const deleteDisabled = canDelete ? '' : 'disabled';
+      const cancelDisabled = canCancel ? '' : 'disabled';
       const failureReason = failureReasonFromDetail(detail);
       const failureHtml = failureReason ? `
         <div class="callout bad"><strong>失败原因：</strong>${escapeHtml(failureReason)}</div>
@@ -11110,6 +11120,10 @@ def ui() -> str:
           <small class="muted">${escapeHtml(deleteHelper)}</small>
           <button id="delete-task-button" type="button" class="secondary danger" ${deleteDisabled}>删除任务</button>
         </div>
+        <div class="row">
+          <small class="muted">${escapeHtml(cancelHelper)}</small>
+          <button id="cancel-task-button" type="button" class="secondary danger" ${cancelDisabled}>终止任务</button>
+        </div>
         ${pipelineStagesHtml}
         <h3>执行图</h3>
         ${pipelineStagesHtml ? '<p class="muted">Pipeline 任务的节点执行图按各阶段 Workflow Run 记录在上方阶段卡片中。</p>' : renderExecutionGraph(detail, workflowDefinition)}
@@ -11124,6 +11138,7 @@ def ui() -> str:
       `;
       document.querySelector('#start-task-button').addEventListener('click', startSelectedTask);
       document.querySelector('#delete-task-button').addEventListener('click', deleteSelectedTask);
+      document.querySelector('#cancel-task-button').addEventListener('click', cancelSelectedTask);
       bindHumanGateActions();
     }
 
@@ -11801,6 +11816,29 @@ def ui() -> str:
         await selectTask(state.selectedTaskId, { navigateToDetail: false });
       } catch (error) {
         showMessage(`启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
+      } finally {
+        button.disabled = false;
+      }
+    }
+
+    async function cancelSelectedTask() {
+      if (!state.selectedTaskId) return;
+      const task = state.selectedTaskDetail?.task;
+      const taskLabel = task?.title || state.selectedTaskId;
+      if (!window.confirm(`终止运行中的任务「${taskLabel}」？`)) return;
+      clearMessage();
+      const button = document.querySelector('#cancel-task-button');
+      button.disabled = true;
+      try {
+        const result = await api(`/tasks/${encodeURIComponent(state.selectedTaskId)}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ reason: 'cancelled from UI' }),
+        });
+        showMessage(`任务已终止：${result.status}`, 'ok');
+        await loadBoard();
+        await selectTask(state.selectedTaskId, { navigateToDetail: false });
+      } catch (error) {
+        showMessage(`终止失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
       } finally {
         button.disabled = false;
       }
@@ -15324,4 +15362,44 @@ async def start_task(
         task_id=result.task_id,
         workflow_id=result.workflow_id,
         status=result.status,
+    )
+
+
+@router.post("/tasks/{task_id}/cancel", response_model=CancelTaskResponse)
+async def cancel_task(
+    task_id: str,
+    repository: RepositoryDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[CancelTaskRequest | None, Body()] = None,
+) -> CancelTaskResponse:
+    task = repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    if task.status not in TASK_CANCELLABLE_STATUSES:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task is not cancellable")
+    latest_workflow_run = repository.get_latest_workflow_run_for_task(task_id)
+    workflow_id = task.workflow_id or (latest_workflow_run.temporal_workflow_id if latest_workflow_run else None)
+    if not workflow_id:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task has no active workflow to cancel")
+
+    try:
+        handle = temporal_client.get_workflow_handle(workflow_id)
+        cancel = getattr(handle, "cancel", None)
+        if cancel is not None:
+            result = cancel()
+            if isawaitable(result):
+                await result
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=f"Failed to cancel Temporal workflow: {exc}",
+        ) from exc
+
+    reason = (request.reason if request else None) or "cancelled by api"
+    updated = repository.cancel_task(task_id, reason=reason, source="api") or task
+    return CancelTaskResponse(
+        task_id=updated.id,
+        workflow_id=updated.workflow_id,
+        workflow_run_id=updated.workflow_run_id,
+        status=updated.status,
     )

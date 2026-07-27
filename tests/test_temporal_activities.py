@@ -12,6 +12,7 @@ from app.db.repository import (
     APPROVAL_STATUS_REJECTED,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_CANCELLED,
     TASK_STATUS_CREATED,
     TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
@@ -20,6 +21,7 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
     WORKFLOW_RUN_BLOCKED_BY_RESOURCE_LOCK,
+    WORKFLOW_RUN_CANCELLED,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_NEEDS_HUMAN,
     WORKFLOW_RUN_RUNNING,
@@ -1047,6 +1049,23 @@ async def test_mark_task_blocked_by_resource_lock_updates_task_backlog_and_workf
     assert repository.get_task_detail(task.id).events[-1].type == "TASK_BLOCKED_BY_RESOURCE_LOCK"
 
 
+async def test_mark_task_cancelled_updates_status_and_reason(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Cancel workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.update_task_status(task.id, TASK_STATUS_RUNNING)
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_cancelled(task.id, {"reason": "operator stop", "source": "test"})
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_CANCELLED
+    assert detail.events[-1].type == "TASK_CANCELLED"
+    assert detail.events[-1].payload["reason"] == "operator stop"
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_CANCELLED
+
+
 async def test_mark_task_failed_updates_status_and_reason(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Fail workflow")
@@ -1111,6 +1130,13 @@ async def test_mark_task_failed_missing_task_raises_value_error(sqlite_path, mon
 
     with pytest.raises(ValueError, match="Task not found: missing"):
         await activities.mark_task_failed("missing", "boom")
+
+
+async def test_mark_task_cancelled_missing_task_raises_value_error(sqlite_path, monkeypatch):
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="Task not found: missing"):
+        await activities.mark_task_cancelled("missing", "boom")
 
 
 async def test_finalize_task_missing_task_raises_value_error(sqlite_path, monkeypatch):

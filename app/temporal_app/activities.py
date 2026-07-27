@@ -2890,6 +2890,49 @@ def _effective_task_failure_reason(repository: TaskRepository, task_id: str, rea
 
 
 @activity.defn
+async def mark_task_cancelled(task_id: str, reason: dict[str, Any] | str | None = None) -> None:
+    started_at = time.monotonic()
+    log_event(logger, "activity.mark_task_cancelled.started", task_id=task_id)
+    try:
+        repository = TaskRepository()
+        _require_task(repository, task_id)
+        if isinstance(reason, dict):
+            reason_text = str(reason.get("reason") or "cancelled by workflow")
+            source = str(reason.get("source") or "workflow")
+            temporal_status = reason.get("temporal_status") if isinstance(reason.get("temporal_status"), str) else None
+        elif isinstance(reason, str) and reason:
+            reason_text = reason
+            source = "workflow"
+            temporal_status = None
+        else:
+            reason_text = "cancelled by workflow"
+            source = "workflow"
+            temporal_status = None
+        updated = repository.cancel_task(
+            task_id,
+            reason=reason_text,
+            temporal_status=temporal_status,
+            source=source,
+        )
+    except Exception as exc:
+        log_exception(
+            logger,
+            "activity.mark_task_cancelled.failed",
+            task_id=task_id,
+            error_type=type(exc).__name__,
+            duration_ms=_duration_ms(started_at),
+        )
+        raise
+    log_event(
+        logger,
+        "activity.mark_task_cancelled.completed",
+        task_id=task_id,
+        status=updated.status if updated else None,
+        duration_ms=_duration_ms(started_at),
+    )
+
+
+@activity.defn
 async def mark_task_failed(task_id: str, reason: str) -> None:
     started_at = time.monotonic()
     log_event(logger, "activity.mark_task_failed.started", task_id=task_id)

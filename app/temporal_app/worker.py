@@ -19,8 +19,8 @@ from app.temporal_app.activities import (
     acquire_integration_lock,
     apply_patch_set_to_integration_target,
     begin_work_item_plan_execution,
-    cancel_integration_arbiter_run,
     block_work_item_plan_execution,
+    cancel_integration_arbiter_run,
     cancel_work_item_plan_execution,
     complete_integration_arbiter_run,
     complete_pipeline_step,
@@ -37,6 +37,7 @@ from app.temporal_app.activities import (
     mark_patch_set_applied,
     mark_patch_set_applying,
     mark_task_blocked_by_resource_lock,
+    mark_task_cancelled,
     mark_task_failed,
     mark_task_running,
     plan_task_execution,
@@ -74,7 +75,12 @@ from app.temporal_app.project_agent_activities import (
     record_project_child_completed,
     select_runnable_project_backlog,
 )
-from app.temporal_app.workflows import IntegrationArbiterWorkflow, ProjectAgentWorkflow, TaskWorkflow, WorkItemPlanExecutionWorkflow
+from app.temporal_app.workflows import (
+    IntegrationArbiterWorkflow,
+    ProjectAgentWorkflow,
+    TaskWorkflow,
+    WorkItemPlanExecutionWorkflow,
+)
 
 logger = get_logger(__name__)
 
@@ -263,6 +269,7 @@ async def main() -> None:
             finalize_pipeline_task,
             finalize_task,
             mark_task_blocked_by_resource_lock,
+            mark_task_cancelled,
             mark_task_failed,
             resolve_human_gate_decision,
             resume_task_graph_after_human_gate,
@@ -294,7 +301,7 @@ async def main() -> None:
         "worker.constructed",
         task_queue=settings.temporal_task_queue,
         workflow_count=4,
-        activity_count=59,
+        activity_count=60,
     )
     repository.record_runtime_component_heartbeat(
         settings.worker_runtime_component_name,

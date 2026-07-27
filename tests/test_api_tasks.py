@@ -22,12 +22,13 @@ from app.db.repository import (
     APPROVAL_STATUS_CHANGES_REQUESTED,
     APPROVAL_STATUS_PENDING,
     APPROVAL_STATUS_REJECTED,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_CANCELLED,
     TASK_STATUS_CREATED,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_RETRY_LATER,
     TASK_STATUS_RUNNING,
-    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_SUCCEEDED,
     WORKFLOW_RUN_RETRY_LATER,
     TaskRepository,
@@ -4140,6 +4141,48 @@ def test_project_task_api_accepts_workflow_selection(sqlite_path):
         },
     )
     assert missing.status_code == 404
+
+
+def test_task_api_cancel_running_task_cancels_temporal_and_marks_cancelled(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    _project, task = create_project_task(client)
+    start_response = client.post(f"/tasks/{task['id']}/start")
+    assert start_response.status_code == 200
+    repository = TaskRepository(sqlite_path)
+    repository.update_task_status(task["id"], TASK_STATUS_RUNNING)
+
+    response = client.post(f"/tasks/{task['id']}/cancel", json={"reason": "operator stop"})
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "task_id": task["id"],
+        "workflow_id": f"task-{task['id']}",
+        "workflow_run_id": "fake-run-id",
+        "status": TASK_STATUS_CANCELLED,
+    }
+    assert temporal_client.handles[f"task-{task['id']}"].cancelled is True
+    assert repository.get_task(task["id"]).status == TASK_STATUS_CANCELLED
+
+
+def test_task_api_cancel_created_task_returns_conflict(sqlite_path):
+    temporal_client = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal_client)
+    _project, task = create_project_task(client)
+
+    response = client.post(f"/tasks/{task['id']}/cancel")
+
+    assert response.status_code == 409
+    assert response.json()["detail"] == "Task is not cancellable"
+
+
+def test_task_api_cancel_missing_task_returns_404(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.post("/tasks/missing/cancel")
+
+    assert response.status_code == 404
+
 
 
 def test_task_api_create_list_get_and_start(sqlite_path):

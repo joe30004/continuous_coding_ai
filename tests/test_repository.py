@@ -13,6 +13,7 @@ from app.db.repository import (
     AUTOMATION_MODE_AUTO_RUN_TO_PR,
     AUTOMATION_MODE_SHADOW_AUTO_RUN,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    BACKLOG_STATUS_CANCELLED,
     BACKLOG_STATUS_CLAIMED,
     BACKLOG_STATUS_FAILED,
     BACKLOG_STATUS_PENDING,
@@ -32,6 +33,7 @@ from app.db.repository import (
     SCHEDULER_FIRING_RUNNING,
     SIDE_EFFECT_COMPLETED,
     SIDE_EFFECT_RUNNING,
+    TASK_STATUS_CANCELLED,
     TASK_STATUS_CREATED,
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
@@ -47,6 +49,8 @@ from app.db.repository import (
     WORK_ITEM_STATUS_PARTIALLY_FAILED,
     WORK_ITEM_STATUS_RUNNING,
     WORK_ITEM_STATUS_WAITING,
+    WORKFLOW_RUN_CANCELLED,
+    WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     ResourceLockConflictError,
     TaskDeleteConflictError,
@@ -2219,6 +2223,58 @@ def test_repository_delete_task_missing_raises_not_found(sqlite_path):
 
     with pytest.raises(TaskNotFoundError, match="Task not found"):
         repository.delete_task("missing")
+
+
+def test_repository_cancel_task_marks_task_workflow_run_and_backlog_cancelled(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Running", "Cancel running task")
+    item = repository.create_backlog_item(
+        project_id=task.project_id,
+        title="Running",
+        description="Cancel running task",
+        source_type="manual",
+        source_id="cancel-task",
+    )
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="run-1",
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    repository.mark_backlog_item_queued(
+        item.id,
+        task_id=task.id,
+        workflow_id=f"task-{task.id}",
+        workflow_run_id="run-1",
+    )
+    repository.update_task_status(task.id, TASK_STATUS_RUNNING)
+
+    updated = repository.cancel_task(task.id, reason="operator stopped it", source="test")
+
+    assert updated is not None
+    assert updated.status == TASK_STATUS_CANCELLED
+    updated_run = repository.get_workflow_run(workflow_run.id)
+    assert updated_run is not None
+    assert updated_run.status == WORKFLOW_RUN_CANCELLED
+    assert updated_run.completed_at is not None
+    updated_item = repository.get_backlog_item(item.id)
+    assert updated_item is not None
+    assert updated_item.status == BACKLOG_STATUS_CANCELLED
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-1].type == "TASK_CANCELLED"
+    assert detail.events[-1].payload["reason"] == "operator stopped it"
+
+
+def test_repository_cancel_task_does_not_overwrite_succeeded_task(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Done", "Do not cancel succeeded task")
+    repository.update_task_status(task.id, TASK_STATUS_SUCCEEDED)
+
+    updated = repository.cancel_task(task.id, reason="too late")
+
+    assert updated is not None
+    assert updated.status == TASK_STATUS_SUCCEEDED
 
 
 def test_repository_delete_task_nulls_automation_decision_task_reference(sqlite_path):

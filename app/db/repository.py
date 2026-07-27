@@ -82,6 +82,12 @@ TASK_STATUS_DEAD_LETTER = "DEAD_LETTER"
 TASK_STATUS_CANCELLED = "CANCELLED"
 
 STARTABLE_STATUSES = {TASK_STATUS_CREATED, TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER}
+TASK_CANCELLABLE_STATUSES = {
+    TASK_STATUS_QUEUED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_WAITING_FOR_APPROVAL,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+}
 TASK_TERMINAL_STATUSES = {
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_FAILED,
@@ -11618,7 +11624,7 @@ class TaskRepository:
                 """
                 UPDATE backlog_items
                 SET status = ?, updated_at = ?
-                WHERE task_id = ? AND status NOT IN (?, ?)
+                WHERE task_id = ? AND status NOT IN (?, ?, ?, ?)
                 """,
                 (
                     BACKLOG_STATUS_RUNNING,
@@ -11626,6 +11632,8 @@ class TaskRepository:
                     task_id,
                     BACKLOG_STATUS_SUCCEEDED,
                     BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
                 ),
             )
             row = connection.execute(
@@ -11650,7 +11658,7 @@ class TaskRepository:
                     result_summary = COALESCE(?, result_summary),
                     workflow_run_id = COALESCE(?, workflow_run_id),
                     updated_at = ?
-                WHERE task_id = ? AND status NOT IN (?, ?)
+                WHERE task_id = ? AND status NOT IN (?, ?, ?, ?)
                 """,
                 (
                     BACKLOG_STATUS_SUCCEEDED,
@@ -11660,6 +11668,8 @@ class TaskRepository:
                     task_id,
                     BACKLOG_STATUS_SUCCEEDED,
                     BACKLOG_STATUS_FAILED,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
                 ),
             )
             row = connection.execute(
@@ -11689,7 +11699,7 @@ class TaskRepository:
                     workflow_run_id = COALESCE(?, workflow_run_id),
                     claim_expires_at = NULL,
                     updated_at = ?
-                WHERE task_id = ? AND status NOT IN (?, ?)
+                WHERE task_id = ? AND status NOT IN (?, ?, ?)
                 """,
                 (
                     status,
@@ -11699,6 +11709,7 @@ class TaskRepository:
                     now,
                     task_id,
                     BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_CANCELLED,
                     BACKLOG_STATUS_DEAD_LETTER,
                 ),
             )
@@ -12583,6 +12594,173 @@ class TaskRepository:
             )
             row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         return _task_from_row(row) if row else None
+
+    def cancel_task(
+        self,
+        task_id: str,
+        *,
+        reason: str = "cancelled by api",
+        temporal_status: str | None = None,
+        source: str = "api",
+    ) -> TaskRecord | None:
+        now = current_timestamp()
+        error_payload: dict[str, Any] = {"reason": reason, "source": source}
+        if temporal_status:
+            error_payload["temporal_status"] = temporal_status
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            task_row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if task_row is None:
+                return None
+            task = _task_from_row(task_row)
+            if task.status == TASK_STATUS_CANCELLED:
+                return task
+            if task.status not in TASK_CANCELLABLE_STATUSES:
+                return task
+
+            latest_workflow_run = connection.execute(
+                """
+                SELECT * FROM workflow_runs
+                WHERE task_id = ?
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+            latest_workflow_run_id = latest_workflow_run["id"] if latest_workflow_run else None
+            workflow_id = task.workflow_id or (latest_workflow_run["temporal_workflow_id"] if latest_workflow_run else None)
+            workflow_run_id = task.workflow_run_id or (latest_workflow_run["temporal_run_id"] if latest_workflow_run else None)
+
+            connection.execute(
+                """
+                UPDATE tasks
+                SET status = ?,
+                    workflow_id = COALESCE(?, workflow_id),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    updated_at = ?
+                WHERE id = ?
+                  AND status NOT IN (?, ?, ?)
+                """,
+                (
+                    TASK_STATUS_CANCELLED,
+                    workflow_id,
+                    workflow_run_id,
+                    now,
+                    task_id,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_CANCELLED,
+                    TASK_STATUS_DEAD_LETTER,
+                ),
+            )
+            if latest_workflow_run_id is not None:
+                connection.execute(
+                    """
+                    UPDATE workflow_runs
+                    SET status = ?,
+                        error_json = COALESCE(?, error_json),
+                        completed_at = COALESCE(completed_at, ?),
+                        updated_at = ?
+                    WHERE id = ?
+                      AND status NOT IN (?, ?, ?, ?)
+                    """,
+                    (
+                        WORKFLOW_RUN_CANCELLED,
+                        _json_dumps(error_payload),
+                        now,
+                        now,
+                        latest_workflow_run_id,
+                        WORKFLOW_RUN_SUCCEEDED,
+                        WORKFLOW_RUN_FAILED,
+                        WORKFLOW_RUN_CANCELLED,
+                        WORKFLOW_RUN_DEAD_LETTER,
+                    ),
+                )
+            connection.execute(
+                """
+                UPDATE workflow_start_outbox
+                SET status = ?,
+                    locked_at = NULL,
+                    locked_by = NULL,
+                    last_error_json = ?,
+                    updated_at = ?
+                WHERE task_id = ?
+                  AND status IN (?, ?, ?)
+                """,
+                (
+                    WORKFLOW_START_OUTBOX_ACKED,
+                    _json_dumps(error_payload),
+                    now,
+                    task_id,
+                    WORKFLOW_START_OUTBOX_PENDING,
+                    WORKFLOW_START_OUTBOX_STARTING,
+                    WORKFLOW_START_OUTBOX_FAILED,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE backlog_items
+                SET status = ?,
+                    result_summary = COALESCE(result_summary, ?),
+                    error_json = COALESCE(?, error_json),
+                    workflow_id = COALESCE(?, workflow_id),
+                    workflow_run_id = COALESCE(?, workflow_run_id),
+                    claim_expires_at = NULL,
+                    updated_at = ?
+                WHERE task_id = ?
+                  AND status NOT IN (?, ?, ?)
+                """,
+                (
+                    BACKLOG_STATUS_CANCELLED,
+                    reason,
+                    _json_dumps(error_payload),
+                    workflow_id,
+                    workflow_run_id or latest_workflow_run_id,
+                    now,
+                    task_id,
+                    BACKLOG_STATUS_SUCCEEDED,
+                    BACKLOG_STATUS_CANCELLED,
+                    BACKLOG_STATUS_DEAD_LETTER,
+                ),
+            )
+            resource_lock_metadata = _bounded_json_dumps({"release_reason": reason, "source": source})
+            connection.execute(
+                """
+                UPDATE resource_locks
+                SET status = ?,
+                    released_at = ?,
+                    metadata_json = ?
+                WHERE task_id = ?
+                  AND status = ?
+                """,
+                (RESOURCE_LOCK_RELEASED, now, resource_lock_metadata, task_id, RESOURCE_LOCK_ACTIVE),
+            )
+            self._append_event_in_connection(
+                connection,
+                task_id,
+                "TASK_CANCELLED",
+                "Task workflow cancelled",
+                {"reason": reason, "source": source, "workflow_id": workflow_id, "workflow_run_id": workflow_run_id},
+                idempotency_key=f"task-cancelled:{task_id}",
+            )
+            self._recalculate_work_item_statuses_for_task_in_connection(
+                connection,
+                task_id,
+                now=now,
+            )
+            row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return _task_from_row(row) if row else None
+
+    def cancel_workflow_run(
+        self,
+        workflow_run_id: str,
+        error: dict[str, Any] | None = None,
+    ) -> WorkflowRunRecord | None:
+        return self._update_workflow_run(
+            workflow_run_id,
+            status=WORKFLOW_RUN_CANCELLED,
+            error=error,
+            completed_at=current_timestamp(),
+        )
 
     def fail_workflow_start_outbox(
         self,

@@ -1,18 +1,18 @@
 import pytest
 from temporalio.exceptions import WorkflowAlreadyStartedError
 
-from app.services import reconciler as reconciler_module
-
 from app.config import Settings
 from app.db.connection import open_connection
 from app.db.repository import (
     BACKLOG_STATUS_DEAD_LETTER,
     BACKLOG_STATUS_QUEUED,
+    TASK_STATUS_CANCELLED,
     TASK_STATUS_CREATED,
     TASK_STATUS_DEAD_LETTER,
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_SUCCEEDED,
+    WORKFLOW_RUN_CANCELLED,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_QUEUED,
     WORKFLOW_RUN_SUCCEEDED,
@@ -20,6 +20,7 @@ from app.db.repository import (
     WORKFLOW_START_OUTBOX_PENDING,
     TaskRepository,
 )
+from app.services import reconciler as reconciler_module
 from app.services.reconciler import reconcile_once
 
 
@@ -241,6 +242,57 @@ async def test_reconciler_marks_failed_when_temporal_workflow_failed(sqlite_path
     assert detail.events[-1].type == "TASK_FAILED"
     assert detail.events[-1].payload["source"] == "temporal_reconciler"
     assert detail.events[-1].payload["temporal_status"] == "FAILED"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_maps_temporal_cancelled_to_task_cancelled(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    workflow_run = repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="cancelled-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    temporal = RecordingTemporalClient(describe_statuses={f"task-{task.id}": "CANCELED"})
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.terminal_reconciled == 1
+    assert repository.get_task(task.id).status == TASK_STATUS_CANCELLED
+    assert repository.get_workflow_run(workflow_run.id).status == WORKFLOW_RUN_CANCELLED
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-1].type == "TASK_CANCELLED"
+    assert detail.events[-1].payload["source"] == "temporal_reconciler"
+
+
+@pytest.mark.asyncio
+async def test_reconciler_does_not_overwrite_cancelled_task_with_failed(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run workflow")
+    repository.create_workflow_run(
+        task_id=task.id,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="failed-run-id",
+        status=WORKFLOW_RUN_QUEUED,
+    )
+    repository.update_task_status(task.id, TASK_STATUS_QUEUED)
+    repository.cancel_task(task.id, reason="already cancelled", source="test")
+    temporal = RecordingTemporalClient(describe_statuses={f"task-{task.id}": "FAILED"})
+
+    await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert repository.get_task(task.id).status == TASK_STATUS_CANCELLED
 
 
 @pytest.mark.asyncio

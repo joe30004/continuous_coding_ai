@@ -10,15 +10,13 @@ from app.db.repository import (
     BACKLOG_STATUS_FAILED,
     BACKLOG_STATUS_RETRY_LATER,
     DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS,
+    TASK_STATUS_CANCELLED,
     TASK_STATUS_DEAD_LETTER,
     TASK_STATUS_FAILED,
     TASK_STATUS_RETRY_LATER,
     TASK_STATUS_SUCCEEDED,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_SUCCEEDED,
-    WORKFLOW_START_OUTBOX_FAILED,
-    WORKFLOW_START_OUTBOX_PENDING,
-    WORKFLOW_START_OUTBOX_STARTING,
     TaskRepository,
     WorkflowRunRecord,
     WorkflowStartOutboxRecord,
@@ -97,6 +95,10 @@ def _is_terminal_temporal_status(status_name: str | None) -> bool:
     return status_name in {"COMPLETED", "FAILED", "CANCELED", "CANCELLED", "TERMINATED", "TIMED_OUT"}
 
 
+def _is_cancelled_temporal_status(status_name: str | None) -> bool:
+    return status_name in {"CANCELED", "CANCELLED", "TERMINATED"}
+
+
 def _terminal_status_payload(workflow_run: WorkflowRunRecord, status_name: str) -> dict[str, str | None]:
     return {
         "source": "temporal_reconciler",
@@ -117,6 +119,8 @@ def _reconcile_terminal_workflow_run(
     payload = _terminal_status_payload(workflow_run, status_name)
     idempotency_key = f"temporal-terminal:{workflow_run.id}:{status_name}"
     if status_name == "COMPLETED":
+        if task.status == TASK_STATUS_CANCELLED:
+            return
         if workflow_run.status != WORKFLOW_RUN_SUCCEEDED:
             repository.complete_workflow_run(workflow_run.id, payload)
         repository.update_task_status(workflow_run.task_id, TASK_STATUS_SUCCEEDED)
@@ -127,6 +131,19 @@ def _reconcile_terminal_workflow_run(
             payload,
             idempotency_key=idempotency_key,
         )
+        return
+
+    if _is_cancelled_temporal_status(status_name):
+        reason = f"Temporal workflow reached terminal status {status_name}"
+        repository.cancel_task(
+            workflow_run.task_id,
+            reason=reason,
+            temporal_status=status_name,
+            source="temporal_reconciler",
+        )
+        return
+
+    if task.status == TASK_STATUS_CANCELLED:
         return
 
     reason = f"Temporal workflow reached terminal status {status_name}"
