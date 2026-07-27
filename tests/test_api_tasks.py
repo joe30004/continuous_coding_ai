@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from app.api import routes as api_routes
 from app.api.routes import (
     get_repository,
+    get_task_event_stream_service,
     get_temporal_client,
     get_work_item_plan_generation_service,
 )
@@ -36,6 +37,7 @@ from app.db.repository import (
 from app.db.schema import init_db
 from app.main import create_app
 from app.services import task_starter
+from app.services.task_event_stream import TaskEventStreamService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import (
@@ -108,6 +110,7 @@ def build_client(
     temporal_dependency=None,
     settings_override=None,
     plan_generation_service=None,
+    task_event_stream_service=None,
     planning_human_gate_mode=None,
 ) -> TestClient:
     init_db(sqlite_path)
@@ -121,6 +124,8 @@ def build_client(
     )
     if plan_generation_service is not None:
         app.dependency_overrides[get_work_item_plan_generation_service] = lambda: plan_generation_service
+    if task_event_stream_service is not None:
+        app.dependency_overrides[get_task_event_stream_service] = lambda: task_event_stream_service
     if override_temporal:
         app.dependency_overrides[get_temporal_client] = temporal_dependency or (
             lambda: FakeTemporalClient()
@@ -489,6 +494,70 @@ def test_project_work_item_observability_api_includes_workflow_run_id(sqlite_pat
     delivery_report = delivery_report_response.json()
     assert delivery_report["task_summaries"]
     assert all("workflow_run_id" in task for task in delivery_report["task_summaries"])
+
+
+def test_task_event_stream_replays_persisted_events(sqlite_path):
+    service = TaskEventStreamService(poll_seconds=0.01, heartbeat_seconds=0.01)
+    with build_client(sqlite_path, task_event_stream_service=service) as client:
+        _project, task = create_project_task(client, title="Stream Replay")
+        repository = TaskRepository(sqlite_path)
+        running = repository.append_event(task["id"], "TASK_RUNNING", "Task workflow is running")
+        repository.append_event(
+            task["id"],
+            "GRAPH_STEP_STARTED",
+            "Graph step started: PLAN",
+            {"stage": "PLAN", "node_id": "plan", "node_type": "agent.plan"},
+        )
+        repository.update_task_status(task["id"], TASK_STATUS_SUCCEEDED)
+        repository.append_event(task["id"], "TASK_SUCCEEDED", "Task workflow succeeded")
+
+        response = client.get(f"/tasks/{task['id']}/events")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    events = _decode_sse_events(response.text)
+    event_types = [event["type"] for event in events]
+    assert event_types[-3:] == [
+        "TASK_RUNNING",
+        "GRAPH_STEP_STARTED",
+        "TASK_SUCCEEDED",
+    ]
+    running_event = next(event for event in events if event["type"] == "TASK_RUNNING")
+    step_event = next(event for event in events if event["type"] == "GRAPH_STEP_STARTED")
+    assert running_event["event"] == "TASK_RUNNING"
+    assert running_event["id"] == running.id
+    assert step_event["payload"]["node_id"] == "plan"
+
+
+def test_task_event_stream_respects_last_event_id_query_and_header(sqlite_path):
+    service = TaskEventStreamService(poll_seconds=0.01, heartbeat_seconds=0.01)
+    with build_client(sqlite_path, task_event_stream_service=service) as client:
+        _project, task = create_project_task(client, title="Stream Cursor")
+        repository = TaskRepository(sqlite_path)
+        first = repository.append_event(task["id"], "TASK_RUNNING", "Task workflow is running")
+        second = repository.append_event(task["id"], "GRAPH_STEP_STARTED", "Graph step started")
+        repository.append_event(task["id"], "TASK_SUCCEEDED", "Task workflow succeeded")
+        repository.update_task_status(task["id"], TASK_STATUS_SUCCEEDED)
+
+        query_response = client.get(f"/tasks/{task['id']}/events?last_event_id={first.id}")
+        header_response = client.get(
+            f"/tasks/{task['id']}/events",
+            headers={"Last-Event-ID": str(second.id)},
+        )
+
+    query_events = _decode_sse_events(query_response.text)
+    header_events = _decode_sse_events(header_response.text)
+    assert [event["type"] for event in query_events] == ["GRAPH_STEP_STARTED", "TASK_SUCCEEDED"]
+    assert [event["type"] for event in header_events] == ["TASK_SUCCEEDED"]
+
+
+def test_task_event_stream_unknown_task_returns_404(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/tasks/missing-task/events")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Task not found"
 
 
 def test_project_work_item_plan_generation_job_streams_events(sqlite_path):

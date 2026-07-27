@@ -208,6 +208,7 @@ from app.services.task_template_runner import (
     TEMPLATE_TASK_START_RETRY_LATER,
     create_and_start_task_from_template,
 )
+from app.services.task_event_stream import TaskEventStreamService
 from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
@@ -230,6 +231,7 @@ router = APIRouter()
 
 
 _work_item_plan_generation_service = WorkItemPlanGenerationService()
+_task_event_stream_service = TaskEventStreamService()
 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
@@ -257,9 +259,17 @@ def get_work_item_plan_generation_service() -> WorkItemPlanGenerationService:
     return _work_item_plan_generation_service
 
 
+def get_task_event_stream_service() -> TaskEventStreamService:
+    return _task_event_stream_service
+
+
 WorkItemPlanGenerationServiceDep = Annotated[
     WorkItemPlanGenerationService,
     Depends(get_work_item_plan_generation_service),
+]
+TaskEventStreamServiceDep = Annotated[
+    TaskEventStreamService,
+    Depends(get_task_event_stream_service),
 ]
 
 
@@ -3365,7 +3375,16 @@ def ui() -> str:
       selectedTaskWorkItemId: 'ALL',
       selectedTaskIds: new Set(),
       selectedTaskDetail: null,
+      selectedTaskWorkflowDefinition: null,
       selectedTaskHumanGates: [],
+      taskExecutionEventSource: null,
+      taskExecutionEvents: [],
+      taskExecutionLastEventId: null,
+      taskExecutionConnectionState: 'closed',
+      taskExecutionStreamTaskId: null,
+      taskExecutionStartedAt: null,
+      taskExecutionLastHeartbeatAt: null,
+      taskExecutionRefreshPending: false,
       batchStarting: false,
       batchDeleting: false,
       selectedDeliveryReport: null,
@@ -3775,6 +3794,7 @@ def ui() -> str:
     }
 
     function renderEmptyTaskDetail() {
+      resetTaskExecutionStream();
       document.querySelector('#task-detail').innerHTML = `
         <h2>任务详情</h2>
         <p class="muted">请先在任务页选择或创建一个任务。</p>
@@ -7900,6 +7920,38 @@ def ui() -> str:
       state.planningStartedAt = null;
     }
 
+    function closeTaskExecutionEventSource() {
+      if (state.taskExecutionEventSource) {
+        state.taskExecutionEventSource.close();
+        state.taskExecutionEventSource = null;
+      }
+      state.taskExecutionConnectionState = 'closed';
+    }
+
+    function resetTaskExecutionStream() {
+      closeTaskExecutionEventSource();
+      state.taskExecutionEvents = [];
+      state.taskExecutionLastEventId = null;
+      state.taskExecutionConnectionState = 'closed';
+      state.taskExecutionStreamTaskId = null;
+      state.taskExecutionStartedAt = null;
+      state.taskExecutionLastHeartbeatAt = null;
+      state.taskExecutionRefreshPending = false;
+    }
+
+    function isTaskExecutionActive(status) {
+      return ['QUEUED', 'RUNNING', 'WAITING_FOR_APPROVAL', 'NEEDS_HUMAN', 'BLOCKED_BY_RESOURCE_LOCK'].includes(status);
+    }
+
+    function isTaskExecutionTerminal(status) {
+      return ['SUCCEEDED', 'FAILED', 'CANCELLED', 'DEAD_LETTER'].includes(status);
+    }
+
+    function renderSelectedTaskDetail() {
+      if (!state.selectedTaskDetail) return;
+      renderDetail(state.selectedTaskDetail, state.selectedTaskWorkflowDefinition || null);
+    }
+
     function resetSelectedWorkItemPlanningState() {
       state.selectedWorkItemPlanDetail = null;
       state.selectedWorkItemApprovals = [];
@@ -9511,6 +9563,122 @@ def ui() -> str:
       }
     }
 
+    function updateTaskExecutionFromEvent(event) {
+      if (!event) return;
+      if (event.type === 'heartbeat') {
+        state.taskExecutionLastHeartbeatAt = event.created_at || new Date().toISOString();
+      } else {
+        state.taskExecutionLastEventId = event.id ?? state.taskExecutionLastEventId;
+        state.taskExecutionEvents = [...state.taskExecutionEvents, event].slice(-80);
+      }
+      if (state.taskExecutionConnectionState !== 'closed') {
+        state.taskExecutionConnectionState = 'live';
+      }
+      renderSelectedTaskDetail();
+    }
+
+    async function refreshSelectedTaskDetailFromStream() {
+      const taskId = state.taskExecutionStreamTaskId;
+      if (!taskId || taskId !== state.selectedTaskId || state.taskExecutionRefreshPending) return;
+      state.taskExecutionRefreshPending = true;
+      try {
+        const detail = await api(`/tasks/${encodeURIComponent(taskId)}?include_delivery_report_payload=false`);
+        if (taskId !== state.selectedTaskId) return;
+        state.selectedTaskDetail = detail;
+        renderSelectedTaskDetail();
+        if (isTaskExecutionTerminal(detail.task?.status)) {
+          closeTaskExecutionEventSource();
+          state.taskExecutionConnectionState = 'closed';
+          renderSelectedTaskDetail();
+        }
+      } catch (error) {
+        showMessage(`Task 实时详情刷新失败：${error.message}`, 'warn');
+      } finally {
+        state.taskExecutionRefreshPending = false;
+      }
+    }
+
+    async function handleTaskExecutionStreamEvent(streamEvent) {
+      let event;
+      try {
+        event = JSON.parse(streamEvent.data);
+      } catch (error) {
+        return;
+      }
+      updateTaskExecutionFromEvent(event);
+      if (event.type !== 'heartbeat') {
+        await refreshSelectedTaskDetailFromStream();
+      }
+    }
+
+    function startTaskExecutionStream(taskId) {
+      if (!taskId || typeof EventSource !== 'function') {
+        state.taskExecutionConnectionState = typeof EventSource === 'function' ? 'closed' : 'unavailable';
+        renderSelectedTaskDetail();
+        return;
+      }
+      if (state.taskExecutionEventSource && state.taskExecutionStreamTaskId === taskId) return;
+      resetTaskExecutionStream();
+      state.taskExecutionStreamTaskId = taskId;
+      state.taskExecutionConnectionState = 'connecting';
+      state.taskExecutionStartedAt = new Date().toISOString();
+      renderSelectedTaskDetail();
+      const source = new EventSource(`/tasks/${encodeURIComponent(taskId)}/events`);
+      state.taskExecutionEventSource = source;
+      [
+        'TASK_CREATED',
+        'TASK_QUEUED',
+        'TASK_RUNNING',
+        'TASK_SUCCEEDED',
+        'TASK_FAILED',
+        'TASK_CANCELLED',
+        'TASK_BLOCKED_BY_RESOURCE_LOCK',
+        'TASK_WAITING_FOR_HUMAN_GATE',
+        'TASK_HUMAN_GATE_AUTO_APPROVED',
+        'TASK_HUMAN_GATE_ALREADY_DECIDED',
+        'TASK_RETRY_REQUESTED',
+        'WORKFLOW_ALREADY_STARTED',
+        'WORKFLOW_RUN_RETRY_REQUESTED',
+        'GRAPH_STEP_STARTED',
+        'GRAPH_STEP_COMPLETED',
+        'GRAPH_STEP_FAILED',
+        'ARTIFACT_CREATED',
+        'VERIFY_COMPLETED',
+        'VERIFY_FAILED',
+        'PIPELINE_STEP_STARTED',
+        'PIPELINE_STEP_SUCCEEDED',
+        'PIPELINE_STEP_FAILED',
+        'PIPELINE_STEP_WAITING_FOR_HUMAN_GATE',
+        'PIPELINE_STEP_HUMAN_GATE_AUTO_APPROVED',
+        'PIPELINE_STEP_HUMAN_GATE_ALREADY_DECIDED',
+        'RESOURCE_LOCK_ACQUIRED',
+        'RESOURCE_LOCK_CONFLICT',
+        'RESOURCE_LOCK_RENEWED',
+        'RESOURCE_LOCK_RELEASED',
+        'HUMAN_GATE_APPROVED',
+        'HUMAN_GATE_NEEDS_HUMAN',
+        'MATERIALIZED_PLAN_CONTINUATION_ENQUEUED',
+        'heartbeat',
+      ].forEach((eventType) => {
+        source.addEventListener(eventType, (event) => {
+          handleTaskExecutionStreamEvent(event);
+        });
+      });
+      source.onopen = () => {
+        state.taskExecutionConnectionState = 'live';
+        renderSelectedTaskDetail();
+      };
+      source.onerror = () => {
+        if (state.selectedTaskDetail && isTaskExecutionTerminal(state.selectedTaskDetail.task?.status)) {
+          closeTaskExecutionEventSource();
+          state.taskExecutionConnectionState = 'closed';
+        } else {
+          state.taskExecutionConnectionState = 'reconnecting';
+        }
+        renderSelectedTaskDetail();
+      };
+    }
+
     function updatePlanningJobFromEvent(event) {
       const status = event?.data?.status;
       if (state.planningJob && status) {
@@ -10671,6 +10839,134 @@ def ui() -> str:
       `;
     }
 
+    function taskExecutionConnectionLabel() {
+      const labels = {
+        connecting: 'Connecting',
+        live: 'Live',
+        reconnecting: 'Reconnecting',
+        closed: 'Closed',
+        unavailable: 'Unavailable',
+      };
+      return labels[state.taskExecutionConnectionState] || state.taskExecutionConnectionState || 'Closed';
+    }
+
+    function taskExecutionConnectionBadge() {
+      const badge = state.taskExecutionConnectionState === 'live'
+        ? 'ok'
+        : state.taskExecutionConnectionState === 'reconnecting'
+          ? 'warn'
+          : state.taskExecutionConnectionState === 'connecting'
+            ? 'primary-soft'
+            : 'neutral';
+      return `<span class="badge ${badge}">${escapeHtml(taskExecutionConnectionLabel())}</span>`;
+    }
+
+    function latestTaskExecutionEvent(detail, types = null) {
+      const streamEvents = state.taskExecutionStreamTaskId === detail.task?.id ? state.taskExecutionEvents : [];
+      const allEvents = [...(detail.events || []), ...streamEvents];
+      return [...allEvents].reverse().find((event) => !types || types.includes(event.type)) || null;
+    }
+
+    function latestTaskExecutionNodeRun(detail, nodeId = null) {
+      const runs = detail.workflow_node_runs || [];
+      const candidates = nodeId ? runs.filter((run) => run.node_id === nodeId) : runs;
+      return [...candidates].reverse()[0] || null;
+    }
+
+    function latestTaskExecutionArtifact(detail, nodeRun = null) {
+      const artifacts = detail.artifacts || [];
+      const candidates = nodeRun ? artifactsForNodeRun(nodeRun, artifacts) : artifacts;
+      return [...candidates].reverse().find((artifact) => artifact.type !== 'DELIVERY_REPORT') || null;
+    }
+
+    function boundedOutput(value, maxChars = 6000) {
+      if (!value) return '';
+      const text = String(value);
+      return text.length <= maxChars ? text : `... [truncated] ${text.slice(-maxChars)}`;
+    }
+
+    function renderTaskExecutionLiveEvent(event) {
+      const payload = event.payload || {};
+      const meta = [
+        payload.stage,
+        payload.stage_status,
+        payload.node_id,
+        payload.node_type,
+        payload.artifact_type,
+      ].filter(Boolean).join(' · ');
+      return `
+        <article class="event">
+          <div class="row">
+            <strong>${escapeHtml(event.type)}</strong>
+            <small class="muted">${escapeHtml(event.created_at || '')}</small>
+          </div>
+          ${meta ? `<small class="muted">${escapeHtml(meta)}</small>` : ''}
+          <p>${escapeHtml(event.message || '')}</p>
+        </article>
+      `;
+    }
+
+    function renderTaskExecutionOutput(detail, nodeRun, artifact) {
+      const artifactPayload = artifact?.payload || null;
+      const stdout = boundedOutput(artifactPayload?.stdout);
+      const stderr = boundedOutput(artifactPayload?.stderr);
+      const blocks = [
+        nodeRun ? renderOutputBlock('Latest node output JSON', formatPayload(nodeRun.output), Boolean(nodeRun.output)) : '',
+        nodeRun ? renderOutputBlock('Latest node error JSON', formatPayload(nodeRun.error), Boolean(nodeRun.error)) : '',
+        artifact ? renderOutputBlock(`Latest artifact JSON · ${artifact.type}`, formatPayload(artifactPayload)) : '',
+        stdout ? renderOutputBlock('stdout tail', stdout, true) : '',
+        stderr ? renderOutputBlock('stderr tail', stderr, true) : '',
+      ].filter(Boolean).join('');
+      return blocks || '<p class="muted">暂未产生节点输出或 artifact；请观察实时事件和 heartbeat。</p>';
+    }
+
+    function renderTaskExecutionLivePanel(detail) {
+      const task = detail.task || {};
+      const isSelectedStream = state.taskExecutionStreamTaskId === task.id;
+      const streamEvents = isSelectedStream ? state.taskExecutionEvents : [];
+      const latestNodeEvent = latestTaskExecutionEvent(detail, ['GRAPH_STEP_STARTED', 'GRAPH_STEP_COMPLETED', 'GRAPH_STEP_FAILED']);
+      const nodeId = latestNodeEvent?.payload?.node_id || null;
+      const nodeRun = latestTaskExecutionNodeRun(detail, nodeId);
+      const artifact = latestTaskExecutionArtifact(detail, nodeRun);
+      const nodePayload = latestNodeEvent?.payload || {};
+      const stageValue = nodePayload.stage || (artifact ? artifactStage(artifact) : '-');
+      const visibleEvents = streamEvents.length ? [...streamEvents].slice(-10).reverse() : [...(detail.events || [])].slice(-10).reverse();
+      const streamHint = isTaskExecutionActive(task.status)
+        ? '正在通过 SSE 接收该 Task 的执行事件；节点输出会随事件刷新。'
+        : 'Task 未处于运行态，显示最近的执行记录。';
+      const heartbeat = state.taskExecutionLastHeartbeatAt ? ` · heartbeat ${formatDateTime(state.taskExecutionLastHeartbeatAt)}` : '';
+      return `
+        <section class="panel stack" aria-label="Running task live process">
+          <div class="row">
+            <div>
+              <h3>实时执行过程</h3>
+              <p class="muted">${escapeHtml(streamHint)}${escapeHtml(heartbeat)}</p>
+            </div>
+            <div class="row">
+              ${taskExecutionConnectionBadge()}
+              <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status || '-')}</span>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Current stage</small><div>${escapeHtml(stageValue)}</div></div>
+            <div class="detail-item"><small class="muted">Node</small><div>${escapeHtml(nodePayload.node_id || nodeRun?.node_id || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Node type</small><div>${escapeHtml(nodePayload.node_type || nodeRun?.node_type || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Node status</small><div>${escapeHtml(nodeRun?.status || nodePayload.stage_status || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Workflow run</small><div>${escapeHtml(shortId(nodePayload.workflow_run_id || nodeRun?.workflow_run_id || '-'))}</div></div>
+            <div class="detail-item"><small class="muted">Latest event id</small><div>${escapeHtml(state.taskExecutionLastEventId || latestTaskExecutionEvent(detail)?.id || '-')}</div></div>
+          </div>
+          <details open>
+            <summary>最新输出 / Artifact</summary>
+            ${renderTaskExecutionOutput(detail, nodeRun, artifact)}
+          </details>
+          <details open>
+            <summary>实时事件流 (${escapeHtml(visibleEvents.length)})</summary>
+            <div class="timeline">${visibleEvents.length ? visibleEvents.map(renderTaskExecutionLiveEvent).join('') : '<p class="muted">等待事件。</p>'}</div>
+          </details>
+        </section>
+      `;
+    }
+
     function primaryWorkflowRun(detail) {
       const runs = detail.workflow_runs || [];
       return runs.find((run) => run.pipeline_step_order === null || run.pipeline_step_order === undefined)
@@ -11061,6 +11357,7 @@ def ui() -> str:
       const deliveryReport = latestArtifactOfType(artifacts, 'DELIVERY_REPORT');
       const deliveryReportHtml = renderDeliveryReportLink(task.id, deliveryReport);
       const workItemsHtml = renderTaskWorkItems(detail);
+      const liveProcessHtml = renderTaskExecutionLivePanel(detail);
       const pipelineStagesHtml = renderPipelineStages(detail);
       const workflowDefinitionText = (detail.pipeline_steps || []).length
         ? 'Human Gate Pipeline'
@@ -11124,6 +11421,7 @@ def ui() -> str:
           <small class="muted">${escapeHtml(cancelHelper)}</small>
           <button id="cancel-task-button" type="button" class="secondary danger" ${cancelDisabled}>终止任务</button>
         </div>
+        ${liveProcessHtml}
         ${pipelineStagesHtml}
         <h3>执行图</h3>
         ${pipelineStagesHtml ? '<p class="muted">Pipeline 任务的节点执行图按各阶段 Workflow Run 记录在上方阶段卡片中。</p>' : renderExecutionGraph(detail, workflowDefinition)}
@@ -11143,6 +11441,10 @@ def ui() -> str:
     }
 
     async function selectTask(taskId, { navigateToDetail = true } = {}) {
+      if (state.selectedTaskId !== taskId) {
+        resetTaskExecutionStream();
+        state.selectedTaskWorkflowDefinition = null;
+      }
       state.selectedTaskId = taskId;
       renderBoard();
       const detail = await api(`/tasks/${encodeURIComponent(taskId)}?include_delivery_report_payload=false`);
@@ -11159,7 +11461,15 @@ def ui() -> str:
       } catch (error) {
         showMessage(`Workflow 详情加载失败：${error.message}`, 'warn');
       }
+      state.selectedTaskWorkflowDefinition = workflowDefinition;
       renderDetail(detail, workflowDefinition);
+      if (isTaskExecutionActive(detail.task?.status)) {
+        startTaskExecutionStream(taskId);
+      } else {
+        closeTaskExecutionEventSource();
+        state.taskExecutionConnectionState = isTaskExecutionTerminal(detail.task?.status) ? 'closed' : state.taskExecutionConnectionState;
+        renderSelectedTaskDetail();
+      }
       if (navigateToDetail) navigateTaskDetail(taskId);
     }
 
@@ -11848,7 +12158,9 @@ def ui() -> str:
       if (state.selectedTaskId !== taskId) return;
       state.selectedTaskId = null;
       state.selectedTaskDetail = null;
+      state.selectedTaskWorkflowDefinition = null;
       state.selectedTaskHumanGates = [];
+      resetTaskExecutionStream();
       renderEmptyTaskDetail();
       if (state.route === 'task-detail') location.hash = '#/tasks';
     }
@@ -12021,6 +12333,7 @@ def ui() -> str:
 
     async function changeSelectedProject(projectId) {
       resetWorkItemPlanGenerationStream();
+      resetTaskExecutionStream();
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
       state.selectedTaskWorkItemId = 'ALL';
@@ -12052,7 +12365,10 @@ def ui() -> str:
 
     async function initUi() {
       window.addEventListener('hashchange', () => renderRoute());
-      window.addEventListener('beforeunload', closePlanningEventSource);
+      window.addEventListener('beforeunload', () => {
+        closePlanningEventSource();
+        closeTaskExecutionEventSource();
+      });
 
       requiredElement('.sidebar-nav').addEventListener('click', (event) => {
         const link = event.target.closest('[data-route]');
@@ -15078,6 +15394,30 @@ def get_task_delivery_report(task_id: str, repository: RepositoryDep) -> Artifac
     if artifact is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Delivery report not found")
     return ArtifactResponse(**artifact.__dict__)
+
+
+@router.get("/tasks/{task_id}/events")
+async def stream_task_events(
+    task_id: str,
+    request: Request,
+    repository: RepositoryDep,
+    service: TaskEventStreamServiceDep,
+    last_event_id: int | None = Query(default=None),
+):
+    task = repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    header_last_event_id = request.headers.get("last-event-id")
+    if last_event_id is None and header_last_event_id:
+        try:
+            last_event_id = int(header_last_event_id)
+        except ValueError:
+            last_event_id = None
+    return StreamingResponse(
+        service.stream_events(repository, task_id, last_event_id=last_event_id),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
 
 
 @router.get("/tasks/{task_id}", response_model=TaskDetailResponse)

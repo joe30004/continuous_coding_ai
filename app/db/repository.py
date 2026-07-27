@@ -13634,6 +13634,26 @@ class TaskRepository:
             ).fetchone()
         return _event_from_row(row)
 
+    def list_task_events_after(
+        self,
+        task_id: str,
+        after_id: int,
+        *,
+        limit: int = 100,
+    ) -> list[EventRecord]:
+        bounded_limit = max(1, min(int(limit), 500))
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM task_events
+                WHERE task_id = ? AND id > ?
+                ORDER BY id ASC
+                LIMIT ?
+                """,
+                (task_id, after_id, bounded_limit),
+            ).fetchall()
+        return [_event_from_row(row) for row in rows]
+
     def list_artifacts_for_workflow_runs(self, workflow_run_ids: list[str]) -> list[ArtifactRecord]:
         if not workflow_run_ids:
             return []

@@ -131,6 +131,29 @@ def test_repository_creates_project_tasks_and_filters_by_project(sqlite_path):
     assert [task.id for task in second_project_tasks] == [second_task.id]
 
 
+def test_repository_lists_task_events_after_cursor(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Events", "/repo/events")
+    task = repository.create_task("Task events", "Stream events", project_id=project.id)
+    other = repository.create_task("Other", "Other events", project_id=project.id)
+
+    created_events = repository.list_task_events_after(task.id, 0)
+    first = repository.append_event(task.id, "TASK_RUNNING", "Running")
+    second = repository.append_event(task.id, "GRAPH_STEP_STARTED", "Started", {"node_id": "plan"})
+    repository.append_event(other.id, "TASK_RUNNING", "Other running")
+    third = repository.append_event(task.id, "TASK_SUCCEEDED", "Succeeded")
+
+    assert [event.type for event in repository.list_task_events_after(task.id, 0)] == [
+        *[event.type for event in created_events],
+        "TASK_RUNNING",
+        "GRAPH_STEP_STARTED",
+        "TASK_SUCCEEDED",
+    ]
+    assert repository.list_task_events_after(task.id, first.id)[0].id == second.id
+    assert [event.id for event in repository.list_task_events_after(task.id, first.id, limit=1)] == [second.id]
+    assert [event.id for event in repository.list_task_events_after(task.id, second.id)] == [third.id]
+
+
 def test_repository_filters_project_tasks_by_work_item(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
     project = repository.create_project("Planning", "/repo/planning")
