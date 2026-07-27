@@ -2962,6 +2962,15 @@ def test_ui_prototype_renders(sqlite_path):
     assert "renderResourceLockBlocking" in response.text
     assert "overview.parallelization?.diagnostics" in response.text
     assert "renderParallelizationDiagnostics(parallelizationDiagnostics)" in response.text
+    assert "renderParallelCapacityCallout" in response.text
+    assert "renderTopSerializationReasons" in response.text
+    assert "renderSharedManifestOwnership" in response.text
+    assert "renderOptimizationEdgeDiagnostics" in response.text
+    assert "renderPreviewConflictEdges" in response.text
+    assert "data-work-item-action=\"reparallelize-plan\"" in response.text
+    assert "Max parallelism" in response.text
+    assert "Actual max wave width" in response.text
+    assert "Reparallelize Plan" in response.text
     assert "Blocked by resource lock" in response.text
     assert "Worker" in response.text
     assert "/ready" in response.text

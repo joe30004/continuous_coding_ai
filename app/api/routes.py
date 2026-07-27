@@ -8364,6 +8364,7 @@ def ui() -> str:
               <p class="muted">自动启动会按依赖、资源锁、Runtime Limits 和并发限制启动已物化且 ready 的任务；未 ready 的任务会等待后续 reconciler / worker 继续推进。</p>
               <div class="work-item-action-bar">
                 <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
+                <button type="button" class="secondary" data-work-item-action="reparallelize-plan" ${planDisabled}>重新并行化 Plan / Reparallelize Plan</button>
                 <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
               </div>
             </div>
@@ -8513,11 +8514,192 @@ def ui() -> str:
       `;
     }
 
+    function diagnosticList(value) {
+      return Array.isArray(value) ? value : [];
+    }
+
+    function diagnosticObject(value) {
+      return value && typeof value === 'object' ? value : {};
+    }
+
+    function parallelizationWaveSizes(diagnostics) {
+      return diagnosticList(diagnostics?.waveSizes || diagnostics?.wave_sizes);
+    }
+
+    function parallelizationMaxWaveSize(diagnostics, waveSizes = null) {
+      const explicit = diagnostics?.maxWaveSize ?? diagnostics?.max_wave_size;
+      if (Number.isFinite(Number(explicit))) return Number(explicit);
+      const sizes = waveSizes || parallelizationWaveSizes(diagnostics);
+      return sizes.length ? Math.max(...sizes.map((size) => Number(size) || 0)) : 0;
+    }
+
+    function isParallelCapacityUnderutilized(mode, diagnostics) {
+      if (!diagnostics || mode !== 'maximize_safe') return false;
+      const maxParallelism = Number(diagnostics.maxParallelism ?? diagnostics.max_parallelism ?? 0);
+      return maxParallelism > 1 && parallelizationMaxWaveSize(diagnostics) <= 1;
+    }
+
+    function normalizedSerializationReasonLabel(reason) {
+      const labels = {
+        linear_hard_dependency_chain: 'Hard dependency chain',
+        capacity_underutilized: 'Capacity underutilized',
+        broad_path_overlap: 'Broad path overlap',
+        blocking_conflict: 'Blocking path/resource conflict',
+        human_gate: 'Human gate',
+        human_gate_required: 'Human gate required',
+        human_gate_pending: 'Human gate pending',
+        non_contractable_role: 'Role cannot be safely contract-softened',
+        high_risk_package: 'High-risk package',
+        high_risk_capability: 'High-risk capability',
+        blocking_artifact: 'Blocking artifact ownership',
+        same_exact_path: 'Same exact owned path',
+        explicit_manifest_write: 'Explicit manifest/lockfile write',
+        final_gate_required: 'Final integration/verification gate',
+        inferred_manifest_artifact: 'Inferred manifest/lockfile ownership',
+        broad_context_owned_artifact: 'Broad context owned artifact',
+        broad_or_inferred_artifact: 'Broad or inferred artifact ownership',
+      };
+      return labels[reason] || String(reason || 'Other serialization reason').replace(/_/g, ' ');
+    }
+
+    function diagnosticPackageIds(item) {
+      return diagnosticList(item?.packageIds || item?.package_ids || [item?.packageId || item?.package_id].filter(Boolean));
+    }
+
+    function diagnosticEdgeCount(item) {
+      const explicit = item?.count;
+      if (Number.isFinite(Number(explicit))) return Number(explicit);
+      const packageIds = diagnosticPackageIds(item);
+      return packageIds.length || 1;
+    }
+
+    function renderParallelCapacityCallout(mode, diagnostics) {
+      if (!diagnostics) return '';
+      const waveSizes = parallelizationWaveSizes(diagnostics);
+      const maxParallelism = diagnostics.maxParallelism ?? diagnostics.max_parallelism ?? '-';
+      const maxWaveSize = parallelizationMaxWaveSize(diagnostics, waveSizes) || '-';
+      const underutilized = isParallelCapacityUnderutilized(mode, diagnostics);
+      return `
+        <div class="callout stack ${underutilized ? 'warn' : ''}">
+          <div>
+            <strong>Parallel capacity vs actual wave width / 并行容量与实际宽度</strong>
+            <p class="muted">${underutilized
+              ? 'Maximize Safe 有并行容量，但当前 Plan 仍被 hard dependencies、blocking conflicts、human gate 或资源约束串行化。'
+              : '展示编译后的最大并行容量与实际 wave 宽度。'}</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Max parallelism</small><div>${escapeHtml(maxParallelism)}</div></div>
+            <div class="detail-item"><small class="muted">Actual max wave width</small><div>${escapeHtml(maxWaveSize)}</div></div>
+            <div class="detail-item"><small class="muted">Wave sizes</small><div>${escapeHtml(waveSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Hard dependencies</small><div>${escapeHtml(diagnostics.hardDependencyCount ?? diagnostics.hard_dependency_count ?? 0)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking conflicts</small><div>${escapeHtml(diagnostics.blockingConflictCount ?? diagnostics.blocking_conflict_count ?? 0)}</div></div>
+            <div class="detail-item"><small class="muted">Critical path</small><div>${escapeHtml(diagnostics.criticalPathLength ?? diagnostics.critical_path_length ?? '-')}</div></div>
+          </div>
+          ${underutilized ? `<p class="muted">Reason: ${escapeHtml(diagnostics.hardDependencyCount ?? 0)} hard deps + ${escapeHtml(diagnostics.blockingConflictCount ?? 0)} blocking conflicts.</p>` : ''}
+        </div>
+      `;
+    }
+
+    function collectOptimizerReasonItems(diagnostics) {
+      const lightweight = diagnosticObject(diagnostics?.lightweightContract || diagnostics?.lightweight_contract);
+      const rewrite = diagnosticObject(diagnostics?.maximizeSafeRewrite || diagnostics?.maximize_safe_rewrite);
+      const skippedEdges = diagnosticList(lightweight.skippedEdges || lightweight.skipped_edges);
+      const preservedHardBlockers = diagnosticList(rewrite.preservedHardBlockers || rewrite.preserved_hard_blockers);
+      return [
+        ...skippedEdges.map((edge) => ({
+          type: edge.reason || edge.skipReason || edge.skip_reason || 'skipped_edge',
+          message: edge.message || edge.reasonMessage || edge.reason_message || '',
+          packageIds: [edge.upstreamPackageId || edge.upstream_package_id, edge.downstreamPackageId || edge.downstream_package_id].filter(Boolean),
+          count: 1,
+        })),
+        ...preservedHardBlockers.map((blocker) => ({
+          type: blocker.preservationReason || blocker.preservation_reason || blocker.reason || 'preserved_hard_blocker',
+          message: blocker.message || blocker.reason || '',
+          packageIds: [blocker.leftPackageId || blocker.left_package_id, blocker.rightPackageId || blocker.right_package_id].filter(Boolean),
+          count: 1,
+        })),
+      ];
+    }
+
+    function renderTopSerializationReasons(diagnostics) {
+      if (!diagnostics) return '';
+      const reasonMap = new Map();
+      const addReason = (item) => {
+        const type = item.type || item.reason || item.message || 'serialization_reason';
+        const existing = reasonMap.get(type) || { type, count: 0, messages: [], packageIds: new Set(), path: item.path || null };
+        existing.count += diagnosticEdgeCount(item);
+        const message = item.message || item.reason || '';
+        if (message && existing.messages.length < 3) existing.messages.push(message);
+        diagnosticPackageIds(item).forEach((packageId) => existing.packageIds.add(packageId));
+        if (!existing.path && item.path) existing.path = item.path;
+        reasonMap.set(type, existing);
+      };
+      diagnosticList(diagnostics.bottlenecks).forEach(addReason);
+      collectOptimizerReasonItems(diagnostics).forEach(addReason);
+      const reasons = [...reasonMap.values()].sort((left, right) => right.count - left.count).slice(0, 5);
+      if (!reasons.length) return '';
+      return `
+        <details open>
+          <summary>Top serialization reasons / 串行原因 Top ${escapeHtml(reasons.length)}</summary>
+          <div class="artifact-list">
+            ${reasons.map((reason) => `
+              <article class="artifact stage-card">
+                <div class="row spread">
+                  <strong>${escapeHtml(normalizedSerializationReasonLabel(reason.type))}</strong>
+                  <span class="badge neutral">${escapeHtml(reason.count)} hit${reason.count === 1 ? '' : 's'}</span>
+                </div>
+                ${reason.messages.length ? `<div class="work-item-rich-text muted">${renderDisplayText(reason.messages[0])}</div>` : ''}
+                ${reason.path ? `<div class="workflow-table-mono muted">${escapeHtml(reason.path)}</div>` : ''}
+                ${reason.packageIds.size ? `<div class="muted">Packages: ${escapeHtml([...reason.packageIds].slice(0, 8).join(', '))}</div>` : ''}
+              </article>
+            `).join('')}
+          </div>
+        </details>
+      `;
+    }
+
+    function renderDiagnosticEdge(edge) {
+      const upstream = edge.upstreamPackageId || edge.upstream_package_id || edge.leftPackageId || edge.left_package_id || '-';
+      const downstream = edge.downstreamPackageId || edge.downstream_package_id || edge.rightPackageId || edge.right_package_id || '-';
+      const reason = edge.reason || edge.preservationReason || edge.preservation_reason || edge.message || '';
+      return `<li><span class="workflow-table-mono">${escapeHtml(upstream)} → ${escapeHtml(downstream)}</span>${reason ? ` <span class="muted">${escapeHtml(normalizedSerializationReasonLabel(reason))}</span>` : ''}</li>`;
+    }
+
+    function renderOptimizationEdgeDiagnostics(diagnostics) {
+      if (!diagnostics) return '';
+      const lightweight = diagnosticObject(diagnostics.lightweightContract || diagnostics.lightweight_contract);
+      const rewrite = diagnosticObject(diagnostics.maximizeSafeRewrite || diagnostics.maximize_safe_rewrite);
+      const transformedEdges = diagnosticList(lightweight.transformedEdges || lightweight.transformed_edges);
+      const skippedEdges = diagnosticList(lightweight.skippedEdges || lightweight.skipped_edges);
+      const downgradedConflicts = diagnosticList(rewrite.downgradedConflicts || rewrite.downgraded_conflicts);
+      const preservedHardBlockers = diagnosticList(rewrite.preservedHardBlockers || rewrite.preserved_hard_blockers);
+      const total = transformedEdges.length + skippedEdges.length + downgradedConflicts.length + preservedHardBlockers.length;
+      if (!total) return '';
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>Edge optimization diagnostics / Edge softening 诊断</strong>
+            <p class="muted">展示哪些 dependency/conflict 已被安全 softening 或 downgrade，以及哪些仍必须保持 hard。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Edges softened</small><div>${escapeHtml(transformedEdges.length)}</div></div>
+            <div class="detail-item"><small class="muted">Edges skipped</small><div>${escapeHtml(skippedEdges.length)}</div></div>
+            <div class="detail-item"><small class="muted">Conflicts downgraded</small><div>${escapeHtml(downgradedConflicts.length)}</div></div>
+            <div class="detail-item"><small class="muted">Hard blockers kept</small><div>${escapeHtml(preservedHardBlockers.length)}</div></div>
+          </div>
+          ${transformedEdges.length ? `<details><summary>Softened edges</summary><ul>${transformedEdges.slice(0, 20).map(renderDiagnosticEdge).join('')}</ul></details>` : ''}
+          ${skippedEdges.length ? `<details open><summary>Skipped edges / cannot soften</summary><ul>${skippedEdges.slice(0, 20).map(renderDiagnosticEdge).join('')}</ul></details>` : ''}
+          ${downgradedConflicts.length ? `<details><summary>Downgraded conflicts</summary><ul>${downgradedConflicts.slice(0, 20).map(renderDiagnosticEdge).join('')}</ul></details>` : ''}
+          ${preservedHardBlockers.length ? `<details open><summary>Preserved hard blockers</summary><ul>${preservedHardBlockers.slice(0, 20).map(renderDiagnosticEdge).join('')}</ul></details>` : ''}
+        </div>
+      `;
+    }
+
     function renderParallelizationDiagnostics(diagnostics) {
       if (!diagnostics) return '';
-      const waveSizes = diagnostics.waveSizes || diagnostics.wave_sizes || [];
-      const bottlenecks = diagnostics.bottlenecks || [];
-      const suggestions = diagnostics.suggestions || [];
+      const waveSizes = parallelizationWaveSizes(diagnostics);
+      const bottlenecks = diagnosticList(diagnostics.bottlenecks);
+      const suggestions = diagnosticList(diagnostics.suggestions);
       return `
         <div class="callout stack">
           <div>
@@ -8526,13 +8708,16 @@ def ui() -> str:
           </div>
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">Max parallelism</small><div>${escapeHtml(diagnostics.maxParallelism ?? '-')}</div></div>
+            <div class="detail-item"><small class="muted">Actual max wave width</small><div>${escapeHtml(parallelizationMaxWaveSize(diagnostics, waveSizes) || '-')}</div></div>
             <div class="detail-item"><small class="muted">Wave sizes</small><div>${escapeHtml(waveSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Average wave size</small><div>${escapeHtml(diagnostics.averageWaveSize ?? diagnostics.average_wave_size ?? '-')}</div></div>
             <div class="detail-item"><small class="muted">Utilization</small><div>${escapeHtml(diagnostics.parallelismUtilization ?? '-')}</div></div>
             <div class="detail-item"><small class="muted">Critical path</small><div>${escapeHtml(diagnostics.criticalPathLength ?? '-')}</div></div>
             <div class="detail-item"><small class="muted">Hard / Soft deps</small><div>${escapeHtml(`${diagnostics.hardDependencyCount ?? 0} / ${diagnostics.softDependencyCount ?? 0}`)}</div></div>
-            <div class="detail-item"><small class="muted">Blocking conflicts</small><div>${escapeHtml(diagnostics.blockingConflictCount ?? 0)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking / warning conflicts</small><div>${escapeHtml(`${diagnostics.blockingConflictCount ?? 0} / ${diagnostics.warningConflictCount ?? 0}`)}</div></div>
           </div>
-          ${bottlenecks.length ? `<details open><summary>Bottlenecks / 瓶颈</summary>${renderRichListItems(bottlenecks.map((item) => `${item.type || 'bottleneck'}: ${item.message || item.reason || ''}`))}</details>` : ''}
+          ${renderTopSerializationReasons(diagnostics)}
+          ${bottlenecks.length ? `<details><summary>Raw bottlenecks / 原始瓶颈</summary>${renderRichListItems(bottlenecks.map((item) => `${normalizedSerializationReasonLabel(item.type || item.reason)}: ${item.message || item.reason || ''}`))}</details>` : ''}
           ${suggestions.length ? `<details open><summary>Suggestions / 优化建议</summary>${renderRichListItems(suggestions.map((item) => `${item.type || 'suggestion'}: ${item.message || ''}`))}</details>` : ''}
         </div>
       `;
@@ -8548,8 +8733,8 @@ def ui() -> str:
       const afterSizes = optimizationWaveSizes(after);
       const beforeCount = before?.waveCount ?? before?.wave_count ?? beforeSizes.length;
       const afterCount = after?.waveCount ?? after?.wave_count ?? afterSizes.length;
-      const beforeMax = beforeSizes.length ? Math.max(...beforeSizes) : 0;
-      const afterMax = afterSizes.length ? Math.max(...afterSizes) : 0;
+      const beforeMax = before?.maxWaveSize ?? before?.max_wave_size ?? (beforeSizes.length ? Math.max(...beforeSizes) : 0);
+      const afterMax = after?.maxWaveSize ?? after?.max_wave_size ?? (afterSizes.length ? Math.max(...afterSizes) : 0);
       return `
         <div class="callout stack">
           <div>
@@ -8565,6 +8750,137 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">After max width</small><div>${escapeHtml(afterMax || '-')}</div></div>
           </div>
         </div>
+      `;
+    }
+
+    function previewExecutionPlan(preview) {
+      return preview?.executionPlan || preview?.execution_plan || null;
+    }
+
+    function executionPlanPackages(preview) {
+      const plan = previewExecutionPlan(preview);
+      return diagnosticList(plan?.packages);
+    }
+
+    function packageIdentity(packageItem) {
+      return packageItem?.id || packageItem?.packageId || packageItem?.package_id || packageItem?.workPackageId || packageItem?.work_package_id || '-';
+    }
+
+    function packageDisplayName(packageItem) {
+      return packageItem?.title || packageItem?.name || packageIdentity(packageItem);
+    }
+
+    function uniqueStrings(values) {
+      return [...new Set(diagnosticList(values).filter(Boolean).map((value) => String(value)))];
+    }
+
+    function packageOwnershipPaths(packageItem) {
+      const metadata = diagnosticObject(packageItem?.metadata);
+      const hints = diagnosticObject(packageItem?.isolationHints || packageItem?.isolation_hints);
+      const hintMetadata = diagnosticObject(hints.metadata);
+      const executionPlanHints = diagnosticObject(hints.executionPlan || hints.execution_plan);
+      const sources = [packageItem, metadata, hintMetadata, executionPlanHints];
+      const pick = (key, snakeKey) => uniqueStrings(sources.flatMap((source) => diagnosticList(source?.[key] || source?.[snakeKey])));
+      return {
+        ownedPaths: pick('ownedPaths', 'owned_paths'),
+        readOnlyPaths: pick('readOnlyPaths', 'read_only_paths'),
+        mustNotModify: pick('mustNotModify', 'must_not_modify'),
+      };
+    }
+
+    function isManifestLikePath(path) {
+      const normalized = String(path || '').replaceAll('\\\\', '/').toLowerCase();
+      return /(^|\/)(package\.json|package-lock\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb|requirements\.txt|pyproject\.toml|poetry\.lock|cargo\.toml|cargo\.lock|go\.mod|go\.sum|gemfile|gemfile\.lock)$/.test(normalized);
+    }
+
+    function conflictPathFromReason(reason) {
+      const text = String(reason || '');
+      const markers = [
+        'Manifest/lockfile path requires serialized ownership:',
+        'Both packages own overlapping path:',
+        'Shared broad affected path:',
+        'shared path:',
+      ];
+      for (const marker of markers) {
+        const index = text.toLowerCase().indexOf(marker.toLowerCase());
+        if (index >= 0) return text.slice(index + marker.length).trim().replace(/[.。]$/, '');
+      }
+      return null;
+    }
+
+    function deriveSharedManifestOwnership(preview) {
+      const groups = new Map();
+      const ensureGroup = (path) => {
+        if (!groups.has(path)) groups.set(path, { path, ownedBy: new Set(), readOnlyBy: new Set(), mustNotModifyBy: new Set(), conflictPackages: new Set() });
+        return groups.get(path);
+      };
+      executionPlanPackages(preview).forEach((packageItem) => {
+        const label = `${packageIdentity(packageItem)} · ${packageDisplayName(packageItem)}`;
+        const paths = packageOwnershipPaths(packageItem);
+        paths.ownedPaths.filter(isManifestLikePath).forEach((path) => ensureGroup(path).ownedBy.add(label));
+        paths.readOnlyPaths.filter(isManifestLikePath).forEach((path) => ensureGroup(path).readOnlyBy.add(label));
+        paths.mustNotModify.filter(isManifestLikePath).forEach((path) => ensureGroup(path).mustNotModifyBy.add(label));
+      });
+      diagnosticList(previewExecutionPlan(preview)?.conflictEdges || previewExecutionPlan(preview)?.conflict_edges).forEach((conflict) => {
+        const path = conflictPathFromReason(conflict.reason);
+        if (!path || !isManifestLikePath(path)) return;
+        const group = ensureGroup(path);
+        [conflict.leftPackageId || conflict.left_package_id, conflict.rightPackageId || conflict.right_package_id].filter(Boolean).forEach((packageId) => {
+          group.conflictPackages.add(packageId);
+          if (!group.ownedBy.size) group.ownedBy.add(packageId);
+        });
+      });
+      return [...groups.values()].filter((group) => group.ownedBy.size > 1 || group.conflictPackages.size > 1);
+    }
+
+    function renderSharedManifestOwnership(preview) {
+      const groups = deriveSharedManifestOwnership(preview);
+      if (!groups.length) return '';
+      return `
+        <div class="callout stack warn">
+          <div>
+            <strong>Shared manifest / lockfile ownership</strong>
+            <p class="muted">这些 dependency/config 文件被多个 package 共同 owned，可能导致 maximize_safe 仍然串行。</p>
+          </div>
+          <div class="artifact-list">
+            ${groups.map((group) => `
+              <article class="artifact stage-card">
+                <div class="row spread">
+                  <strong class="workflow-table-mono">${escapeHtml(group.path)}</strong>
+                  <span class="badge warn">shared owned</span>
+                </div>
+                <div class="detail-grid">
+                  <div class="detail-item"><small class="muted">Owned by</small><div>${escapeHtml([...group.ownedBy].join(', ') || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Read-only by</small><div>${escapeHtml([...group.readOnlyBy].join(', ') || '-')}</div></div>
+                  <div class="detail-item"><small class="muted">Must not modify by</small><div>${escapeHtml([...group.mustNotModifyBy].join(', ') || '-')}</div></div>
+                </div>
+              </article>
+            `).join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    function renderPreviewConflictEdges(preview) {
+      const conflicts = diagnosticList(previewExecutionPlan(preview)?.conflictEdges || previewExecutionPlan(preview)?.conflict_edges);
+      if (!conflicts.length) return '';
+      return `
+        <details open class="callout stack">
+          <summary>Execution plan conflict edges / 冲突边</summary>
+          <div class="artifact-list">
+            ${conflicts.slice(0, 30).map((conflict) => `
+              <article class="artifact stage-card">
+                <div class="row spread">
+                  <strong>${escapeHtml(conflict.leftPackageId || conflict.left_package_id || '-')} ↔ ${escapeHtml(conflict.rightPackageId || conflict.right_package_id || '-')}</strong>
+                  <span class="badge ${badgeClass(conflict.severity || 'warning')}">${escapeHtml(conflict.severity || 'warning')}</span>
+                </div>
+                <small class="muted">${escapeHtml(conflict.conflictType || conflict.conflict_type || 'conflict')}</small>
+                <div class="work-item-rich-text">${renderDisplayText(conflict.reason || '')}</div>
+              </article>
+            `).join('')}
+          </div>
+          ${conflicts.length > 30 ? `<p class="muted">Only first 30 conflict edges are shown. Full payload remains in Preview JSON.</p>` : ''}
+        </details>
       `;
     }
 
@@ -8616,8 +8932,12 @@ def ui() -> str:
             <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml(warnings.length)}</div></div>
           </div>
           <p class="muted">${escapeHtml(parallelizationModeDescription(parallelizationMode))}</p>
+          ${renderParallelCapacityCallout(parallelizationMode, diagnostics)}
           ${renderParallelizationOptimizationComparison(beforeOptimization, afterOptimization)}
           ${renderParallelizationDiagnostics(diagnostics)}
+          ${renderOptimizationEdgeDiagnostics(diagnostics)}
+          ${renderSharedManifestOwnership(preview)}
+          ${renderPreviewConflictEdges(preview)}
           ${renderMaterializationPreviewParallelBoard(taskSpecs)}
           ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
             <li>${escapeHtml(dependency.upstream_task_key || dependency.source_upstream_plan_step_id || '-')} → ${escapeHtml(dependency.downstream_task_key || dependency.source_downstream_plan_step_id || '-')} <span class="muted">${escapeHtml(dependency.dependency_type || '')}</span></li>
@@ -9762,6 +10082,20 @@ def ui() -> str:
       };
     }
 
+    async function previewSelectedWorkItemMaterialization(base, encodedPlanId, materializationMode, parallelizationMode) {
+      state.selectedWorkItemMaterializationPreview = null;
+      state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemAutoStartError = null;
+      renderWorkItemMaterializationPreview();
+      renderWorkItemMaterializedTasks();
+      state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
+        method: 'POST',
+        body: JSON.stringify({ mode: materializationMode, parallelizationMode, require_preview_accepted: false }),
+      });
+      renderWorkItemMaterializationPreview();
+      return state.selectedWorkItemMaterializationPreview;
+    }
+
     async function runWorkItemAction(action) {
       if (!state.selectedProjectId) {
         showMessage('请先创建或选择项目。', 'warn');
@@ -9804,23 +10138,34 @@ def ui() -> str:
           showMessage('Plan 已拒绝。', 'ok');
           await refreshSelectedWorkItemAfterMutation();
         } else if (action === 'preview-materialization') {
-          state.selectedWorkItemMaterializationPreview = null;
-          state.selectedWorkItemMaterializationPreviewError = null;
-          state.selectedWorkItemAutoStartError = null;
-          renderWorkItemMaterializationPreview();
-          renderWorkItemMaterializedTasks();
           try {
-            state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
-              method: 'POST',
-              body: JSON.stringify({ mode: materializationMode, parallelizationMode, require_preview_accepted: false }),
-            });
-            renderWorkItemMaterializationPreview();
+            await previewSelectedWorkItemMaterialization(base, encodedPlanId, materializationMode, parallelizationMode);
             showMessage('物化预览已生成。', 'ok');
           } catch (error) {
             state.selectedWorkItemMaterializationPreview = null;
             state.selectedWorkItemMaterializationPreviewError = error.message;
             renderWorkItemMaterializationPreview();
             showMessage(`物化预览失败：${error.message}`, workItemMutationMessageKind(error));
+          }
+        } else if (action === 'reparallelize-plan') {
+          const previewMode = 'maximize_safe';
+          if (parallelizationMode !== previewMode) {
+            rememberWorkItemParallelizationMode(previewMode);
+            renderWorkItemActions();
+          }
+          try {
+            const preview = await previewSelectedWorkItemMaterialization(base, encodedPlanId, materializationMode, previewMode);
+            const diagnostics = preview.parallelizationDiagnostics || preview.parallelization_diagnostics || preview.parallelization_policy?.parallelizationDiagnostics || null;
+            if (isParallelCapacityUnderutilized(previewMode, diagnostics)) {
+              showMessage('已使用 Maximize Safe 重新预览，但 Plan 仍被 hard deps / conflicts 串行化。请查看下方诊断；P4 将提供 preview-only/persist reparallelize endpoint。', 'warn');
+            } else {
+              showMessage('已使用 Maximize Safe 重新预览当前 Plan（仅预览，未持久化）。', 'ok');
+            }
+          } catch (error) {
+            state.selectedWorkItemMaterializationPreview = null;
+            state.selectedWorkItemMaterializationPreviewError = error.message;
+            renderWorkItemMaterializationPreview();
+            showMessage(`重新并行化预览失败：${error.message}`, workItemMutationMessageKind(error));
           }
         } else if (action === 'materialize-plan') {
           const autoStart = workItemMaterializationAutoStart();
