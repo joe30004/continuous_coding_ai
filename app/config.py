@@ -30,6 +30,10 @@ class Settings(BaseSettings):
     claude_model: str = "claude-opus-4-8"
     claude_max_tokens: int = 64000
     claude_effort: str = "high"
+    task_graph_runner_mode: str = "real"
+    task_graph_simulated_delay_seconds: float = 0.0
+    task_graph_simulated_status: str = "SUCCEEDED"
+    task_graph_simulated_failed_task_ids: str = ""
     agent_backend_profiles_path: str = "./agent_backend_profiles.yaml"
     runtime_limits_path: str = "./runtime_limits.yaml"
     human_gate_policy_config_path: str = "./human_gate_policy.yaml"

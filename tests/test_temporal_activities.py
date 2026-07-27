@@ -1,4 +1,6 @@
+import asyncio
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -1258,6 +1260,100 @@ async def test_run_task_graph_missing_project_raises_value_error(sqlite_path, mo
 
     with pytest.raises(ValueError, match="Project not found: missing"):
         await activities.run_task_graph(task.id)
+
+
+async def test_run_task_graph_simulated_mode_skips_real_graph(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Simulate execution")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "get_settings",
+        lambda: Settings(sqlite_path=sqlite_path, task_graph_runner_mode="simulated"),
+    )
+
+    def fail_real_graph(**_kwargs):
+        raise AssertionError("real graph runner should not be called")
+
+    monkeypatch.setattr(activities, "run_langgraph_task", fail_real_graph)
+
+    result = await activities.run_task_graph(task.id)
+
+    assert result == {"task_id": task.id, "status": TASK_STATUS_SUCCEEDED, "artifact_count": 1}
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert [artifact.type for artifact in detail.artifacts] == ["VERIFY_RESULT"]
+    artifact = detail.artifacts[0]
+    assert artifact.payload["simulated"] is True
+    assert artifact.payload["runner_mode"] == "simulated"
+    assert artifact.payload["task_id"] == task.id
+    assert artifact.payload["status"] == TASK_STATUS_SUCCEEDED
+    assert artifact.payload["passed"] is True
+    assert artifact.workflow_run_id == repository.get_latest_workflow_run_for_task(task.id).id
+    event_types = [event.type for event in detail.events]
+    assert "GRAPH_STEP_STARTED" in event_types
+    assert "GRAPH_STEP_COMPLETED" in event_types
+    assert "VERIFY_COMPLETED" in event_types
+
+
+async def test_run_task_graph_simulated_mode_can_fail_task(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Simulate failure")
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "get_settings",
+        lambda: Settings(
+            sqlite_path=sqlite_path,
+            task_graph_runner_mode="simulated",
+            task_graph_simulated_failed_task_ids=task.id,
+        ),
+    )
+
+    result = await activities.run_task_graph(task.id)
+    finalized = await activities.finalize_task(result)
+
+    assert result == {"task_id": task.id, "status": TASK_STATUS_FAILED, "artifact_count": 1}
+    assert finalized["status"] == TASK_STATUS_FAILED
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.workflow_runs[0].status == WORKFLOW_RUN_FAILED
+    assert detail.artifacts[0].payload["simulated"] is True
+    assert detail.artifacts[0].payload["status"] == TASK_STATUS_FAILED
+    assert any(event.type == "GRAPH_STEP_FAILED" for event in detail.events)
+    assert any(event.type == "VERIFY_FAILED" for event in detail.events)
+
+
+async def test_run_task_graph_simulated_delay_allows_overlapping_runs(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    first = repository.create_task("First", "Simulate first")
+    second = repository.create_task("Second", "Simulate second")
+    first_run = repository.create_workflow_run(task_id=first.id, status=WORKFLOW_RUN_RUNNING)
+    second_run = repository.create_workflow_run(task_id=second.id, status=WORKFLOW_RUN_RUNNING)
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "get_settings",
+        lambda: Settings(
+            sqlite_path=sqlite_path,
+            task_graph_runner_mode="simulated",
+            task_graph_simulated_delay_seconds=0.1,
+        ),
+    )
+
+    started_at = time.monotonic()
+    results = await asyncio.gather(
+        activities.run_task_graph_for_workflow_run(first.id, first_run.id),
+        activities.run_task_graph_for_workflow_run(second.id, second_run.id),
+    )
+    elapsed = time.monotonic() - started_at
+
+    assert [result["status"] for result in results] == [TASK_STATUS_SUCCEEDED, TASK_STATUS_SUCCEEDED]
+    assert [result["artifact_count"] for result in results] == [1, 1]
+    assert elapsed < 0.3
+    assert repository.list_artifacts_for_workflow_runs([first_run.id])[0].payload["simulated"] is True
+    assert repository.list_artifacts_for_workflow_runs([second_run.id])[0].payload["simulated"] is True
 
 
 async def test_run_task_graph_stops_before_review_when_tests_fail(

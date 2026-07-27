@@ -56,6 +56,7 @@ from app.graph.schemas import (
     STAGE_STATUS_STARTED,
     GraphArtifact,
 )
+from app.graph.simulated_runner import run_simulated_task_graph
 from app.graph.task_graph import (
     GraphCallbacks,
     GraphSideEffectEvent,
@@ -1437,7 +1438,7 @@ async def release_code_write_lock(task_id: str, reason: str = "completed") -> di
     return {"released_count": released_count, "reason": reason, "locks": locks, "continuation": continuation}
 
 
-def _run_task_graph_for_workflow_run(
+async def _run_task_graph_for_workflow_run(
     task_id: str,
     workflow_run_id: str,
     *,
@@ -1560,16 +1561,31 @@ def _run_task_graph_for_workflow_run(
             "project": project_context,
             "callbacks": callbacks,
         }
-        graph_parameters = signature(run_langgraph_task).parameters
-        if "workflow" in graph_parameters:
-            graph_kwargs["workflow"] = workflow
-        if "initial_artifacts" in graph_parameters:
-            graph_kwargs["initial_artifacts"] = initial_artifacts
-        if "entrypoint" in graph_parameters:
-            graph_kwargs["entrypoint"] = entrypoint
-        if "initial_status" in graph_parameters:
-            graph_kwargs["initial_status"] = initial_status
-        result = run_langgraph_task(**graph_kwargs)
+        runner_mode = str(getattr(settings, "task_graph_runner_mode", "real") or "real").strip().lower()
+        if runner_mode == "real":
+            graph_parameters = signature(run_langgraph_task).parameters
+            if "workflow" in graph_parameters:
+                graph_kwargs["workflow"] = workflow
+            if "initial_artifacts" in graph_parameters:
+                graph_kwargs["initial_artifacts"] = initial_artifacts
+            if "entrypoint" in graph_parameters:
+                graph_kwargs["entrypoint"] = entrypoint
+            if "initial_status" in graph_parameters:
+                graph_kwargs["initial_status"] = initial_status
+            result = run_langgraph_task(**graph_kwargs)
+        elif runner_mode == "simulated":
+            result = await run_simulated_task_graph(
+                **graph_kwargs,
+                workflow=workflow,
+                initial_artifacts=initial_artifacts,
+                entrypoint=entrypoint,
+                initial_status=initial_status,
+                delay_seconds=float(getattr(settings, "task_graph_simulated_delay_seconds", 0.0) or 0.0),
+                status=str(getattr(settings, "task_graph_simulated_status", "SUCCEEDED") or "SUCCEEDED"),
+                failed_task_ids=str(getattr(settings, "task_graph_simulated_failed_task_ids", "") or ""),
+            )
+        else:
+            raise ValueError(f"Unsupported task graph runner mode: {runner_mode}")
 
         workflow_result = asdict(
             TaskWorkflowResult(
@@ -1682,7 +1698,7 @@ async def resume_task_graph_after_human_gate(task_id: str, human_gate: dict) -> 
                 workflow_run,
                 int(gate_artifact_id),
             )
-            result = _run_task_graph_for_workflow_run(
+            result = await _run_task_graph_for_workflow_run(
                 task_id,
                 workflow_run_id,
                 initial_artifacts=initial_artifacts,
@@ -1721,7 +1737,7 @@ async def run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) ->
         workflow_run_id=workflow_run_id,
     )
     try:
-        result = _run_task_graph_for_workflow_run(task_id, workflow_run_id)
+        result = await _run_task_graph_for_workflow_run(task_id, workflow_run_id)
     except Exception as exc:
         log_exception(
             logger,
@@ -1763,7 +1779,7 @@ async def run_task_graph(task_id: str) -> dict:
             },
             status=WORKFLOW_RUN_RUNNING,
         )
-        result = _run_task_graph_for_workflow_run(task_id, workflow_run.id)
+        result = await _run_task_graph_for_workflow_run(task_id, workflow_run.id)
         result.pop("workflow_run_id", None)
     except Exception as exc:
         log_exception(
