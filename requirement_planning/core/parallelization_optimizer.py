@@ -127,6 +127,7 @@ def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
     integration_only_paths = _metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths")
     must_not_modify = _metadata_paths(metadata, "mustNotModify", "must_not_modify")
     owned_paths = _metadata_paths(metadata, "ownedPaths", "owned_paths")
+    explicit_owned_paths = list(owned_paths) if explicit_owned else []
 
     manifest_paths = [path for path in package.affected_paths if _dependency_manifest_path(path)]
     dependency_package = _dependency_or_config_package(package)
@@ -162,6 +163,8 @@ def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
         integration_only_paths = _dedupe([*integration_only_paths, *inferred_integration_only])
 
     metadata["ownedPaths"] = owned_paths
+    if explicit_owned_paths:
+        metadata["explicitOwnedPaths"] = _dedupe(explicit_owned_paths)
     metadata["readOnlyPaths"] = read_only_paths
     metadata["integrationOnlyPaths"] = integration_only_paths
     if not must_not_modify and metadata.get("specFreezeId"):
@@ -175,6 +178,165 @@ def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
         resource_locks_from_owned_paths(owned_paths, package.required_capabilities),
     )
     return replace(package, metadata=metadata, resource_lock_hints=resource_lock_hints)
+
+
+def normalize_manifest_ownership(
+    packages: list[WorkPackageDraft],
+    *,
+    mode: str = "balanced",
+) -> list[WorkPackageDraft]:
+    manifest_packages: dict[str, list[WorkPackageDraft]] = {}
+    for package in packages:
+        for path in _manifest_paths_for_package(package):
+            manifest_packages.setdefault(_normalize_path(path), []).append(package)
+
+    normalized_by_id = {package.id: package for package in packages}
+    for normalized_path, owners in manifest_packages.items():
+        if len(owners) < 2:
+            continue
+        explicit_owners = [package for package in owners if _explicitly_owns_manifest(package, normalized_path)]
+        if len(explicit_owners) > 1:
+            continue
+        dependency_owners = [
+            package
+            for package in owners
+            if _dependency_or_config_package(package) and not _broad_context_manifest(package, normalized_path)
+        ]
+        keep_owner_id: str | None = None
+        if explicit_owners:
+            keep_owner_id = explicit_owners[0].id
+        elif len(dependency_owners) == 1:
+            keep_owner_id = dependency_owners[0].id
+        elif mode == "maximize_safe" and dependency_owners:
+            keep_owner_id = sorted(dependency_owners, key=_package_order_key)[0].id
+
+        for package in owners:
+            current = normalized_by_id[package.id]
+            if package.id == keep_owner_id and _dependency_or_config_package(current):
+                current = _ensure_manifest_owned(current, normalized_path)
+            elif not _explicitly_owns_manifest(current, normalized_path):
+                current = _demote_manifest_ownership(current, normalized_path)
+            normalized_by_id[package.id] = current
+
+    return [normalized_by_id[package.id] for package in packages]
+
+
+def _manifest_paths_for_package(package: WorkPackageDraft) -> list[str]:
+    metadata = package.metadata
+    return [
+        path
+        for path in _dedupe(
+            [
+                *package.affected_paths,
+                *_metadata_paths(metadata, "ownedPaths", "owned_paths"),
+                *_metadata_paths(metadata, "readOnlyPaths", "read_only_paths"),
+                *_metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths"),
+                *_metadata_paths(metadata, "mustNotModify", "must_not_modify"),
+            ]
+        )
+        if _dependency_manifest_path(path)
+    ]
+
+
+def _explicit_manifest_owned_paths(package: WorkPackageDraft) -> list[str]:
+    metadata = package.metadata
+    if "explicitOwnedPaths" in metadata or "explicit_owned_paths" in metadata:
+        return _metadata_paths(metadata, "explicitOwnedPaths", "explicit_owned_paths")
+    if "ownedPaths" in metadata or "owned_paths" in metadata:
+        return _metadata_paths(metadata, "ownedPaths", "owned_paths")
+    return []
+
+
+def _explicitly_owns_manifest(package: WorkPackageDraft, normalized_path: str) -> bool:
+    return any(
+        _normalize_path(path) == normalized_path and _dependency_manifest_path(path)
+        for path in _explicit_manifest_owned_paths(package)
+    )
+
+
+def _broad_context_manifest(package: WorkPackageDraft, normalized_path: str) -> bool:
+    sources = package.metadata.get("affectedPathSources")
+    if not isinstance(sources, dict):
+        return False
+    source = sources.get(normalized_path)
+    return str(source or "").lower() == "broad_context"
+
+
+def _ensure_manifest_owned(package: WorkPackageDraft, normalized_path: str) -> WorkPackageDraft:
+    metadata = dict(package.metadata)
+    label = _manifest_path_label(package, normalized_path)
+    owned_paths = _dedupe([*_metadata_paths(metadata, "ownedPaths", "owned_paths"), label])
+    metadata["ownedPaths"] = owned_paths
+    metadata["readOnlyPaths"] = _remove_normalized_path(_metadata_paths(metadata, "readOnlyPaths", "read_only_paths"), normalized_path)
+    metadata["integrationOnlyPaths"] = _remove_normalized_path(
+        _metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths"),
+        normalized_path,
+    )
+    metadata["mustNotModify"] = _remove_normalized_path(_metadata_paths(metadata, "mustNotModify", "must_not_modify"), normalized_path)
+    return _replace_ownership_metadata(package, metadata, owned_paths)
+
+
+def _demote_manifest_ownership(package: WorkPackageDraft, normalized_path: str) -> WorkPackageDraft:
+    metadata = dict(package.metadata)
+    label = _manifest_path_label(package, normalized_path)
+    owned_paths = _remove_normalized_path(_metadata_paths(metadata, "ownedPaths", "owned_paths"), normalized_path)
+    read_only_paths = _metadata_paths(metadata, "readOnlyPaths", "read_only_paths")
+    integration_only_paths = _metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths")
+    must_not_modify = _metadata_paths(metadata, "mustNotModify", "must_not_modify")
+    non_writable = {_normalize_path(path) for path in [*read_only_paths, *integration_only_paths, *must_not_modify]}
+    if normalized_path not in non_writable:
+        must_not_modify = _dedupe([*must_not_modify, label])
+    metadata["ownedPaths"] = owned_paths
+    metadata["readOnlyPaths"] = read_only_paths
+    metadata["integrationOnlyPaths"] = integration_only_paths
+    metadata["mustNotModify"] = must_not_modify
+    return _replace_ownership_metadata(package, metadata, owned_paths, demoted_paths={normalized_path})
+
+
+def _replace_ownership_metadata(
+    package: WorkPackageDraft,
+    metadata: dict[str, Any],
+    owned_paths: list[str],
+    *,
+    demoted_paths: set[str] | None = None,
+) -> WorkPackageDraft:
+    generated_owned_path_locks = resource_locks_from_owned_paths(owned_paths, package.required_capabilities)
+    resource_lock_hints = _merge_resource_lock_hints(
+        _non_generated_resource_lock_hints(package.resource_lock_hints, demoted_paths or set()),
+        generated_owned_path_locks,
+    )
+    return replace(package, metadata=metadata, resource_lock_hints=resource_lock_hints)
+
+
+def _non_generated_resource_lock_hints(
+    hints: Iterable[dict[str, Any]],
+    demoted_paths: set[str],
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for hint in hints or []:
+        if not isinstance(hint, dict):
+            continue
+        if hint.get("reason") == "owned_path":
+            path = str(hint.get("path") or "")
+            resource_key = str(hint.get("resourceKey") or "")
+            if not demoted_paths or _normalize_path(path) in demoted_paths or resource_key in {
+                f"path:{path}",
+                f"path:{_normalize_path(path)}",
+            }:
+                continue
+        result.append(dict(hint))
+    return result
+
+
+def _remove_normalized_path(paths: list[str], normalized_path: str) -> list[str]:
+    return [path for path in paths if _normalize_path(path) != normalized_path]
+
+
+def _manifest_path_label(package: WorkPackageDraft, normalized_path: str) -> str:
+    for path in _manifest_paths_for_package(package):
+        if _normalize_path(path) == normalized_path:
+            return path
+    return normalized_path
 
 
 def resource_locks_from_owned_paths(

@@ -49,6 +49,7 @@ def _step(
     title: str | None = None,
     dependencies: list[str] | None = None,
     affected_paths: list[str] | None = None,
+    affected_path_sources: dict[str, str] | None = None,
     capabilities: list[str] | None = None,
     resource_lock_hints: list[dict[str, object]] | None = None,
     role: str | None = None,
@@ -63,7 +64,10 @@ def _step(
             task_split["max_parallel_tasks"] = max_parallel_tasks
         metadata[AUTOMATION_IMPACT_HINTS_KEY] = {
             "schemaVersion": 1,
-            "affectedPaths": [{"path": path} for path in affected_paths or []],
+            "affectedPaths": [
+                {"path": path, **({"source": affected_path_sources[path]} if affected_path_sources and path in affected_path_sources else {})}
+                for path in affected_paths or []
+            ],
             "requiredCapabilities": capabilities or [],
             "resourceLockHints": resource_lock_hints or [],
             "taskSplit": task_split,
@@ -76,7 +80,10 @@ def _step(
             AUTOMATION_IMPACT_HINTS_KEY,
             {
                 "schemaVersion": 1,
-                "affectedPaths": [{"path": path} for path in affected_paths or []],
+                "affectedPaths": [
+                    {"path": path, **({"source": affected_path_sources[path]} if affected_path_sources and path in affected_path_sources else {})}
+                    for path in affected_paths or []
+                ],
                 "requiredCapabilities": capabilities or [],
                 "resourceLockHints": resource_lock_hints or [],
                 "taskSplit": task_split,
@@ -334,6 +341,90 @@ def test_compile_execution_plan_manifest_lockfile_defaults_must_not_modify():
     package = next(package for package in wire["packages"] if package["id"] == "pkg-impl")
     assert package["metadata"]["mustNotModify"] == ["package-lock.json"]
     assert package["metadata"]["ownedPaths"] == []
+
+
+def test_compile_execution_plan_shared_inferred_manifest_does_not_block_parallel_implementations():
+    plan = _plan(
+        [
+            _step("ui-a", order=1, affected_paths=["frontend/package.json", "frontend/src/panel-a.tsx"]),
+            _step("ui-b", order=2, affected_paths=["frontend/package.json", "frontend/src/panel-b.tsx"]),
+            _step("ui-c", order=3, affected_paths=["frontend/package.json", "frontend/src/panel-c.tsx"]),
+        ]
+    )
+    policy = replace(default_planning_policy(), parallelization_mode="maximize_safe")
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1", policy=policy))
+    packages = {package["id"]: package for package in wire["packages"]}
+
+    for package_id in ("pkg-ui-a", "pkg-ui-b", "pkg-ui-c"):
+        assert "frontend/package.json" not in packages[package_id]["metadata"]["ownedPaths"]
+        assert "frontend/package.json" in packages[package_id]["metadata"]["mustNotModify"]
+    assert not any("Manifest/lockfile" in edge["reason"] for edge in wire["conflictEdges"])
+    assert not any(edge["type"] == "conflict_serialization" and "Manifest/lockfile" in edge["reason"] for edge in wire["dependencyEdges"])
+    assert max(wire["afterOptimization"]["waveSizes"]) >= 2
+
+
+def test_compile_execution_plan_dependency_package_keeps_shared_manifest_ownership():
+    plan = _plan(
+        [
+            _step("deps", order=1, title="Add dependency", affected_paths=["frontend/package.json"], capabilities=["dependencies"]),
+            _step("ui-a", order=2, affected_paths=["frontend/package.json", "frontend/src/panel-a.tsx"]),
+            _step("ui-b", order=3, affected_paths=["frontend/package.json", "frontend/src/panel-b.tsx"]),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    packages = {package["id"]: package for package in wire["packages"]}
+
+    assert "frontend/package.json" in packages["pkg-deps"]["metadata"]["ownedPaths"]
+    assert "frontend/package.json" not in packages["pkg-ui-a"]["metadata"]["ownedPaths"]
+    assert "frontend/package.json" not in packages["pkg-ui-b"]["metadata"]["ownedPaths"]
+    assert "frontend/package.json" in packages["pkg-ui-a"]["metadata"]["mustNotModify"]
+    assert "frontend/package.json" in packages["pkg-ui-b"]["metadata"]["mustNotModify"]
+    assert not any(
+        "Manifest/lockfile" in edge["reason"] and {edge["leftPackageId"], edge["rightPackageId"]} == {"pkg-ui-a", "pkg-ui-b"}
+        for edge in wire["conflictEdges"]
+    )
+
+
+def test_compile_execution_plan_explicit_manifest_ownership_remains_blocking():
+    plan = _plan(
+        [
+            _step("deps-a", order=1, affected_paths=["frontend/package.json"], ownership_metadata={"ownedPaths": ["frontend/package.json"]}),
+            _step("deps-b", order=2, affected_paths=["frontend/package.json"], ownership_metadata={"ownedPaths": ["frontend/package.json"]}),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+
+    assert any(edge["severity"] == "blocking" and "own overlapping path" in edge["reason"] for edge in wire["conflictEdges"])
+    assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_broad_context_manifest_does_not_block():
+    plan = _plan(
+        [
+            _step(
+                "ui-a",
+                order=1,
+                affected_paths=["frontend/package.json", "frontend/src/panel-a.tsx"],
+                affected_path_sources={"frontend/package.json": "broad_context"},
+            ),
+            _step(
+                "ui-b",
+                order=2,
+                affected_paths=["frontend/package.json", "frontend/src/panel-b.tsx"],
+                affected_path_sources={"frontend/package.json": "broad_context"},
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    packages = {package["id"]: package for package in wire["packages"]}
+
+    assert packages["pkg-ui-a"]["metadata"]["affectedPathSources"] == {"frontend/package.json": "broad_context"}
+    assert packages["pkg-ui-b"]["metadata"]["affectedPathSources"] == {"frontend/package.json": "broad_context"}
+    assert not any("Manifest/lockfile" in edge["reason"] for edge in wire["conflictEdges"])
 
 
 def test_compile_execution_plan_honors_metadata_role_before_text_heuristics():

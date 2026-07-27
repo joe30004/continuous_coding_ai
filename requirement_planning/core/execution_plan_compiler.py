@@ -7,7 +7,7 @@ from typing import Any, Iterable, cast
 
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
 from .parallelization_diagnostics import build_parallelization_diagnostics
-from .parallelization_optimizer import infer_package_ownership, optimize_execution_plan_parallelism
+from .parallelization_optimizer import infer_package_ownership, normalize_manifest_ownership, optimize_execution_plan_parallelism
 from .planning_policy import default_planning_policy
 from .types import (
     AcceptanceTestSkeletonDraft,
@@ -126,7 +126,10 @@ def compile_execution_plan(
     resolved_policy = policy or default_planning_policy()
     parallelization_mode = getattr(resolved_policy, "parallelization_mode", "balanced")
     ordered_steps = _topologically_order_steps(plan.decomposition.steps)
-    packages = [infer_package_ownership(_package_from_step(step)) for step in ordered_steps]
+    packages = normalize_manifest_ownership(
+        [infer_package_ownership(_package_from_step(step)) for step in ordered_steps],
+        mode=parallelization_mode,
+    )
     dependency_edges = _dependency_edges_for_packages(ordered_steps, packages)
     conflict_edges, serialization_edges = _conflict_edges_for_packages(packages)
     dependency_edges = _dedupe_dependency_edges([*dependency_edges, *serialization_edges])
@@ -736,6 +739,9 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
         "verificationStrategy": list(step.verification_strategy),
         "affectedAreas": list(step.affected_areas),
     }
+    affected_path_sources = _affected_path_sources_from_hints(step, hints)
+    if affected_path_sources:
+        metadata["affectedPathSources"] = affected_path_sources
     metadata.update(_ownership_metadata_from_hints(step, hints))
     return WorkPackageDraft(
         id=f"pkg-{_slug(step.id)}",
@@ -844,6 +850,19 @@ def _paths_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> list[str]:
         if any(marker in item for marker in ("/", "\\", "*", ".")):
             paths.append(item)
     return paths
+
+
+def _affected_path_sources_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> dict[str, str]:
+    del step
+    sources: dict[str, str] = {}
+    for item in hints.get("affectedPaths") or []:
+        if not isinstance(item, dict):
+            continue
+        value = item.get("path") or item.get("glob") or item.get("value") or item.get("area")
+        source = item.get("source")
+        if value and source:
+            sources[_normalize_path(str(value))] = str(source)
+    return sources
 
 
 def _capabilities_from_hints(
@@ -1310,7 +1329,9 @@ def _writable_affected_paths(package: WorkPackageDraft) -> list[str]:
 
 
 def _manifest_paths(package: WorkPackageDraft) -> list[str]:
-    return [path for path in [*package.affected_paths, *_owned_paths(package), *_must_not_modify_paths(package)] if _dependency_manifest_path(path)]
+    read_only = {_normalize_path(path) for path in [*_read_only_paths(package), *_integration_only_paths(package), *_must_not_modify_paths(package)]}
+    writable_affected = [path for path in package.affected_paths if _normalize_path(path) not in read_only]
+    return [path for path in [*_owned_paths(package), *writable_affected] if _dependency_manifest_path(path)]
 
 
 def _dependency_manifest_path(path: str) -> bool:
