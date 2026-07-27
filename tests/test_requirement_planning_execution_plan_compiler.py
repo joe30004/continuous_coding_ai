@@ -203,6 +203,11 @@ def test_compile_execution_plan_injects_integration_and_verification_for_paralle
     assert _edge_exists(wire, "pkg-integration", "pkg-verification", edge_type="verification", hardness="hard")
     assert all(wave_index_by_package[package_id] < wave_index_by_package["pkg-integration"] for package_id in implementation_ids)
     assert wave_index_by_package["pkg-integration"] < wave_index_by_package["pkg-verification"]
+    assert wave_index_by_package["pkg-verification"] == max(wave_index_by_package.values())
+    assert not any(
+        edge["type"] == "soft_order" and "pkg-verification" in {edge["upstreamPackageId"], edge["downstreamPackageId"]}
+        for edge in wire["dependencyEdges"]
+    )
 
 
 def test_compile_execution_plan_detects_path_and_capability_conflicts():
@@ -394,11 +399,15 @@ def test_compile_execution_plan_explicit_manifest_ownership_remains_blocking():
             _step("deps-b", order=2, affected_paths=["frontend/package.json"], ownership_metadata={"ownedPaths": ["frontend/package.json"]}),
         ]
     )
+    policy = replace(default_planning_policy(), parallelization_mode="maximize_safe")
 
-    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1", policy=policy))
+    diagnostics = wire["parallelizationDiagnostics"]["maximizeSafeRewrite"]
 
     assert any(edge["severity"] == "blocking" and "own overlapping path" in edge["reason"] for edge in wire["conflictEdges"])
     assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
+    assert diagnostics["downgradedConflicts"] == []
+    assert any(item["preservationReason"] == "same_exact_path" for item in diagnostics["preservedHardBlockers"])
 
 
 def test_compile_execution_plan_broad_context_manifest_does_not_block():
@@ -425,6 +434,48 @@ def test_compile_execution_plan_broad_context_manifest_does_not_block():
     assert packages["pkg-ui-a"]["metadata"]["affectedPathSources"] == {"frontend/package.json": "broad_context"}
     assert packages["pkg-ui-b"]["metadata"]["affectedPathSources"] == {"frontend/package.json": "broad_context"}
     assert not any("Manifest/lockfile" in edge["reason"] for edge in wire["conflictEdges"])
+
+
+
+def test_maximize_safe_downgrades_broad_context_artifact_conflict():
+    plan = _plan(
+        [
+            _step(
+                "api-a",
+                order=1,
+                title="Implement API client A",
+                affected_paths=["app/api/schema.py"],
+                affected_path_sources={"app/api/schema.py": "broad_context"},
+                ownership_metadata={"ownedPaths": ["app/api/schema.py"]},
+            ),
+            _step(
+                "api-b",
+                order=2,
+                title="Implement API client B",
+                affected_paths=["app/api/schema.py"],
+                affected_path_sources={"app/api/schema.py": "broad_context"},
+                ownership_metadata={"ownedPaths": ["app/api/schema.py"]},
+            ),
+        ]
+    )
+    balanced = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    maximize = execution_plan_to_wire(
+        compile_execution_plan(
+            plan,
+            plan_id="plan-1",
+            policy=replace(default_planning_policy(), parallelization_mode="maximize_safe"),
+        )
+    )
+    diagnostics = maximize["parallelizationDiagnostics"]["maximizeSafeRewrite"]
+
+    assert any(edge["severity"] == "blocking" for edge in balanced["conflictEdges"])
+    assert any(edge["type"] == "conflict_serialization" for edge in balanced["dependencyEdges"])
+    assert any(edge["severity"] == "warning" and "own overlapping path" in edge["reason"] for edge in maximize["conflictEdges"])
+    assert not any(edge["type"] == "conflict_serialization" for edge in maximize["dependencyEdges"])
+    assert diagnostics["downgradedConflicts"]
+    assert diagnostics["removedSerializationEdges"]
+    assert set(diagnostics["contractParticipants"]) == {"pkg-api-a", "pkg-api-b"}
+    assert any(set(wave["packageIds"]) >= {"pkg-api-a", "pkg-api-b"} for wave in maximize["waves"])
 
 
 def test_compile_execution_plan_honors_metadata_role_before_text_heuristics():
@@ -561,6 +612,8 @@ def test_maximize_safe_medium_frontend_plan_has_parallel_implementation_wave():
     assert balanced["maxParallelism"] == 2
     assert maximize["maxParallelism"] == 3
     assert maximize["parallelizationDiagnostics"]["maxParallelismSource"] == "maximize_safe_capacity"
+    assert maximize["parallelizationDiagnostics"]["optimizerProfile"] == "maximize_safe_rewrite"
+    assert maximize["parallelizationDiagnostics"]["maximizeSafeRewrite"]["enabled"] is True
     assert max(maximize["afterOptimization"]["waveSizes"]) == 3
 
 
@@ -733,6 +786,8 @@ def test_compile_execution_plan_softens_contractable_implementation_chain():
     assert hard_dependencies_by_package["pkg-impl-b"] == {"pkg-lightweight-contract"}
     assert hard_dependencies_by_package["pkg-impl-c"] == {"pkg-lightweight-contract"}
     assert any(set(wave["packageIds"]) >= {"pkg-impl-a", "pkg-impl-b", "pkg-impl-c"} for wave in wire["waves"])
+    assert wire["afterOptimization"]["waveSizes"] != wire["beforeOptimization"]["waveSizes"]
+    assert max(wire["afterOptimization"]["waveSizes"]) >= 2
     assert diagnostics["created"] is True
     assert diagnostics["packageId"] == "pkg-lightweight-contract"
     assert diagnostics["contractGate"] == "lightweight_contract"

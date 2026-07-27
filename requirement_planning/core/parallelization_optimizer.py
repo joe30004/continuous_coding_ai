@@ -105,6 +105,8 @@ _SKIP_MESSAGES = {
     "high_risk_capability": "High-risk capabilities require the dependency to remain hard.",
     "blocking_artifact": "Database/API/security/manifest/contract artifacts require hard ordering.",
     "same_exact_path": "Both packages write the same exact path, so parallel execution would likely conflict.",
+    "explicit_manifest_write": "Explicit manifest or lockfile writes require hard ordering.",
+    "final_gate_required": "Final integration or verification gates must remain hard.",
 }
 
 
@@ -387,6 +389,32 @@ def optimize_execution_plan_parallelism(
                 },
             },
         )
+    if mode == "maximize_safe":
+        packages, edges, conflict_edges, maximize_safe_diagnostics = _downgrade_safe_artifact_conflicts_for_maximize_safe(
+            packages,
+            edges,
+            conflict_edges,
+        )
+        return _optimize_contract_transform(
+            packages,
+            edges,
+            conflict_edges,
+            plan,
+            mode=mode,
+            maximize_safe_diagnostics=maximize_safe_diagnostics,
+        )
+    return _optimize_contract_transform(packages, edges, conflict_edges, plan, mode=mode)
+
+
+def _optimize_contract_transform(
+    packages: list[WorkPackageDraft],
+    edges: list[ExecutionPlanDependencyEdge],
+    conflict_edges: list[ExecutionPlanConflictEdge],
+    plan: FinalPlan,
+    *,
+    mode: str,
+    maximize_safe_diagnostics: dict[str, Any] | None = None,
+) -> ParallelizationOptimizationResult:
     skipped: list[dict[str, Any]] = []
     transformed: list[dict[str, Any]] = []
     package_by_id = {package.id: package for package in packages}
@@ -412,7 +440,7 @@ def optimize_execution_plan_parallelism(
         if upstream is None or downstream is None:
             next_edges.append(edge)
             continue
-        skip_reason = _skip_reason_for_edge(upstream, downstream, blocking_pairs, candidate_incoming_counts)
+        skip_reason = _skip_reason_for_edge(upstream, downstream, blocking_pairs, candidate_incoming_counts, mode=mode)
         if skip_reason:
             skipped.append(
                 {
@@ -455,23 +483,24 @@ def optimize_execution_plan_parallelism(
                 metadata=metadata,
             )
         )
-    if not transformed:
+    if maximize_safe_diagnostics is not None:
+        participants = set(maximize_safe_diagnostics.get("contractParticipants", []))
+        known_participants = [package_id for package_id in participants if package_id in package_by_id]
+        for package_id in sorted(known_participants, key=lambda item: _package_order_key(package_by_id[item])):
+            if not _is_final_gate_package(package_by_id[package_id]):
+                eligible_pairs.add(package_id)
+    if maximize_safe_diagnostics is not None:
+        maximize_safe_diagnostics["contractParticipants"] = sorted(
+            [package_id for package_id in eligible_pairs if package_id in package_by_id],
+            key=lambda item: _package_order_key(package_by_id[item]),
+        )
+    diagnostics = _contract_transform_diagnostics(mode, transformed, skipped, spec_gate_package, maximize_safe_diagnostics)
+    if not eligible_pairs:
         return ParallelizationOptimizationResult(
             packages=packages,
             edges=next_edges,
             conflict_edges=conflict_edges,
-            diagnostics={
-                "parallelizationMode": mode,
-                "optimizerProfile": "contract_transform",
-                "lightweightContract": {
-                    "created": False,
-                    "contractGate": "spec_freeze" if spec_gate_package is not None else None,
-                    "reusedPackageId": spec_gate_package.id if spec_gate_package is not None else None,
-                    "artifact": LIGHTWEIGHT_CONTRACT_ARTIFACT,
-                    "transformedEdges": [],
-                    "skippedEdges": skipped,
-                }
-            },
+            diagnostics=diagnostics,
         )
 
     if spec_gate_package is not None:
@@ -495,18 +524,7 @@ def optimize_execution_plan_parallelism(
             packages=packages,
             edges=next_edges,
             conflict_edges=conflict_edges,
-            diagnostics={
-                "parallelizationMode": mode,
-                "optimizerProfile": "contract_transform",
-                "lightweightContract": {
-                    "created": False,
-                    "contractGate": "spec_freeze",
-                    "reusedPackageId": spec_gate_package.id,
-                    "artifact": LIGHTWEIGHT_CONTRACT_ARTIFACT,
-                    "transformedEdges": transformed,
-                    "skippedEdges": skipped,
-                }
-            },
+            diagnostics=diagnostics,
         )
 
     participant_packages = [package_by_id[package_id] for package_id in sorted(eligible_pairs, key=lambda item: _package_order_key(package_by_id[item]))]
@@ -526,21 +544,18 @@ def optimize_execution_plan_parallelism(
                 metadata={"parallelizationTransform": "lightweight_contract", "contractGatePackageId": contract_package.id},
             )
         )
+    diagnostics["lightweightContract"].update(
+        {
+            "created": True,
+            "packageId": contract_package.id,
+            "contractGate": "lightweight_contract",
+        }
+    )
     return ParallelizationOptimizationResult(
         packages=next_packages,
         edges=next_edges,
         conflict_edges=conflict_edges,
-        diagnostics={
-            "parallelizationMode": mode,
-            "lightweightContract": {
-                "created": True,
-                "packageId": contract_package.id,
-                "contractGate": "lightweight_contract",
-                "artifact": LIGHTWEIGHT_CONTRACT_ARTIFACT,
-                "transformedEdges": transformed,
-                "skippedEdges": skipped,
-            }
-        },
+        diagnostics=diagnostics,
     )
 
 
@@ -548,11 +563,40 @@ def _edge_can_be_softened(edge: ExecutionPlanDependencyEdge) -> bool:
     return edge.hardness == "hard" and edge.type == "finish_to_start"
 
 
+def _contract_transform_diagnostics(
+    mode: str,
+    transformed: list[dict[str, Any]],
+    skipped: list[dict[str, Any]],
+    spec_gate_package: WorkPackageDraft | None,
+    maximize_safe_diagnostics: dict[str, Any] | None,
+) -> dict[str, Any]:
+    lightweight = {
+        "created": False,
+        "contractGate": "spec_freeze" if spec_gate_package is not None else None,
+        "reusedPackageId": spec_gate_package.id if spec_gate_package is not None else None,
+        "artifact": LIGHTWEIGHT_CONTRACT_ARTIFACT,
+        "transformedEdges": transformed,
+        "skippedEdges": skipped,
+    }
+    if spec_gate_package is not None and transformed:
+        lightweight["contractGate"] = "spec_freeze"
+    diagnostics: dict[str, Any] = {
+        "parallelizationMode": mode,
+        "optimizerProfile": "maximize_safe_rewrite" if mode == "maximize_safe" else "contract_transform",
+        "lightweightContract": lightweight,
+    }
+    if maximize_safe_diagnostics is not None:
+        diagnostics["maximizeSafeRewrite"] = maximize_safe_diagnostics
+    return diagnostics
+
+
 def _skip_reason_for_edge(
     upstream: WorkPackageDraft,
     downstream: WorkPackageDraft,
     blocking_pairs: set[frozenset[str]],
     candidate_incoming_counts: dict[str, int],
+    *,
+    mode: str,
 ) -> str | None:
     if upstream.role not in _CONTRACTABLE_ROLES or downstream.role not in _CONTRACTABLE_ROLES:
         return "non_contractable_role"
@@ -560,19 +604,235 @@ def _skip_reason_for_edge(
         return "non_contractable_role"
     if downstream.role == "verification" and candidate_incoming_counts.get(downstream.id, 0) > 1:
         return "non_contractable_role"
-    if upstream.human_gate_required or downstream.human_gate_required:
-        return "human_gate_required"
-    if upstream.metadata.get("riskLevel") == "high" or downstream.metadata.get("riskLevel") == "high":
-        return "high_risk_package"
-    shared_capabilities = set(upstream.required_capabilities) | set(downstream.required_capabilities)
-    if shared_capabilities & _HIGH_RISK_CAPABILITIES:
-        return "high_risk_capability"
-    if _has_blocking_terms(upstream) or _has_blocking_terms(downstream):
-        return "blocking_artifact"
-    if _same_exact_path(_owned_paths(upstream), _owned_paths(downstream)):
+    blocker = _true_hard_blocker_reason(upstream, downstream, include_explicit_manifest_write=mode == "maximize_safe")
+    if blocker:
+        return blocker
+    if mode != "maximize_safe" and _same_exact_path(_owned_paths(upstream), _owned_paths(downstream)):
         return "same_exact_path"
+    if mode != "maximize_safe" and (_has_blocking_terms(upstream) or _has_blocking_terms(downstream)):
+        return "blocking_artifact"
     if frozenset((upstream.id, downstream.id)) in blocking_pairs:
         return "blocking_conflict"
+    return None
+
+
+def _downgrade_safe_artifact_conflicts_for_maximize_safe(
+    packages: list[WorkPackageDraft],
+    edges: list[ExecutionPlanDependencyEdge],
+    conflict_edges: list[ExecutionPlanConflictEdge],
+) -> tuple[list[WorkPackageDraft], list[ExecutionPlanDependencyEdge], list[ExecutionPlanConflictEdge], dict[str, Any]]:
+    package_by_id = {package.id: package for package in packages}
+    downgraded_pairs: set[frozenset[str]] = set()
+    downgraded_conflicts: list[dict[str, Any]] = []
+    preserved_hard_blockers: list[dict[str, Any]] = []
+    next_conflicts: list[ExecutionPlanConflictEdge] = []
+    contract_participants: set[str] = set()
+    for conflict in conflict_edges:
+        if conflict.severity != "blocking":
+            next_conflicts.append(conflict)
+            continue
+        left = package_by_id.get(conflict.left_package_id)
+        right = package_by_id.get(conflict.right_package_id)
+        if left is None or right is None:
+            next_conflicts.append(conflict)
+            continue
+        can_downgrade, reason = _is_downgradeable_artifact_conflict(left, right, conflict)
+        if not can_downgrade:
+            preserved_hard_blockers.append(
+                {
+                    "leftPackageId": left.id,
+                    "rightPackageId": right.id,
+                    "reason": conflict.reason,
+                    "preservationReason": reason,
+                }
+            )
+            next_conflicts.append(conflict)
+            continue
+        pair = _conflict_pair(conflict)
+        downgraded_pairs.add(pair)
+        contract_participants.update(pair)
+        downgraded_conflicts.append(
+            {
+                "leftPackageId": left.id,
+                "rightPackageId": right.id,
+                "reason": conflict.reason,
+                "downgradedTo": "warning",
+                "downgradeReason": reason,
+            }
+        )
+        next_conflicts.append(replace(conflict, severity="warning"))
+
+    removed_serialization_edges: list[dict[str, Any]] = []
+    next_edges: list[ExecutionPlanDependencyEdge] = []
+    for edge in edges:
+        edge_pair = frozenset((edge.upstream_package_id, edge.downstream_package_id))
+        if edge.type == "conflict_serialization" and edge.hardness == "hard" and edge_pair in downgraded_pairs:
+            removed_serialization_edges.append(
+                {
+                    "upstreamPackageId": edge.upstream_package_id,
+                    "downstreamPackageId": edge.downstream_package_id,
+                    "reason": edge.reason,
+                    "removedReason": "safe_artifact_conflict_downgraded",
+                }
+            )
+            continue
+        next_edges.append(edge)
+
+    next_packages = [_relax_downgraded_conflict_locks(package, downgraded_pairs) for package in packages]
+    return (
+        next_packages,
+        next_edges,
+        next_conflicts,
+        {
+            "enabled": True,
+            "downgradedConflicts": downgraded_conflicts,
+            "removedSerializationEdges": removed_serialization_edges,
+            "preservedHardBlockers": preserved_hard_blockers,
+            "contractParticipants": sorted(contract_participants, key=lambda item: _package_order_key(package_by_id[item])),
+        },
+    )
+
+
+def _relax_downgraded_conflict_locks(
+    package: WorkPackageDraft,
+    downgraded_pairs: set[frozenset[str]],
+) -> WorkPackageDraft:
+    if not any(package.id in pair for pair in downgraded_pairs):
+        return package
+    generated_path_keys = {
+        f"path:{path}"
+        for path in _owned_paths(package)
+        if path and _broad_context_path(package, path)
+    }
+    if not generated_path_keys:
+        return package
+    hints = []
+    changed = False
+    for hint in package.resource_lock_hints:
+        resource_key = str(hint.get("resourceKey") or hint.get("resource_key") or "")
+        if hint.get("reason") == "owned_path" and resource_key in generated_path_keys:
+            changed = True
+            continue
+        hints.append(hint)
+    return replace(package, resource_lock_hints=hints) if changed else package
+
+
+def _is_downgradeable_artifact_conflict(
+    left: WorkPackageDraft,
+    right: WorkPackageDraft,
+    conflict: ExecutionPlanConflictEdge,
+) -> tuple[bool, str]:
+    blocker = _true_hard_blocker_reason(left, right, conflict)
+    if blocker:
+        return False, blocker
+    if left.role not in _CONTRACTABLE_ROLES or right.role not in _CONTRACTABLE_ROLES:
+        return False, "non_contractable_role"
+    if _is_final_gate_package(left) or _is_final_gate_package(right):
+        return False, "final_gate_required"
+    reason = conflict.reason.lower()
+    if "manifest/lockfile" in reason:
+        return True, "inferred_manifest_artifact"
+    if "own overlapping path" in reason:
+        overlap = _path_overlap(_owned_paths(left), _owned_paths(right))
+        if overlap and (_broad_context_path(left, overlap) or _broad_context_path(right, overlap)):
+            return True, "broad_context_owned_artifact"
+    if "shared broad affected path" in reason:
+        overlap = _path_overlap(_writable_paths(left), _writable_paths(right))
+        if overlap and (_broad_context_path(left, overlap) or _broad_context_path(right, overlap) or _broad_path(overlap)):
+            return True, "broad_or_inferred_artifact"
+    return False, "blocking_conflict"
+
+
+def _true_hard_blocker_reason(
+    left: WorkPackageDraft,
+    right: WorkPackageDraft,
+    conflict: ExecutionPlanConflictEdge | None = None,
+    *,
+    include_explicit_manifest_write: bool = True,
+) -> str | None:
+    if _is_final_gate_package(left) or _is_final_gate_package(right):
+        return "final_gate_required"
+    if left.human_gate_required or right.human_gate_required:
+        return "human_gate_required"
+    if left.metadata.get("riskLevel") == "high" or right.metadata.get("riskLevel") == "high":
+        return "high_risk_package"
+    shared_capabilities = set(left.required_capabilities) | set(right.required_capabilities)
+    if shared_capabilities & _HIGH_RISK_CAPABILITIES:
+        return "high_risk_capability"
+    if _shares_explicit_exact_owned_path(left, right) and not _shares_broad_context_explicit_owned_path(left, right):
+        return "same_exact_path"
+    if include_explicit_manifest_write and (_has_explicit_manifest_write(left) or _has_explicit_manifest_write(right)):
+        return "explicit_manifest_write"
+    if conflict is not None and "high-risk capability" in conflict.reason.lower():
+        return "high_risk_capability"
+    return None
+
+
+def _conflict_pair(conflict: ExecutionPlanConflictEdge) -> frozenset[str]:
+    return frozenset((conflict.left_package_id, conflict.right_package_id))
+
+
+def _is_final_gate_package(package: WorkPackageDraft) -> bool:
+    text = " ".join([package.id, package.title, package.description, package.task_type or "", package.role]).lower()
+    return package.role == "integration" or "final verification" in text or package.id in {"pkg-integration", "pkg-verification"}
+
+
+def _has_explicit_manifest_write(package: WorkPackageDraft) -> bool:
+    return any(_dependency_manifest_path(path) for path in _explicit_manifest_owned_paths(package))
+
+
+def _shares_explicit_exact_owned_path(left: WorkPackageDraft, right: WorkPackageDraft) -> bool:
+    return _same_exact_path(_explicit_owned_paths(left), _explicit_owned_paths(right))
+
+
+def _shares_broad_context_explicit_owned_path(left: WorkPackageDraft, right: WorkPackageDraft) -> bool:
+    overlap = _path_overlap(_explicit_owned_paths(left), _explicit_owned_paths(right))
+    return bool(overlap and (_broad_context_path(left, overlap) or _broad_context_path(right, overlap)))
+
+
+def _explicit_owned_paths(package: WorkPackageDraft) -> list[str]:
+    metadata = package.metadata
+    if "explicitOwnedPaths" in metadata or "explicit_owned_paths" in metadata:
+        return _metadata_paths(metadata, "explicitOwnedPaths", "explicit_owned_paths")
+    return []
+
+
+def _writable_paths(package: WorkPackageDraft) -> list[str]:
+    non_writable = {
+        _normalize_path(path)
+        for path in [
+            *_metadata_paths(package.metadata, "readOnlyPaths", "read_only_paths"),
+            *_metadata_paths(package.metadata, "integrationOnlyPaths", "integration_only_paths"),
+            *_metadata_paths(package.metadata, "mustNotModify", "must_not_modify"),
+        ]
+    }
+    return [path for path in [*_owned_paths(package), *package.affected_paths] if _normalize_path(path) not in non_writable]
+
+
+def _broad_context_path(package: WorkPackageDraft, path: str) -> bool:
+    sources = package.metadata.get("affectedPathSources")
+    if not isinstance(sources, dict):
+        return False
+    normalized = _normalize_path(path)
+    for candidate, source in sources.items():
+        if _normalize_path(str(candidate)) == normalized and str(source or "").lower() == "broad_context":
+            return True
+    return False
+
+
+def _path_overlap(left: list[str], right: list[str]) -> str | None:
+    for left_path in left:
+        normalized_left = _normalize_path(left_path)
+        for right_path in right:
+            normalized_right = _normalize_path(right_path)
+            if not normalized_left or not normalized_right:
+                continue
+            if (
+                normalized_left == normalized_right
+                or normalized_left.startswith(f"{normalized_right}/")
+                or normalized_right.startswith(f"{normalized_left}/")
+            ):
+                return left_path if len(normalized_left) >= len(normalized_right) else right_path
     return None
 
 
