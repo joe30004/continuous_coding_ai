@@ -948,6 +948,7 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
             "type": "finish_to_start",
             "sourceStepDependency": "movement",
             "reason": "Integrate after implementation",
+            "metadata": {"testEdge": "hard_finish_to_start"},
         },
         {
             "upstreamPackageId": "pkg-combined",
@@ -957,6 +958,15 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
             "sourceStepDependency": None,
             "reason": "Keep original order as a non-blocking hint",
             "metadata": {"testEdge": "soft"},
+        },
+        {
+            "upstreamPackageId": "pkg-combined",
+            "downstreamPackageId": "pkg-verification",
+            "type": "finish_to_start",
+            "hardness": "soft",
+            "sourceStepDependency": None,
+            "reason": "Soft finish-to-start hint should not block verification",
+            "metadata": {"testEdge": "soft_finish_to_start"},
         },
         {
             "upstreamPackageId": "pkg-integration",
@@ -1008,14 +1018,25 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
     assert repository.resolve_materialized_plan_max_parallel(work_item.id, detail.plan.id) == 2
     preview = repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id, mode="execution_plan")
     assert not any(dependency.dependency_type == "soft_order" for dependency in preview.task_dependencies)
+    assert not any(
+        dependency.metadata and dependency.metadata.get("testEdge") == "soft_finish_to_start"
+        for dependency in preview.task_dependencies
+    )
     dependencies = repository.list_task_dependencies_for_plan(detail.plan.id)
     assert len(dependencies) == 2
     assert not any(dependency.dependency_type == "soft_order" for dependency in dependencies)
+    assert not any(
+        dependency.metadata and dependency.metadata.get("testEdge") == "soft_finish_to_start" for dependency in dependencies
+    )
     assert any(
         dependency.upstream_task_id == combined.task_id
         and dependency.downstream_task_id == integration.task_id
+        and dependency.metadata["testEdge"] == "hard_finish_to_start"
         and dependency.metadata["upstreamPackageId"] == "pkg-combined"
         and dependency.metadata["downstreamPackageId"] == "pkg-integration"
+        and dependency.metadata["reason"] == "Integrate after implementation"
+        and dependency.metadata["sourceStepDependency"] == "movement"
+        and dependency.metadata["hardness"] == "hard"
         for dependency in dependencies
     )
     assert any(

@@ -17,8 +17,8 @@ from requirement_planning.core import (
     should_compile_execution_plan,
     validate_execution_plan_wire,
 )
-from requirement_planning.core.execution_plan_compiler import ExecutionPlanSchemaError
-from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
+from requirement_planning.core.execution_plan_compiler import ExecutionPlanSchemaError, _dedupe_dependency_edges
+from requirement_planning.core.types import COMPLEXITY_DIMENSIONS, ExecutionPlanDependencyEdge
 
 
 def _complexity(size: str = "L") -> ComplexityAssessment:
@@ -286,11 +286,69 @@ def test_execution_plan_wire_defaults_old_edges_to_hard_and_preserves_metadata()
     edge.pop("hardness", None)
     edge.pop("metadata", None)
 
+    validate_execution_plan_wire(wire)
     round_tripped = execution_plan_from_wire(wire)
     round_tripped_edge = execution_plan_to_wire(round_tripped)["dependencyEdges"][0]
 
     assert round_tripped_edge["hardness"] == "hard"
     assert round_tripped_edge["metadata"] == {}
+
+
+def test_execution_plan_wire_preserves_mixed_hard_and_soft_edge_metadata():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan(
+                [
+                    _step("db", order=1, title="Implement database migration", capabilities=["database_schema"]),
+                    _step("api", order=2, title="Implement API model", dependencies=["db"]),
+                ]
+            ),
+            plan_id="plan-1",
+        )
+    )
+    hard_edge = wire["dependencyEdges"][0]
+    hard_edge["metadata"] = {"testEdge": "hard"}
+    hard_edge["hardness"] = "hard"
+    wire["dependencyEdges"].append(
+        {
+            **hard_edge,
+            "hardness": "soft",
+            "metadata": {"testEdge": "soft_finish_to_start"},
+        }
+    )
+
+    validate_execution_plan_wire(wire)
+    round_tripped_edges = [
+        edge
+        for edge in execution_plan_to_wire(execution_plan_from_wire(wire))["dependencyEdges"]
+        if edge["metadata"].get("testEdge") in {"hard", "soft_finish_to_start"}
+    ]
+
+    assert [edge["type"] for edge in round_tripped_edges] == ["finish_to_start", "finish_to_start"]
+    assert [edge["hardness"] for edge in round_tripped_edges] == ["hard", "soft"]
+    assert [edge["metadata"] for edge in round_tripped_edges] == [
+        {"testEdge": "hard"},
+        {"testEdge": "soft_finish_to_start"},
+    ]
+
+
+def test_execution_plan_dependency_edge_dedupe_preserves_hardness_distinction():
+    hard_edge = ExecutionPlanDependencyEdge(
+        upstream_package_id="pkg-one",
+        downstream_package_id="pkg-two",
+        type="finish_to_start",
+        hardness="hard",
+    )
+    soft_edge = ExecutionPlanDependencyEdge(
+        upstream_package_id="pkg-one",
+        downstream_package_id="pkg-two",
+        type="finish_to_start",
+        hardness="soft",
+    )
+
+    deduped = _dedupe_dependency_edges([hard_edge, soft_edge, hard_edge])
+
+    assert deduped == [hard_edge, soft_edge]
 
 
 def test_execution_plan_wire_rejects_invalid_edge_hardness():

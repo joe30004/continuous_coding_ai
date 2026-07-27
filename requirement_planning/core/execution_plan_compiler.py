@@ -1224,10 +1224,10 @@ def _apply_package_dependencies(
 
 
 def _dedupe_dependency_edges(edges: list[ExecutionPlanDependencyEdge]) -> list[ExecutionPlanDependencyEdge]:
-    seen: set[tuple[str, str, str]] = set()
+    seen: set[tuple[str, str, str, str]] = set()
     result: list[ExecutionPlanDependencyEdge] = []
     for edge in edges:
-        key = (edge.upstream_package_id, edge.downstream_package_id, edge.type)
+        key = (edge.upstream_package_id, edge.downstream_package_id, edge.type, edge.hardness)
         if key in seen:
             continue
         seen.add(key)
