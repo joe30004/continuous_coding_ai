@@ -58,6 +58,7 @@ from requirement_planning.core import (
     acceptance_test_skeleton_to_wire,
     apply_human_gate_policy,
     compile_execution_plan,
+    default_planning_policy,
     execution_plan_to_wire,
     plan_requirement_rule_only,
     resolve_planning_language,
@@ -976,6 +977,7 @@ class ParallelizationPolicySnapshot:
     requires_patch_queue: bool
     materialization_only: bool
     auto_execution: bool
+    parallelization_mode: str = "balanced"
 
 
 @dataclass(frozen=True)
@@ -1038,6 +1040,10 @@ class MaterializedWorkItemPlanResult:
     links: list[WorkItemTaskLinkRecord]
     task_dependencies: list[TaskDependencyRecord]
     created: bool
+    parallelization_mode: str | None = None
+    before_optimization: dict[str, Any] | None = None
+    after_optimization: dict[str, Any] | None = None
+    parallelization_diagnostics: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -3339,6 +3345,23 @@ class TaskRepository:
         validate_execution_plan_wire(execution_plan)
         wave_by_package_id = self._execution_plan_wave_by_package_id(execution_plan)
         packages = [package for package in execution_plan.get("packages") or [] if isinstance(package, dict)]
+        package_ids = [str(package.get("id") or "").strip() for package in packages if str(package.get("id") or "").strip()]
+        if package_ids:
+            placeholders = ", ".join("?" for _ in package_ids)
+            connection.execute(
+                f"""
+                DELETE FROM work_item_execution_packages
+                WHERE plan_id = ?
+                  AND materialized_task_id IS NULL
+                  AND package_id NOT IN ({placeholders})
+                """,
+                (plan_id, *package_ids),
+            )
+        else:
+            connection.execute(
+                "DELETE FROM work_item_execution_packages WHERE plan_id = ? AND materialized_task_id IS NULL",
+                (plan_id,),
+            )
         for package in packages:
             package_id = str(package.get("id") or "").strip()
             if not package_id:
@@ -6581,6 +6604,33 @@ class TaskRepository:
             if not approved:
                 raise WorkItemPlanConflictError(f"Required human gate is not approved: {stage}")
 
+    def _materialized_parallelization_mode_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        plan_id: str,
+    ) -> str | None:
+        rows = connection.execute(
+            """
+            SELECT metadata_json FROM work_item_task_links
+            WHERE plan_id = ? AND metadata_json IS NOT NULL
+            ORDER BY created_at ASC, id ASC
+            """,
+            (plan_id,),
+        ).fetchall()
+        for row in rows:
+            metadata = _decode_json(row["metadata_json"])
+            if not isinstance(metadata, dict):
+                continue
+            mode = metadata.get("parallelizationMode")
+            if isinstance(mode, str) and mode:
+                return mode
+            execution_plan = metadata.get("executionPlan")
+            if isinstance(execution_plan, dict):
+                plan_mode = execution_plan.get("parallelizationMode")
+                if isinstance(plan_mode, str) and plan_mode:
+                    return plan_mode
+        return None
+
     def _materialization_result_for_plan(
         self,
         connection: sqlite3.Connection,
@@ -6588,6 +6638,7 @@ class TaskRepository:
         work_item_id: str,
         plan_id: str,
         created: bool,
+        execution_plan: dict[str, Any] | None = None,
     ) -> MaterializedWorkItemPlanResult:
         links = self._work_item_task_links_for_plan_in_connection(connection, plan_id)
         task_ids = list(dict.fromkeys(link.task_id for link in links))
@@ -6613,18 +6664,25 @@ class TaskRepository:
             links=links,
             task_dependencies=task_dependencies,
             created=created,
+            parallelization_mode=self._parallelization_mode_from_execution_plan(execution_plan),
+            before_optimization=self._execution_plan_artifact_from_plan(execution_plan, "beforeOptimization"),
+            after_optimization=self._execution_plan_artifact_from_plan(execution_plan, "afterOptimization"),
+            parallelization_diagnostics=self._execution_plan_artifact_from_plan(execution_plan, "parallelizationDiagnostics"),
         )
 
     def _materialization_result_from_existing_link(
         self,
         connection: sqlite3.Connection,
         link: WorkItemTaskLinkRecord,
+        *,
+        execution_plan: dict[str, Any] | None = None,
     ) -> MaterializedWorkItemPlanResult:
         return self._materialization_result_for_plan(
             connection,
             work_item_id=link.work_item_id,
             plan_id=link.plan_id,
             created=False,
+            execution_plan=execution_plan,
         )
 
     def _materialized_plan_task_description(self, detail: WorkItemPlanDetail) -> str:
@@ -6735,6 +6793,7 @@ class TaskRepository:
         *,
         mode: str,
         execution_plan: dict[str, Any] | None = None,
+        parallelization_mode: str = "balanced",
     ) -> ParallelizationPolicySnapshot:
         complexity_size = (detail.plan.complexity_size or "").upper()
         impact_hints_by_step = [_automation_impact_hints_from_step(step) for step in detail.steps]
@@ -6805,6 +6864,7 @@ class TaskRepository:
             requires_patch_queue=requires_patch_queue,
             materialization_only=True,
             auto_execution=False,
+            parallelization_mode=parallelization_mode,
         )
 
     def _final_plan_for_policy_snapshot(self, detail: WorkItemPlanDetail) -> FinalPlan:
@@ -6885,6 +6945,74 @@ class TaskRepository:
         validate_execution_plan_wire(execution_plan)
         return execution_plan
 
+    def _parallelization_mode_from_execution_plan(self, execution_plan: dict[str, Any] | None) -> str | None:
+        if not isinstance(execution_plan, dict):
+            return None
+        mode = execution_plan.get("parallelizationMode")
+        if isinstance(mode, str) and mode:
+            return mode
+        metadata = execution_plan.get("metadata")
+        if isinstance(metadata, dict):
+            metadata_mode = metadata.get("parallelizationMode")
+            if isinstance(metadata_mode, str) and metadata_mode:
+                return metadata_mode
+        return None
+
+    def _execution_plan_artifact_from_plan(self, execution_plan: dict[str, Any] | None, key: str) -> dict[str, Any] | None:
+        if not isinstance(execution_plan, dict):
+            return None
+        value = execution_plan.get(key)
+        if isinstance(value, dict):
+            return dict(value)
+        metadata = execution_plan.get("metadata")
+        if isinstance(metadata, dict):
+            metadata_value = metadata.get(key)
+            if isinstance(metadata_value, dict):
+                return dict(metadata_value)
+        return None
+
+    def _execution_plan_with_artifacts(self, execution_plan: dict[str, Any] | None) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        if execution_plan is None:
+            return None, None, None
+        spec_freeze = self._execution_plan_artifact_from_plan(execution_plan, "specFreeze")
+        acceptance_test_skeleton = self._execution_plan_artifact_from_plan(execution_plan, "acceptanceTestSkeleton")
+        return execution_plan, spec_freeze, acceptance_test_skeleton
+
+    def _execution_plan_for_parallelization_mode(
+        self,
+        detail: WorkItemPlanDetail,
+        *,
+        materialization_mode: str,
+        parallelization_mode: str,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
+        if parallelization_mode not in {"conservative", "balanced", "maximize_safe"}:
+            raise ValueError(f"Unsupported parallelization mode: {parallelization_mode}")
+        stored = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        stored_mode = self._parallelization_mode_from_execution_plan(stored)
+        if stored is not None and (stored_mode == parallelization_mode or (stored_mode is None and parallelization_mode == "balanced")):
+            return self._execution_plan_with_artifacts(stored)
+        if materialization_mode not in {"multi_task", "execution_plan"}:
+            return self._execution_plan_with_artifacts(stored)
+        if stored is None:
+            return None, None, None
+        final_plan = self._final_plan_for_policy_snapshot(detail)
+        policy = replace(default_planning_policy(), parallelization_mode=parallelization_mode)
+        compiled = compile_execution_plan(final_plan, plan_id=detail.plan.id, policy=policy)
+        execution_plan = execution_plan_to_wire(compiled)
+        stored_spec_freeze = self._spec_freeze_from_raw_plan(detail.plan.raw_plan)
+        stored_acceptance_test_skeleton = self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan)
+        return (
+            execution_plan,
+            stored_spec_freeze
+            or (spec_freeze_to_wire(compiled.spec_freeze) if compiled.spec_freeze is not None else None),
+            stored_acceptance_test_skeleton
+            or (
+                acceptance_test_skeleton_to_wire(compiled.acceptance_test_skeleton)
+                if compiled.acceptance_test_skeleton is not None
+                else None
+            ),
+        )
+
     def _execution_plan_wave_by_package_id(self, execution_plan: dict[str, Any]) -> dict[str, str]:
         wave_by_package_id: dict[str, str] = {}
         for wave in execution_plan.get("waves") or []:
@@ -6927,6 +7055,10 @@ class TaskRepository:
             execution_hints["specVersion"] = spec_freeze.get("version")
         policy = self._build_parallelization_policy_snapshot(detail, mode=mode, execution_plan=execution_plan)
         execution_hints["requiresPatchQueue"] = bool(policy.requires_patch_queue)
+        parallelization_mode = self._parallelization_mode_from_execution_plan(execution_plan)
+        if parallelization_mode:
+            execution_hints["parallelizationMode"] = parallelization_mode
+            execution_plan_hints["parallelizationMode"] = parallelization_mode
         if execution_plan is not None:
             if not execution_plan_hints.get("schemaVersion"):
                 execution_plan_hints["schemaVersion"] = execution_plan.get("schemaVersion")
@@ -7284,6 +7416,7 @@ class TaskRepository:
                 detail,
                 mode=mode,
                 execution_plan=execution_plan,
+                parallelization_mode=self._parallelization_mode_from_execution_plan(execution_plan) or "balanced",
             ),
             execution_plan=execution_plan,
             spec_freeze=self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
@@ -7296,6 +7429,8 @@ class TaskRepository:
         *,
         mode: str,
         execution_plan: dict[str, Any],
+        spec_freeze: dict[str, Any] | None = None,
+        acceptance_test_skeleton: dict[str, Any] | None = None,
         source: str,
         actor: str | None,
         created_at: str,
@@ -7424,10 +7559,15 @@ class TaskRepository:
                 detail,
                 mode=mode,
                 execution_plan=execution_plan,
+                parallelization_mode=self._parallelization_mode_from_execution_plan(execution_plan) or "balanced",
             ),
             execution_plan=execution_plan,
-            spec_freeze=self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
-            acceptance_test_skeleton=self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan),
+            spec_freeze=spec_freeze if spec_freeze is not None else self._spec_freeze_from_raw_plan(detail.plan.raw_plan),
+            acceptance_test_skeleton=(
+                acceptance_test_skeleton
+                if acceptance_test_skeleton is not None
+                else self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan)
+            ),
         )
 
     def _same_wave_resource_conflict_dependencies(
@@ -7546,14 +7686,29 @@ class TaskRepository:
         detail: WorkItemPlanDetail,
         *,
         mode: str,
+        parallelization_mode: str,
         source: str,
         actor: str | None,
         created_at: str,
     ) -> TaskMaterializationPlan:
+        if mode == "single_pipeline_task":
+            _validate_persisted_work_item_plan_steps(detail.steps)
+            return self._build_legacy_task_materialization_plan(
+                detail,
+                mode=mode,
+                execution_plan=None,
+                source=source,
+                actor=actor,
+                created_at=created_at,
+            )
         if mode not in {"multi_task", "execution_plan"}:
             raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
         _validate_persisted_work_item_plan_steps(detail.steps)
-        execution_plan = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        execution_plan, spec_freeze, acceptance_test_skeleton = self._execution_plan_for_parallelization_mode(
+            detail,
+            materialization_mode=mode,
+            parallelization_mode=parallelization_mode,
+        )
         if execution_plan is None:
             if mode == "execution_plan":
                 raise WorkItemPlanConflictError("executionPlan is required for execution_plan materialization")
@@ -7569,6 +7724,8 @@ class TaskRepository:
             detail,
             mode=mode,
             execution_plan=execution_plan,
+            spec_freeze=spec_freeze,
+            acceptance_test_skeleton=acceptance_test_skeleton,
             source=source,
             actor=actor,
             created_at=created_at,
@@ -7839,6 +7996,7 @@ class TaskRepository:
         detail: WorkItemPlanDetail,
         *,
         mode: str,
+        parallelization_mode: str,
         source: str,
         actor: str | None,
         now: str,
@@ -7847,10 +8005,27 @@ class TaskRepository:
             connection,
             detail,
             mode=mode,
+            parallelization_mode=parallelization_mode,
             source=source,
             actor=actor,
             created_at=now,
         )
+        if plan.execution_plan is not None:
+            self._create_execution_plan_records_in_connection(
+                connection,
+                work_item_id=detail.work_item.id,
+                plan_id=detail.plan.id,
+                execution_plan=plan.execution_plan,
+                now=now,
+            )
+            if isinstance(plan.spec_freeze, dict):
+                self._upsert_spec_freeze_in_connection(
+                    connection,
+                    work_item_id=detail.work_item.id,
+                    plan_id=detail.plan.id,
+                    payload=plan.spec_freeze,
+                    now=now,
+                )
         connection.execute(
             """
             UPDATE work_items
@@ -7979,6 +8154,7 @@ class TaskRepository:
             work_item_id=detail.work_item.id,
             plan_id=detail.plan.id,
             created=created_any,
+            execution_plan=plan.execution_plan,
         )
 
     def materialize_work_item_plan(
@@ -7989,6 +8165,7 @@ class TaskRepository:
         source: str = "api",
         actor: str | None = None,
         mode: str = "multi_task",
+        parallelization_mode: str = "balanced",
     ) -> MaterializedWorkItemPlanResult:
         self.ensure_builtin_workflow_definitions()
         now = current_timestamp()
@@ -8014,7 +8191,13 @@ class TaskRepository:
                         raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
                     return self._materialization_result_from_existing_link(connection, existing)
             elif mode in {"multi_task", "execution_plan"}:
-                pass
+                materialized_mode = None
+                if detail.plan.status == WORK_ITEM_PLAN_STATUS_MATERIALIZED:
+                    materialized_mode = self._materialized_parallelization_mode_in_connection(connection, plan_id)
+                if materialized_mode and materialized_mode != parallelization_mode:
+                    raise WorkItemPlanConflictError(
+                        f"Work item plan already materialized with parallelizationMode={materialized_mode}"
+                    )
             else:
                 raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
             if not (mode in {"multi_task", "execution_plan"} and detail.plan.status == WORK_ITEM_PLAN_STATUS_MATERIALIZED):
@@ -8033,6 +8216,7 @@ class TaskRepository:
                 connection,
                 detail,
                 mode=mode,
+                parallelization_mode=parallelization_mode,
                 source=source,
                 actor=actor,
                 now=now,
@@ -8051,6 +8235,7 @@ class TaskRepository:
         plan_id: str,
         *,
         mode: str = "multi_task",
+        parallelization_mode: str = "balanced",
         source: str = "api",
         actor: str | None = None,
     ) -> TaskMaterializationPlan:
@@ -8066,6 +8251,7 @@ class TaskRepository:
                 connection,
                 detail,
                 mode=mode,
+                parallelization_mode=parallelization_mode,
                 source=source,
                 actor=actor,
                 created_at=now,

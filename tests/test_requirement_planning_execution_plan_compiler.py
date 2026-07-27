@@ -375,6 +375,66 @@ def test_execution_plan_wire_backfills_metadata_from_top_level_parallelization_d
     assert round_tripped.metadata["parallelizationDiagnostics"] == diagnostics
 
 
+def test_execution_plan_wire_exposes_parallelization_mode_and_optimization_snapshots():
+    wire = execution_plan_to_wire(compile_execution_plan(_plan([_step("one", order=1)]), plan_id="plan-1"))
+    round_tripped = execution_plan_from_wire(wire)
+
+    assert wire["parallelizationMode"] == "balanced"
+    assert wire["metadata"]["parallelizationMode"] == "balanced"
+    assert wire["beforeOptimization"]["waveSizes"]
+    assert wire["afterOptimization"]["waveSizes"]
+    assert round_tripped.metadata["parallelizationMode"] == "balanced"
+    assert round_tripped.metadata["beforeOptimization"] == wire["beforeOptimization"]
+    assert round_tripped.metadata["afterOptimization"] == wire["afterOptimization"]
+
+
+def test_compile_execution_plan_conservative_mode_skips_lightweight_contract_transform():
+    plan = _plan(
+        [
+            _step("first", order=1, title="Implement first component"),
+            _step("second", order=2, title="Implement second component", dependencies=["first"]),
+        ]
+    )
+    policy = replace(default_planning_policy(), parallelization_mode="conservative")
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1", policy=policy))
+    lightweight = wire["parallelizationDiagnostics"]["lightweightContract"]
+
+    assert wire["parallelizationMode"] == "conservative"
+    assert wire["parallelizationDiagnostics"]["optimizerProfile"] == "conservative_skip"
+    assert lightweight["created"] is False
+    assert lightweight["transformedEdges"] == []
+    assert lightweight["reason"] == "Parallelization optimization skipped by conservative mode."
+    assert any(edge["hardness"] == "hard" and edge["type"] == "finish_to_start" for edge in wire["dependencyEdges"])
+
+
+def test_compile_execution_plan_maximize_safe_uses_full_safe_capacity():
+    plan = _plan(
+        [
+            _step("one", order=1, title="Implement one"),
+            _step("two", order=2, title="Implement two"),
+            _step("three", order=3, title="Implement three"),
+        ],
+        size="S",
+    )
+
+    balanced = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    maximize = execution_plan_to_wire(
+        compile_execution_plan(
+            plan,
+            plan_id="plan-1",
+            policy=replace(default_planning_policy(), parallelization_mode="maximize_safe"),
+        )
+    )
+
+    assert balanced["parallelizationMode"] == "balanced"
+    assert maximize["parallelizationMode"] == "maximize_safe"
+    assert balanced["maxParallelism"] == 2
+    assert maximize["maxParallelism"] == 3
+    assert maximize["parallelizationDiagnostics"]["maxParallelismSource"] == "maximize_safe_capacity"
+    assert max(maximize["afterOptimization"]["waveSizes"]) == 3
+
+
 def test_execution_plan_wire_preserves_resource_lock_hints():
     plan = _plan(
         [

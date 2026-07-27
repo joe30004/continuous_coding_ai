@@ -206,7 +206,25 @@ def optimize_execution_plan_parallelism(
     plan: FinalPlan,
     policy: PlanningPolicy,
 ) -> ParallelizationOptimizationResult:
-    del policy
+    mode = getattr(policy, "parallelization_mode", "balanced")
+    if mode == "conservative":
+        return ParallelizationOptimizationResult(
+            packages=packages,
+            edges=edges,
+            conflict_edges=conflict_edges,
+            diagnostics={
+                "parallelizationMode": mode,
+                "optimizerProfile": "conservative_skip",
+                "lightweightContract": {
+                    "created": False,
+                    "artifact": LIGHTWEIGHT_CONTRACT_ARTIFACT,
+                    "transformedEdges": [],
+                    "skippedEdges": [],
+                    "mode": mode,
+                    "reason": "Parallelization optimization skipped by conservative mode.",
+                },
+            },
+        )
     skipped: list[dict[str, Any]] = []
     transformed: list[dict[str, Any]] = []
     package_by_id = {package.id: package for package in packages}
@@ -281,6 +299,8 @@ def optimize_execution_plan_parallelism(
             edges=next_edges,
             conflict_edges=conflict_edges,
             diagnostics={
+                "parallelizationMode": mode,
+                "optimizerProfile": "contract_transform",
                 "lightweightContract": {
                     "created": False,
                     "contractGate": "spec_freeze" if spec_gate_package is not None else None,
@@ -314,6 +334,8 @@ def optimize_execution_plan_parallelism(
             edges=next_edges,
             conflict_edges=conflict_edges,
             diagnostics={
+                "parallelizationMode": mode,
+                "optimizerProfile": "contract_transform",
                 "lightweightContract": {
                     "created": False,
                     "contractGate": "spec_freeze",
@@ -347,6 +369,7 @@ def optimize_execution_plan_parallelism(
         edges=next_edges,
         conflict_edges=conflict_edges,
         diagnostics={
+            "parallelizationMode": mode,
             "lightweightContract": {
                 "created": True,
                 "packageId": contract_package.id,

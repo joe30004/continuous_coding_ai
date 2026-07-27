@@ -835,6 +835,38 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert policy["downgradeReasons"] == preview["downgrade_reasons"]
     assert policy["materializationOnly"] is True
     assert policy["autoExecution"] is False
+    assert preview["parallelizationMode"] == "balanced"
+    assert preview["executionPlan"]["parallelizationMode"] == "balanced"
+    assert preview["beforeOptimization"]["waves"]
+    assert preview["afterOptimization"]["waves"]
+    assert preview["parallelizationDiagnostics"]["parallelizationMode"] == "balanced"
+    assert policy["parallelizationMode"] == "balanced"
+
+    single_pipeline_preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization",
+        json={"mode": "single_pipeline_task", "parallelizationMode": "conservative"},
+    )
+    assert single_pipeline_preview_response.status_code == 200
+    single_pipeline_preview = single_pipeline_preview_response.json()
+    assert single_pipeline_preview["executionPlan"] is None
+    assert single_pipeline_preview["parallelizationMode"] == "conservative"
+    assert single_pipeline_preview["task_specs"]
+
+    maximize_preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization",
+        json={"parallelizationMode": "maximize_safe"},
+    )
+    assert maximize_preview_response.status_code == 200
+    maximize_preview = maximize_preview_response.json()
+    assert maximize_preview["parallelizationMode"] == "maximize_safe"
+    assert maximize_preview["executionPlan"]["parallelizationMode"] == "maximize_safe"
+    assert maximize_preview["parallelizationDiagnostics"]["parallelizationMode"] == "maximize_safe"
+
+    invalid_mode_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/preview-materialization",
+        json={"parallelizationMode": "unsafe"},
+    )
+    assert invalid_mode_response.status_code == 422
     approve_spec_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/spec-freeze/approve",
         json={"decided_by": "api-test", "reason": "Spec reviewed"},
@@ -849,11 +881,16 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     assert TaskRepository(sqlite_path).list_tasks(project_id=project["id"]) == []
 
     materialize_response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"parallelizationMode": "balanced"},
     )
     assert materialize_response.status_code == 200
     materialized = materialize_response.json()
     assert materialized["status"] == "materialized"
+    assert materialized["parallelizationMode"] == "balanced"
+    assert materialized["beforeOptimization"]["waves"]
+    assert materialized["afterOptimization"]["waves"]
+    assert materialized["parallelizationDiagnostics"]["parallelizationMode"] == "balanced"
     assert len(materialized["task_ids"]) == len(preview["executionPlan"]["packages"])
     package_links = [
         link
@@ -879,6 +916,14 @@ def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_
     repeat = repeat_response.json()
     assert repeat["status"] == "already_materialized"
     assert repeat["task_ids"] == materialized["task_ids"]
+    assert repeat["parallelizationMode"] == "balanced"
+
+    mode_mismatch_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize",
+        json={"parallelizationMode": "conservative"},
+    )
+    assert mode_mismatch_response.status_code == 409
+    assert "parallelizationMode=balanced" in mode_mismatch_response.json()["detail"]
 
 
 def test_task_detail_includes_materialized_work_item_memberships(sqlite_path):

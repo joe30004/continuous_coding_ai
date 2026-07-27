@@ -488,6 +488,10 @@ def to_materialize_work_item_plan_response(
             }
             for dependency in result.task_dependencies
         ],
+        parallelization_mode=result.parallelization_mode,
+        before_optimization=result.before_optimization,
+        after_optimization=result.after_optimization,
+        parallelization_diagnostics=result.parallelization_diagnostics,
         execution=to_work_item_plan_execution_response(execution) if execution is not None else None,
         auto_start_result=(
             to_start_ready_materialized_plan_response(auto_start_result).model_dump(by_alias=True)
@@ -3269,6 +3273,7 @@ def ui() -> str:
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const DEFAULT_TABLE_PAGE_SIZE = 20;
     const WORK_ITEM_SUBVIEWS = ['overview', 'pipeline', 'plan', 'packages', 'tasks', 'diagnostics'];
+    const PARALLELIZATION_MODES = ['conservative', 'balanced', 'maximize_safe'];
     const WORK_ITEM_SUBVIEW_LABELS = {
       overview: 'Overview',
       pipeline: 'Pipeline',
@@ -3336,6 +3341,7 @@ def ui() -> str:
       selectedWorkItemExecutionMap: null,
       selectedWorkItemExecutionRun: null,
       selectedWorkItemDeliveryReport: null,
+      selectedWorkItemParallelizationMode: localStorage.getItem('workItemParallelizationMode') || 'balanced',
       workItemActionPending: false,
       planningJob: null,
       planningEvents: [],
@@ -7789,6 +7795,34 @@ def ui() -> str:
       return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task';
     }
 
+    function workItemParallelizationMode() {
+      const value = document.querySelector('#work-item-parallelization-mode')?.value || state.selectedWorkItemParallelizationMode || 'balanced';
+      return PARALLELIZATION_MODES.includes(value) ? value : 'balanced';
+    }
+
+    function parallelizationModeLabel(mode) {
+      const labels = {
+        conservative: 'Conservative / 保守',
+        balanced: 'Balanced / 均衡',
+        maximize_safe: 'Maximize safe / 最大安全并行',
+      };
+      return labels[mode] || mode || 'balanced';
+    }
+
+    function parallelizationModeDescription(mode) {
+      const descriptions = {
+        conservative: '保留旧式严格依赖和优化前 waves，用于回退或排查。',
+        balanced: '默认安全优化：typed deps、诊断和轻量 contract 转换。',
+        maximize_safe: '尽可能增加安全并行度，同时继续遵守 hard deps、资源锁和 human gate。',
+      };
+      return descriptions[mode] || descriptions.balanced;
+    }
+
+    function rememberWorkItemParallelizationMode(mode) {
+      state.selectedWorkItemParallelizationMode = PARALLELIZATION_MODES.includes(mode) ? mode : 'balanced';
+      localStorage.setItem('workItemParallelizationMode', state.selectedWorkItemParallelizationMode);
+    }
+
     function workItemMaterializationAutoStart() {
       return Boolean(document.querySelector('#work-item-materialization-auto-start')?.checked);
     }
@@ -8213,6 +8247,12 @@ def ui() -> str:
                   <option value="execution_plan">execution_plan</option>
                 </select>
               </label>
+              <label>并行化策略
+                <select id="work-item-parallelization-mode" ${planDisabled}>
+                  ${PARALLELIZATION_MODES.map((mode) => `<option value="${escapeHtml(mode)}" ${mode === state.selectedWorkItemParallelizationMode ? 'selected' : ''}>${escapeHtml(parallelizationModeLabel(mode))}</option>`).join('')}
+                </select>
+                <small class="muted">${escapeHtml(parallelizationModeDescription(state.selectedWorkItemParallelizationMode))}</small>
+              </label>
               <details class="stack">
                 <summary>高级：物化后立即启动 ready 任务</summary>
                 <label class="checkbox-label">
@@ -8400,6 +8440,36 @@ def ui() -> str:
       `;
     }
 
+    function optimizationWaveSizes(optimization) {
+      return optimization?.waveSizes || optimization?.wave_sizes || (optimization?.waves || []).map((wave) => wave.size ?? (wave.packageIds || wave.package_ids || []).length);
+    }
+
+    function renderParallelizationOptimizationComparison(before, after) {
+      if (!before && !after) return '';
+      const beforeSizes = optimizationWaveSizes(before);
+      const afterSizes = optimizationWaveSizes(after);
+      const beforeCount = before?.waveCount ?? before?.wave_count ?? beforeSizes.length;
+      const afterCount = after?.waveCount ?? after?.wave_count ?? afterSizes.length;
+      const beforeMax = beforeSizes.length ? Math.max(...beforeSizes) : 0;
+      const afterMax = afterSizes.length ? Math.max(...afterSizes) : 0;
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>Before / After optimization waves</strong>
+            <p class="muted">对比优化前后的 wave 数量和实际 wave 宽度；运行时仍会继续遵守 hard deps、human gate、资源锁和 maxParallel。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Before waves</small><div>${escapeHtml(beforeCount || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Before sizes</small><div>${escapeHtml(beforeSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Before max width</small><div>${escapeHtml(beforeMax || '-')}</div></div>
+            <div class="detail-item"><small class="muted">After waves</small><div>${escapeHtml(afterCount || '-')}</div></div>
+            <div class="detail-item"><small class="muted">After sizes</small><div>${escapeHtml(afterSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">After max width</small><div>${escapeHtml(afterMax || '-')}</div></div>
+          </div>
+        </div>
+      `;
+    }
+
     function renderWorkItemMaterializationPreview() {
       const target = document.querySelector('#work-item-materialization-preview');
       if (!target) return;
@@ -8428,6 +8498,9 @@ def ui() -> str:
       const dependencies = preview.dependencies || [];
       const warnings = preview.warnings || [];
       const diagnostics = preview.parallelizationDiagnostics || preview.parallelization_diagnostics || preview.parallelization_policy?.parallelizationDiagnostics || null;
+      const parallelizationMode = preview.parallelizationMode || preview.parallelization_mode || preview.parallelization_policy?.parallelizationMode || 'balanced';
+      const beforeOptimization = preview.beforeOptimization || preview.before_optimization || preview.executionPlan?.beforeOptimization || preview.execution_plan?.beforeOptimization || null;
+      const afterOptimization = preview.afterOptimization || preview.after_optimization || preview.executionPlan?.afterOptimization || preview.execution_plan?.afterOptimization || null;
       target.innerHTML = `
         <section class="work-item-module work-item-module--soft">
           <div class="work-item-module-header">
@@ -8439,10 +8512,13 @@ def ui() -> str:
             <span class="badge neutral">${escapeHtml(taskSpecs.length)} tasks</span>
           </div>
           <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Parallelization mode</small><div>${escapeHtml(parallelizationModeLabel(parallelizationMode))}</div></div>
             <div class="detail-item"><small class="muted">Task Specs</small><div>${escapeHtml(taskSpecs.length)}</div></div>
             <div class="detail-item"><small class="muted">Dependencies</small><div>${escapeHtml(dependencies.length)}</div></div>
             <div class="detail-item"><small class="muted">Warnings</small><div>${escapeHtml(warnings.length)}</div></div>
           </div>
+          <p class="muted">${escapeHtml(parallelizationModeDescription(parallelizationMode))}</p>
+          ${renderParallelizationOptimizationComparison(beforeOptimization, afterOptimization)}
           ${renderParallelizationDiagnostics(diagnostics)}
           ${renderMaterializationPreviewParallelBoard(taskSpecs)}
           ${dependencies.length ? `<div><strong>Dependencies</strong><ul>${dependencies.map((dependency) => `
@@ -9485,6 +9561,7 @@ def ui() -> str:
       const planId = selectedWorkItemPlanId();
       const rejectReason = document.querySelector('#work-item-reject-reason')?.value.trim() || null;
       const materializationMode = workItemMaterializationMode();
+      const parallelizationMode = workItemParallelizationMode();
       clearMessage();
       setWorkItemActionPending(true);
       try {
@@ -9521,7 +9598,7 @@ def ui() -> str:
           try {
             state.selectedWorkItemMaterializationPreview = await api(`${base}/plans/${encodedPlanId}/preview-materialization`, {
               method: 'POST',
-              body: JSON.stringify({ mode: materializationMode, require_preview_accepted: false }),
+              body: JSON.stringify({ mode: materializationMode, parallelizationMode, require_preview_accepted: false }),
             });
             renderWorkItemMaterializationPreview();
             showMessage('物化预览已生成。', 'ok');
@@ -9537,6 +9614,7 @@ def ui() -> str:
           if (!window.confirm('确认要将当前 Plan 物化为任务吗？该操作会写入任务和关联关系。')) return;
           const payload = {
             mode: materializationMode,
+            parallelizationMode,
             require_preview_accepted: false,
             autoStart,
           };
@@ -9665,6 +9743,10 @@ def ui() -> str:
     function handleWorkItemActionsChange(event) {
       if (event.target.matches('#work-item-materialization-auto-start')) {
         updateWorkItemMaterializationAutoStartFields();
+      }
+      if (event.target.matches('#work-item-parallelization-mode')) {
+        rememberWorkItemParallelizationMode(event.target.value);
+        renderWorkItemActions();
       }
     }
 
@@ -13413,6 +13495,7 @@ def preview_project_work_item_plan_materialization(
             work_item_id,
             plan_id,
             mode=request.mode,
+            parallelization_mode=request.parallelization_mode,
             source="api",
         )
     except WorkItemPlanNotFoundError as exc:
@@ -13426,11 +13509,26 @@ def preview_project_work_item_plan_materialization(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     policy = plan.parallelization_policy
+    execution_metadata = plan.execution_plan.get("metadata") if isinstance(plan.execution_plan, dict) else None
+    if not isinstance(execution_metadata, dict):
+        execution_metadata = {}
+    parallelization_mode = request.parallelization_mode
+    before_optimization = None
+    after_optimization = None
     parallelization_diagnostics = None
     if isinstance(plan.execution_plan, dict):
-        diagnostics = plan.execution_plan.get("parallelizationDiagnostics")
+        mode = plan.execution_plan.get("parallelizationMode") or execution_metadata.get("parallelizationMode")
+        if isinstance(mode, str) and mode:
+            parallelization_mode = mode
+        diagnostics = plan.execution_plan.get("parallelizationDiagnostics") or execution_metadata.get("parallelizationDiagnostics")
         if isinstance(diagnostics, dict):
             parallelization_diagnostics = diagnostics
+        before = plan.execution_plan.get("beforeOptimization") or execution_metadata.get("beforeOptimization")
+        if isinstance(before, dict):
+            before_optimization = before
+        after = plan.execution_plan.get("afterOptimization") or execution_metadata.get("afterOptimization")
+        if isinstance(after, dict):
+            after_optimization = after
     parallelization_policy = {
         "schemaVersion": policy.schema_version,
         "strategy": policy.strategy,
@@ -13444,6 +13542,7 @@ def preview_project_work_item_plan_materialization(
         "fallbackStrategy": policy.fallback_strategy,
         "materializationOnly": policy.materialization_only,
         "autoExecution": policy.auto_execution,
+        "parallelizationMode": parallelization_mode,
         "parallelizationDiagnostics": parallelization_diagnostics,
     }
     return PreviewWorkItemPlanMaterializationResponse(
@@ -13487,6 +13586,9 @@ def preview_project_work_item_plan_materialization(
         materialization_only=policy.materialization_only,
         auto_execution=policy.auto_execution,
         parallelization_policy=parallelization_policy,
+        parallelization_mode=parallelization_mode,
+        before_optimization=before_optimization,
+        after_optimization=after_optimization,
         parallelization_diagnostics=parallelization_diagnostics,
     )
 
@@ -13512,6 +13614,7 @@ async def materialize_project_work_item_plan(
             plan_id,
             source="api",
             mode=request.mode,
+            parallelization_mode=request.parallelization_mode,
         )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

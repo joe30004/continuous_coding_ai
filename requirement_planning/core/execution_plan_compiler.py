@@ -100,6 +100,23 @@ def should_compile_execution_plan(plan: FinalPlan, policy: PlanningPolicy | None
     )
 
 
+def _waves_metadata(waves: list[ExecutionWaveDraft]) -> dict[str, Any]:
+    return {
+        "waves": [
+            {
+                "id": wave.id,
+                "index": wave.index,
+                "packageIds": list(wave.package_ids),
+                "maxParallelism": wave.max_parallelism,
+                "size": len(wave.package_ids),
+            }
+            for wave in waves
+        ],
+        "waveCount": len(waves),
+        "waveSizes": [len(wave.package_ids) for wave in waves],
+    }
+
+
 def compile_execution_plan(
     plan: FinalPlan,
     *,
@@ -107,6 +124,7 @@ def compile_execution_plan(
     policy: PlanningPolicy | None = None,
 ) -> ExecutionPlanDraft:
     resolved_policy = policy or default_planning_policy()
+    parallelization_mode = getattr(resolved_policy, "parallelization_mode", "balanced")
     ordered_steps = _topologically_order_steps(plan.decomposition.steps)
     packages = [infer_package_ownership(_package_from_step(step)) for step in ordered_steps]
     dependency_edges = _dependency_edges_for_packages(ordered_steps, packages)
@@ -126,6 +144,7 @@ def compile_execution_plan(
             acceptance_test_skeleton=acceptance_test_skeleton,
         )
         dependency_edges = _dedupe_dependency_edges(dependency_edges)
+    before_waves, _ = _pack_parallel_waves(packages, dependency_edges, conflict_edges, max_parallelism)
     optimization = optimize_execution_plan_parallelism(
         packages,
         dependency_edges,
@@ -147,6 +166,16 @@ def compile_execution_plan(
         waves, packages = _pack_parallel_waves(packages, dependency_edges, conflict_edges, max_parallelism)
     diagnostics = build_parallelization_diagnostics(packages, dependency_edges, conflict_edges, waves, max_parallelism)
     diagnostics.update(optimization.diagnostics)
+    diagnostics["parallelizationMode"] = parallelization_mode
+    diagnostics["maxParallelismSource"] = "maximize_safe_capacity" if parallelization_mode == "maximize_safe" else "policy"
+    before_optimization = _waves_metadata(before_waves)
+    after_optimization = _waves_metadata(waves)
+    metadata = {
+        "parallelizationMode": parallelization_mode,
+        "beforeOptimization": before_optimization,
+        "afterOptimization": after_optimization,
+        "parallelizationDiagnostics": diagnostics,
+    }
     return ExecutionPlanDraft(
         schema_version=EXECUTION_PLAN_SCHEMA_VERSION,
         strategy="execution_plan",
@@ -160,19 +189,25 @@ def compile_execution_plan(
         downgrade_reasons=[],
         spec_freeze=spec_freeze,
         acceptance_test_skeleton=acceptance_test_skeleton,
-        metadata={"parallelizationDiagnostics": diagnostics},
+        metadata=metadata,
     )
 
 
 def execution_plan_to_wire(plan: ExecutionPlanDraft) -> dict[str, Any]:
     metadata = dict(plan.metadata)
     diagnostics = metadata.get("parallelizationDiagnostics")
+    parallelization_mode = metadata.get("parallelizationMode")
+    before_optimization = metadata.get("beforeOptimization")
+    after_optimization = metadata.get("afterOptimization")
     return {
         "schemaVersion": plan.schema_version,
         "strategy": plan.strategy,
         "planId": plan.plan_id,
         "maxParallelism": plan.max_parallelism,
         "metadata": metadata,
+        "parallelizationMode": parallelization_mode if isinstance(parallelization_mode, str) else None,
+        "beforeOptimization": before_optimization if isinstance(before_optimization, dict) else None,
+        "afterOptimization": after_optimization if isinstance(after_optimization, dict) else None,
         "parallelizationDiagnostics": diagnostics if isinstance(diagnostics, dict) else None,
         "waves": [
             {
@@ -363,6 +398,15 @@ def _execution_plan_metadata_from_wire(payload: dict[str, Any]) -> dict[str, Any
     diagnostics = payload.get("parallelizationDiagnostics")
     if isinstance(diagnostics, dict):
         metadata.setdefault("parallelizationDiagnostics", diagnostics)
+    parallelization_mode = payload.get("parallelizationMode")
+    if isinstance(parallelization_mode, str):
+        metadata.setdefault("parallelizationMode", parallelization_mode)
+    before_optimization = payload.get("beforeOptimization")
+    if isinstance(before_optimization, dict):
+        metadata.setdefault("beforeOptimization", before_optimization)
+    after_optimization = payload.get("afterOptimization")
+    if isinstance(after_optimization, dict):
+        metadata.setdefault("afterOptimization", after_optimization)
     return metadata
 
 
@@ -1037,7 +1081,10 @@ def _compute_max_parallelism(
     default_by_size = dict(policy.default_execution_plan_parallelism)
     values.append(default_by_size.get(cast(RequirementSize, plan.complexity.size), 1))
     implementation_count = sum(1 for package in packages if package.role == "implementation")
-    return max(1, min(max(values), max(1, implementation_count or len(packages))))
+    capacity = max(1, implementation_count or len(packages))
+    if getattr(policy, "parallelization_mode", "balanced") == "maximize_safe":
+        values.append(capacity)
+    return max(1, min(max(values), capacity))
 
 
 def _pack_parallel_waves(

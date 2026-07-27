@@ -35,6 +35,7 @@ HumanGateStage = Literal[
 ExecutionPlanStrategy = Literal["execution_plan"]
 WorkPackageRole = Literal["spec", "contract", "implementation", "integration", "verification"]
 WorkPackageIsolationMode = Literal["none", "branch_recommended", "worktree_recommended", "worktree_required"]
+ParallelizationMode = Literal["conservative", "balanced", "maximize_safe"]
 DependencyHardness = Literal["hard", "soft"]
 ExecutionDependencyType = Literal[
     "finish_to_start",
@@ -112,6 +113,7 @@ class PlanningPolicy:
     human_review_sizes: tuple[RequirementSize, ...] = ("L", "XL")
     execution_plan_sizes: tuple[RequirementSize, ...] = ("S", "M", "L", "XL")
     enable_execution_plan_compiler: bool = True
+    parallelization_mode: ParallelizationMode = "balanced"
     default_execution_plan_parallelism: tuple[tuple[RequirementSize, int], ...] = (("S", 2), ("M", 2), ("L", 4), ("XL", 6))
     complexity_policy: ComplexityPolicy = field(default_factory=ComplexityPolicy)
 

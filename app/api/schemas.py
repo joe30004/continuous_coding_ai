@@ -464,6 +464,10 @@ class MaterializeWorkItemPlanRequest(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     mode: Literal["single_pipeline_task", "multi_task", "execution_plan"] = "multi_task"
+    parallelization_mode: Literal["conservative", "balanced", "maximize_safe"] = Field(
+        default="balanced",
+        alias="parallelizationMode",
+    )
     require_preview_accepted: bool = Field(default=False, alias="requirePreviewAccepted")
     auto_start: bool = False
     max_parallel: int | None = Field(default=None, alias="maxParallel", ge=1)
@@ -522,6 +526,12 @@ class PreviewWorkItemPlanMaterializationResponse(BaseModel):
     materialization_only: bool
     auto_execution: bool
     parallelization_policy: dict[str, Any]
+    parallelization_mode: Literal["conservative", "balanced", "maximize_safe"] = Field(
+        default="balanced",
+        alias="parallelizationMode",
+    )
+    before_optimization: dict[str, Any] | None = Field(default=None, alias="beforeOptimization")
+    after_optimization: dict[str, Any] | None = Field(default=None, alias="afterOptimization")
     parallelization_diagnostics: dict[str, Any] | None = Field(default=None, alias="parallelizationDiagnostics")
 
 
@@ -538,6 +548,13 @@ class MaterializeWorkItemPlanResponse(BaseModel):
     links: list[WorkItemTaskLinkResponse]
     created_tasks: list[MaterializedTaskResponse] = Field(default_factory=list, alias="createdTasks")
     dependencies: list[MaterializedDependencyResponse] = Field(default_factory=list)
+    parallelization_mode: Literal["conservative", "balanced", "maximize_safe"] | None = Field(
+        default=None,
+        alias="parallelizationMode",
+    )
+    before_optimization: dict[str, Any] | None = Field(default=None, alias="beforeOptimization")
+    after_optimization: dict[str, Any] | None = Field(default=None, alias="afterOptimization")
+    parallelization_diagnostics: dict[str, Any] | None = Field(default=None, alias="parallelizationDiagnostics")
     execution: WorkItemPlanExecutionRunResponse | None = None
     auto_start_result: dict[str, Any] | None = Field(default=None, alias="autoStartResult")
     auto_start_error: dict[str, Any] | None = Field(default=None, alias="autoStartError")
