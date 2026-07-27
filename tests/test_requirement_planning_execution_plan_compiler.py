@@ -229,11 +229,28 @@ def test_execution_plan_wire_schema_rejects_missing_or_wrong_schema_version():
 
 
 def test_execution_plan_wire_round_trips():
-    wire = execution_plan_to_wire(compile_execution_plan(_plan([_step("one", order=1)]), plan_id="plan-1"))
+    execution_plan = compile_execution_plan(_plan([_step("one", order=1)]), plan_id="plan-1")
+    diagnostics = execution_plan.metadata["parallelizationDiagnostics"]
+    wire = execution_plan_to_wire(execution_plan)
 
     round_tripped = execution_plan_from_wire(wire)
 
+    assert wire["parallelizationDiagnostics"] == diagnostics
+    assert wire["metadata"]["parallelizationDiagnostics"] == diagnostics
+    assert diagnostics["packageCount"] == len(execution_plan.packages)
+    assert diagnostics["waveSizes"] == [len(wave.package_ids) for wave in execution_plan.waves]
+    assert round_tripped.metadata["parallelizationDiagnostics"] == diagnostics
     assert execution_plan_to_wire(round_tripped) == wire
+
+
+def test_execution_plan_wire_backfills_metadata_from_top_level_parallelization_diagnostics():
+    wire = execution_plan_to_wire(compile_execution_plan(_plan([_step("one", order=1)]), plan_id="plan-1"))
+    diagnostics = wire["parallelizationDiagnostics"]
+    wire["metadata"] = {}
+
+    round_tripped = execution_plan_from_wire(wire)
+
+    assert round_tripped.metadata["parallelizationDiagnostics"] == diagnostics
 
 
 def test_execution_plan_wire_preserves_resource_lock_hints():

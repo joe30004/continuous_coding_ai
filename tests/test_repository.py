@@ -719,6 +719,12 @@ def test_repository_persists_execution_plan_for_non_xs_complexities(sqlite_path,
     assert execution_plan["schemaVersion"] == 1
     assert execution_plan["maxParallelism"] >= 1
     assert execution_plan["packages"]
+    diagnostics = execution_plan["parallelizationDiagnostics"]
+    assert isinstance(diagnostics, dict)
+    assert diagnostics["maxParallelism"] == execution_plan["maxParallelism"]
+    assert diagnostics["packageCount"] == len(execution_plan["packages"])
+    assert diagnostics["waveSizes"] == [len(wave["packageIds"]) for wave in execution_plan["waves"]]
+    assert execution_plan["metadata"]["parallelizationDiagnostics"] == diagnostics
 
 
 def test_repository_does_not_persist_execution_plan_for_xs_direct_task(sqlite_path):

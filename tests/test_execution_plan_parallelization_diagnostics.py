@@ -36,8 +36,11 @@ def test_parallelization_diagnostics_detects_linear_hard_dependency_chain():
 
     assert diagnostics["criticalPathLength"] == 3
     assert diagnostics["waveSizes"] == [1, 1, 1]
-    assert any(item["type"] == "linear_hard_dependency_chain" for item in diagnostics["bottlenecks"])
-    assert any(item["type"] == "consider_lightweight_contract" for item in diagnostics["suggestions"])
+    chain = next(item for item in diagnostics["bottlenecks"] if item["type"] == "linear_hard_dependency_chain")
+    assert chain["packageIds"] == ["pkg-0", "pkg-1", "pkg-2"]
+    assert chain["reason"] == "Packages are connected by finish_to_start dependencies."
+    contract = next(item for item in diagnostics["suggestions"] if item["type"] == "consider_lightweight_contract")
+    assert "contract package" in contract["summary"]
 
 
 def test_parallelization_diagnostics_counts_soft_edges_and_path_bottlenecks():
@@ -51,7 +54,49 @@ def test_parallelization_diagnostics_counts_soft_edges_and_path_bottlenecks():
     assert diagnostics["hardDependencyCount"] == 0
     assert diagnostics["softDependencyCount"] == 1
     assert diagnostics["parallelismUtilization"] == 1.0
-    assert any(item["type"] == "broad_path_overlap" for item in diagnostics["bottlenecks"])
+    bottleneck = next(item for item in diagnostics["bottlenecks"] if item["type"] == "broad_path_overlap")
+    assert bottleneck["path"] == "frontend/src/**"
+    assert any(item["type"] == "refine_owned_paths" and item["summary"] for item in diagnostics["suggestions"])
+
+
+def test_parallelization_diagnostics_reports_multi_package_wave_utilization():
+    packages = [_package("pkg-a"), _package("pkg-b"), _package("pkg-c")]
+    waves = [
+        ExecutionWaveDraft(id="wave-0", index=0, package_ids=["pkg-a", "pkg-b"], max_parallelism=3),
+        ExecutionWaveDraft(id="wave-1", index=1, package_ids=["pkg-c"], max_parallelism=3),
+    ]
+
+    diagnostics = build_parallelization_diagnostics(packages, [], [], waves, 3)
+
+    assert diagnostics["waveSizes"] == [2, 1]
+    assert diagnostics["maxWaveSize"] == 2
+    assert diagnostics["parallelismUtilization"] > 0
+
+
+def test_parallelization_diagnostics_reports_blocking_conflicts_and_human_gates():
+    packages = [_package("pkg-a", human_gate_required=True), _package("pkg-b")]
+    conflicts = [ExecutionPlanConflictEdge("pkg-a", "pkg-b", reason="Both packages need exclusive database access.", severity="blocking")]
+    waves = [ExecutionWaveDraft(id="wave-0", index=0, package_ids=["pkg-a"], max_parallelism=2)]
+
+    diagnostics = build_parallelization_diagnostics(packages, [], conflicts, waves, 2)
+
+    assert diagnostics["blockingConflictCount"] == 1
+    blocking = next(item for item in diagnostics["bottlenecks"] if item["type"] == "blocking_conflict")
+    assert blocking["packageIds"] == ["pkg-a", "pkg-b"]
+    human_gate = next(item for item in diagnostics["bottlenecks"] if item["type"] == "human_gate")
+    assert human_gate["packageIds"] == ["pkg-a"]
+
+
+def test_parallelization_diagnostics_reports_capacity_underutilization():
+    packages = [_package("pkg-a"), _package("pkg-b")]
+    waves = [
+        ExecutionWaveDraft(id="wave-0", index=0, package_ids=["pkg-a"], max_parallelism=4),
+        ExecutionWaveDraft(id="wave-1", index=1, package_ids=["pkg-b"], max_parallelism=4),
+    ]
+
+    diagnostics = build_parallelization_diagnostics(packages, [], [], waves, 4)
+
+    assert any(item["type"] == "capacity_underutilized" for item in diagnostics["bottlenecks"])
 
 
 def test_parallelization_diagnostics_handles_empty_plan():

@@ -2837,6 +2837,8 @@ def test_ui_prototype_renders(sqlite_path):
     assert "NEEDS_HUMAN" in response.text
     assert "renderResourceLocks" in response.text
     assert "renderResourceLockBlocking" in response.text
+    assert "overview.parallelization?.diagnostics" in response.text
+    assert "renderParallelizationDiagnostics(parallelizationDiagnostics)" in response.text
     assert "Blocked by resource lock" in response.text
     assert "Worker" in response.text
     assert "/ready" in response.text

@@ -96,6 +96,10 @@ def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
     WorkItemOverviewResponse(**overview)
     assert overview["next_action"] == "retry_failed_task"
     assert overview["scheduling_signal"]["work_item_id"] == work_item.id
+    expected_diagnostics = detail.plan.raw_plan["executionPlan"]["parallelizationDiagnostics"]
+    assert overview["parallelization"] is not None
+    assert overview["parallelization"]["diagnostics"] == expected_diagnostics
+    assert isinstance(overview["parallelization"]["suggestions"], list)
     assert result.task_ids[1] == overview["recovery_actions"][0]["target_id"]
     assert overview["recovery_actions"][0]["enabled"] is True
 

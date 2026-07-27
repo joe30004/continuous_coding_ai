@@ -8087,6 +8087,7 @@ def ui() -> str:
       if (!overview) return renderEmptyWorkItemDetail();
       const progress = overview.progress || {};
       const signal = overview.scheduling_signal || {};
+      const parallelizationDiagnostics = overview.parallelization?.diagnostics || overview.parallelization?.parallelizationDiagnostics || null;
       const activeLocksHtml = renderResourceLocks(overview.activeLocks || overview.active_locks || []);
       document.querySelector('#work-item-overview').innerHTML = `
         <div class="work-item-module-header">
@@ -8115,6 +8116,7 @@ def ui() -> str:
           <div class="detail-item"><small class="muted">Failed Tasks</small><div>${escapeHtml((overview.failed_tasks || []).length)}</div></div>
           <div class="detail-item"><small class="muted">Active Locks</small><div>${escapeHtml((overview.activeLocks || overview.active_locks || []).length)}</div></div>
         </div>
+        ${renderParallelizationDiagnostics(parallelizationDiagnostics)}
         ${activeLocksHtml}
         <div class="callout row spread">
           <div>

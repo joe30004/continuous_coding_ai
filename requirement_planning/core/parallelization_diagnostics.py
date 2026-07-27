@@ -33,6 +33,9 @@ def build_parallelization_diagnostics(
                 "type": "linear_hard_dependency_chain",
                 "severity": "warning",
                 "message": "Hard dependency edges force execution into one-package waves.",
+                "summary": "Packages are connected by hard finish-to-start dependencies.",
+                "reason": "Packages are connected by finish_to_start dependencies.",
+                "packageIds": _hard_chain_package_ids(packages, hard_edges),
                 "hardDependencyCount": len(hard_edges),
                 "criticalPathLength": critical_path_length,
             }
@@ -41,6 +44,7 @@ def build_parallelization_diagnostics(
             {
                 "type": "consider_lightweight_contract",
                 "message": "If implementation packages only need a stable interface, insert a lightweight contract and soften ordering edges.",
+                "summary": "Move shared interface into a contract package so implementation packages can run in parallel.",
             }
         )
     if max_parallelism > 1 and package_count > 1 and average_wave_size < min(2, max_parallelism):
@@ -59,6 +63,7 @@ def build_parallelization_diagnostics(
                     "type": "broad_path_overlap",
                     "severity": "info",
                     "message": conflict.reason,
+                    "path": _path_from_conflict_reason(conflict.reason),
                     "packageIds": [conflict.left_package_id, conflict.right_package_id],
                 }
             )
@@ -86,6 +91,7 @@ def build_parallelization_diagnostics(
             {
                 "type": "refine_owned_paths",
                 "message": "Narrow affected paths or resource hints to reduce advisory overlap between packages.",
+                "summary": "Use feature-level owned paths instead of broad shared paths.",
             }
         )
 
@@ -109,6 +115,26 @@ def build_parallelization_diagnostics(
 
 def _edge_is_hard(edge: ExecutionPlanDependencyEdge) -> bool:
     return edge.hardness == "hard" and edge.type != "soft_order"
+
+
+def _hard_chain_package_ids(packages: list[WorkPackageDraft], edges: list[ExecutionPlanDependencyEdge]) -> list[str]:
+    package_ids = {package.id for package in packages}
+    ordered_ids: list[str] = []
+    for edge in edges:
+        if edge.upstream_package_id in package_ids and edge.upstream_package_id not in ordered_ids:
+            ordered_ids.append(edge.upstream_package_id)
+        if edge.downstream_package_id in package_ids and edge.downstream_package_id not in ordered_ids:
+            ordered_ids.append(edge.downstream_package_id)
+    return ordered_ids
+
+
+def _path_from_conflict_reason(reason: str) -> str | None:
+    marker = "shared path:"
+    index = reason.lower().find(marker)
+    if index < 0:
+        return None
+    path = reason[index + len(marker) :].strip()
+    return path.rstrip(".") or None
 
 
 def _critical_path_length(packages: list[WorkPackageDraft], edges: list[ExecutionPlanDependencyEdge]) -> int:
