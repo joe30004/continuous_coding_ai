@@ -17,7 +17,10 @@ from requirement_planning.core import (
     should_compile_execution_plan,
     validate_execution_plan_wire,
 )
-from requirement_planning.core.execution_plan_compiler import ExecutionPlanSchemaError, _dedupe_dependency_edges
+from requirement_planning.core.execution_plan_compiler import (
+    ExecutionPlanSchemaError,
+    _dedupe_dependency_edges,
+)
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS, ExecutionPlanDependencyEdge
 
 
@@ -40,6 +43,7 @@ def _step(
     capabilities: list[str] | None = None,
     resource_lock_hints: list[dict[str, object]] | None = None,
     role: str | None = None,
+    human_gate_required: bool = False,
 ) -> PlanStepDraft:
     metadata = {}
     if affected_paths is not None or capabilities is not None or resource_lock_hints is not None:
@@ -61,6 +65,7 @@ def _step(
         acceptance_criteria=["Accepted"],
         dependencies=dependencies or [],
         verification_strategy=["Run tests"],
+        human_gate_required=human_gate_required,
         metadata=metadata,
     )
 
@@ -367,37 +372,186 @@ def test_execution_plan_wire_rejects_invalid_edge_hardness():
 def test_compile_execution_plan_softens_contractable_implementation_chain():
     plan = _plan(
         [
+            _step("impl-a", order=1, title="Implement panel A", affected_paths=["frontend/src/panel-a.tsx"]),
+            _step(
+                "impl-b",
+                order=2,
+                title="Implement panel B",
+                dependencies=["impl-a"],
+                affected_paths=["frontend/src/panel-b.tsx"],
+            ),
+            _step(
+                "impl-c",
+                order=3,
+                title="Implement panel C",
+                dependencies=["impl-b"],
+                affected_paths=["frontend/src/panel-c.tsx"],
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    package_by_id = {package["id"]: package for package in wire["packages"]}
+    package_ids = set(package_by_id)
+    soft_edges = [edge for edge in wire["dependencyEdges"] if edge["hardness"] == "soft"]
+    hard_dependencies_by_package = {package["id"]: set(package["dependencies"]) for package in wire["packages"]}
+    diagnostics = wire["parallelizationDiagnostics"]["lightweightContract"]
+
+    assert "pkg-lightweight-contract" in package_ids
+    contract_package = package_by_id["pkg-lightweight-contract"]
+    assert contract_package["title"] == "Parallel implementation contract"
+    assert contract_package["role"] == "spec"
+    assert contract_package["taskType"] == "lightweight_contract"
+    assert contract_package["humanGateRequired"] is False
+    assert contract_package["requiredCapabilities"] == []
+    assert contract_package["resourceLockHints"] == []
+    assert contract_package["affectedPaths"] == [
+        "frontend/src/panel-a.tsx",
+        "frontend/src/panel-b.tsx",
+        "frontend/src/panel-c.tsx",
+    ]
+    metadata = contract_package["metadata"]
+    assert metadata["parallelizationArtifact"] == "lightweightContract"
+    assert {boundary["packageId"] for boundary in metadata["ownedPathBoundaries"]} == {
+        "pkg-impl-a",
+        "pkg-impl-b",
+        "pkg-impl-c",
+    }
+    assert metadata["readOnlyPaths"] == []
+    assert metadata["mustNotModify"] == []
+    assert len(metadata["mockContracts"]) == 2
+    assert "Accepted" in metadata["acceptanceCriteria"]
+    assert {edge["type"] for edge in soft_edges} == {"soft_order"}
+    assert {edge["metadata"]["contractGatePackageId"] for edge in soft_edges} == {"pkg-lightweight-contract"}
+    assert hard_dependencies_by_package["pkg-impl-a"] == {"pkg-lightweight-contract"}
+    assert hard_dependencies_by_package["pkg-impl-b"] == {"pkg-lightweight-contract"}
+    assert hard_dependencies_by_package["pkg-impl-c"] == {"pkg-lightweight-contract"}
+    assert any(set(wave["packageIds"]) >= {"pkg-impl-a", "pkg-impl-b", "pkg-impl-c"} for wave in wire["waves"])
+    assert diagnostics["created"] is True
+    assert diagnostics["packageId"] == "pkg-lightweight-contract"
+    assert diagnostics["contractGate"] == "lightweight_contract"
+    assert diagnostics["artifact"] == "lightweightContract"
+    assert len(diagnostics["transformedEdges"]) == 2
+    assert {edge["newType"] for edge in diagnostics["transformedEdges"]} == {"soft_order"}
+    assert {edge["newHardness"] for edge in diagnostics["transformedEdges"]} == {"soft"}
+
+
+def test_compile_execution_plan_reuses_spec_freeze_as_contract_gate():
+    plan = _plan(
+        [
             _step("impl-a", order=1, title="Implement panel A"),
             _step("impl-b", order=2, title="Implement panel B", dependencies=["impl-a"]),
             _step("impl-c", order=3, title="Implement panel C", dependencies=["impl-b"]),
-        ]
+        ],
+        size="XL",
     )
 
     wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
     package_ids = {package["id"] for package in wire["packages"]}
     soft_edges = [edge for edge in wire["dependencyEdges"] if edge["hardness"] == "soft"]
-    hard_dependencies_by_package = {package["id"]: set(package["dependencies"]) for package in wire["packages"]}
+    diagnostics = wire["parallelizationDiagnostics"]["lightweightContract"]
 
-    assert "pkg-lightweight-contract" in package_ids
+    assert "pkg-lightweight-contract" not in package_ids
+    assert SPEC_FREEZE_PACKAGE_ID in package_ids
+    assert ACCEPTANCE_TEST_SKELETON_PACKAGE_ID in package_ids
     assert {edge["type"] for edge in soft_edges} == {"soft_order"}
-    assert hard_dependencies_by_package["pkg-impl-b"] == {"pkg-lightweight-contract"}
-    assert hard_dependencies_by_package["pkg-impl-c"] == {"pkg-lightweight-contract"}
+    assert {edge["metadata"]["contractGatePackageId"] for edge in soft_edges} == {ACCEPTANCE_TEST_SKELETON_PACKAGE_ID}
     assert any(set(wave["packageIds"]) >= {"pkg-impl-a", "pkg-impl-b", "pkg-impl-c"} for wave in wire["waves"])
-    assert wire["parallelizationDiagnostics"]["lightweightContract"]["created"] is True
+    assert diagnostics["created"] is False
+    assert diagnostics["contractGate"] == "spec_freeze"
+    assert diagnostics["reusedPackageId"] == ACCEPTANCE_TEST_SKELETON_PACKAGE_ID
+    assert diagnostics["artifact"] == "lightweightContract"
+    assert len(diagnostics["transformedEdges"]) == 2
 
 
-def test_compile_execution_plan_keeps_true_blockers_hard():
+@pytest.mark.parametrize(
+    ("step_kwargs", "expected_reason"),
+    [
+        (
+            {
+                "title": "Implement database migration",
+                "affected_paths": ["db/migrations/001.py"],
+                "capabilities": ["database_schema"],
+            },
+            "high_risk_capability",
+        ),
+        ({"title": "Implement API schema", "affected_paths": ["app/api/schema.py"]}, "blocking_artifact"),
+        ({"title": "Update package manifest", "affected_paths": ["frontend/package.json"]}, "blocking_artifact"),
+        ({"title": "Implement auth boundary", "affected_paths": ["app/auth/service.py"]}, "blocking_artifact"),
+        ({"title": "Implement gated change", "human_gate_required": True}, "human_gate_required"),
+        ({"title": "Implement same file", "affected_paths": ["app/service.py"]}, "same_exact_path"),
+    ],
+)
+def test_compile_execution_plan_keeps_true_blockers_hard(step_kwargs, expected_reason):
+    downstream_paths = ["app/service.py"] if expected_reason == "same_exact_path" else ["app/feature.py"]
     plan = _plan(
         [
-            _step("db", order=1, title="Implement database migration", affected_paths=["db/migrations/001.py"], capabilities=["database_schema"]),
-            _step("api", order=2, title="Implement API model", dependencies=["db"], affected_paths=["app/api/schema.py"]),
+            _step("blocked", order=1, role="implementation", **step_kwargs),
+            _step(
+                "consumer",
+                order=2,
+                title="Implement consumer",
+                dependencies=["blocked"],
+                affected_paths=downstream_paths,
+                role="implementation",
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    diagnostics = wire["parallelizationDiagnostics"]["lightweightContract"]
+
+    assert not any(edge["hardness"] == "soft" for edge in wire["dependencyEdges"])
+    assert "pkg-lightweight-contract" not in {package["id"] for package in wire["packages"]}
+    assert diagnostics["created"] is False
+    assert any(edge["reason"] == expected_reason for edge in diagnostics["skippedEdges"])
+
+
+
+def test_compile_execution_plan_softens_implementation_to_verification_edge():
+    plan = _plan(
+        [
+            _step("impl", order=1, title="Implement panel", role="implementation", affected_paths=["frontend/src/panel.tsx"]),
+            _step(
+                "verify",
+                order=2,
+                title="Verify panel behavior",
+                dependencies=["impl"],
+                role="verification",
+                affected_paths=["tests/test_panel.py"],
+            ),
         ]
     )
 
     wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
 
+    assert any(edge["type"] == "soft_order" and edge["hardness"] == "soft" for edge in wire["dependencyEdges"])
+    assert "pkg-lightweight-contract" in {package["id"] for package in wire["packages"]}
+
+
+
+def test_compile_execution_plan_keeps_verification_to_implementation_hard():
+    plan = _plan(
+        [
+            _step("verify", order=1, title="Verify fixture", role="verification", affected_paths=["tests/fixture.py"]),
+            _step(
+                "impl",
+                order=2,
+                title="Implement panel",
+                dependencies=["verify"],
+                role="implementation",
+                affected_paths=["frontend/src/panel.tsx"],
+            ),
+        ]
+    )
+
+    wire = execution_plan_to_wire(compile_execution_plan(plan, plan_id="plan-1"))
+    diagnostics = wire["parallelizationDiagnostics"]["lightweightContract"]
+
     assert not any(edge["hardness"] == "soft" for edge in wire["dependencyEdges"])
     assert "pkg-lightweight-contract" not in {package["id"] for package in wire["packages"]}
+    assert any(edge["reason"] == "non_contractable_role" for edge in diagnostics["skippedEdges"])
+
 
 
 def test_compile_execution_plan_packs_ready_packages_to_max_parallelism():
