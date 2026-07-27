@@ -1065,12 +1065,16 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
     assert dry_body["workItemId"] == work_item["id"]
     assert dry_body["planId"] == plan_id
     assert dry_body["startedTaskIds"] == []
+    assert len(dry_body["selectedTaskIds"]) == 1
     assert dry_body["maxParallel"] == 1
     assert dry_body["limits"]["requestedMaxParallel"] == 1
     assert dry_body["limits"]["maxRunningTasksPerProject"] == 3
     assert dry_body["activeCounts"]["project"] == 0
     assert dry_body["dryRun"] is True
     assert any(item["reason"] == "dry_run" for item in dry_body["skipped"])
+    assert dry_body["parallelizationDiagnostics"]["runtimeSelection"]["selectedTaskIds"] == dry_body["selectedTaskIds"]
+    assert dry_body["blocked"]
+    assert all(item["parallelizationHint"] for item in dry_body["blocked"])
     task_list_response = client.get(f"/projects/{project['id']}/tasks?status=CREATED&limit=200")
     assert task_list_response.status_code == 200
     task_list = task_list_response.json()
@@ -1153,11 +1157,14 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
     assert start_result["startedTaskIds"] == [upstream_link.task_id]
     assert {item["taskId"] for item in start_result["blocked"]} == {downstream_link.task_id}
     assert start_result["blocked"][0]["reason"] == "unsatisfied_dependency"
+    assert start_result["blocked"][0]["parallelizationHint"]
+    assert "hard dependencies" in start_result["blocked"][0]["parallelizationHint"]
     assert execution["executionRunId"] == f"service-scheduler-{work_item['id']}-{plan_id}"
     assert {item["taskId"] for item in execution["blockedTaskDetails"]} == {downstream_link.task_id}
     blocked_detail = execution["blockedTaskDetails"][0]
     assert blocked_detail["reason"] == "unsatisfied_dependency"
     assert blocked_detail["upstreamTaskIds"] == [upstream_link.task_id]
+    assert blocked_detail["parallelizationHint"] == start_result["blocked"][0]["parallelizationHint"]
     status_response = client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/status"
     )
@@ -1189,6 +1196,7 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
     assert downstream_parallel["executionStatus"] == "running"
     assert downstream_parallel["blockedReason"] == "unsatisfied_dependency"
     assert downstream_parallel["waitingForTaskIds"] == [upstream_link.task_id]
+    assert downstream_parallel["parallelizationHint"] == blocked_detail["parallelizationHint"]
     assert downstream_parallel["ready"] is False
     for task_id in unselected_ids:
         unselected_summary = next((task for task in created_tasks if task["id"] == task_id), None)

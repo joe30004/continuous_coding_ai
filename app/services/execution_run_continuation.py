@@ -81,6 +81,7 @@ def _blocked_task_detail(item: Any) -> dict[str, Any]:
         "resourceKey": item.resource_key,
         "conflictingTaskId": item.conflicting_task_id,
         "conflictReason": item.conflict_reason,
+        "parallelizationHint": item.parallelization_hint,
     }
 
 

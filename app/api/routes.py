@@ -610,11 +610,52 @@ async def _start_work_item_plan_execution_workflow(
     return execution
 
 
+def _start_ready_parallelization_diagnostics(result) -> dict[str, Any] | None:
+    diagnostics = getattr(result, "parallelization_diagnostics", None)
+    if isinstance(diagnostics, dict):
+        payload: dict[str, Any] = dict(diagnostics)
+    elif not getattr(result, "dry_run", False):
+        return None
+    else:
+        payload = {}
+    selected_task_ids = list(getattr(result, "selected_task_ids", []) or [])
+    blocked = list(getattr(result, "blocked", []) or [])
+    skipped = list(getattr(result, "skipped", []) or [])
+    predicted_conflicts = list(getattr(result, "predicted_conflicts", []) or [])
+    runtime_selection = {
+        "selectedTaskIds": selected_task_ids,
+        "blockedCount": len(blocked),
+        "skippedCount": len(skipped),
+        "remainingReadyCount": getattr(result, "remaining_ready_count", 0),
+        "maxParallel": getattr(result, "max_parallel", None),
+        "effectiveMaxParallel": getattr(result, "effective_max_parallel", None),
+        "capacity": getattr(result, "capacity", None),
+        "limits": getattr(getattr(result, "limits", None), "__dict__", {}),
+        "activeCounts": getattr(getattr(result, "active_counts", None), "__dict__", {}),
+        "predictedConflicts": [getattr(conflict, "__dict__", {}) for conflict in predicted_conflicts],
+    }
+    payload.setdefault("maxParallelism", getattr(result, "effective_max_parallel", None))
+    payload["runtimeSelection"] = runtime_selection
+    hints = []
+    seen_hints: set[str] = set()
+    for item in blocked:
+        hint = getattr(item, "parallelization_hint", None)
+        if isinstance(hint, str) and hint and hint not in seen_hints:
+            hints.append({"type": getattr(item, "reason", "blocked"), "message": hint})
+            seen_hints.add(hint)
+    if hints and not isinstance(payload.get("suggestions"), list):
+        payload["suggestions"] = hints
+    elif hints:
+        payload["suggestions"] = [*payload["suggestions"], *hints]
+    return payload
+
+
 def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedPlanResponse:
     return StartReadyMaterializedPlanResponse(
         work_item_id=result.work_item_id,
         plan_id=result.plan_id,
         started_task_ids=[task.task_id for task in result.started],
+        selected_task_ids=list(getattr(result, "selected_task_ids", []) or []),
         started=[task.__dict__ for task in result.started],
         blocked=[task.__dict__ for task in result.blocked],
         skipped=[task.__dict__ for task in result.skipped],
@@ -626,6 +667,7 @@ def to_start_ready_materialized_plan_response(result) -> StartReadyMaterializedP
         limits=result.limits.__dict__,
         active_counts=result.active_counts.__dict__,
         predicted_conflicts=[conflict.__dict__ for conflict in result.predicted_conflicts],
+        parallelization_diagnostics=_start_ready_parallelization_diagnostics(result),
         dry_run=result.dry_run,
     )
 
@@ -9776,6 +9818,8 @@ def ui() -> str:
     }
 
     function readyTaskIdsFromDryRun(result) {
+      const explicit = result.selectedTaskIds || result.selected_task_ids || [];
+      if (explicit.length) return explicit;
       return (result.skipped || [])
         .filter((item) => item.reason === 'dry_run')
         .map(startReadyTaskId)
@@ -9784,9 +9828,26 @@ def ui() -> str:
 
     function startReadyBlockedPreview(blocked) {
       if (!blocked.length) return '';
-      const preview = blocked.slice(0, 3).map((item) => `${startReadyTaskId(item)}: ${materializedStartReasonLabel(item.reason)}`).join('；');
+      const preview = blocked.slice(0, 3).map((item) => {
+        const hint = item.parallelizationHint || item.parallelization_hint || '';
+        return `${startReadyTaskId(item)}: ${materializedStartReasonLabel(item.reason)}${hint ? `（${hint}` : ''}${hint ? '）' : ''}`;
+      }).join('；');
       const suffix = blocked.length > 3 ? `；另有 ${blocked.length - 3} 个暂不可启动` : '';
       return `${preview}${suffix}`;
+    }
+
+    function startReadyDiagnosticsSummary(result) {
+      const diagnostics = result.parallelizationDiagnostics || result.parallelization_diagnostics || null;
+      if (!diagnostics) return '';
+      const runtime = diagnostics.runtimeSelection || diagnostics.runtime_selection || {};
+      const suggestions = diagnostics.suggestions || [];
+      const fields = [];
+      const effective = runtime.effectiveMaxParallel ?? runtime.effective_max_parallel ?? diagnostics.maxParallelism;
+      const remaining = runtime.remainingReadyCount ?? runtime.remaining_ready_count;
+      if (effective !== undefined && effective !== null) fields.push(`effectiveMaxParallel=${effective}`);
+      if (remaining !== undefined && remaining !== null) fields.push(`remainingReady=${remaining}`);
+      if (suggestions.length) fields.push(`建议：${suggestions.slice(0, 2).map((item) => item.message || item.type || '').filter(Boolean).join('；')}`);
+      return fields.length ? ` 并行诊断：${fields.join('，')}。` : '';
     }
 
     function summarizeStartReadyResult(result, { dryRun = false } = {}) {
@@ -9798,7 +9859,8 @@ def ui() -> str:
       const blockedText = blocked.length ? `，${blocked.length} 个暂不可启动` : '';
       const skippedText = skipped.length ? `，${skipped.length} 个已跳过` : '';
       const preview = startReadyBlockedPreview(blocked);
-      return `${prefix}${blockedText}${skippedText}。${preview}`;
+      const diagnostics = dryRun ? startReadyDiagnosticsSummary(result) : '';
+      return `${prefix}${blockedText}${skippedText}。${preview}${diagnostics}`;
     }
 
     async function startSelectedWorkItemPlanReadyTasks({ dryRun = false } = {}) {

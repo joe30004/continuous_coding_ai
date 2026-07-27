@@ -639,6 +639,7 @@ class BlockedMaterializedTaskResponse(BaseModel):
     resource_key: str | None = Field(default=None, alias="resourceKey")
     conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
     conflict_reason: str | None = Field(default=None, alias="conflictReason")
+    parallelization_hint: str | None = Field(default=None, alias="parallelizationHint")
 
 
 class SkippedMaterializedTaskResponse(BaseModel):
@@ -684,6 +685,7 @@ class StartReadyMaterializedPlanResponse(BaseModel):
     work_item_id: str = Field(alias="workItemId")
     plan_id: str = Field(alias="planId")
     started_task_ids: list[str] = Field(alias="startedTaskIds")
+    selected_task_ids: list[str] = Field(default_factory=list, alias="selectedTaskIds")
     started: list[StartedMaterializedTaskResponse] = Field(default_factory=list)
     blocked: list[BlockedMaterializedTaskResponse] = Field(default_factory=list)
     skipped: list[SkippedMaterializedTaskResponse] = Field(default_factory=list)
@@ -703,6 +705,7 @@ class StartReadyMaterializedPlanResponse(BaseModel):
         default_factory=list,
         alias="predictedConflicts",
     )
+    parallelization_diagnostics: dict[str, Any] | None = Field(default=None, alias="parallelizationDiagnostics")
     dry_run: bool = Field(default=False, alias="dryRun")
 
 
@@ -1016,6 +1019,7 @@ class TaskParallelStatusResponse(BaseModel):
     resource_key: str | None = Field(default=None, alias="resourceKey")
     conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
     conflict_reason: str | None = Field(default=None, alias="conflictReason")
+    parallelization_hint: str | None = Field(default=None, alias="parallelizationHint")
 
 
 class TaskSummary(BaseModel):

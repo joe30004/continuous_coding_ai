@@ -116,6 +116,8 @@ async def test_materialized_scheduler_starts_roots_and_blocks_downstream(sqlite_
     blocked = next(item for item in scheduled.blocked if item.task_id == downstream_link.task_id)
     assert blocked.reason == REASON_UNSATISFIED_DEPENDENCY
     assert blocked.upstream_task_ids
+    assert blocked.parallelization_hint
+    assert "hard dependencies" in blocked.parallelization_hint
 
 
 @pytest.mark.asyncio
@@ -203,8 +205,12 @@ async def test_materialized_scheduler_max_parallel_and_dry_run_do_not_mutate(sql
     assert scheduled.started == []
     assert len(temporal.calls) == 0
     assert [item.reason for item in scheduled.skipped].count(REASON_DRY_RUN) == 1
+    assert scheduled.selected_task_ids == [next(item.task_id for item in scheduled.skipped if item.reason == REASON_DRY_RUN)]
     parallelism_limited = [item for item in scheduled.blocked if item.reason == REASON_PARALLELISM_LIMIT_REACHED]
     assert scheduled.remaining_ready_count == len(parallelism_limited)
+    for item in parallelism_limited:
+        assert item.parallelization_hint
+        assert "maxParallel" in item.parallelization_hint
     for task_id in result.task_ids:
         task = repository.get_task(task_id)
         assert task is not None
@@ -296,6 +302,8 @@ task_workflow:
 
     blocked = next(item for item in scheduled.blocked if item.task_id == link.task_id)
     assert blocked.reason == REASON_HUMAN_GATE_REQUIRED
+    assert blocked.parallelization_hint
+    assert "human gate" in blocked.parallelization_hint
     assert link.task_id not in [task.task_id for task in scheduled.started]
 
 
@@ -467,7 +475,12 @@ async def test_materialized_scheduler_downgrades_conflicting_capability_batch(sq
     if blocked.reason == REASON_PREDICTED_RESOURCE_CONFLICT:
         assert blocked.conflicting_task_id == ready_links[0].task_id
         assert blocked.resource_key == f"capability:{project.id}:database_schema"
+        assert blocked.parallelization_hint
+        assert "ownedPaths" in blocked.parallelization_hint
         assert scheduled.predicted_conflicts[0].reason == REASON_PREDICTED_RESOURCE_CONFLICT
+    else:
+        assert blocked.parallelization_hint
+        assert "Code task capacity" in blocked.parallelization_hint
 
 
 @pytest.mark.asyncio
@@ -513,3 +526,5 @@ async def test_materialized_scheduler_respects_active_resource_lock(sqlite_path)
     blocked = next(item for item in scheduled.blocked if item.task_id == link.task_id)
     assert blocked.resource_key == f"capability:{project.id}:database_schema"
     assert blocked.conflict_reason == "active:task_workflow:blocker"
+    assert blocked.parallelization_hint
+    assert "active resource lock" in blocked.parallelization_hint

@@ -722,6 +722,7 @@ class TaskParallelStatusRecord:
     resource_key: str | None = None
     conflicting_task_id: str | None = None
     conflict_reason: str | None = None
+    parallelization_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -11345,6 +11346,11 @@ class TaskRepository:
                 conflict_reason=(
                     str(blocked_detail.get("conflictReason"))
                     if blocked_detail and blocked_detail.get("conflictReason")
+                    else None
+                ),
+                parallelization_hint=(
+                    str(blocked_detail.get("parallelizationHint"))
+                    if blocked_detail and blocked_detail.get("parallelizationHint")
                     else None
                 ),
             )

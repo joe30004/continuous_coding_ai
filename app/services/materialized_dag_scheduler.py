@@ -80,6 +80,7 @@ class BlockedMaterializedTask:
     resource_key: str | None = None
     conflicting_task_id: str | None = None
     conflict_reason: str | None = None
+    parallelization_hint: str | None = None
 
 
 @dataclass(frozen=True)
@@ -130,6 +131,7 @@ class MaterializedPlanReadySelection:
     remaining_ready_count: int = 0
     limits: TaskExecutionCapacityLimits = field(default_factory=TaskExecutionCapacityLimits)
     active_counts: TaskExecutionActiveCounts = field(default_factory=TaskExecutionActiveCounts)
+    parallelization_diagnostics: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -147,14 +149,90 @@ class StartMaterializedPlanResult:
     remaining_ready_count: int = 0
     limits: TaskExecutionCapacityLimits = field(default_factory=TaskExecutionCapacityLimits)
     active_counts: TaskExecutionActiveCounts = field(default_factory=TaskExecutionActiveCounts)
+    selected_task_ids: list[str] = field(default_factory=list)
+    parallelization_diagnostics: dict[str, Any] | None = None
     dry_run: bool = False
+
+
+def _parallelization_hint_for_blocked_task(
+    *,
+    reason: str,
+    task_id: str,
+    resource_key: str | None = None,
+    upstream_task_ids: list[str] | None = None,
+    gate_stages: list[str] | None = None,
+    conflict_reason: str | None = None,
+) -> str | None:
+    del task_id
+    if reason == REASON_UNSATISFIED_DEPENDENCY:
+        upstream = f" Upstream tasks: {', '.join(upstream_task_ids)}." if upstream_task_ids else ""
+        return (
+            "This task is blocked by hard dependencies. If this is only an interface dependency, "
+            "regenerate the plan with parallelizationMode=maximize_safe so a contract package can unlock parallel work."
+            f"{upstream}"
+        )
+    if reason == REASON_HUMAN_GATE_PENDING:
+        stages = f" Pending gates: {', '.join(gate_stages)}." if gate_stages else ""
+        return f"Resolve the pending approval/spec-freeze gate before this task can start.{stages}"
+    if reason == REASON_HUMAN_GATE_REQUIRED:
+        return "This task requires a manual human gate before automated execution can continue."
+    if reason == REASON_PROJECT_TASK_CAPACITY_FULL:
+        return "Project task capacity is full. Wait for active project tasks to finish or raise the project concurrency limit."
+    if reason == REASON_WORK_ITEM_TASK_CAPACITY_FULL:
+        return "Work item task capacity is full. Wait for active work-item tasks to finish or raise the work-item concurrency limit."
+    if reason == REASON_CODE_CAPACITY_FULL:
+        return "Code task capacity is full. Wait for active code tasks or resource locks to clear before starting more code work."
+    if reason == REASON_DOC_TEST_CAPACITY_FULL:
+        return "Docs/tests task capacity is full. Wait for active docs/tests tasks to finish or raise that bucket limit."
+    if reason == REASON_RESOURCE_LOCK_CONFLICT:
+        resource = f" on {resource_key}" if resource_key else ""
+        detail = f" ({conflict_reason})" if conflict_reason else ""
+        return f"An active resource lock{resource} blocks this task{detail}. Wait for the lock to release or split ownership."
+    if reason == REASON_PREDICTED_RESOURCE_CONFLICT:
+        resource = f" for {resource_key}" if resource_key else ""
+        return (
+            f"This task conflicts with another task selected in the same batch{resource}. "
+            "Split ownedPaths or move shared entrypoint changes into an integration package."
+        )
+    if reason == REASON_PARALLELISM_LIMIT_REACHED:
+        return "The effective maxParallel limit has been reached. Increase maxParallel only if diagnostics show enough independent ready packages."
+    return None
+
+
+def _blocked_task(
+    *,
+    task_id: str,
+    reason: str,
+    upstream_task_ids: list[str] | None = None,
+    gate_stages: list[str] | None = None,
+    resource_key: str | None = None,
+    conflicting_task_id: str | None = None,
+    conflict_reason: str | None = None,
+) -> BlockedMaterializedTask:
+    return BlockedMaterializedTask(
+        task_id=task_id,
+        reason=reason,
+        upstream_task_ids=upstream_task_ids,
+        gate_stages=gate_stages,
+        resource_key=resource_key,
+        conflicting_task_id=conflicting_task_id,
+        conflict_reason=conflict_reason,
+        parallelization_hint=_parallelization_hint_for_blocked_task(
+            reason=reason,
+            task_id=task_id,
+            resource_key=resource_key,
+            upstream_task_ids=upstream_task_ids,
+            gate_stages=gate_stages,
+            conflict_reason=conflict_reason,
+        ),
+    )
 
 
 def _blocked_by_dependencies(
     task_id: str,
     dependencies: list[TaskDependencyRecord],
 ) -> BlockedMaterializedTask:
-    return BlockedMaterializedTask(
+    return _blocked_task(
         task_id=task_id,
         reason=REASON_UNSATISFIED_DEPENDENCY,
         upstream_task_ids=list(dict.fromkeys(dependency.upstream_task_id for dependency in dependencies)),
@@ -260,6 +338,18 @@ def _positive_int(value: object) -> int | None:
     return parsed if parsed > 0 else None
 
 
+def _plan_parallelization_diagnostics(context: object) -> dict[str, Any] | None:
+    current_plan = getattr(context, "current_plan", None)
+    raw_plan = getattr(current_plan, "raw_plan", None) or {}
+    if not isinstance(raw_plan, dict):
+        return None
+    execution_plan = raw_plan.get("executionPlan")
+    if isinstance(execution_plan, dict) and isinstance(execution_plan.get("parallelizationDiagnostics"), dict):
+        return dict(execution_plan["parallelizationDiagnostics"])
+    diagnostics = raw_plan.get("parallelizationDiagnostics")
+    return dict(diagnostics) if isinstance(diagnostics, dict) else None
+
+
 def _plan_max_parallelism(context: object) -> int | None:
     current_plan = getattr(context, "current_plan", None)
     raw_plan = getattr(current_plan, "raw_plan", None) or {}
@@ -342,6 +432,7 @@ def select_ready_materialized_work_item_tasks(
         code=active_bucket_counts.get("code", 0),
         docs_tests=active_bucket_counts.get("docs_tests", 0),
     )
+    parallelization_diagnostics = _plan_parallelization_diagnostics(context)
     task_workflow_human_gate_always_skipped = _task_workflow_human_gate_always_skipped(settings)
     pending_gate_stages = repository.list_pending_required_work_item_plan_human_gates(
         work_item_id,
@@ -352,7 +443,7 @@ def select_ready_materialized_work_item_tasks(
             work_item_id=work_item_id,
             plan_id=plan_id,
             blocked=[
-                BlockedMaterializedTask(
+                _blocked_task(
                     task_id=record.task.id,
                     reason=REASON_HUMAN_GATE_PENDING,
                     gate_stages=pending_gate_stages,
@@ -365,6 +456,7 @@ def select_ready_materialized_work_item_tasks(
             capacity=capacity,
             limits=limits,
             active_counts=active_counts,
+            parallelization_diagnostics=parallelization_diagnostics,
         )
     spec_freeze_status = repository.get_work_item_plan_spec_freeze_status(work_item_id, plan_id)
 
@@ -388,7 +480,7 @@ def select_ready_materialized_work_item_tasks(
         hints, locks = _task_locks(repository, project_id, task.id, settings)
         if _task_blocked_by_spec_freeze(spec_freeze_status, hints):
             blocked.append(
-                BlockedMaterializedTask(
+                _blocked_task(
                     task_id=task.id,
                     reason=REASON_HUMAN_GATE_PENDING,
                     gate_stages=[SPEC_FREEZE_GATE_MARKER],
@@ -404,7 +496,7 @@ def select_ready_materialized_work_item_tasks(
             and not _task_is_phase06_artifact(hints)
             and not task_workflow_human_gate_always_skipped
         ):
-            blocked.append(BlockedMaterializedTask(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
+            blocked.append(_blocked_task(task_id=task.id, reason=REASON_HUMAN_GATE_REQUIRED))
             continue
         bucket = task_execution_bucket_for_materialized_hints(hints)
         capacity_reason = None
@@ -420,7 +512,7 @@ def select_ready_materialized_work_item_tasks(
             capacity_reason = REASON_PARALLELISM_LIMIT_REACHED
         if capacity_reason is not None:
             deferred_ready_count += 1
-            blocked.append(BlockedMaterializedTask(task_id=task.id, reason=capacity_reason))
+            blocked.append(_blocked_task(task_id=task.id, reason=capacity_reason))
             continue
         active_conflict = _active_lock_conflict(locks, active_resource_locks)
         if active_conflict is not None:
@@ -435,7 +527,7 @@ def select_ready_materialized_work_item_tasks(
                 )
             )
             blocked.append(
-                BlockedMaterializedTask(
+                _blocked_task(
                     task_id=task.id,
                     reason=REASON_RESOURCE_LOCK_CONFLICT,
                     resource_key=resource_key,
@@ -456,7 +548,7 @@ def select_ready_materialized_work_item_tasks(
                 )
             )
             blocked.append(
-                BlockedMaterializedTask(
+                _blocked_task(
                     task_id=task.id,
                     reason=REASON_PREDICTED_RESOURCE_CONFLICT,
                     resource_key=resource_key,
@@ -488,6 +580,7 @@ def select_ready_materialized_work_item_tasks(
         remaining_ready_count=deferred_ready_count,
         limits=limits,
         active_counts=active_counts,
+        parallelization_diagnostics=parallelization_diagnostics,
     )
 
 
@@ -540,6 +633,8 @@ async def start_ready_materialized_work_item_tasks(
             remaining_ready_count=selection.remaining_ready_count,
             limits=selection.limits,
             active_counts=selection.active_counts,
+            selected_task_ids=list(selection.selected_task_ids),
+            parallelization_diagnostics=selection.parallelization_diagnostics,
             dry_run=True,
         )
 
@@ -603,5 +698,7 @@ async def start_ready_materialized_work_item_tasks(
         remaining_ready_count=selection.remaining_ready_count,
         limits=selection.limits,
         active_counts=selection.active_counts,
+        selected_task_ids=list(selection.selected_task_ids),
+        parallelization_diagnostics=selection.parallelization_diagnostics,
         dry_run=False,
     )
