@@ -3330,6 +3330,7 @@ def ui() -> str:
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const DEFAULT_TABLE_PAGE_SIZE = 20;
     const WORK_ITEM_SUBVIEWS = ['overview', 'pipeline', 'plan', 'packages', 'tasks', 'diagnostics'];
+    const MATERIALIZATION_MODES = ['multi_task', 'single_pipeline_task', 'execution_plan'];
     const PARALLELIZATION_MODES = ['conservative', 'balanced', 'maximize_safe'];
     const WORK_ITEM_SUBVIEW_LABELS = {
       overview: 'Overview',
@@ -3407,6 +3408,7 @@ def ui() -> str:
       selectedWorkItemExecutionMap: null,
       selectedWorkItemExecutionRun: null,
       selectedWorkItemDeliveryReport: null,
+      selectedWorkItemMaterializationMode: 'multi_task',
       selectedWorkItemParallelizationMode: localStorage.getItem('workItemParallelizationMode') || 'balanced',
       workItemActionPending: false,
       planningJob: null,
@@ -7860,7 +7862,12 @@ def ui() -> str:
     }
 
     function workItemMaterializationMode() {
-      return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task';
+      const value = document.querySelector('#work-item-materialization-mode')?.value || state.selectedWorkItemMaterializationMode || 'multi_task';
+      return MATERIALIZATION_MODES.includes(value) ? value : 'multi_task';
+    }
+
+    function rememberWorkItemMaterializationMode(mode) {
+      state.selectedWorkItemMaterializationMode = MATERIALIZATION_MODES.includes(mode) ? mode : 'multi_task';
     }
 
     function workItemParallelizationMode() {
@@ -8342,9 +8349,7 @@ def ui() -> str:
               </div>
               <label>物化模式
                 <select id="work-item-materialization-mode" ${planDisabled}>
-                  <option value="multi_task" selected>multi_task</option>
-                  <option value="single_pipeline_task">single_pipeline_task</option>
-                  <option value="execution_plan">execution_plan</option>
+                  ${MATERIALIZATION_MODES.map((mode) => `<option value="${escapeHtml(mode)}" ${mode === state.selectedWorkItemMaterializationMode ? 'selected' : ''}>${escapeHtml(mode)}</option>`).join('')}
                 </select>
               </label>
               <label>并行化策略
@@ -10112,6 +10117,7 @@ def ui() -> str:
       const rejectReason = document.querySelector('#work-item-reject-reason')?.value.trim() || null;
       const materializationMode = workItemMaterializationMode();
       const parallelizationMode = workItemParallelizationMode();
+      rememberWorkItemMaterializationMode(materializationMode);
       clearMessage();
       setWorkItemActionPending(true);
       try {
@@ -10304,6 +10310,9 @@ def ui() -> str:
     function handleWorkItemActionsChange(event) {
       if (event.target.matches('#work-item-materialization-auto-start')) {
         updateWorkItemMaterializationAutoStartFields();
+      }
+      if (event.target.matches('#work-item-materialization-mode')) {
+        rememberWorkItemMaterializationMode(event.target.value);
       }
       if (event.target.matches('#work-item-parallelization-mode')) {
         rememberWorkItemParallelizationMode(event.target.value);
