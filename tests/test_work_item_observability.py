@@ -51,7 +51,8 @@ def test_work_item_observability_maps_plan_steps_to_tasks_and_structure(sqlite_p
         step.id for step in detail.steps
     }
     task_summaries = [entry["task"] for entry in execution_map["entries"] if entry["task"]]
-    assert {task["id"] for task in task_summaries} == set(result.task_ids)
+    plan_step_task_ids = {link.task_id for link in result.links if link.plan_step_id is not None}
+    assert {task["id"] for task in task_summaries} == plan_step_task_ids
     assert all("workflow_run_id" in task for task in task_summaries)
     WorkItemExecutionMapResponse(**execution_map)
     assert all("dependency_summary" in entry for entry in execution_map["entries"])
@@ -130,3 +131,86 @@ def test_work_item_delivery_report_includes_verification_artifacts(sqlite_path):
     WorkItemDeliveryReportResponse(**report)
     assert report["verification_results"][0]["type"] == "VERIFY_RESULT"
     assert report["approvals"]
+
+
+def test_work_item_delivery_report_blocks_on_pending_patch_sets(sqlite_path):
+    repository, _project, work_item, detail, result = _materialized_multi_task_work_item(sqlite_path)
+    repository.create_patch_set(
+        {
+            "id": "patch-observability-pending",
+            "workItemId": work_item.id,
+            "planId": detail.plan.id,
+            "workPackageId": "pkg-observability",
+            "producingTaskId": result.task_ids[0],
+            "baseCommit": "abc123",
+            "status": "pending",
+            "affectedPaths": ["app/services/work_item_observability.py"],
+            "addedTests": [],
+            "verificationCommands": ["pytest"],
+            "verificationResult": {"passed": True},
+            "assumptions": [],
+            "integrationNotes": "Pending integration.",
+            "riskLevel": "medium",
+            "declaredSpecDrift": False,
+        }
+    )
+
+    report = WorkItemObservabilityService(repository).delivery_report(work_item.id)
+
+    assert report is not None
+    assert report["integration"]["deliveryAllowed"] is False
+    assert report["integration"]["blockedReason"] == "pending_integration"
+    assert report["integration"]["blockedLabel"] == "待集成"
+    assert report["integration"]["blockedDetail"]["pendingPatchSetIds"] == ["patch-observability-pending"]
+    WorkItemDeliveryReportResponse(**report)
+
+
+def test_work_item_delivery_allowed_ignores_stale_passed_verification_when_patch_pending(sqlite_path):
+    repository, project, work_item, detail, result = _materialized_multi_task_work_item(sqlite_path)
+    run = repository.start_integration_run(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        workflow_id="integration-stale-verification",
+        status="passed",
+        force_new_attempt=True,
+    )
+    repository.record_integration_full_verification(
+        {
+            "integrationRunId": run.id,
+            "workItemId": work_item.id,
+            "planId": detail.plan.id,
+            "integrationTaskId": run.integration_task_id,
+            "status": "passed",
+            "commands": ["pytest"],
+            "result": {"passed": True},
+            "finalCommit": "def456",
+            "deliveryAllowed": True,
+        }
+    )
+    repository.create_patch_set(
+        {
+            "id": "patch-after-verification",
+            "workItemId": work_item.id,
+            "planId": detail.plan.id,
+            "workPackageId": "pkg-after-verification",
+            "producingTaskId": result.task_ids[0],
+            "baseCommit": "abc123",
+            "status": "pending",
+            "affectedPaths": ["app/api/routes.py"],
+            "addedTests": [],
+            "verificationCommands": ["pytest"],
+            "verificationResult": {"passed": True},
+            "assumptions": [],
+            "integrationNotes": "New patch after verification.",
+            "riskLevel": "medium",
+            "declaredSpecDrift": False,
+        }
+    )
+
+    report = WorkItemObservabilityService(repository).delivery_report(work_item.id)
+
+    assert repository.is_work_item_delivery_allowed(work_item.id, detail.plan.id) is False
+    assert report is not None
+    assert report["integration"]["deliveryAllowed"] is False
+    assert report["integration"]["blockedReason"] == "pending_integration"

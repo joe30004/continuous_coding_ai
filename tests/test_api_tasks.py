@@ -1872,6 +1872,88 @@ def test_work_item_patch_queue_endpoint_returns_patch_sets_and_latest_report(sql
     assert body["latestArbiterReport"]["id"] != old_report.id
 
 
+def test_work_item_integration_status_reports_pending_patch_sets_without_attempts(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Integration Status", "repo_path": "/repo/integration"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Integration status", "description": "Integrate patches"},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
+    repository = TaskRepository(sqlite_path)
+    repository.create_patch_set(
+        {
+            "id": "patch-pending-integration",
+            "workItemId": work_item["id"],
+            "planId": plan_id,
+            "workPackageId": "pkg-integration",
+            "producingTaskId": materialized["task_ids"][0],
+            "baseCommit": "abc123",
+            "status": "pending",
+            "affectedPaths": ["app/api/routes.py"],
+            "addedTests": [],
+            "verificationCommands": ["pytest"],
+            "verificationResult": {"passed": True},
+            "assumptions": [],
+            "integrationNotes": "Pending integration.",
+            "riskLevel": "medium",
+            "declaredSpecDrift": False,
+        }
+    )
+
+    response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/integration/status?plan_id={plan_id}"
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert [patch_set["id"] for patch_set in body["patchSets"]] == ["patch-pending-integration"]
+    assert body["applyAttempts"] == []
+    assert body["integrationRun"] is None
+    assert body["deliveryAllowed"] is False
+    assert body["deliveryBlocker"]["code"] == "pending_integration"
+    assert body["deliveryBlocker"]["label"] == "待集成"
+
+
+def test_work_item_integration_start_records_run(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Integration Start", "repo_path": "/repo/integration"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Integration start", "description": "Start integration"},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize")
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/integration/start",
+        json={"planId": plan_id},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["workflowId"].startswith(f"integration-arbiter-{work_item['id']}-{plan_id}")
+    assert body["status"] == "running"
+    assert temporal.calls
+    run = TaskRepository(sqlite_path).get_latest_integration_run(work_item["id"], plan_id)
+    assert run is not None
+    assert run.workflow_id == body["workflowId"]
+
+
 def test_task_delivery_report_api_returns_latest_report(sqlite_path):
     client = build_client(sqlite_path)
     _project, task = create_project_task(client)

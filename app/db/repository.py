@@ -4208,10 +4208,111 @@ class TaskRepository:
             ).fetchone()
         return _work_item_integration_verification_from_row(row) if row is not None else None
 
+    def get_work_item_integration_delivery_blocker(self, work_item_id: str, plan_id: str) -> dict[str, Any] | None:
+        patch_sets = [
+            patch_set
+            for patch_set in self.list_patch_sets(work_item_id, plan_id)
+            if patch_set.status != PATCH_SET_STATUS_SUPERSEDED
+        ]
+        latest_run = self.get_latest_integration_run(work_item_id, plan_id)
+        latest_verification = self.get_latest_integration_full_verification(work_item_id, plan_id)
+        active_patch_set_ids = [patch_set.id for patch_set in patch_sets]
+
+        def blocker(
+            code: str,
+            label: str,
+            message: str,
+            **extra: Any,
+        ) -> dict[str, Any]:
+            return {
+                "code": code,
+                "label": label,
+                "message": message,
+                "activePatchSetIds": active_patch_set_ids,
+                "latestRunId": latest_run.id if latest_run is not None else None,
+                "latestRunStatus": latest_run.status if latest_run is not None else None,
+                "latestVerificationId": latest_verification.id if latest_verification is not None else None,
+                "latestVerificationStatus": latest_verification.status if latest_verification is not None else None,
+                **extra,
+            }
+
+        if latest_run is not None and latest_run.status in INTEGRATION_RUN_ACTIVE_STATUSES:
+            return blocker(
+                "integration_running",
+                "集成中",
+                "Integration Arbiter is currently applying or verifying PatchSets.",
+            )
+
+        needs_repair_ids = [patch_set.id for patch_set in patch_sets if patch_set.status == PATCH_SET_STATUS_NEEDS_REPAIR]
+        if needs_repair_ids or (latest_run is not None and latest_run.status == INTEGRATION_RUN_STATUS_NEEDS_REPAIR):
+            return blocker(
+                "integration_repair_required",
+                "需修复",
+                "Integration requires repair before delivery can continue.",
+                needsRepairPatchSetIds=needs_repair_ids,
+            )
+
+        rejected_ids = [patch_set.id for patch_set in patch_sets if patch_set.status == PATCH_SET_STATUS_REJECTED]
+        if rejected_ids:
+            return blocker(
+                "integration_rejected",
+                "集成被拒绝",
+                "One or more PatchSets were rejected and must be retried or superseded.",
+                rejectedPatchSetIds=rejected_ids,
+            )
+
+        applying_ids = [patch_set.id for patch_set in patch_sets if patch_set.status == PATCH_SET_STATUS_APPLYING]
+        if applying_ids:
+            return blocker(
+                "integration_running",
+                "集成中",
+                "One or more PatchSets are currently being applied.",
+                applyingPatchSetIds=applying_ids,
+            )
+
+        pending_ids = [patch_set.id for patch_set in patch_sets if patch_set.status == PATCH_SET_STATUS_PENDING]
+        if pending_ids:
+            return blocker(
+                "pending_integration",
+                "待集成",
+                "WorkItem has PatchSets that have not been applied by Integration Arbiter.",
+                pendingPatchSetIds=pending_ids,
+            )
+
+        if latest_run is not None and latest_run.status == INTEGRATION_RUN_STATUS_FAILED:
+            return blocker(
+                "integration_failed",
+                "集成失败",
+                "The latest Integration Arbiter run failed.",
+                error=latest_run.error,
+            )
+
+        if latest_verification is None:
+            return blocker(
+                "full_verification_required",
+                "待全量验证",
+                "Full integration verification has not passed yet.",
+            )
+        if latest_verification.status == FULL_VERIFICATION_STATUS_FAILED:
+            return blocker(
+                "full_verification_failed",
+                "全量验证失败",
+                "Full integration verification failed.",
+                error=latest_verification.error,
+            )
+        if latest_verification.status != FULL_VERIFICATION_STATUS_PASSED or not latest_verification.delivery_allowed:
+            return blocker(
+                "full_verification_required",
+                "待全量验证",
+                "Full integration verification has not passed yet.",
+            )
+        return None
+
     def is_work_item_delivery_allowed(self, work_item_id: str, plan_id: str) -> bool:
         verification = self.get_latest_integration_full_verification(work_item_id, plan_id)
         return bool(
-            verification
+            self.get_work_item_integration_delivery_blocker(work_item_id, plan_id) is None
+            and verification
             and verification.status == FULL_VERIFICATION_STATUS_PASSED
             and verification.delivery_allowed
         )

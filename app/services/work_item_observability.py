@@ -262,11 +262,14 @@ class WorkItemObservabilityService:
             latest_run = self.repository.get_latest_integration_run(work_item_id, plan_id_value)
             latest_verification = self.repository.get_latest_integration_full_verification(work_item_id, plan_id_value)
             delivery_allowed = self.repository.is_work_item_delivery_allowed(work_item_id, plan_id_value)
+            delivery_blocker = self.repository.get_work_item_integration_delivery_blocker(work_item_id, plan_id_value)
             integration = {
                 "latestRun": self._record(latest_run),
                 "fullVerification": self._record(latest_verification),
                 "deliveryAllowed": delivery_allowed,
-                "blockedReason": None if delivery_allowed else "full_verification_required",
+                "blockedReason": delivery_blocker.get("code") if delivery_blocker else None,
+                "blockedLabel": delivery_blocker.get("label") if delivery_blocker else None,
+                "blockedDetail": delivery_blocker,
             }
         return {
             "work_item": self._record(context.work_item),

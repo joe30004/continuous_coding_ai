@@ -3009,6 +3009,9 @@ def ui() -> str:
               <div id="work-item-materialization-preview"></div>
               <div id="work-item-materialized-tasks"></div>
             </div>
+            <div id="work-item-view-integration" class="work-item-subview" hidden>
+              <div id="work-item-integration"></div>
+            </div>
             <div id="work-item-view-diagnostics" class="work-item-subview" hidden>
               <section class="work-item-module work-item-module--soft">
                 <div class="work-item-module-header">
@@ -3346,7 +3349,7 @@ def ui() -> str:
     ];
     const PIPELINE_STAGE_WORKFLOW_IDS = new Set(PIPELINE_STAGE_WORKFLOW_IDS_BY_ORDER);
     const DEFAULT_TABLE_PAGE_SIZE = 20;
-    const WORK_ITEM_SUBVIEWS = ['overview', 'pipeline', 'plan', 'packages', 'tasks', 'diagnostics'];
+    const WORK_ITEM_SUBVIEWS = ['overview', 'pipeline', 'plan', 'packages', 'tasks', 'integration', 'diagnostics'];
     const MATERIALIZATION_MODES = ['multi_task', 'single_pipeline_task', 'execution_plan'];
     const PARALLELIZATION_MODES = ['conservative', 'balanced', 'maximize_safe'];
     const WORK_ITEM_SUBVIEW_LABELS = {
@@ -3355,6 +3358,7 @@ def ui() -> str:
       plan: 'Plan',
       packages: '执行包',
       tasks: '物化任务',
+      integration: '集成',
       diagnostics: 'Diagnostics',
     };
     const state = {
@@ -3424,6 +3428,8 @@ def ui() -> str:
       selectedWorkItemExecutionPlan: null,
       selectedWorkItemExecutionMap: null,
       selectedWorkItemExecutionRun: null,
+      selectedWorkItemPatchQueue: null,
+      selectedWorkItemIntegrationStatus: null,
       selectedWorkItemDeliveryReport: null,
       selectedWorkItemMaterializationMode: 'multi_task',
       selectedWorkItemParallelizationMode: localStorage.getItem('workItemParallelizationMode') || 'balanced',
@@ -8011,6 +8017,8 @@ def ui() -> str:
       state.selectedWorkItemExecutionPlan = null;
       state.selectedWorkItemExecutionMap = null;
       state.selectedWorkItemExecutionRun = null;
+      state.selectedWorkItemPatchQueue = null;
+      state.selectedWorkItemIntegrationStatus = null;
       state.selectedWorkItemDeliveryReport = null;
       state.workItemActionPending = false;
       resetWorkItemPlanGenerationStream();
@@ -8031,6 +8039,7 @@ def ui() -> str:
       renderWorkItemPlanDetail();
       renderWorkItemApprovals();
       renderWorkItemMaterializedTasks();
+      renderWorkItemIntegration();
     }
 
     function renderWorkItemPlanGenerationStream() {
@@ -8190,6 +8199,7 @@ def ui() -> str:
       const materializedTasks = document.querySelector('#work-item-materialized-tasks');
       const structure = document.querySelector('#work-item-plan-structure');
       const executionMap = document.querySelector('#work-item-execution-map');
+      const integration = document.querySelector('#work-item-integration');
       const report = document.querySelector('#work-item-delivery-report');
       if (header) header.innerHTML = `
         <div class="work-item-module-header">
@@ -8219,6 +8229,7 @@ def ui() -> str:
       if (packages) packages.innerHTML = '';
       if (preview) preview.innerHTML = '';
       if (materializedTasks) materializedTasks.innerHTML = '';
+      if (integration) integration.innerHTML = '';
       if (structure) structure.innerHTML = '';
       if (executionMap) executionMap.innerHTML = '';
       if (report) report.innerHTML = '';
@@ -8263,6 +8274,80 @@ def ui() -> str:
       `).join('');
     }
 
+    function workItemIntegrationStatus() {
+      return state.selectedWorkItemIntegrationStatus || {};
+    }
+
+    function workItemIntegrationBlocker() {
+      return workItemIntegrationStatus().deliveryBlocker
+        || state.selectedWorkItemDeliveryReport?.integration?.blockedDetail
+        || null;
+    }
+
+    function workItemIntegrationPatchSets() {
+      return workItemIntegrationStatus().patchSets || [];
+    }
+
+    function workItemIntegrationPendingPatchSets() {
+      return workItemIntegrationPatchSets().filter((patchSet) => ['pending', 'ready_to_apply'].includes(patchSet.status));
+    }
+
+    function isIntegrationRunActive(run) {
+      return ['pending', 'running', 'paused_for_drift', 'verifying'].includes(run?.status);
+    }
+
+    function patchSetLabel(patchSet) {
+      return patchSet.workPackageId || patchSet.work_package_id || patchSet.id || '-';
+    }
+
+    function renderPatchSetCards(patchSets, emptyText = '暂无 PatchSet。') {
+      if (!patchSets.length) return `<p class="muted">${escapeHtml(emptyText)}</p>`;
+      return patchSets.map((patchSet) => {
+        const paths = patchSet.affectedPaths || patchSet.affected_paths || [];
+        return `
+          <article class="artifact stage-card">
+            <div class="row spread">
+              <div>
+                <strong>${escapeHtml(patchSetLabel(patchSet))}</strong>
+                <div class="workflow-table-mono muted">${escapeHtml(patchSet.id)}</div>
+              </div>
+              <span class="badge ${badgeClass(patchSet.status)}">${escapeHtml(patchSet.status || '-')}</span>
+            </div>
+            <div class="detail-grid">
+              <div class="detail-item"><small class="muted">Producing task</small><div class="workflow-table-mono">${escapeHtml(shortId(patchSet.producingTaskId || patchSet.producing_task_id || '-'))}</div></div>
+              <div class="detail-item"><small class="muted">Base commit</small><div class="workflow-table-mono">${escapeHtml(shortId(patchSet.baseCommit || patchSet.base_commit || '-'))}</div></div>
+              <div class="detail-item"><small class="muted">Risk</small><div>${escapeHtml(patchSet.riskLevel || patchSet.risk_level || '-')}</div></div>
+              <div class="detail-item"><small class="muted">Affected paths</small><div>${escapeHtml(paths.length)}</div></div>
+            </div>
+            ${paths.length ? `<div class="work-item-rich-text muted">${renderDisplayText(paths.slice(0, 6).join('\\n'))}</div>` : ''}
+          </article>
+        `;
+      }).join('');
+    }
+
+    function renderIntegrationBlockerCallout({ compact = false } = {}) {
+      const blocker = workItemIntegrationBlocker();
+      if (!blocker) return '';
+      const kind = blocker.code === 'pending_integration' ? 'warn' : (blocker.code === 'integration_running' ? '' : 'bad');
+      return `
+        <div class="callout ${escapeHtml(kind)} stack">
+          <div class="row spread">
+            <div>
+              <strong>${escapeHtml(blocker.label || '集成状态')}</strong>
+              <p class="muted">${escapeHtml(blocker.message || blocker.code || '当前 WorkItem 仍有集成阻塞。')}</p>
+            </div>
+            <span class="badge ${badgeClass(blocker.code)}">${escapeHtml(blocker.code || '-')}</span>
+          </div>
+          ${compact ? `
+            <div class="work-item-action-bar">
+              <a class="button secondary" href="${workItemRouteHash(state.selectedWorkItemId, 'integration')}">查看集成</a>
+              <button type="button" data-work-item-integration-start ${state.workItemActionPending ? 'disabled' : ''}>启动集成 / Apply PatchSet</button>
+            </div>
+          ` : ''}
+        </div>
+      `;
+    }
+
     function renderWorkItemOverview() {
       const overview = state.selectedWorkItemOverview;
       if (!overview) return renderEmptyWorkItemDetail();
@@ -8279,6 +8364,7 @@ def ui() -> str:
           </div>
           <span class="badge ${badgeClass(overview.work_item.status)}">${escapeHtml(overview.work_item.status)}</span>
         </div>
+        ${renderIntegrationBlockerCallout({ compact: true })}
         <div>
           <strong>${escapeHtml(overview.work_item.title)}</strong>
           <div class="work-item-rich-text muted">${renderRichText(overview.work_item.description || '无描述')}</div>
@@ -8307,6 +8393,94 @@ def ui() -> str:
           <a class="button secondary" href="${workItemRouteHash(overview.work_item.id, 'tasks')}">查看物化任务</a>
         </div>
         ${(progress.blocking_reasons || []).length ? `<div class="callout"><strong>Blocking reasons</strong>${renderListItems(progress.blocking_reasons)}</div>` : ''}
+      `;
+    }
+
+    function renderWorkItemIntegration() {
+      const target = document.querySelector('#work-item-integration');
+      if (!target) return;
+      const planId = selectedWorkItemPlanId();
+      const status = workItemIntegrationStatus();
+      const patchQueue = state.selectedWorkItemPatchQueue || {};
+      const patchSets = workItemIntegrationPatchSets();
+      const attempts = status.applyAttempts || [];
+      const run = status.integrationRun || null;
+      const verification = status.fullVerification || null;
+      const blocker = workItemIntegrationBlocker();
+      const pendingPatchSets = workItemIntegrationPendingPatchSets();
+      const activeRun = isIntegrationRunActive(run);
+      const disableStart = !planId || !pendingPatchSets.length || activeRun || state.workItemActionPending;
+      const patchSetCounts = patchSets.reduce((counts, patchSet) => {
+        const key = patchSet.status || 'unknown';
+        counts[key] = (counts[key] || 0) + 1;
+        return counts;
+      }, {});
+      target.innerHTML = `
+        <section class="work-item-module work-item-module--soft">
+          <div class="work-item-module-header">
+            <div>
+              <span class="work-item-module-kicker">Integration</span>
+              <h3>PatchSet 集成 / Integration Arbiter</h3>
+              <p class="muted">将隔离 worktree 产出的 PatchSet 应用到目标仓库，并在全量验证通过后允许交付。</p>
+            </div>
+            <div class="row">
+              <span class="badge ${badgeClass(status.deliveryAllowed ? 'ok' : blocker?.code || 'pending')}">${status.deliveryAllowed ? '可交付' : escapeHtml(blocker?.label || '未交付')}</span>
+              <span class="badge neutral">${escapeHtml(patchSets.length)} PatchSet</span>
+            </div>
+          </div>
+          ${renderIntegrationBlockerCallout()}
+          <div class="work-item-action-bar">
+            <button type="button" data-work-item-integration-start ${disableStart ? 'disabled' : ''}>启动集成 / Apply PatchSet</button>
+            <button type="button" class="secondary" data-work-item-integration-force ${(!planId || state.workItemActionPending) ? 'disabled' : ''}>强制重新集成</button>
+            <a class="button secondary" href="${workItemRouteHash(state.selectedWorkItemId, 'diagnostics')}">查看诊断</a>
+          </div>
+          <div class="summary-grid">
+            <article class="panel summary-card"><span class="muted">Pending</span><strong>${escapeHtml(pendingPatchSets.length)}</strong><small class="muted">待 Integration Arbiter 应用</small></article>
+            <article class="panel summary-card"><span class="muted">Applied</span><strong>${escapeHtml(patchSetCounts.applied || 0)}</strong><small class="muted">已应用 PatchSet</small></article>
+            <article class="panel summary-card"><span class="muted">Apply attempts</span><strong>${escapeHtml(attempts.length)}</strong><small class="muted">应用尝试记录</small></article>
+            <article class="panel summary-card"><span class="muted">Verification</span><strong>${escapeHtml(verification?.status || '-')}</strong><small class="muted">deliveryAllowed=${escapeHtml(status.deliveryAllowed || false)}</small></article>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Latest run</small><div class="workflow-table-mono">${escapeHtml(run?.id || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Run status</small><div><span class="badge ${badgeClass(run?.status)}">${escapeHtml(run?.status || '-')}</span></div></div>
+            <div class="detail-item"><small class="muted">Attempt</small><div>${escapeHtml(run?.attempt || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Current PatchSet</small><div class="workflow-table-mono">${escapeHtml(shortId(run?.currentPatchSetId || '-'))}</div></div>
+          </div>
+          <details open>
+            <summary>PatchSet 队列</summary>
+            <div class="detail-grid">
+              <div class="detail-item"><small class="muted">Queue source</small><div>${escapeHtml(patchQueue.source || '-')}</div></div>
+              <div class="detail-item"><small class="muted">Ready to apply</small><div>${escapeHtml((patchQueue.readyToApply || []).length)}</div></div>
+              <div class="detail-item"><small class="muted">Pending/Applying</small><div>${escapeHtml((patchQueue.pending || []).length)}</div></div>
+              <div class="detail-item"><small class="muted">Needs repair</small><div>${escapeHtml((patchQueue.needsRepair || []).length)}</div></div>
+            </div>
+            <div class="artifact-list">${renderPatchSetCards(patchSets)}</div>
+          </details>
+          <details>
+            <summary>Apply attempts / 应用尝试</summary>
+            <div class="artifact-list">
+              ${attempts.length ? attempts.map((attempt) => `
+                <article class="artifact stage-card">
+                  <div class="row spread">
+                    <strong>${escapeHtml(attempt.patchSetId || attempt.patch_set_id || '-')}</strong>
+                    <span class="badge ${badgeClass(attempt.status)}">${escapeHtml(attempt.status || '-')}</span>
+                  </div>
+                  <div class="detail-grid">
+                    <div class="detail-item"><small class="muted">Before</small><div class="workflow-table-mono">${escapeHtml(shortId(attempt.targetCommitBefore || '-'))}</div></div>
+                    <div class="detail-item"><small class="muted">After</small><div class="workflow-table-mono">${escapeHtml(shortId(attempt.targetCommitAfter || '-'))}</div></div>
+                    <div class="detail-item"><small class="muted">Conflicts</small><div>${escapeHtml((attempt.conflictFiles || []).length)}</div></div>
+                    <div class="detail-item"><small class="muted">Created</small><div>${escapeHtml(formatDateTime(attempt.createdAt || attempt.created_at))}</div></div>
+                  </div>
+                  ${attempt.error ? `<pre class="log-content">${escapeHtml(formatPayload(attempt.error))}</pre>` : ''}
+                </article>
+              `).join('') : '<p class="muted">暂无 apply attempt；PatchSet 还没有进入真实集成应用流程。</p>'}
+            </div>
+          </details>
+          <details>
+            <summary>Raw integration status</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(status))}</pre>
+          </details>
+        </section>
       `;
     }
 
@@ -9817,6 +9991,8 @@ def ui() -> str:
       } else if (state.selectedWorkItemSubview === 'tasks') {
         renderWorkItemMaterializationPreview();
         renderWorkItemMaterializedTasks();
+      } else if (state.selectedWorkItemSubview === 'integration') {
+        renderWorkItemIntegration();
       } else if (state.selectedWorkItemSubview === 'diagnostics') {
         renderWorkItemStructure();
         renderWorkItemExecutionMap();
@@ -9867,24 +10043,30 @@ def ui() -> str:
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
-        const [detail, approvals, structure, executionPlan, executionRun] = await Promise.all([
+        const [detail, approvals, structure, executionPlan, executionRun, patchQueue, integrationStatus] = await Promise.all([
           api(`${base}/plans/${encodedPlanId}`),
           api(`${base}/plans/${encodedPlanId}/approvals`),
           api(`${base}/plans/${encodedPlanId}/structure`),
           optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`),
           optionalApi(`${base}/plans/${encodedPlanId}/execution/status`),
+          optionalApi(`${base}/patch-queue?plan_id=${encodedPlanId}`),
+          optionalApi(`${base}/integration/status?plan_id=${encodedPlanId}`),
         ]);
         state.selectedWorkItemPlanDetail = detail;
         state.selectedWorkItemApprovals = approvals;
         state.selectedWorkItemStructure = structure;
         state.selectedWorkItemExecutionPlan = executionPlan;
         state.selectedWorkItemExecutionRun = executionRun;
+        state.selectedWorkItemPatchQueue = patchQueue;
+        state.selectedWorkItemIntegrationStatus = integrationStatus;
       } else {
         state.selectedWorkItemPlanDetail = null;
         state.selectedWorkItemApprovals = [];
         state.selectedWorkItemStructure = null;
         state.selectedWorkItemExecutionPlan = null;
         state.selectedWorkItemExecutionRun = null;
+        state.selectedWorkItemPatchQueue = null;
+        state.selectedWorkItemIntegrationStatus = null;
       }
       const executionMapPath = planId ? `${base}/execution-map?plan_id=${encodeURIComponent(planId)}` : `${base}/execution-map`;
       state.selectedWorkItemExecutionMap = await optionalApi(executionMapPath);
@@ -10337,6 +10519,46 @@ def ui() -> str:
       event.preventDefault();
       event.stopPropagation();
       submitWorkItemPlanClarifications();
+    }
+
+    async function startSelectedWorkItemIntegration({ forceRestart = false } = {}) {
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已生成 Plan 的 WorkItem。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        const run = await api(`${base}/integration/start`, {
+          method: 'POST',
+          body: JSON.stringify({ planId, forceRestart }),
+        });
+        showMessage(`Integration Arbiter 已启动：${run.workflowId || run.workflow_id || run.id}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`启动集成失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    function handleWorkItemIntegrationClick(event) {
+      const startButton = event.target.closest('[data-work-item-integration-start]');
+      if (startButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        startSelectedWorkItemIntegration({ forceRestart: false });
+        return;
+      }
+      const forceButton = event.target.closest('[data-work-item-integration-force]');
+      if (forceButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (!window.confirm('确认要强制重新启动 Integration Arbiter 吗？已有活动集成可能会被新 attempt 替代。')) return;
+        startSelectedWorkItemIntegration({ forceRestart: true });
+      }
     }
 
     function handleWorkItemActionsClick(event) {
@@ -12847,6 +13069,8 @@ def ui() -> str:
       bindRequired('#work-item-plan-detail', 'click', handleWorkItemPlanDetailClick);
       bindRequired('#work-item-plan-approvals', 'click', handleWorkItemApprovalsClick);
       bindRequired('#work-item-materialized-tasks', 'click', handleWorkItemMaterializedTasksClick);
+      bindRequired('#work-item-integration', 'click', handleWorkItemIntegrationClick);
+      bindRequired('#work-item-overview', 'click', handleWorkItemIntegrationClick);
       bindRequired('#refresh-work-items-button', 'click', () => loadWorkItems());
       bindRequired('#task-template-execution-mode', 'change', renderTaskTemplateExecutionMode);
       bindRequired('#close-workflow-group-dialog', 'click', closeWorkflowGroupDialog);
@@ -13722,6 +13946,7 @@ def get_project_work_item_integration_status(
     run = repository.get_latest_integration_run(work_item_id, resolved_plan_id)
     verification = repository.get_latest_integration_full_verification(work_item_id, resolved_plan_id)
     repairs = repository.list_repair_work_packages(work_item_id, resolved_plan_id)
+    delivery_blocker = repository.get_work_item_integration_delivery_blocker(work_item_id, resolved_plan_id)
     active_locks = [
         lock
         for lock in repository.list_active_resource_locks(project_id=project_id)
@@ -13736,6 +13961,7 @@ def get_project_work_item_integration_status(
         repairWorkPackages=[to_repair_work_package_response(repair) for repair in repairs],
         fullVerification=to_full_verification_response(verification) if verification else None,
         deliveryAllowed=repository.is_work_item_delivery_allowed(work_item_id, resolved_plan_id),
+        deliveryBlocker=delivery_blocker,
         activeLocks=[to_resource_lock_response(lock) for lock in active_locks],
     )
 

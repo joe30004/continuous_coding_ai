@@ -381,6 +381,7 @@ class IntegrationStatusResponse(BaseModel):
     repair_work_packages: list[RepairWorkPackageResponse] = Field(default_factory=list, alias="repairWorkPackages")
     full_verification: FullVerificationResponse | None = Field(default=None, alias="fullVerification")
     delivery_allowed: bool = Field(default=False, alias="deliveryAllowed")
+    delivery_blocker: dict[str, Any] | None = Field(default=None, alias="deliveryBlocker")
     active_locks: list[ResourceLockResponse] = Field(default_factory=list, alias="activeLocks")
 
 
