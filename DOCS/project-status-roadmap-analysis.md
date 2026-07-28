@@ -1,5 +1,9 @@
 # 项目现状与路线图分析
 
+> **状态：historical-snapshot（2026-07-28 标注）**
+>
+> 本文记录的是早期 Long-running Task Manager MVP 时期的能力快照。当前项目已经演进为 WorkItem planning and execution orchestration platform；当前事实请优先查看 `README.md`、`DOCS/current-architecture-overview.md` 和 `DOCS/tasks/README.md`。
+
 本文记录当前 Long-running Task Manager MVP 已经完成的能力、仍然存在的缺口，以及从当前原型继续演进的推荐路线。
 
 ## 当前实现快照

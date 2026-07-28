@@ -1,5 +1,9 @@
 # Stage 1：需求分析与需求确认技术实现文档
 
+> **状态：historical-snapshot（2026-07-28 标注）**
+>
+> 本文属于早期 HUMAN_GATE 端到端阶段设计，不代表当前完整实现状态。当前 human gate 能力已演进到统一策略、approval API 和 TaskWorkflow signal 机制；请以 `DOCS/tasks/unified-human-gate-policy.md` 和 `DOCS/tasks/README.md` 为准。
+
 本文是 `HUMAN_GATE` 端到端交付链路的第一阶段技术实现文档，聚焦：
 
 ```text

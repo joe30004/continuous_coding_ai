@@ -1,5 +1,9 @@
 # 内置节点与 YAML 配置化工作流平台方案
 
+> **状态：historical-snapshot / partial（2026-07-28 标注）**
+>
+> 本文是从硬编码任务图演进到 YAML 配置化工作流平台的早期方案。当前代码已经部分落地 workflow definitions、built-in nodes、runtime limits 和 API/UI 原型，但项目主定位已经扩展为 WorkItem planning and execution orchestration platform。当前事实请以 `README.md` 和 `DOCS/current-architecture-overview.md` 为准。
+
 本文记录将当前项目从“硬编码任务图”演进为“内置通用节点 + YAML 工作流配置 + 界面编排”的平台化方案。
 
 核心目标：

@@ -1,5 +1,9 @@
 # Requirement Planning
 
+> **Status: partially outdated / boundary note (marked 2026-07-28)**
+>
+> This README originally described the Phase 00 package boundary when the package had no planning business logic. The boundary remains valid, but the package now contains implemented planning core, agent runtime contracts, Claude CLI adapter code, execution plan compiler, parallelization optimizer, diagnostics, and policy helpers. Treat the "Future" wording below as historical; use `DOCS/current-architecture-overview.md` and `DOCS/tasks/README.md` for current status.
+
 This package reserves the independent requirement-planning module boundary defined by:
 
 - `DOCS/tasks/requirement-planning-phase-00-architecture-boundary.md`

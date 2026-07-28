@@ -1,5 +1,9 @@
 # HUMAN_GATE Workflow 人工审核设计方案
 
+> **状态：historical-snapshot / partial（2026-07-28 标注）**
+>
+> 本文是通用 `HUMAN_GATE` 的早期设计。当前系统已部分落地 task workflow gate、approval_requests、human gate policy 和审批 API；当前状态请以 `DOCS/current-architecture-overview.md`、`DOCS/tasks/README.md` 和 `DOCS/tasks/unified-human-gate-policy.md` 为准。
+
 本文记录将“需求分析人工确认”升级为通用 `HUMAN_GATE` 能力的设计方案。
 
 核心结论：

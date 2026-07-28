@@ -1,5 +1,9 @@
 # 任务分层、阶段划分与拆分模型
 
+> **状态：historical-snapshot / foundational（2026-07-28 标注）**
+>
+> 本文记录早期任务分层和拆分模型。许多概念已经演进为 WorkItemPlan、ExecutionPlan、WorkPackage、Materialized Task DAG、Execution Run、Resource Lock、Human Gate 和 Integration Arbiter；当前模型请以 `DOCS/current-architecture-overview.md` 为准。
+
 本文整理关于本项目任务体系的设计讨论，重点回答：用户输入的粗略任务是否需要前置拆分、拆分后的内容存在哪里、现有 `Task` 应该承担什么语义、任务大小如何判断，以及不同大小任务应采用什么拆分深度。
 
 ## 1. 背景与核心结论

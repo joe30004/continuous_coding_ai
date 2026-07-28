@@ -1,5 +1,9 @@
 # WorkItem 不限流、Task 执行限流改造方案
 
+> **状态：superseded / partial（2026-07-28 标注）**
+>
+> 本文的核心语义已被 materialized DAG scheduler、runtime limits、capacity gate 和 resource-aware 调度吸收。后续并发控制请以 `DOCS/current-architecture-overview.md` 与 `project-hardening-phase-03-resource-lock-control-plane.md` 为准。
+
 ## 背景
 
 当前系统已经支持把一个 WorkItem 的执行计划物化为多个 Task，并通过 materialized DAG scheduler 启动 ready tasks。现有并行控制主要分散在三处：
