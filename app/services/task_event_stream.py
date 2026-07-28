@@ -6,7 +6,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
-from app.db.repository import EventRecord, TASK_TERMINAL_STATUSES, TaskRepository
+from app.db.repository import TASK_TERMINAL_STATUSES, EventRecord, TaskRepository
 
 
 class TaskEventStreamService:

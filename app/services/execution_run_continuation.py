@@ -22,7 +22,10 @@ from app.db.repository import (
     TaskRepository,
     WorkItemPlanExecutionRunRecord,
 )
-from app.services.materialized_dag_scheduler import StartMaterializedPlanResult, start_ready_materialized_work_item_tasks
+from app.services.materialized_dag_scheduler import (
+    StartMaterializedPlanResult,
+    start_ready_materialized_work_item_tasks,
+)
 
 
 @dataclass(frozen=True)

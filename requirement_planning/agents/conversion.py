@@ -70,7 +70,6 @@ _ALIASES = {
     "worktreeRequired": "worktree_required",
     "branchRecommended": "branch_recommended",
     "taskSplit": "task_split",
-    "requiresHumanReview": "requires_human_review",
     "maxParallelTasks": "max_parallel_tasks",
     "requiredCapabilities": "required_capabilities",
     "requiredCapability": "capability",

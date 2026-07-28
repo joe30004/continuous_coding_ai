@@ -73,7 +73,7 @@ class TaskWorkflow:
                     lambda approval_request_id=approval_request_id: approval_request_id in self._human_gate_decisions,
                     timeout=interval,
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 await self._heartbeat_locks(task_id, plan, "human_gate_wait")
         return self._human_gate_decisions.pop(approval_request_id)
 

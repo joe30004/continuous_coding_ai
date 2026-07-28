@@ -2,6 +2,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from app.platform_nodes.agent_backends import AgentBackendConfig
 from app.workflows.isolation import normalize_declared_paths
 
 CapabilityName = Literal[
@@ -21,8 +22,6 @@ WorkflowTaskType = Literal[
     "deployment",
     "pipeline",
 ]
-
-from app.platform_nodes.agent_backends import AgentBackendConfig
 
 
 class WorkflowMetadata(BaseModel):

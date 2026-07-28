@@ -81,10 +81,17 @@ def test_work_item_observability_maps_plan_steps_to_tasks_and_structure(sqlite_p
 def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
     repository, _project, work_item, detail, result = _materialized_multi_task_work_item(sqlite_path)
     service = WorkItemObservabilityService(repository)
-    repository.update_task_status(result.task_ids[0], TASK_STATUS_SUCCEEDED)
-    repository.update_task_status(result.task_ids[1], TASK_STATUS_FAILED)
-    if len(result.task_ids) > 2:
-        repository.update_task_status(result.task_ids[2], TASK_STATUS_RUNNING)
+    task_id_by_step_id = {
+        link.plan_step_id: link.task_id
+        for link in result.links
+        if link.plan_step_id is not None
+    }
+    completed_task_id = task_id_by_step_id[detail.steps[0].id]
+    failed_task_id = task_id_by_step_id[detail.steps[1].id]
+    running_task_id = task_id_by_step_id[detail.steps[2].id]
+    repository.update_task_status(completed_task_id, TASK_STATUS_SUCCEEDED)
+    repository.update_task_status(failed_task_id, TASK_STATUS_FAILED)
+    repository.update_task_status(running_task_id, TASK_STATUS_RUNNING)
 
     overview = service.overview(work_item.id)
 
@@ -92,7 +99,7 @@ def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
     assert overview["progress"]["total_steps"] == len(detail.steps)
     assert overview["progress"]["completed_steps"] == 1
     assert overview["progress"]["failed_steps"] == 1
-    assert overview["failed_tasks"][0]["id"] == result.task_ids[1]
+    assert overview["failed_tasks"][0]["id"] == failed_task_id
     assert "workflow_run_id" in overview["failed_tasks"][0]
     WorkItemOverviewResponse(**overview)
     assert overview["next_action"] == "retry_failed_task"
@@ -101,7 +108,7 @@ def test_work_item_progress_scheduling_and_recovery_actions(sqlite_path):
     assert overview["parallelization"] is not None
     assert overview["parallelization"]["diagnostics"] == expected_diagnostics
     assert isinstance(overview["parallelization"]["suggestions"], list)
-    assert result.task_ids[1] == overview["recovery_actions"][0]["target_id"]
+    assert failed_task_id == overview["recovery_actions"][0]["target_id"]
     assert overview["recovery_actions"][0]["enabled"] is True
 
 

@@ -1,7 +1,7 @@
+import time
 from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime, timezone
-import time
+from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from requirement_planning.agents import (
@@ -36,7 +36,12 @@ from requirement_planning.agents.schemas import (
     PLAN_REVIEW_SCHEMA,
     REQUIREMENT_ANALYSIS_SCHEMA,
 )
-from requirement_planning.agents.sensitive import canonical_json, redacted_summary, sha256_json, sha256_text
+from requirement_planning.agents.sensitive import (
+    canonical_json,
+    redacted_summary,
+    sha256_json,
+    sha256_text,
+)
 from requirement_planning.core import (
     AgentPlanMetadata,
     ComplexityAssessment,
@@ -55,7 +60,7 @@ PROMPT_TEMPLATE_VERSION = "phase05.v2"
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _permission_mode(command: tuple[str, ...]) -> str | None:

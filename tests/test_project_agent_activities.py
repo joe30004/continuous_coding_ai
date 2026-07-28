@@ -14,6 +14,7 @@ from app.db.repository import (
     RESOURCE_LOCK_EXCLUSIVE,
     TaskRepository,
 )
+from app.platform_nodes.runtime_limits import default_runtime_limits
 from app.temporal_app import project_agent_activities as activities
 
 
@@ -363,6 +364,9 @@ async def test_resource_aware_scheduler_caps_code_items(sqlite_path, monkeypatch
     )
     run = repository.create_project_agent_run(project_agent_id=agent.id, trigger_type="signal", trigger_id="wake-1")
     patch_activity_repository(monkeypatch, sqlite_path)
+    # This test verifies the code bucket cap at 1 and must not depend on a
+    # developer-local runtime_limits.yaml that may intentionally raise it.
+    monkeypatch.setattr(activities, "resolve_runtime_limits", default_runtime_limits)
 
     runnable = await activities.select_runnable_project_backlog(agent.id, run.id, limit=3)
 

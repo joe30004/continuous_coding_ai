@@ -39,7 +39,6 @@ from app.db.repository import (
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
-    WORK_ITEM_PLAN_STATUS_MATERIALIZED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
     WORK_ITEM_PLAN_STATUS_SUPERSEDED,
@@ -784,7 +783,7 @@ def test_repository_parallelization_policy_recommends_execution_plan_for_large_p
     work_item = repository.create_work_item(project_id=project.id, title="Large parallel plan")
     runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
     detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
-    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
     for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
         if record.approval_status == "PENDING":
             repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
@@ -1321,7 +1320,7 @@ def test_repository_parallelization_policy_requires_patch_queue_artifact_mode(sq
     work_item = repository.create_work_item(project_id=project.id, title="XL high-risk parallel change")
     runtime = MockAgentRuntime(complexity=_complexity("XL"), plan=_concrete_work_item_plan(_complexity("XL")))
     detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
-    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
     for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
         if record.approval_status == "PENDING":
             repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")

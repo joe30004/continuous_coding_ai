@@ -93,13 +93,12 @@ spec:
         effort: high
 
     - id: verify_in_worktree
-      uses: builtin:run_tests
+      uses: builtin:run_verify
       phase: implement
       needs: [implement_in_worktree]
       with:
         cwd: "{{ artifacts.create_worktree.worktree_path }}"
         timeout_seconds: 600
-        allow_no_tests: true
 
     - id: review
       uses: builtin:agent_review

@@ -9,12 +9,12 @@ from requirement_planning.core import (
     RequirementInput,
     analyze_requirement,
     apply_human_gate_policy,
-    default_planning_policy,
-    normalize_plan,
     apply_prediction_hints_to_plan,
     build_rule_prediction_bundle,
+    default_planning_policy,
     generate_rule_plan,
     merge_prediction_bundles,
+    normalize_plan,
     normalize_requirement,
     plan_requirement_rule_only,
     reconcile_complexity,
@@ -166,21 +166,21 @@ def _complexity_metadata(
 ) -> dict[str, object]:
     metadata: dict[str, object] = {
         "complexity_source": source,
-        "rule_complexity_size": getattr(rule_complexity, "size"),
-        "rule_complexity_score": getattr(rule_complexity, "score"),
+        "rule_complexity_size": rule_complexity.size,
+        "rule_complexity_score": rule_complexity.score,
     }
     if agent_complexity is not None:
         metadata.update(
             {
-                "agent_complexity_size": getattr(agent_complexity, "size"),
-                "agent_complexity_score": getattr(agent_complexity, "score"),
+                "agent_complexity_size": agent_complexity.size,
+                "agent_complexity_score": agent_complexity.score,
             }
         )
     if final_complexity is not None:
         metadata.update(
             {
-                "final_complexity_size": getattr(final_complexity, "size"),
-                "final_complexity_score": getattr(final_complexity, "score"),
+                "final_complexity_size": final_complexity.size,
+                "final_complexity_score": final_complexity.score,
                 "complexity_reconciled": True,
             }
         )

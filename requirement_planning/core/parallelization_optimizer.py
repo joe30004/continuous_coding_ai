@@ -123,7 +123,6 @@ def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
     explicit_owned = "ownedPaths" in metadata or "owned_paths" in metadata
     explicit_read_only = "readOnlyPaths" in metadata or "read_only_paths" in metadata
     explicit_integration_only = "integrationOnlyPaths" in metadata or "integration_only_paths" in metadata
-    explicit_must_not_modify = "mustNotModify" in metadata or "must_not_modify" in metadata
 
     read_only_paths = _metadata_paths(metadata, "readOnlyPaths", "read_only_paths")
     integration_only_paths = _metadata_paths(metadata, "integrationOnlyPaths", "integration_only_paths")

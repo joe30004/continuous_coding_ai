@@ -1,14 +1,19 @@
 from __future__ import annotations
 
-from collections import defaultdict, deque
-from dataclasses import replace
 import json
-from typing import Any, Iterable, cast
+from collections import defaultdict, deque
+from collections.abc import Iterable
+from dataclasses import replace
+from typing import Any, cast
 
-from .predictions import AUTOMATION_IMPACT_HINTS_KEY
 from .parallelization_diagnostics import build_parallelization_diagnostics
-from .parallelization_optimizer import infer_package_ownership, normalize_manifest_ownership, optimize_execution_plan_parallelism
+from .parallelization_optimizer import (
+    infer_package_ownership,
+    normalize_manifest_ownership,
+    optimize_execution_plan_parallelism,
+)
 from .planning_policy import default_planning_policy
+from .predictions import AUTOMATION_IMPACT_HINTS_KEY
 from .types import (
     AcceptanceTestSkeletonDraft,
     ConflictSeverity,

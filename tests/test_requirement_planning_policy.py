@@ -1,4 +1,9 @@
-from requirement_planning.core import ComplexityAssessment, RequirementAnalysis, default_planning_policy, select_strategy
+from requirement_planning.core import (
+    ComplexityAssessment,
+    RequirementAnalysis,
+    default_planning_policy,
+    select_strategy,
+)
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
 
 

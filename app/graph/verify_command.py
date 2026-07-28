@@ -84,6 +84,13 @@ def run_verification_command(
             cwd=working_directory,
             stderr="Verification command is empty",
         )
+    if os.environ.get(VERIFY_ACTIVE_ENV) == "1":
+        return _failed_payload(
+            command=command_text,
+            argv=argv,
+            cwd=working_directory,
+            stderr=f"Verification command refused recursive execution because {VERIFY_ACTIVE_ENV} is already set.",
+        )
 
     started = perf_counter()
     env = {**os.environ, VERIFY_ACTIVE_ENV: "1"}

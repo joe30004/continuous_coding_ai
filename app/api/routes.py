@@ -65,8 +65,6 @@ from app.api.schemas import (
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
-    ReparallelizeWorkItemPlanRequest,
-    ReparallelizeWorkItemPlanResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -75,6 +73,8 @@ from app.api.schemas import (
     RejectWorkItemPlanRequest,
     RepairWorkPackageResponse,
     RepairWorkPackageRetryRequest,
+    ReparallelizeWorkItemPlanRequest,
+    ReparallelizeWorkItemPlanResponse,
     ResourceLockResponse,
     RunSchedulerRequest,
     RunSchedulerResponse,
@@ -200,6 +200,7 @@ from app.services.project_agent_starter import (
     ensure_project_agent_workflow,
     signal_project_agent_workflow,
 )
+from app.services.task_event_stream import TaskEventStreamService
 from app.services.task_starter import (
     TaskStartConflictError,
     TaskStartNotFoundError,
@@ -210,7 +211,6 @@ from app.services.task_template_runner import (
     TEMPLATE_TASK_START_RETRY_LATER,
     create_and_start_task_from_template,
 )
-from app.services.task_event_stream import TaskEventStreamService
 from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client

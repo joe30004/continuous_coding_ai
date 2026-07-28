@@ -1,6 +1,6 @@
 import sys
 
-from app.graph.verify_command import command_to_argv, run_verification_command
+from app.graph.verify_command import VERIFY_ACTIVE_ENV, command_to_argv, run_verification_command
 
 
 def test_command_to_argv_uses_current_python_executable():
@@ -74,3 +74,13 @@ def test_run_verification_command_reports_timeout():
     assert result["passed"] is False
     assert result["exit_code"] is None
     assert result["timed_out"] is True
+
+
+def test_run_verification_command_rejects_recursive_execution(monkeypatch):
+    monkeypatch.setenv(VERIFY_ACTIVE_ENV, "1")
+
+    result = run_verification_command("python -m pytest", timeout_seconds=5)
+
+    assert result["passed"] is False
+    assert result["exit_code"] is None
+    assert VERIFY_ACTIVE_ENV in result["stderr"]

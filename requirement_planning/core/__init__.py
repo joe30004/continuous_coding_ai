@@ -34,21 +34,24 @@ from .planning_policy import default_planning_policy, strategy_for_size
 from .predictions import (
     AUTOMATION_IMPACT_HINTS_KEY,
     AutomationPredictionBundle,
+    apply_prediction_hints_to_plan,
     build_rule_prediction_bundle,
     merge_prediction_bundles,
-    apply_prediction_hints_to_plan,
 )
 from .requirement_normalizer import RequirementNormalizationError, normalize_requirement
 from .rule_analyzer import analyze_requirement
 from .rule_plan_generator import generate_rule_plan
 from .strategy_selector import select_strategy
 from .types import (
+    HUMAN_GATE_STAGES,
     AcceptanceTestSkeletonDraft,
     AgentPlanMetadata,
     ComplexityAssessment,
     ComplexityDimension,
     ComplexityPolicy,
     ConflictSeverity,
+    DecompositionStrategy,
+    DeliveryPhaseDraft,
     DependencyHardness,
     ExecutionDependencyType,
     ExecutionPlanConflictEdge,
@@ -57,19 +60,13 @@ from .types import (
     ExecutionPlanIntegrationDraft,
     ExecutionPlanStrategy,
     ExecutionWaveDraft,
-    HUMAN_GATE_STAGES,
-    WorkPackageDraft,
-    WorkPackageIsolationMode,
-    WorkPackageRole,
-    DecompositionStrategy,
-    DeliveryPhaseDraft,
     FinalPlan,
     HumanGateDraft,
     HumanGateStage,
+    ParallelizationMode,
     PlanDecomposition,
     PlanDraft,
     PlanningContext,
-    ParallelizationMode,
     PlanningPolicy,
     PlanStepDraft,
     ProcessPhaseDraft,
@@ -82,6 +79,9 @@ from .types import (
     SpecFreezePolicyDecision,
     ValidationIssue,
     ValidationResult,
+    WorkPackageDraft,
+    WorkPackageIsolationMode,
+    WorkPackageRole,
 )
 
 __all__ = [

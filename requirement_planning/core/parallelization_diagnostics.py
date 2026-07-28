@@ -3,7 +3,12 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from typing import Any
 
-from .types import ExecutionPlanConflictEdge, ExecutionPlanDependencyEdge, ExecutionWaveDraft, WorkPackageDraft
+from .types import (
+    ExecutionPlanConflictEdge,
+    ExecutionPlanDependencyEdge,
+    ExecutionWaveDraft,
+    WorkPackageDraft,
+)
 
 
 def build_parallelization_diagnostics(

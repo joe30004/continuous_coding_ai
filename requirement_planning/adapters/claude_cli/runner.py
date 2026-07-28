@@ -1,7 +1,7 @@
 import subprocess
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 
@@ -25,7 +25,7 @@ class ClaudeCliRunResult:
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _candidate_commands(command: tuple[str, ...]) -> list[tuple[str, ...]]:

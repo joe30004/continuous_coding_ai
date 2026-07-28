@@ -7,10 +7,14 @@ from pydantic import ValidationError
 
 from app.config import Settings
 from app.graph.task_graph import GraphCallbacks
-from app.platform_nodes.agent_backends import base, local_cli, registry as backend_registry
+from app.platform_nodes.agent_backends import base, local_cli
 from app.platform_nodes.agent_backends import profiles as backend_profiles
+from app.platform_nodes.agent_backends import registry as backend_registry
 from app.platform_nodes.agent_backends.anthropic_sdk import AnthropicSdkBackend
-from app.platform_nodes.agent_backends.config import AnthropicSdkBackendConfig, LocalCliBackendConfig
+from app.platform_nodes.agent_backends.config import (
+    AnthropicSdkBackendConfig,
+    LocalCliBackendConfig,
+)
 from app.platform_nodes.agent_backends.profiles import resolve_local_cli_backend_config
 from app.platform_nodes.builtins import agent, generic
 from app.platform_nodes.registry import EmptyNodeConfig, NodeRegistry
