@@ -338,6 +338,8 @@ class WorkItemPlanExecutionWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
 
+        batch_index = 0
+
         while True:
             if self._cancel_requested:
                 return await workflow.execute_activity(
@@ -394,6 +396,61 @@ class WorkItemPlanExecutionWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
             execution = child_results[-1].get("execution") if child_results else execution
+            integration_workflow_id = f"{workflow_id}-integration-batch-{batch_index}"
+            integration_options = {
+                "scope": "work_item_plan_batch",
+                "producing_task_ids": selected,
+                "require_patch_sets_for_task_ids": True,
+                "mark_work_item_completed": False,
+                "persist_integration_state": True,
+                "batch_index": batch_index,
+                "parent_workflow_id": workflow_id,
+                "workflow_id": integration_workflow_id,
+                "force_new_attempt": True,
+            }
+            try:
+                integration_handle = await workflow.start_child_workflow(
+                    IntegrationArbiterWorkflow.run,
+                    args=[project_id, work_item_id, plan_id, integration_options],
+                    id=integration_workflow_id,
+                )
+                integration_result = await integration_handle
+            except Exception as integration_exc:
+                return await workflow.execute_activity(
+                    "fail_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "batch integration failed", "batch_index": batch_index, "selected_task_ids": selected, "error": str(integration_exc)}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            if not isinstance(integration_result, dict):
+                return await workflow.execute_activity(
+                    "fail_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "batch integration returned malformed result", "batch_index": batch_index, "selected_task_ids": selected, "integration_result": integration_result}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            integration_status = integration_result.get("normalized_status") or integration_result.get("status")
+            integration_error = integration_result.get("error")
+            blocked_integration = (
+                integration_status in {"blocked", "needs_repair", "paused_for_drift"}
+                or (isinstance(integration_error, dict) and integration_error.get("blocked"))
+                or integration_result.get("reason") == "missing_patch_sets"
+            )
+            if blocked_integration:
+                return await workflow.execute_activity(
+                    "block_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "batch integration blocked", "batch_index": batch_index, "selected_task_ids": selected, "integration_result": integration_result}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            if integration_status != "passed":
+                return await workflow.execute_activity(
+                    "fail_work_item_plan_execution",
+                    args=[{**base_payload, "error": {"reason": "batch integration did not pass", "batch_index": batch_index, "selected_task_ids": selected, "integration_result": integration_result}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+            batch_index += 1
 
 
 @workflow.defn
@@ -444,12 +501,13 @@ class IntegrationArbiterWorkflow:
             )
             if lock.get("blocked"):
                 release_reason = "blocked_by_integration_lock"
-                return await workflow.execute_activity(
+                blocked = await workflow.execute_activity(
                     "fail_integration_arbiter_run",
-                    args=[{**base_payload, "integration_run_id": run_id, "error": lock}],
+                    args=[{**base_payload, "integration_run_id": run_id, "error": {**lock, "blocked": True}}],
                     start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )
+                return {**blocked, "normalized_status": "blocked", "reason": "blocked_by_integration_lock"}
             lock_acquired = bool(lock.get("acquired"))
             context = await workflow.execute_activity(
                 "load_integration_arbiter_context",
@@ -457,6 +515,15 @@ class IntegrationArbiterWorkflow:
                 start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                 retry_policy=SHORT_RETRY,
             )
+            if context.get("status") == "blocked":
+                release_reason = str(context.get("reason") or "blocked")
+                blocked = await workflow.execute_activity(
+                    "fail_integration_arbiter_run",
+                    args=[{**base_payload, "integration_run_id": run_id, "error": {"blocked": True, "context": context}}],
+                    start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                return {**blocked, "normalized_status": "blocked", "reason": context.get("reason"), "context": context}
             target = await workflow.execute_activity(
                 "prepare_integration_target",
                 args=[{**base_payload, "integration_run_id": run_id, "context": context}],
@@ -492,6 +559,7 @@ class IntegrationArbiterWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
                 if precheck.get("status") not in {None, "ok", "applied"}:
+                    release_reason = "needs_repair"
                     repair = await workflow.execute_activity(
                         "create_repair_work_package_for_patch",
                         args=[
@@ -520,6 +588,7 @@ class IntegrationArbiterWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
                 if apply_result.get("status") == "applied":
+                    target = {**target, "headCommit": apply_result.get("targetCommitAfter") or target.get("headCommit")}
                     test_result = await workflow.execute_activity(
                         "run_patch_targeted_verification",
                         args=[{**base_payload, "integration_run_id": run_id, "patch_set": patch, "target": target, "apply_result": apply_result}],
@@ -563,6 +632,7 @@ class IntegrationArbiterWorkflow:
                     )
                     applied_patch_set_ids.append(patch_set_id)
                     continue
+                release_reason = "needs_repair"
                 repair = await workflow.execute_activity(
                     "create_repair_work_package_for_patch",
                     args=[
@@ -594,7 +664,7 @@ class IntegrationArbiterWorkflow:
             if recorded.get("status") == "passed" and recorded.get("delivery_allowed"):
                 return await workflow.execute_activity(
                     "complete_integration_arbiter_run",
-                    args=[{**base_payload, "integration_run_id": run_id, "verification": recorded}],
+                    args=[{**base_payload, "integration_run_id": run_id, "verification": recorded, "target": target, "applied_patch_set_ids": applied_patch_set_ids}],
                     start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )

@@ -1,6 +1,9 @@
 import time
+import shutil
+import subprocess
 from dataclasses import asdict, dataclass
 from inspect import signature
+from pathlib import Path
 from typing import Any
 
 from temporalio import activity
@@ -104,6 +107,66 @@ _DEFAULT_EXCLUSIVE_CAPABILITIES = {
     "release",
     "deployment",
 }
+_INTEGRATION_STATE_KEY_PREFIX = "work_item_plan_integration"
+
+
+def _integration_state_key(work_item_id: str, plan_id: str) -> str:
+    return f"{_INTEGRATION_STATE_KEY_PREFIX}:{work_item_id}:{plan_id}"
+
+
+def _git_timeout_seconds(payload: dict) -> float:
+    options = payload.get("options") or {}
+    try:
+        return float(options.get("git_timeout_seconds") or 300.0)
+    except (TypeError, ValueError):
+        return 300.0
+
+
+def _run_git(argv: list[str], *, cwd: Path, timeout_seconds: float, input_text: str | None = None) -> dict[str, Any]:
+    try:
+        completed = subprocess.run(
+            ["git", *argv],
+            cwd=str(cwd),
+            text=True,
+            input=input_text,
+            capture_output=True,
+            timeout=timeout_seconds,
+            shell=False,
+            check=False,
+        )
+        return {
+            "argv": ["git", *argv],
+            "stdout": completed.stdout,
+            "stderr": completed.stderr,
+            "exit_code": completed.returncode,
+            "passed": completed.returncode == 0,
+        }
+    except subprocess.TimeoutExpired as exc:
+        return {
+            "argv": ["git", *argv],
+            "stdout": exc.stdout or "",
+            "stderr": exc.stderr or "",
+            "exit_code": None,
+            "passed": False,
+            "timed_out": True,
+        }
+
+
+def _git_stdout(result: dict[str, Any]) -> str:
+    return str(result.get("stdout") or "").strip()
+
+
+def _resolve_existing_diff_path(raw_path: str, *, repo_path: Path, worktree_path: Path) -> Path:
+    candidate = Path(raw_path).expanduser()
+    candidates = [candidate] if candidate.is_absolute() else [repo_path / candidate, worktree_path / candidate]
+    for path in candidates:
+        if path.exists() and path.is_file():
+            return path.resolve()
+    return candidates[0].resolve()
+
+
+def _safe_integration_segment(value: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "-" for ch in value).strip(".-") or "unknown"
 
 
 def _duration_ms(started_at: float) -> float:
@@ -1500,6 +1563,11 @@ async def _run_task_graph_for_workflow_run(
         if not isinstance(execution_plan_hints, dict):
             execution_plan_hints = {}
         if materialized_link is not None:
+            integration_state = repository.get_project_state(
+                project.id,
+                _integration_state_key(materialized_link.work_item_id, materialized_link.plan_id),
+            )
+            integration_value = integration_state.value if integration_state and isinstance(integration_state.value, dict) else {}
             project_context.update(
                 {
                     "work_item_id": materialized_link.work_item_id,
@@ -1509,6 +1577,10 @@ async def _run_task_graph_for_workflow_run(
                     "spec_freeze_id": execution_hints.get("specFreezeId") or execution_plan_hints.get("specFreezeId"),
                     "spec_version": execution_hints.get("specVersion") or execution_plan_hints.get("specVersion"),
                     "requires_patch_queue": bool(execution_hints.get("requiresPatchQueue")),
+                    "original_default_branch": project.default_branch,
+                    "base_ref": integration_value.get("headRef") or f"origin/{project.default_branch or 'main'}",
+                    "base_commit": integration_value.get("headCommit"),
+                    "integration_run_id": integration_value.get("lastIntegrationRunId"),
                 }
             )
         if workflow_run.pipeline_step_order is not None:
@@ -1824,6 +1896,7 @@ def _patch_set_payload(record) -> dict[str, Any]:
         "baseCommit": record.base_commit,
         "status": record.status,
         "diffArtifactPath": record.diff_artifact_path,
+        "diff": record.diff_text,
         "affectedPaths": record.affected_paths,
         "addedTests": record.added_tests,
         "verificationCommands": record.verification_commands,
@@ -1923,8 +1996,26 @@ async def release_integration_lock(payload: dict) -> dict:
 @activity.defn
 async def load_integration_arbiter_context(payload: dict) -> dict:
     repository = TaskRepository()
+    options = payload.get("options") or {}
     patches = repository.list_patch_sets(payload["work_item_id"], payload["plan_id"])
-    pending = [patch for patch in patches if patch.status in {"pending", "applying"}]
+    producing_task_ids = [str(item) for item in (options.get("producing_task_ids") or []) if str(item)]
+    producing_task_id_set = set(producing_task_ids)
+    scoped_patches = [patch for patch in patches if not producing_task_id_set or patch.producing_task_id in producing_task_id_set]
+    if options.get("require_patch_sets_for_task_ids"):
+        present_task_ids = {patch.producing_task_id for patch in scoped_patches if patch.status in {"pending", "applying", "applied"}}
+        missing = [task_id for task_id in producing_task_ids if task_id not in present_task_ids]
+        if missing:
+            return {
+                "status": "blocked",
+                "reason": "missing_patch_sets",
+                "missing_producing_task_ids": missing,
+                "patch_sets": [_patch_set_payload(patch) for patch in scoped_patches],
+                "ordered_patch_sets": [],
+                "already_applied_patch_set_ids": [patch.id for patch in scoped_patches if patch.status == "applied"],
+                "arbiter_report": {"patchSets": [], "recommendedApplyOrder": []},
+                "drift_approval_patch_set_ids": [],
+            }
+    pending = [patch for patch in scoped_patches if patch.status in {"pending", "applying"}]
     artifacts = [{"type": "PATCH_SET", "payload": {"schemaVersion": 1, "artifactType": "PATCH_SET", "patchSet": _patch_set_payload(patch)}} for patch in pending]
     report = build_integration_arbiter_report(
         artifacts,
@@ -1935,26 +2026,91 @@ async def load_integration_arbiter_context(payload: dict) -> dict:
     by_id = {patch.id: patch for patch in pending}
     ordered = [_patch_set_payload(by_id[patch_id]) for patch_id in order if patch_id in by_id]
     approvals = repository.list_patch_set_drift_approvals(payload["work_item_id"], payload["plan_id"])
-    already_applied = [patch.id for patch in patches if patch.status == "applied"]
+    scoped_patch_ids = {patch.id for patch in scoped_patches}
+    already_applied = [patch.id for patch in scoped_patches if patch.status == "applied"]
     return {
-        "patch_sets": [_patch_set_payload(patch) for patch in patches],
+        "status": "ok",
+        "scope": options.get("scope"),
+        "producing_task_ids": producing_task_ids,
+        "patch_sets": [_patch_set_payload(patch) for patch in scoped_patches],
         "ordered_patch_sets": ordered,
         "already_applied_patch_set_ids": already_applied,
         "arbiter_report": report,
-        "drift_approval_patch_set_ids": [approval.patch_set_id for approval in approvals],
+        "drift_approval_patch_set_ids": [approval.patch_set_id for approval in approvals if approval.patch_set_id in scoped_patch_ids],
     }
 
 
 @activity.defn
 async def prepare_integration_target(payload: dict) -> dict:
+    options = payload.get("options") or {}
+    if options.get("integration_target_mode") == "simulated":
+        target = {
+            "mode": "simulated_worktree",
+            "worktreePath": f".integration/{payload['work_item_id']}/{payload['plan_id']}/{payload['integration_run_id']}",
+            "branchName": f"integration/{payload['work_item_id']}/{payload['plan_id']}",
+            "baseCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
+            "headCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
+        }
+        TaskRepository().update_integration_run(
+            payload["integration_run_id"],
+            target_base_commit=target.get("baseCommit"),
+            target_head_commit=target.get("headCommit"),
+        )
+        return target
+
+    repository = TaskRepository()
+    project = repository.get_project(payload["project_id"])
+    if project is None:
+        raise ValueError(f"Project not found: {payload['project_id']}")
+    repo_path = Path(project.repo_path).expanduser().resolve()
+    if not repo_path.exists():
+        raise ValueError(f"Project repo path does not exist: {project.repo_path}")
+    timeout = _git_timeout_seconds(payload)
+    state = repository.get_project_state(
+        project.id,
+        _integration_state_key(payload["work_item_id"], payload["plan_id"]),
+    )
+    state_value = state.value if state and isinstance(state.value, dict) else {}
+    default_branch = project.default_branch or "main"
+    base_ref = str(state_value.get("headRef") or f"origin/{default_branch}")
+    base_commit = str(state_value.get("headCommit") or "")
+    if not base_commit:
+        resolved = _run_git(["rev-parse", base_ref], cwd=repo_path, timeout_seconds=timeout)
+        if not resolved.get("passed") and base_ref.startswith("origin/"):
+            base_ref = default_branch
+            resolved = _run_git(["rev-parse", base_ref], cwd=repo_path, timeout_seconds=timeout)
+        if not resolved.get("passed"):
+            raise RuntimeError(f"Unable to resolve integration base ref {base_ref}: {resolved.get('stderr') or resolved.get('stdout')}")
+        base_commit = _git_stdout(resolved)
+    head_ref = str(state_value.get("headRef") or f"task-manager/integration/{payload['work_item_id']}/{payload['plan_id']}")
+    safe_work_item_id = _safe_integration_segment(payload["work_item_id"])[:12]
+    safe_plan_id = _safe_integration_segment(payload["plan_id"])[:12]
+    run_suffix = str(payload["integration_run_id"]).split("-")[-1]
+    safe_run_id = _safe_integration_segment(run_suffix)[:12]
+    worktree_path = (repo_path / ".task-manager" / "integration" / safe_work_item_id / safe_plan_id / safe_run_id).resolve()
+    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+    if worktree_path.exists():
+        removed = _run_git(["worktree", "remove", "--force", str(worktree_path)], cwd=repo_path, timeout_seconds=timeout)
+        if not removed.get("passed"):
+            shutil.rmtree(worktree_path)
+    _run_git(["worktree", "prune"], cwd=repo_path, timeout_seconds=timeout)
+    update_ref = _run_git(["update-ref", f"refs/heads/{head_ref}", base_commit], cwd=repo_path, timeout_seconds=timeout)
+    if not update_ref.get("passed"):
+        raise RuntimeError(f"Unable to update integration ref {head_ref}: {update_ref.get('stderr') or update_ref.get('stdout')}")
+    add_worktree = _run_git(["worktree", "add", "--detach", str(worktree_path), base_commit], cwd=repo_path, timeout_seconds=timeout)
+    if not add_worktree.get("passed"):
+        raise RuntimeError(f"Unable to create integration worktree: {add_worktree.get('stderr') or add_worktree.get('stdout')}")
     target = {
-        "mode": "simulated_worktree",
-        "worktreePath": f".integration/{payload['work_item_id']}/{payload['plan_id']}/{payload['integration_run_id']}",
-        "branchName": f"integration/{payload['work_item_id']}/{payload['plan_id']}",
-        "baseCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
-        "headCommit": (payload.get("context") or {}).get("arbiter_report", {}).get("baseCommit"),
+        "mode": "git_worktree",
+        "repoPath": str(repo_path),
+        "worktreePath": str(worktree_path),
+        "baseRef": base_ref,
+        "baseCommit": base_commit,
+        "headRef": head_ref,
+        "headCommit": base_commit,
+        "integrationRunId": payload["integration_run_id"],
     }
-    TaskRepository().update_integration_run(
+    repository.update_integration_run(
         payload["integration_run_id"],
         target_base_commit=target.get("baseCommit"),
         target_head_commit=target.get("headCommit"),
@@ -1983,12 +2139,89 @@ async def mark_patch_set_applying(payload: dict) -> dict:
 async def apply_patch_set_to_integration_target(payload: dict) -> dict:
     patch = payload["patch_set"]
     target = payload["target"]
-    if target.get("mode") != "simulated_worktree" and not str(target.get("worktreePath") or ""):
+    diff_artifact_path = patch.get("diffArtifactPath")
+    diff_text = patch.get("diff") if isinstance(patch.get("diff"), str) and patch.get("diff") else None
+    if not diff_artifact_path and not diff_text:
+        return {
+            "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+            "conflictFiles": patch.get("affectedPaths") or [],
+            "error": {"reason": "PatchSet has no diff source to apply"},
+        }
+    if target.get("mode") == "simulated_worktree":
+        after = f"{payload['integration_run_id']}-{patch['id']}-commit"
+        return {
+            "status": PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
+            "targetCommitBefore": target.get("headCommit") or patch.get("baseCommit"),
+            "targetCommitAfter": after,
+            "targetRef": target.get("headRef") or target.get("branchName"),
+        }
+    if target.get("mode") != "git_worktree" or not str(target.get("worktreePath") or ""):
         return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "error": {"reason": "integration target is not isolated"}}
-    if not patch.get("diffArtifactPath"):
-        return {"status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT, "conflictFiles": patch.get("affectedPaths") or [], "error": {"reason": "PatchSet has no diff artifact to apply"}}
-    after = f"{payload['integration_run_id']}-{patch['id']}-commit"
-    return {"status": PATCH_APPLY_ATTEMPT_STATUS_APPLIED, "targetCommitBefore": target.get("headCommit") or patch.get("baseCommit"), "targetCommitAfter": after}
+
+    repo_path = Path(str(target.get("repoPath") or "")).expanduser().resolve()
+    worktree_path = Path(str(target.get("worktreePath") or "")).expanduser().resolve()
+    if not worktree_path.exists():
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "error": {"reason": f"integration worktree does not exist: {worktree_path}"}}
+    timeout = _git_timeout_seconds(payload)
+    before_result = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout_seconds=timeout)
+    if not before_result.get("passed"):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "error": {"reason": before_result.get("stderr") or before_result.get("stdout")}}
+    before = _git_stdout(before_result)
+    if diff_artifact_path:
+        diff_path = _resolve_existing_diff_path(str(diff_artifact_path), repo_path=repo_path, worktree_path=worktree_path)
+        check = _run_git(["apply", "--check", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
+        if not check.get("passed"):
+            return {
+                "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+                "targetCommitBefore": before,
+                "conflictFiles": patch.get("affectedPaths") or [],
+                "error": {"reason": check.get("stderr") or check.get("stdout") or "git apply --check failed"},
+            }
+        apply = _run_git(["apply", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
+    else:
+        check = _run_git(["apply", "--check"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
+        if not check.get("passed"):
+            return {
+                "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+                "targetCommitBefore": before,
+                "conflictFiles": patch.get("affectedPaths") or [],
+                "error": {"reason": check.get("stderr") or check.get("stdout") or "git apply --check failed"},
+            }
+        apply = _run_git(["apply"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
+    if not apply.get("passed"):
+        return {
+            "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+            "targetCommitBefore": before,
+            "conflictFiles": patch.get("affectedPaths") or [],
+            "error": {"reason": apply.get("stderr") or apply.get("stdout") or "git apply failed"},
+        }
+    add = _run_git(["add", "--all"], cwd=worktree_path, timeout_seconds=timeout)
+    if not add.get("passed"):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "targetCommitBefore": before, "error": {"reason": add.get("stderr") or add.get("stdout")}}
+    status = _run_git(["status", "--porcelain"], cwd=worktree_path, timeout_seconds=timeout)
+    if not status.get("passed"):
+        return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "targetCommitBefore": before, "error": {"reason": status.get("stderr") or status.get("stdout")}}
+    if not _git_stdout(status):
+        after = before
+    else:
+        commit = _run_git(["commit", "-m", f"Apply PatchSet {patch['id']}"], cwd=worktree_path, timeout_seconds=timeout)
+        if not commit.get("passed"):
+            return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "targetCommitBefore": before, "error": {"reason": commit.get("stderr") or commit.get("stdout")}}
+        after_result = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout_seconds=timeout)
+        if not after_result.get("passed"):
+            return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "targetCommitBefore": before, "error": {"reason": after_result.get("stderr") or after_result.get("stdout")}}
+        after = _git_stdout(after_result)
+    target_ref = target.get("headRef")
+    if isinstance(target_ref, str) and target_ref:
+        update_ref = _run_git(["update-ref", f"refs/heads/{target_ref}", after], cwd=repo_path, timeout_seconds=timeout)
+        if not update_ref.get("passed"):
+            return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "targetCommitBefore": before, "targetCommitAfter": after, "error": {"reason": update_ref.get("stderr") or update_ref.get("stdout")}}
+    return {
+        "status": PATCH_APPLY_ATTEMPT_STATUS_APPLIED,
+        "targetCommitBefore": before,
+        "targetCommitAfter": after,
+        "targetRef": target_ref,
+    }
 
 
 @activity.defn
@@ -2125,14 +2358,34 @@ async def record_integration_full_verification(payload: dict) -> dict:
 async def complete_integration_arbiter_run(payload: dict) -> dict:
     repository = TaskRepository()
     verification = payload.get("verification") or {}
+    options = payload.get("options") or {}
+    target = payload.get("target") or {}
+    final_head = target.get("headCommit") or verification.get("finalCommit")
     run = repository.update_integration_run(
         payload["integration_run_id"],
         status=INTEGRATION_RUN_STATUS_PASSED,
         delivery_allowed=True,
         completed_at=current_timestamp(),
         full_verification_id=verification.get("id"),
+        target_head_commit=final_head,
     )
-    repository.update_work_item_status(payload["work_item_id"], "completed")
+    if options.get("mark_work_item_completed") is not False:
+        repository.update_work_item_status(payload["work_item_id"], "completed")
+    if options.get("persist_integration_state"):
+        repository.upsert_project_state(
+            project_id=payload["project_id"],
+            key=_integration_state_key(payload["work_item_id"], payload["plan_id"]),
+            value={
+                "headRef": target.get("headRef") or target.get("branchName"),
+                "headCommit": final_head,
+                "baseRef": target.get("baseRef"),
+                "baseCommit": target.get("baseCommit"),
+                "lastIntegrationRunId": payload["integration_run_id"],
+                "appliedPatchSetIds": payload.get("applied_patch_set_ids") or run.applied_patch_set_ids,
+                "batchIndex": options.get("batch_index"),
+                "parentWorkflowId": options.get("parent_workflow_id"),
+            },
+        )
     return _integration_run_payload(run)
 
 

@@ -645,6 +645,7 @@ CREATE TABLE IF NOT EXISTS work_item_patch_sets (
   base_commit TEXT NOT NULL,
   status TEXT NOT NULL,
   diff_artifact_path TEXT,
+  diff_text TEXT,
   affected_paths_json TEXT NOT NULL,
   added_tests_json TEXT NOT NULL,
   verification_commands_json TEXT NOT NULL,
@@ -2034,6 +2035,7 @@ def _migrate_work_item_execution_tables(connection) -> None:
           base_commit TEXT NOT NULL,
           status TEXT NOT NULL,
           diff_artifact_path TEXT,
+          diff_text TEXT,
           affected_paths_json TEXT NOT NULL,
           added_tests_json TEXT NOT NULL,
           verification_commands_json TEXT NOT NULL,
@@ -2176,7 +2178,10 @@ def _migrate_work_item_execution_tables(connection) -> None:
             ("approved_by", "TEXT"),
             ("rejection_reason", "TEXT"),
         ),
-        "work_item_patch_sets": (("superseded_by_patch_set_id", "TEXT"),),
+        "work_item_patch_sets": (
+            ("diff_text", "TEXT"),
+            ("superseded_by_patch_set_id", "TEXT"),
+        ),
         "work_item_integration_runs": (
             ("workflow_run_id", "TEXT"),
             ("resource_lock_id", "TEXT"),

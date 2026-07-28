@@ -825,6 +825,7 @@ class WorkItemPatchSetRecord:
     base_commit: str
     status: str
     diff_artifact_path: str | None
+    diff_text: str | None
     affected_paths: list[str]
     added_tests: list[str]
     verification_commands: list[str]
@@ -2160,6 +2161,7 @@ def _work_item_patch_set_from_row(row: Any) -> WorkItemPatchSetRecord:
         base_commit=row["base_commit"],
         status=row["status"],
         diff_artifact_path=row["diff_artifact_path"],
+        diff_text=row["diff_text"] if _row_has_column(row, "diff_text") else None,
         affected_paths=[str(item) for item in (_decode_json_any(row["affected_paths_json"]) or [])],
         added_tests=[str(item) for item in (_decode_json_any(row["added_tests_json"]) or [])],
         verification_commands=[str(item) for item in (_decode_json_any(row["verification_commands_json"]) or [])],
@@ -3765,12 +3767,12 @@ class TaskRepository:
                 """
                 INSERT INTO work_item_patch_sets (
                   id, work_item_id, plan_id, work_package_id, producing_task_id, base_commit,
-                  status, diff_artifact_path, affected_paths_json, added_tests_json,
+                  status, diff_artifact_path, diff_text, affected_paths_json, added_tests_json,
                   verification_commands_json, verification_result_json, assumptions_json,
                   integration_notes, risk_level, spec_freeze_id, declared_spec_drift,
                   superseded_by_patch_set_id, created_at, updated_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                   work_item_id = excluded.work_item_id,
                   plan_id = excluded.plan_id,
@@ -3779,6 +3781,7 @@ class TaskRepository:
                   base_commit = excluded.base_commit,
                   status = excluded.status,
                   diff_artifact_path = excluded.diff_artifact_path,
+                  diff_text = excluded.diff_text,
                   affected_paths_json = excluded.affected_paths_json,
                   added_tests_json = excluded.added_tests_json,
                   verification_commands_json = excluded.verification_commands_json,
@@ -3799,6 +3802,7 @@ class TaskRepository:
                     base_commit,
                     status,
                     patch_set.get("diffArtifactPath"),
+                    patch_set.get("diff") if isinstance(patch_set.get("diff"), str) else None,
                     _json_dumps_any(patch_set.get("affectedPaths") or []),
                     _json_dumps_any(patch_set.get("addedTests") or []),
                     _json_dumps_any(patch_set.get("verificationCommands") or []),

@@ -813,6 +813,25 @@ def test_git_checkout_rejects_unsafe_ref(tmp_path):
         )
 
 
+def test_render_template_supports_project_integration_base(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update(
+        {
+            "base_ref": "task-manager/integration/wi/plan",
+            "base_commit": "abc123",
+            "original_default_branch": "main",
+            "integration_run_id": "run-1",
+        }
+    )
+
+    rendered = generic._render_template(
+        "{{ project.base_ref }} {{ project.base_commit }} {{ project.original_default_branch }} {{ project.integration_run_id }}",
+        state,
+    )
+
+    assert rendered == "task-manager/integration/wi/plan abc123 main run-1"
+
+
 def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
     calls = []
 
@@ -829,10 +848,11 @@ def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
     monkeypatch.setattr(platform.subprocess, "run", fake_run)
     state = make_state(tmp_path)
     state["project"]["default_branch"] = "main"
+    state["project"]["base_ref"] = "origin/main"
 
     result = platform.git_worktree_create(
         state,
-        platform.GitWorktreeCreateConfig(base_branch="origin/{{ project.default_branch }}"),
+        platform.GitWorktreeCreateConfig(base_branch="{{ project.base_ref }}"),
         {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
     )
 
