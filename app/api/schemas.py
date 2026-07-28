@@ -486,6 +486,35 @@ class MaterializeWorkItemPlanRequest(BaseModel):
         return self
 
 
+class ReparallelizeWorkItemPlanRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    parallelization_mode: Literal["conservative", "balanced", "maximize_safe"] = Field(
+        default="maximize_safe",
+        alias="parallelizationMode",
+    )
+    manifest_normalization: bool = Field(default=True, alias="manifestNormalization")
+    contract_transform: bool = Field(default=True, alias="contractTransform")
+    persist: bool = False
+
+
+class ReparallelizeWorkItemPlanResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    work_item_id: str = Field(alias="workItemId")
+    source_plan_id: str = Field(alias="sourcePlanId")
+    plan_id: str = Field(alias="planId")
+    version: int | None = None
+    persisted: bool
+    execution_plan: dict[str, Any] = Field(alias="executionPlan")
+    spec_freeze: dict[str, Any] | None = Field(default=None, alias="specFreeze")
+    acceptance_test_skeleton: dict[str, Any] | None = Field(default=None, alias="acceptanceTestSkeleton")
+    before_optimization: dict[str, Any] | None = Field(default=None, alias="beforeOptimization")
+    after_optimization: dict[str, Any] | None = Field(default=None, alias="afterOptimization")
+    diagnostics: dict[str, Any] = Field(default_factory=dict)
+    changes: list[dict[str, Any]] = Field(default_factory=list)
+
+
 class MaterializedTaskResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

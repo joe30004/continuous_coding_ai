@@ -65,6 +65,8 @@ from app.api.schemas import (
     PlanningApprovalRecordResponse,
     PlanningSchedulingSignalResponse,
     PreviewWorkItemPlanMaterializationResponse,
+    ReparallelizeWorkItemPlanRequest,
+    ReparallelizeWorkItemPlanResponse,
     ProjectAgentObservabilityResponse,
     ProjectAgentResponse,
     ProjectAgentRunResponse,
@@ -14351,6 +14353,51 @@ def preview_project_work_item_plan_materialization(
         before_optimization=before_optimization,
         after_optimization=after_optimization,
         parallelization_diagnostics=parallelization_diagnostics,
+    )
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/reparallelize",
+    response_model=ReparallelizeWorkItemPlanResponse,
+)
+def reparallelize_project_work_item_plan(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    request: Annotated[ReparallelizeWorkItemPlanRequest | None, Body()] = None,
+) -> ReparallelizeWorkItemPlanResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or ReparallelizeWorkItemPlanRequest()
+    try:
+        result = repository.reparallelize_work_item_plan(
+            work_item_id,
+            plan_id,
+            parallelization_mode=request.parallelization_mode,
+            manifest_normalization=request.manifest_normalization,
+            contract_transform=request.contract_transform,
+            persist=request.persist,
+            source="api",
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemPlanConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return ReparallelizeWorkItemPlanResponse(
+        work_item_id=result.work_item_id,
+        source_plan_id=result.source_plan.id,
+        plan_id=result.plan.id,
+        version=result.plan.version,
+        persisted=result.persisted,
+        execution_plan=result.execution_plan,
+        spec_freeze=result.spec_freeze,
+        acceptance_test_skeleton=result.acceptance_test_skeleton,
+        before_optimization=result.before_optimization,
+        after_optimization=result.after_optimization,
+        diagnostics=result.diagnostics,
+        changes=result.changes,
     )
 
 

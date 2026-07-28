@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import hashlib
 import json
 import re
@@ -674,6 +675,21 @@ class WorkItemPlanDetail:
     work_item: WorkItemRecord
     plan: WorkItemPlanRecord
     steps: list[WorkItemPlanStepRecord]
+
+
+@dataclass(frozen=True)
+class ReparallelizeWorkItemPlanResult:
+    work_item_id: str
+    source_plan: WorkItemPlanRecord
+    plan: WorkItemPlanRecord
+    execution_plan: dict[str, Any]
+    spec_freeze: dict[str, Any] | None
+    acceptance_test_skeleton: dict[str, Any] | None
+    before_optimization: dict[str, Any] | None
+    after_optimization: dict[str, Any] | None
+    diagnostics: dict[str, Any]
+    changes: list[dict[str, Any]]
+    persisted: bool
 
 
 @dataclass(frozen=True)
@@ -7019,6 +7035,468 @@ class TaskRepository:
                 else None
             ),
         )
+
+    def _compile_reparallelized_execution_plan(
+        self,
+        detail: WorkItemPlanDetail,
+        *,
+        plan_id: str,
+        parallelization_mode: str,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any] | None]:
+        final_plan = self._final_plan_for_policy_snapshot(detail)
+        policy = replace(default_planning_policy(), parallelization_mode=parallelization_mode)
+        compiled = compile_execution_plan(final_plan, plan_id=plan_id, policy=policy)
+        return (
+            execution_plan_to_wire(compiled),
+            spec_freeze_to_wire(compiled.spec_freeze) if compiled.spec_freeze is not None else None,
+            acceptance_test_skeleton_to_wire(compiled.acceptance_test_skeleton)
+            if compiled.acceptance_test_skeleton is not None
+            else None,
+        )
+
+    def _baseline_execution_plan_for_reparallelization(
+        self,
+        detail: WorkItemPlanDetail,
+    ) -> dict[str, Any] | None:
+        stored = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        if stored is not None:
+            return stored
+        return self._compile_reparallelized_execution_plan(
+            detail,
+            plan_id=detail.plan.id,
+            parallelization_mode="balanced",
+        )[0]
+
+    @staticmethod
+    def _optimization_snapshot(execution_plan: dict[str, Any], key: str) -> dict[str, Any] | None:
+        value = execution_plan.get(key)
+        if isinstance(value, dict):
+            return value
+        metadata = execution_plan.get("metadata") if isinstance(execution_plan.get("metadata"), dict) else {}
+        value = metadata.get(key)
+        return value if isinstance(value, dict) else None
+
+    @staticmethod
+    def _parallelization_diagnostics_from_plan(execution_plan: dict[str, Any]) -> dict[str, Any]:
+        value = execution_plan.get("parallelizationDiagnostics")
+        if isinstance(value, dict):
+            return value
+        metadata = execution_plan.get("metadata") if isinstance(execution_plan.get("metadata"), dict) else {}
+        value = metadata.get("parallelizationDiagnostics")
+        return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _wave_sizes_from_execution_plan(execution_plan: dict[str, Any] | None) -> list[int]:
+        if not isinstance(execution_plan, dict):
+            return []
+        sizes: list[int] = []
+        for wave in execution_plan.get("waves") or []:
+            if not isinstance(wave, dict):
+                continue
+            package_ids = wave.get("packageIds")
+            sizes.append(len(package_ids) if isinstance(package_ids, list) else 0)
+        return sizes
+
+    @staticmethod
+    def _package_map_from_execution_plan(execution_plan: dict[str, Any] | None) -> dict[str, dict[str, Any]]:
+        if not isinstance(execution_plan, dict):
+            return {}
+        result: dict[str, dict[str, Any]] = {}
+        for package in execution_plan.get("packages") or []:
+            if not isinstance(package, dict):
+                continue
+            package_id = str(package.get("id") or "").strip()
+            if package_id:
+                result[package_id] = package
+        return result
+
+    @staticmethod
+    def _edge_map_from_execution_plan(execution_plan: dict[str, Any] | None) -> dict[tuple[str, str], dict[str, Any]]:
+        if not isinstance(execution_plan, dict):
+            return {}
+        result: dict[tuple[str, str], dict[str, Any]] = {}
+        for edge in execution_plan.get("dependencyEdges") or []:
+            if not isinstance(edge, dict):
+                continue
+            upstream = str(edge.get("upstreamPackageId") or "").strip()
+            downstream = str(edge.get("downstreamPackageId") or "").strip()
+            if upstream and downstream:
+                result[(upstream, downstream)] = edge
+        return result
+
+    @staticmethod
+    def _conflict_map_from_execution_plan(execution_plan: dict[str, Any] | None) -> dict[frozenset[str], dict[str, Any]]:
+        if not isinstance(execution_plan, dict):
+            return {}
+        result: dict[frozenset[str], dict[str, Any]] = {}
+        for edge in execution_plan.get("conflictEdges") or []:
+            if not isinstance(edge, dict):
+                continue
+            left = str(edge.get("leftPackageId") or "").strip()
+            right = str(edge.get("rightPackageId") or "").strip()
+            if left and right:
+                result[frozenset((left, right))] = edge
+        return result
+
+    @staticmethod
+    def _metadata_paths(package: dict[str, Any], key: str) -> set[str]:
+        metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+        value = metadata.get(key)
+        return {str(item) for item in value or [] if str(item).strip()} if isinstance(value, list) else set()
+
+    @staticmethod
+    def _is_manifest_like_path(path: str) -> bool:
+        normalized = path.replace("\\", "/").lower().rsplit("/", 1)[-1]
+        return normalized in {
+            "package.json",
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "requirements.txt",
+            "poetry.lock",
+            "pyproject.toml",
+            "pipfile.lock",
+            "cargo.toml",
+            "cargo.lock",
+            "go.mod",
+            "go.sum",
+        }
+
+    def _diff_execution_plans_for_reparallelization(
+        self,
+        before: dict[str, Any] | None,
+        after: dict[str, Any],
+    ) -> list[dict[str, Any]]:
+        changes: list[dict[str, Any]] = []
+        before_wave_sizes = self._wave_sizes_from_execution_plan(before)
+        after_wave_sizes = self._wave_sizes_from_execution_plan(after)
+        if before_wave_sizes != after_wave_sizes:
+            changes.append(
+                {
+                    "type": "wave_parallelism_changed",
+                    "beforeMaxWaveSize": max(before_wave_sizes) if before_wave_sizes else 0,
+                    "afterMaxWaveSize": max(after_wave_sizes) if after_wave_sizes else 0,
+                    "beforeWaveSizes": before_wave_sizes,
+                    "afterWaveSizes": after_wave_sizes,
+                }
+            )
+
+        before_packages = self._package_map_from_execution_plan(before)
+        after_packages = self._package_map_from_execution_plan(after)
+        for package_id, package in after_packages.items():
+            if package_id not in before_packages:
+                changes.append(
+                    {
+                        "type": "package_added",
+                        "packageId": package_id,
+                        "role": package.get("role"),
+                        "taskType": package.get("taskType"),
+                    }
+                )
+        for package_id, before_package in before_packages.items():
+            after_package = after_packages.get(package_id)
+            if after_package is None:
+                continue
+            before_owned = self._metadata_paths(before_package, "ownedPaths")
+            after_owned = self._metadata_paths(after_package, "ownedPaths")
+            after_read_only = self._metadata_paths(after_package, "readOnlyPaths")
+            after_must_not_modify = self._metadata_paths(after_package, "mustNotModify")
+            for path in sorted(before_owned - after_owned):
+                if not self._is_manifest_like_path(path):
+                    continue
+                target = "readOnlyPaths" if path in after_read_only else "mustNotModify" if path in after_must_not_modify else "notOwned"
+                changes.append(
+                    {
+                        "type": "manifest_ownership_moved_to_read_only",
+                        "path": path,
+                        "packageIds": [package_id],
+                        "target": target,
+                    }
+                )
+
+        before_edges = self._edge_map_from_execution_plan(before)
+        after_edges = self._edge_map_from_execution_plan(after)
+        for pair, before_edge in before_edges.items():
+            before_hardness = str(before_edge.get("hardness") or "hard")
+            before_type = str(before_edge.get("type") or "finish_to_start")
+            if before_hardness != "hard" or before_type == "soft_order":
+                continue
+            after_edge = after_edges.get(pair)
+            if after_edge is None:
+                changes.append(
+                    {
+                        "type": "hard_dependency_removed",
+                        "upstreamPackageId": pair[0],
+                        "downstreamPackageId": pair[1],
+                        "fromType": before_type,
+                    }
+                )
+                continue
+            after_hardness = str(after_edge.get("hardness") or "hard")
+            after_type = str(after_edge.get("type") or "finish_to_start")
+            if after_hardness == "soft" or after_type == "soft_order":
+                changes.append(
+                    {
+                        "type": "dependency_softened",
+                        "upstreamPackageId": pair[0],
+                        "downstreamPackageId": pair[1],
+                        "fromType": before_type,
+                        "toType": after_type,
+                        "fromHardness": before_hardness,
+                        "toHardness": after_hardness,
+                    }
+                )
+        for pair, after_edge in after_edges.items():
+            if pair in before_edges:
+                continue
+            if str(after_edge.get("type") or "") == "contract" and str(after_edge.get("hardness") or "hard") == "hard":
+                changes.append(
+                    {
+                        "type": "contract_dependency_added",
+                        "upstreamPackageId": pair[0],
+                        "downstreamPackageId": pair[1],
+                    }
+                )
+
+        before_conflicts = self._conflict_map_from_execution_plan(before)
+        after_conflicts = self._conflict_map_from_execution_plan(after)
+        for pair, before_conflict in before_conflicts.items():
+            if str(before_conflict.get("severity") or "warning") != "blocking":
+                continue
+            ids = sorted(pair)
+            after_conflict = after_conflicts.get(pair)
+            if after_conflict is None:
+                changes.append(
+                    {
+                        "type": "blocking_conflict_removed",
+                        "leftPackageId": ids[0],
+                        "rightPackageId": ids[1],
+                        "reason": before_conflict.get("reason"),
+                    }
+                )
+                continue
+            if str(after_conflict.get("severity") or "warning") == "warning":
+                changes.append(
+                    {
+                        "type": "blocking_conflict_downgraded",
+                        "leftPackageId": ids[0],
+                        "rightPackageId": ids[1],
+                        "fromSeverity": "blocking",
+                        "toSeverity": "warning",
+                        "reason": before_conflict.get("reason"),
+                    }
+                )
+
+        unique: dict[str, dict[str, Any]] = {}
+        for change in changes:
+            unique[_json_dumps_any(change)] = change
+        return sorted(
+            unique.values(),
+            key=lambda change: (
+                str(change.get("type") or ""),
+                str(change.get("path") or ""),
+                str(change.get("packageId") or ""),
+                ",".join(str(item) for item in change.get("packageIds") or []),
+                str(change.get("upstreamPackageId") or change.get("leftPackageId") or ""),
+                str(change.get("downstreamPackageId") or change.get("rightPackageId") or ""),
+            ),
+        )
+
+    def _clone_work_item_plan_steps_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        source_steps: list[WorkItemPlanStepRecord],
+        plan_id: str,
+        now: str,
+    ) -> None:
+        for step in source_steps:
+            connection.execute(
+                """
+                INSERT INTO work_item_plan_steps (
+                  id, plan_id, step_key, title, description, step_order,
+                  delivery_phase_id, delivery_phase_name, delivery_phase_order,
+                  process_phase_id, process_phase_name, process_phase_order,
+                  expected_output, acceptance_criteria_json, dependencies_json,
+                  suggested_task_type, affected_areas_json, verification_strategy_json,
+                  risk_level, human_gate_required, metadata_json, created_at, updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(uuid4()),
+                    plan_id,
+                    step.step_key,
+                    step.title,
+                    step.description,
+                    step.step_order,
+                    step.delivery_phase_id,
+                    step.delivery_phase_name,
+                    step.delivery_phase_order,
+                    step.process_phase_id,
+                    step.process_phase_name,
+                    step.process_phase_order,
+                    step.expected_output,
+                    _json_dumps_any(step.acceptance_criteria or []),
+                    _json_dumps_any(step.dependencies or []),
+                    step.suggested_task_type,
+                    _json_dumps_any(step.affected_areas or []),
+                    _json_dumps_any(step.verification_strategy or []),
+                    step.risk_level,
+                    1 if step.human_gate_required else 0,
+                    _json_dumps(step.metadata) if step.metadata else None,
+                    now,
+                    now,
+                ),
+            )
+
+    def _insert_reparallelized_work_item_plan_version_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        detail: WorkItemPlanDetail,
+        *,
+        plan_id: str,
+        raw_plan: dict[str, Any],
+        now: str,
+        created_by: str | None,
+    ) -> WorkItemPlanRecord:
+        row = connection.execute(
+            "SELECT COALESCE(MAX(version), 0) + 1 AS next_version FROM work_item_plans WHERE work_item_id = ?",
+            (detail.work_item.id,),
+        ).fetchone()
+        version = int(row["next_version"] if row is not None else detail.plan.version + 1)
+        connection.execute(
+            """
+            INSERT INTO work_item_plans (
+              id, work_item_id, version, status, requirement_summary, complexity_size,
+              complexity_score, complexity_json, decomposition_strategy, open_questions_json,
+              risks_json, human_gates_json, raw_plan_json, validation_status,
+              validation_errors_json, created_by, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                plan_id,
+                detail.work_item.id,
+                version,
+                WORK_ITEM_PLAN_STATUS_PROPOSED,
+                detail.plan.requirement_summary,
+                detail.plan.complexity_size,
+                detail.plan.complexity_score,
+                _json_dumps_any(detail.plan.complexity),
+                detail.plan.decomposition_strategy,
+                _json_dumps_any(detail.plan.open_questions),
+                _json_dumps_any(detail.plan.risks),
+                _json_dumps_any(detail.plan.human_gates),
+                _json_dumps_any(raw_plan),
+                detail.plan.validation_status,
+                _json_dumps_any(detail.plan.validation_errors) if detail.plan.validation_errors is not None else None,
+                created_by,
+                now,
+                now,
+            ),
+        )
+        self._clone_work_item_plan_steps_in_connection(
+            connection,
+            source_steps=detail.steps,
+            plan_id=plan_id,
+            now=now,
+        )
+        row = connection.execute("SELECT * FROM work_item_plans WHERE id = ?", (plan_id,)).fetchone()
+        if row is None:
+            raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+        return _work_item_plan_from_row(row)
+
+    def reparallelize_work_item_plan(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        *,
+        parallelization_mode: str = "maximize_safe",
+        manifest_normalization: bool = True,
+        contract_transform: bool = True,
+        persist: bool = False,
+        source: str = "api",
+        actor: str | None = None,
+    ) -> ReparallelizeWorkItemPlanResult:
+        if parallelization_mode not in {"conservative", "balanced", "maximize_safe"}:
+            raise ValueError(f"Unsupported parallelization mode: {parallelization_mode}")
+        if not manifest_normalization:
+            raise ValueError("manifestNormalization=false is not supported yet")
+        if not contract_transform:
+            raise ValueError("contractTransform=false is not supported yet")
+
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            if persist:
+                connection.execute("BEGIN IMMEDIATE")
+            detail = self._get_work_item_plan_detail_in_connection(connection, work_item_id, plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
+            _validate_persisted_work_item_plan_steps(detail.steps)
+            before = self._baseline_execution_plan_for_reparallelization(detail)
+            target_plan_id = str(uuid4()) if persist else detail.plan.id
+            execution_plan, spec_freeze, acceptance_test_skeleton = self._compile_reparallelized_execution_plan(
+                detail,
+                plan_id=target_plan_id,
+                parallelization_mode=parallelization_mode,
+            )
+            changes = self._diff_execution_plans_for_reparallelization(before, execution_plan)
+            persisted_plan = detail.plan
+            if persist:
+                raw_plan = deepcopy(detail.plan.raw_plan)
+                raw_plan["executionPlan"] = execution_plan
+                if spec_freeze is not None:
+                    raw_plan["specFreeze"] = spec_freeze
+                if acceptance_test_skeleton is not None:
+                    raw_plan["acceptanceTestSkeleton"] = acceptance_test_skeleton
+                raw_plan["reparallelizationAudit"] = {
+                    "sourcePlanId": detail.plan.id,
+                    "sourcePlanVersion": detail.plan.version,
+                    "createdAt": now,
+                    "createdBy": actor,
+                    "source": source,
+                    "parallelizationMode": parallelization_mode,
+                    "manifestNormalization": manifest_normalization,
+                    "contractTransform": contract_transform,
+                    "changes": changes,
+                }
+                persisted_plan = self._insert_reparallelized_work_item_plan_version_in_connection(
+                    connection,
+                    detail,
+                    plan_id=target_plan_id,
+                    raw_plan=raw_plan,
+                    now=now,
+                    created_by=actor,
+                )
+                self._create_execution_plan_records_in_connection(
+                    connection,
+                    work_item_id=work_item_id,
+                    plan_id=target_plan_id,
+                    execution_plan=execution_plan,
+                    now=now,
+                )
+                if spec_freeze is not None:
+                    self._upsert_spec_freeze_in_connection(
+                        connection,
+                        work_item_id=work_item_id,
+                        plan_id=target_plan_id,
+                        payload=spec_freeze,
+                        now=now,
+                    )
+            return ReparallelizeWorkItemPlanResult(
+                work_item_id=work_item_id,
+                source_plan=detail.plan,
+                plan=persisted_plan,
+                execution_plan=execution_plan,
+                spec_freeze=spec_freeze,
+                acceptance_test_skeleton=acceptance_test_skeleton,
+                before_optimization=self._optimization_snapshot(execution_plan, "beforeOptimization"),
+                after_optimization=self._optimization_snapshot(execution_plan, "afterOptimization"),
+                diagnostics=self._parallelization_diagnostics_from_plan(execution_plan),
+                changes=changes,
+                persisted=persist,
+            )
 
     def _execution_plan_wave_by_package_id(self, execution_plan: dict[str, Any]) -> dict[str, str]:
         wave_by_package_id: dict[str, str] = {}

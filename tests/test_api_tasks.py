@@ -812,6 +812,66 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert recovery_response.json()["actions"]
 
 
+def test_project_work_item_plan_api_reparallelizes_preview_and_persist(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="policy_based")
+    project = client.post(
+        "/projects",
+        json={"name": "Planning Project", "repo_path": "/repo/planning"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={
+            "title": "Reparallelize existing plan",
+            "description": "database migration lock recovery workflow api",
+        },
+    ).json()
+    detail = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    ).json()
+    plan_id = detail["plan"]["id"]
+
+    preview_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/reparallelize",
+        json={
+            "parallelizationMode": "maximize_safe",
+            "manifestNormalization": True,
+            "contractTransform": True,
+            "persist": False,
+        },
+    )
+    assert preview_response.status_code == 200
+    preview = preview_response.json()
+    assert preview["persisted"] is False
+    assert preview["sourcePlanId"] == plan_id
+    assert preview["planId"] == plan_id
+    assert preview["executionPlan"]["parallelizationMode"] == "maximize_safe"
+    assert preview["diagnostics"]["parallelizationMode"] == "maximize_safe"
+    assert isinstance(preview["changes"], list)
+    assert client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans"
+    ).json()[0]["id"] == plan_id
+
+    persist_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/reparallelize",
+        json={"parallelizationMode": "maximize_safe", "persist": True},
+    )
+    assert persist_response.status_code == 200
+    persisted = persist_response.json()
+    assert persisted["persisted"] is True
+    assert persisted["sourcePlanId"] == plan_id
+    assert persisted["planId"] != plan_id
+    assert persisted["executionPlan"]["parallelizationMode"] == "maximize_safe"
+    plans = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/plans").json()
+    assert [plan["id"] for plan in plans] == [persisted["planId"], plan_id]
+
+    unsupported_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/reparallelize",
+        json={"manifestNormalization": False},
+    )
+    assert unsupported_response.status_code == 400
+
+
+
 def test_project_work_item_plan_api_previews_and_materializes_multi_task(sqlite_path):
     client = build_client(sqlite_path, planning_human_gate_mode="always_require")
     project = client.post(

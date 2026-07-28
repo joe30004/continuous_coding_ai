@@ -873,6 +873,117 @@ def test_repository_preview_allows_legacy_large_plan_without_execution_plan(sqli
 
 
 
+def test_repository_reparallelize_preview_compiles_missing_execution_plan(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Legacy reparallelize plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    raw_plan = dict(detail.plan.raw_plan)
+    raw_plan.pop("executionPlan", None)
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    result = repository.reparallelize_work_item_plan(
+        work_item.id,
+        detail.plan.id,
+        parallelization_mode="maximize_safe",
+        persist=False,
+    )
+
+    assert result.persisted is False
+    assert result.plan.id == detail.plan.id
+    assert result.execution_plan["schemaVersion"] == 1
+    assert result.execution_plan["parallelizationMode"] == "maximize_safe"
+    assert result.diagnostics["parallelizationMode"] == "maximize_safe"
+    assert isinstance(result.changes, list)
+    assert repository.get_work_item_plan(detail.plan.id).raw_plan == raw_plan
+
+
+
+def test_repository_reparallelize_persist_creates_new_plan_version(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Persist reparallelize plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    source_raw_plan = dict(detail.plan.raw_plan)
+
+    result = repository.reparallelize_work_item_plan(
+        work_item.id,
+        detail.plan.id,
+        parallelization_mode="maximize_safe",
+        persist=True,
+        actor="tester",
+    )
+
+    assert result.persisted is True
+    assert result.source_plan.id == detail.plan.id
+    assert result.plan.id != detail.plan.id
+    assert result.plan.version == detail.plan.version + 1
+    assert result.plan.status == WORK_ITEM_PLAN_STATUS_PROPOSED
+    assert result.plan.raw_plan["executionPlan"]["parallelizationMode"] == "maximize_safe"
+    assert result.plan.raw_plan["reparallelizationAudit"]["sourcePlanId"] == detail.plan.id
+    assert repository.get_work_item_plan(detail.plan.id).raw_plan == source_raw_plan
+    new_detail = repository.get_work_item_plan_detail(work_item.id, result.plan.id)
+    assert new_detail is not None
+    assert [step.step_key for step in new_detail.steps] == [step.step_key for step in detail.steps]
+    assert repository.get_work_item_execution_plan(work_item.id, result.plan.id) is not None
+
+
+
+def test_repository_reparallelize_materialized_source_keeps_execution_records(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Materialized reparallelize plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(work_item.id, detail.plan.id, record.gate_stage, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+    before_packages = repository.list_execution_packages(work_item.id, detail.plan.id)
+    before_dependencies = repository.list_execution_dependencies(work_item.id, detail.plan.id)
+
+    result = repository.reparallelize_work_item_plan(
+        work_item.id,
+        detail.plan.id,
+        parallelization_mode="maximize_safe",
+        persist=True,
+    )
+
+    assert materialized.created is True
+    assert result.plan.id != detail.plan.id
+    after_packages = repository.list_execution_packages(work_item.id, detail.plan.id)
+    after_dependencies = repository.list_execution_dependencies(work_item.id, detail.plan.id)
+    assert [(pkg.package_id, pkg.materialized_task_id) for pkg in after_packages] == [
+        (pkg.package_id, pkg.materialized_task_id) for pkg in before_packages
+    ]
+    assert [(dep.upstream_package_id, dep.downstream_package_id, dep.dependency_type) for dep in after_dependencies] == [
+        (dep.upstream_package_id, dep.downstream_package_id, dep.dependency_type) for dep in before_dependencies
+    ]
+    assert repository.list_execution_packages(work_item.id, result.plan.id)
+
+
+
+def test_repository_reparallelize_rejects_unsupported_flags(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Unsupported reparallelize flags")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    with pytest.raises(ValueError, match="manifestNormalization=false"):
+        repository.reparallelize_work_item_plan(work_item.id, detail.plan.id, manifest_normalization=False)
+    with pytest.raises(ValueError, match="contractTransform=false"):
+        repository.reparallelize_work_item_plan(work_item.id, detail.plan.id, contract_transform=False)
+
+
+
 def test_repository_execution_plan_mode_requires_execution_plan(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
