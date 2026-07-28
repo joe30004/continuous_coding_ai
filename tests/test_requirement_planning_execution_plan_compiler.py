@@ -149,11 +149,15 @@ def test_should_compile_execution_plan_for_s_m_l_xl_but_not_xs(size, expected):
     assert should_compile_execution_plan(plan) is expected
 
 
-def test_should_compile_execution_plan_requires_steps_and_valid_plan():
+def test_should_compile_execution_plan_requires_steps_valid_plan_and_resolved_questions():
     assert should_compile_execution_plan(_plan([], size="S")) is False
     invalid = replace(_plan([_step("one", order=1)], size="S"), validation=ValidationResult(ok=False))
+    unresolved = replace(_plan([_step("one", order=1)], size="S"), open_questions=["Which API should be used?"])
+    resolved = replace(unresolved, open_questions=[])
 
     assert should_compile_execution_plan(invalid) is False
+    assert should_compile_execution_plan(unresolved) is False
+    assert should_compile_execution_plan(resolved) is True
 
 
 def test_compile_execution_plan_topologically_layers_step_dag():

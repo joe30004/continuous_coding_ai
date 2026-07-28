@@ -3423,6 +3423,7 @@ def ui() -> str:
       selectedWorkItemApprovals: [],
       selectedWorkItemMaterializationPreview: null,
       selectedWorkItemMaterializationPreviewError: null,
+      selectedWorkItemReparallelizationPreview: null,
       selectedWorkItemAutoStartError: null,
       selectedWorkItemStructure: null,
       selectedWorkItemExecutionPlan: null,
@@ -8012,6 +8013,7 @@ def ui() -> str:
       state.selectedWorkItemApprovals = [];
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemReparallelizationPreview = null;
       state.selectedWorkItemAutoStartError = null;
       state.selectedWorkItemStructure = null;
       state.selectedWorkItemExecutionPlan = null;
@@ -8621,6 +8623,53 @@ def ui() -> str:
       `;
     }
 
+    function workItemPlanExecutionPlan(detail) {
+      return detail?.executionPlan || detail?.execution_plan || detail?.plan?.raw_plan?.executionPlan || detail?.plan?.raw_plan?.execution_plan || null;
+    }
+
+    function renderWorkItemPlanParallelization(detail) {
+      const plan = detail?.plan || {};
+      const openQuestions = plan.open_questions || [];
+      const executionPlan = workItemPlanExecutionPlan(detail);
+      if (!executionPlan) {
+        const message = openQuestions.length
+          ? '当前 PLAN 仍有待澄清问题；提交答案后会重新生成最终 PLAN，并在最终 PLAN 中持久化并行执行 DAG。'
+          : '当前 PLAN 未满足 execution plan compiler policy，将在物化时使用 fallback 策略。';
+        return `<div class="callout ${openQuestions.length ? 'warn' : ''}"><strong>PLAN 并行化 / Execution DAG</strong><p class="muted">${escapeHtml(message)}</p></div>`;
+      }
+      const packages = diagnosticList(executionPlan.packages);
+      const waves = diagnosticList(executionPlan.waves);
+      const dependencyEdges = diagnosticList(executionPlan.dependencyEdges || executionPlan.dependency_edges);
+      const conflictEdges = diagnosticList(executionPlan.conflictEdges || executionPlan.conflict_edges);
+      const metadata = diagnosticObject(executionPlan.metadata);
+      const diagnostics = executionPlan.parallelizationDiagnostics || metadata.parallelizationDiagnostics || metadata.parallelization_diagnostics || null;
+      const parallelizationMode = executionPlan.parallelizationMode || metadata.parallelizationMode || metadata.parallelization_mode || 'balanced';
+      const beforeOptimization = executionPlan.beforeOptimization || metadata.beforeOptimization || metadata.before_optimization || null;
+      const afterOptimization = executionPlan.afterOptimization || metadata.afterOptimization || metadata.after_optimization || null;
+      const waveSizes = waves.map((wave) => diagnosticList(wave.packageIds || wave.package_ids).length).filter((size) => size > 0);
+      return `
+        <div class="callout stack">
+          <div>
+            <strong>PLAN 并行化 / Execution DAG</strong>
+            <p class="muted">最终 PLAN 已持久化并行执行结构；物化阶段会消费这里的 packages、dependency edges 和 waves。</p>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Parallelization mode</small><div>${escapeHtml(parallelizationModeLabel(parallelizationMode))}</div></div>
+            <div class="detail-item"><small class="muted">Max parallelism</small><div>${escapeHtml(executionPlan.maxParallelism || executionPlan.max_parallelism || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Packages</small><div>${escapeHtml(packages.length)}</div></div>
+            <div class="detail-item"><small class="muted">Waves</small><div>${escapeHtml(waves.length)}</div></div>
+            <div class="detail-item"><small class="muted">Wave sizes</small><div>${escapeHtml(waveSizes.join(', ') || '-')}</div></div>
+            <div class="detail-item"><small class="muted">Dependency / conflict edges</small><div>${escapeHtml(`${dependencyEdges.length} / ${conflictEdges.length}`)}</div></div>
+          </div>
+          ${renderParallelCapacityCallout(parallelizationMode, diagnostics)}
+          ${renderParallelizationOptimizationComparison(beforeOptimization, afterOptimization)}
+          ${renderParallelizationDiagnostics(diagnostics)}
+          ${renderOptimizationEdgeDiagnostics(diagnostics)}
+          ${renderPreviewConflictEdges({ executionPlan })}
+        </div>
+      `;
+    }
+
     function renderWorkItemPlanDetail() {
       const target = document.querySelector('#work-item-plan-detail');
       if (!target) return;
@@ -8659,6 +8708,7 @@ def ui() -> str:
           </div>
           <div class="callout"><strong>Requirement summary</strong><div class="work-item-rich-text">${renderRichText(plan.requirement_summary)}</div></div>
           ${renderWorkItemOpenQuestions(plan)}
+          ${renderWorkItemPlanParallelization(detail)}
           ${(plan.risks || []).length ? `<div class="callout"><strong>Risks</strong>${renderRichListItems(plan.risks)}</div>` : ''}
           ${(plan.human_gates || []).length ? `<div class="callout"><strong>Human gates</strong>${renderRichListItems(plan.human_gates)}</div>` : ''}
           ${(plan.validation_errors || []).length ? `<div class="callout"><strong>Validation errors</strong>${renderRichListItems(plan.validation_errors)}</div>` : ''}
@@ -9105,6 +9155,43 @@ def ui() -> str:
       `;
     }
 
+    function renderWorkItemReparallelizationPreview() {
+      const preview = state.selectedWorkItemReparallelizationPreview;
+      if (!preview) return '';
+      const executionPlan = preview.executionPlan || preview.execution_plan || null;
+      const diagnostics = preview.diagnostics || executionPlan?.parallelizationDiagnostics || executionPlan?.parallelization_diagnostics || null;
+      const parallelizationMode = executionPlan?.parallelizationMode || executionPlan?.parallelization_mode || diagnostics?.parallelizationMode || 'maximize_safe';
+      const changes = diagnosticList(preview.changes);
+      return `
+        <section class="work-item-module work-item-module--soft">
+          <div class="work-item-module-header">
+            <div>
+              <span class="work-item-module-kicker">PLAN reparallelization</span>
+              <h3>重新并行化 Plan 预览</h3>
+              <p class="muted">调用 /reparallelize 重新编译当前 Plan 的 execution DAG；preview-only 不会创建任务或新 Plan 版本。</p>
+            </div>
+            <span class="badge ${badgeClass(preview.persisted ? 'persisted' : 'preview')}">${preview.persisted ? 'persisted' : 'preview-only'}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Source plan</small><div class="workflow-table-mono">${escapeHtml(shortId(preview.sourcePlanId || preview.source_plan_id || '-'))}</div></div>
+            <div class="detail-item"><small class="muted">Result plan</small><div class="workflow-table-mono">${escapeHtml(shortId(preview.planId || preview.plan_id || '-'))}</div></div>
+            <div class="detail-item"><small class="muted">Mode</small><div>${escapeHtml(parallelizationModeLabel(parallelizationMode))}</div></div>
+            <div class="detail-item"><small class="muted">Changes</small><div>${escapeHtml(changes.length)}</div></div>
+          </div>
+          ${renderParallelCapacityCallout(parallelizationMode, diagnostics)}
+          ${renderParallelizationOptimizationComparison(preview.beforeOptimization || preview.before_optimization, preview.afterOptimization || preview.after_optimization)}
+          ${renderParallelizationDiagnostics(diagnostics)}
+          ${renderOptimizationEdgeDiagnostics(diagnostics)}
+          ${renderPreviewConflictEdges({ executionPlan })}
+          ${changes.length ? `<details open><summary>Plan changes / 变更摘要</summary>${renderRichListItems(changes.map((change) => `${change.type || change.kind || 'change'}: ${change.message || change.summary || formatPayload(change)}`))}</details>` : ''}
+          <details>
+            <summary>Reparallelize JSON</summary>
+            <pre class="log-content">${escapeHtml(formatPayload(preview))}</pre>
+          </details>
+        </section>
+      `;
+    }
+
     function renderWorkItemMaterializationPreview() {
       const target = document.querySelector('#work-item-materialization-preview');
       if (!target) return;
@@ -9112,6 +9199,7 @@ def ui() -> str:
       const previewError = state.selectedWorkItemMaterializationPreviewError;
       if (previewError) {
         target.innerHTML = `
+          ${renderWorkItemReparallelizationPreview()}
           <section class="work-item-module danger">
             <div class="work-item-module-header">
               <div>
@@ -9126,7 +9214,7 @@ def ui() -> str:
         return;
       }
       if (!preview) {
-        target.innerHTML = '';
+        target.innerHTML = renderWorkItemReparallelizationPreview();
         return;
       }
       const taskSpecs = preview.task_specs || [];
@@ -9137,6 +9225,7 @@ def ui() -> str:
       const beforeOptimization = preview.beforeOptimization || preview.before_optimization || preview.executionPlan?.beforeOptimization || preview.execution_plan?.beforeOptimization || null;
       const afterOptimization = preview.afterOptimization || preview.after_optimization || preview.executionPlan?.afterOptimization || preview.execution_plan?.afterOptimization || null;
       target.innerHTML = `
+        ${renderWorkItemReparallelizationPreview()}
         <section class="work-item-module work-item-module--soft">
           <div class="work-item-module-header">
             <div>
@@ -10314,6 +10403,7 @@ def ui() -> str:
     async function previewSelectedWorkItemMaterialization(base, encodedPlanId, materializationMode, parallelizationMode) {
       state.selectedWorkItemMaterializationPreview = null;
       state.selectedWorkItemMaterializationPreviewError = null;
+      state.selectedWorkItemReparallelizationPreview = null;
       state.selectedWorkItemAutoStartError = null;
       renderWorkItemMaterializationPreview();
       renderWorkItemMaterializedTasks();
@@ -10384,15 +10474,28 @@ def ui() -> str:
             renderWorkItemActions();
           }
           try {
-            const preview = await previewSelectedWorkItemMaterialization(base, encodedPlanId, materializationMode, previewMode);
-            const diagnostics = preview.parallelizationDiagnostics || preview.parallelization_diagnostics || preview.parallelization_policy?.parallelizationDiagnostics || null;
+            state.selectedWorkItemReparallelizationPreview = null;
+            state.selectedWorkItemMaterializationPreviewError = null;
+            renderWorkItemMaterializationPreview();
+            const preview = await api(`${base}/plans/${encodedPlanId}/reparallelize`, {
+              method: 'POST',
+              body: JSON.stringify({
+                parallelizationMode: previewMode,
+                manifestNormalization: true,
+                contractTransform: true,
+                persist: false,
+              }),
+            });
+            state.selectedWorkItemReparallelizationPreview = preview;
+            renderWorkItemMaterializationPreview();
+            const diagnostics = preview.diagnostics || preview.executionPlan?.parallelizationDiagnostics || null;
             if (isParallelCapacityUnderutilized(previewMode, diagnostics)) {
-              showMessage('已使用 Maximize Safe 重新预览，但 Plan 仍被 hard deps / conflicts 串行化。请查看下方诊断；P4 将提供 preview-only/persist reparallelize endpoint。', 'warn');
+              showMessage('已调用 /reparallelize 重新编译 Maximize Safe 预览，但 Plan 仍被 hard deps / conflicts 串行化。请查看下方诊断。', 'warn');
             } else {
-              showMessage('已使用 Maximize Safe 重新预览当前 Plan（仅预览，未持久化）。', 'ok');
+              showMessage('已调用 /reparallelize 重新编译当前 Plan（仅预览，未持久化）。', 'ok');
             }
           } catch (error) {
-            state.selectedWorkItemMaterializationPreview = null;
+            state.selectedWorkItemReparallelizationPreview = null;
             state.selectedWorkItemMaterializationPreviewError = error.message;
             renderWorkItemMaterializationPreview();
             showMessage(`重新并行化预览失败：${error.message}`, workItemMutationMessageKind(error));

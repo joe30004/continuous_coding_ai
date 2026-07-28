@@ -96,6 +96,7 @@ def should_compile_execution_plan(plan: FinalPlan, policy: PlanningPolicy | None
         resolved_policy.enable_execution_plan_compiler
         and plan.complexity.size in resolved_policy.execution_plan_sizes
         and bool(plan.decomposition.steps)
+        and not plan.open_questions
         and (plan.validation is None or plan.validation.ok)
     )
 

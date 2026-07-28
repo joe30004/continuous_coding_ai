@@ -415,6 +415,9 @@ def test_repository_work_item_plan_clarifications_drive_next_plan_version(sqlite
     first = repository.generate_rule_only_work_item_plan(work_item.id)
 
     assert first.plan.open_questions
+    assert "executionPlan" not in first.plan.raw_plan
+    assert repository.list_execution_packages(work_item.id, first.plan.id) == []
+    assert repository.list_execution_dependencies(work_item.id, first.plan.id) == []
     with pytest.raises(ValueError, match="At least one"):
         repository.save_work_item_plan_clarifications(work_item.id, first.plan.id, [])
     with pytest.raises(ValueError, match="out of range"):
@@ -447,6 +450,13 @@ def test_repository_work_item_plan_clarifications_drive_next_plan_version(sqlite
     assert second.plan.id != first.plan.id
     assert second.plan.open_questions == []
     assert second.work_item.current_plan_id == second.plan.id
+    execution_plan = second.plan.raw_plan["executionPlan"]
+    assert execution_plan["schemaVersion"] == 1
+    assert execution_plan["packages"]
+    assert execution_plan["waves"]
+    assert execution_plan["parallelizationDiagnostics"]["parallelizationMode"] == "balanced"
+    assert repository.list_execution_packages(work_item.id, second.plan.id)
+    assert repository.list_execution_dependencies(work_item.id, second.plan.id)
     assert any(
         "Previously answered clarification" in criterion
         for step in second.steps

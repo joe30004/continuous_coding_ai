@@ -626,6 +626,8 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     first = first_response.json()
     first_plan_id = first["plan"]["id"]
     assert first["plan"]["open_questions"]
+    assert first["executionPlan"] is None
+    assert "executionPlan" not in first["plan"]["raw_plan"]
 
     approve_first = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/approve",
@@ -660,6 +662,10 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert second["plan"]["version"] == first["plan"]["version"] + 1
     assert second["plan"]["open_questions"] == []
     assert second["work_item"]["current_plan_id"] == second_plan_id
+    assert second["executionPlan"]["schemaVersion"] == 1
+    assert second["executionPlan"]["packages"]
+    assert second["executionPlan"]["waves"]
+    assert second["executionPlan"]["parallelizationDiagnostics"]["parallelizationMode"] == "balanced"
 
     stale_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{first_plan_id}/clarifications",
@@ -675,7 +681,9 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{second_plan_id}/preview-materialization"
     )
     assert preview_response.status_code == 200
-    assert preview_response.json()["task_specs"]
+    preview = preview_response.json()
+    assert preview["executionPlan"]["planId"] == second_plan_id
+    assert preview["task_specs"]
 
 
 
@@ -845,6 +853,8 @@ def test_project_work_item_plan_api_reparallelizes_preview_and_persist(sqlite_pa
     assert preview["sourcePlanId"] == plan_id
     assert preview["planId"] == plan_id
     assert preview["executionPlan"]["parallelizationMode"] == "maximize_safe"
+    assert preview["beforeOptimization"]
+    assert preview["afterOptimization"]
     assert preview["diagnostics"]["parallelizationMode"] == "maximize_safe"
     assert isinstance(preview["changes"], list)
     assert client.get(
@@ -860,6 +870,7 @@ def test_project_work_item_plan_api_reparallelizes_preview_and_persist(sqlite_pa
     assert persisted["persisted"] is True
     assert persisted["sourcePlanId"] == plan_id
     assert persisted["planId"] != plan_id
+    assert persisted["version"] == detail["plan"]["version"] + 1
     assert persisted["executionPlan"]["parallelizationMode"] == "maximize_safe"
     plans = client.get(f"/projects/{project['id']}/work-items/{work_item['id']}/plans").json()
     assert [plan["id"] for plan in plans] == [persisted["planId"], plan_id]
