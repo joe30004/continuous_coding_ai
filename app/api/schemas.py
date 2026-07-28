@@ -1588,6 +1588,67 @@ class ApprovalRequestResponse(BaseModel):
     updated_at: str
 
 
+ExecutionRunBlockedCategory = Literal["dependency", "resource", "capacity", "human", "hard_failed", "unknown"]
+ExecutionRunNextAction = Literal[
+    "wait_running_tasks",
+    "continue_ready_tasks",
+    "resolve_human_gate",
+    "release_or_wait_resource_lock",
+    "retry_failed_tasks",
+    "cancel_available",
+    "completed",
+    "failed_terminal",
+    "no_action_available",
+]
+
+
+class ExecutionRunBlockedDetailResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    task_id: str = Field(alias="taskId")
+    reason: str
+    category: ExecutionRunBlockedCategory = "unknown"
+    upstream_task_ids: list[str] | None = Field(default=None, alias="upstreamTaskIds")
+    gate_stages: list[str] | None = Field(default=None, alias="gateStages")
+    resource_key: str | None = Field(default=None, alias="resourceKey")
+    conflicting_task_id: str | None = Field(default=None, alias="conflictingTaskId")
+    conflict_reason: str | None = Field(default=None, alias="conflictReason")
+    parallelization_hint: str | None = Field(default=None, alias="parallelizationHint")
+
+
+class ExecutionRunNextActionResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    action: ExecutionRunNextAction
+    label: str
+    reason: str | None = None
+    enabled: bool = False
+    target_type: str | None = Field(default=None, alias="targetType")
+    target_ids: list[str] = Field(default_factory=list, alias="targetIds")
+    requires_human_approval: bool = Field(default=False, alias="requiresHumanApproval")
+
+
+class ExecutionRunDetailResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    execution: WorkItemPlanExecutionRunResponse
+    work_item: WorkItemResponse = Field(alias="workItem")
+    plan: WorkItemPlanSummaryResponse | None = None
+    tasks: list[TaskSummary] = Field(default_factory=list)
+    running: list[TaskSummary] = Field(default_factory=list)
+    succeeded: list[TaskSummary] = Field(default_factory=list)
+    failed: list[TaskSummary] = Field(default_factory=list)
+    blocked: list[TaskSummary] = Field(default_factory=list)
+    skipped: list[TaskSummary] = Field(default_factory=list)
+    blocked_details: list[ExecutionRunBlockedDetailResponse] = Field(default_factory=list, alias="blockedDetails")
+    human_gates: list[ApprovalRequestResponse] = Field(default_factory=list, alias="humanGates")
+    resource_locks: list[ResourceLockResponse] = Field(default_factory=list, alias="resourceLocks")
+    retryable_task_ids: list[str] = Field(default_factory=list, alias="retryableTaskIds")
+    cancellable: bool = False
+    continuable: bool = False
+    next_action: ExecutionRunNextActionResponse = Field(alias="nextAction")
+
+
 class ApprovalDecisionRequest(BaseModel):
     decided_by: str = Field(min_length=1, max_length=200)
     reason: str | None = Field(default=None, min_length=1, max_length=1000)

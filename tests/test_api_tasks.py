@@ -1355,6 +1355,73 @@ def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent
     assert persisted.start_mode == "enqueue"
 
 
+def test_project_work_item_plan_execution_detail_and_continue(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Execution Detail Project", "repo_path": "/repo/execution-detail"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement execution detail scheduler", "description": "Show run control plane."},
+    ).json()
+    plan = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = plan["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize").json()
+
+    not_started = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/detail"
+    )
+    assert not_started.status_code == 404
+
+    repository = TaskRepository(sqlite_path)
+    context = repository.get_work_item_execution_context(work_item["id"], plan_id)
+    assert context is not None
+    upstream_link = next(link for link in context.task_links if link.plan_step_id == context.steps[0].id)
+    downstream_link = next(link for link in context.task_links if link.plan_step_id == context.steps[1].id)
+    selected_ids = [upstream_link.task_id, downstream_link.task_id]
+
+    start_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution-runs",
+        json={"taskIds": selected_ids, "startMode": "enqueue", "maxParallel": 1},
+    )
+    assert start_response.status_code == 200
+
+    detail_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/detail"
+    )
+    assert detail_response.status_code == 200
+    detail = detail_response.json()
+    assert detail["execution"]["selectedTaskIds"] == selected_ids
+    assert detail["workItem"]["id"] == work_item["id"]
+    assert detail["plan"]["id"] == plan_id
+    assert {task["id"] for task in detail["tasks"]} == set(selected_ids)
+    assert [task["id"] for task in detail["running"]] == [upstream_link.task_id]
+    assert [item["taskId"] for item in detail["blockedDetails"]] == [downstream_link.task_id]
+    assert detail["blockedDetails"][0]["category"] == "dependency"
+    assert detail["nextAction"]["action"] == "wait_running_tasks"
+    assert detail["cancellable"] is True
+    assert detail["continuable"] is False
+
+    repository.update_task_status(upstream_link.task_id, TASK_STATUS_SUCCEEDED)
+    continue_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/continue"
+    )
+    assert continue_response.status_code == 200
+    continued = continue_response.json()
+    assert continued["execution"]["selectedTaskIds"] == selected_ids
+    assert downstream_link.task_id in continued["execution"]["lastBatchTaskIds"]
+    downstream = repository.get_task(downstream_link.task_id)
+    assert downstream is not None
+    assert downstream.status == TASK_STATUS_QUEUED
+    assert repository.get_workflow_start_outbox(downstream_link.task_id) is not None
+
+
 def test_service_scheduler_execution_cancel_stops_future_auto_start_without_temporal_cancel(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
@@ -3079,6 +3146,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "selectedDagExecutionContext" in response.text
     assert "taskPlanId" in response.text
     assert "/execution-runs" in response.text
+    assert "/execution/detail" in response.text
+    assert "/execution/continue" in response.text
+    assert "Execution Run 控制面" in response.text
+    assert "Next action" in response.text
+    assert "data-work-item-execution-continue" in response.text
+    assert "data-work-item-execution-retry" in response.text
+    assert "data-work-item-execution-cancel" in response.text
     assert "startMode: 'enqueue'" in response.text
     assert "按 DAG 启动所选" in response.text
     assert "deleteSelectedTasks" in response.text

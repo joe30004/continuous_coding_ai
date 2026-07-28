@@ -44,6 +44,7 @@ from app.api.schemas import (
     CreateWorkItemRequest,
     DiagnosticLogReadResponse,
     DiagnosticLogSummary,
+    ExecutionRunDetailResponse,
     FireAutomationRuleRequest,
     FullVerificationResponse,
     HumanGatePolicyConfigResponse,
@@ -188,6 +189,7 @@ from app.services.execution_run_continuation import (
     continue_work_item_plan_execution_run,
     refresh_service_scheduler_execution_run_terminal_state,
 )
+from app.services.execution_run_detail import build_execution_run_detail
 from app.services.materialized_dag_scheduler import (
     StartMaterializedPlanConflictError,
     StartMaterializedPlanNotFoundError,
@@ -3429,6 +3431,7 @@ def ui() -> str:
       selectedWorkItemExecutionPlan: null,
       selectedWorkItemExecutionMap: null,
       selectedWorkItemExecutionRun: null,
+      selectedWorkItemExecutionDetail: null,
       selectedWorkItemPatchQueue: null,
       selectedWorkItemIntegrationStatus: null,
       selectedWorkItemDeliveryReport: null,
@@ -8019,6 +8022,7 @@ def ui() -> str:
       state.selectedWorkItemExecutionPlan = null;
       state.selectedWorkItemExecutionMap = null;
       state.selectedWorkItemExecutionRun = null;
+      state.selectedWorkItemExecutionDetail = null;
       state.selectedWorkItemPatchQueue = null;
       state.selectedWorkItemIntegrationStatus = null;
       state.selectedWorkItemDeliveryReport = null;
@@ -9295,6 +9299,105 @@ def ui() -> str:
       `;
     }
 
+    function executionRunActionLabel(action) {
+      const labels = {
+        wait_running_tasks: '等待运行任务',
+        continue_ready_tasks: '继续 Ready 任务',
+        resolve_human_gate: '处理 human gate',
+        release_or_wait_resource_lock: '等待/释放资源锁',
+        retry_failed_tasks: '重试失败任务',
+        cancel_available: '可取消执行',
+        completed: '已完成',
+        failed_terminal: '失败终态',
+        no_action_available: '暂无可用操作',
+      };
+      return labels[action] || action || '-';
+    }
+
+    function blockedCategoryLabel(category) {
+      const labels = {
+        dependency: '依赖',
+        resource: '资源锁',
+        capacity: '并发容量',
+        human: 'Human gate',
+        hard_failed: '上游失败',
+        unknown: '未知',
+      };
+      return labels[category] || category || '未知';
+    }
+
+    function renderExecutionRunTaskList(title, tasks) {
+      const list = Array.isArray(tasks) ? tasks : [];
+      if (!list.length) return '';
+      return `
+        <div>
+          <strong>${escapeHtml(title)}</strong>
+          <ul>${list.slice(0, 5).map((task) => `<li>${escapeHtml(task.title || task.id)} <span class="badge ${badgeClass(task.status)}">${escapeHtml(task.status || '-')}</span></li>`).join('')}</ul>
+          ${list.length > 5 ? `<p class="muted">另有 ${escapeHtml(list.length - 5)} 个任务。</p>` : ''}
+        </div>
+      `;
+    }
+
+    function renderExecutionRunDetailPanel(detail) {
+      if (!detail?.execution) return renderExecutionRunProgressSummary(state.selectedWorkItemExecutionRun);
+      const execution = detail.execution;
+      const nextAction = detail.nextAction || detail.next_action || {};
+      const blockedDetails = detail.blockedDetails || detail.blocked_details || [];
+      const humanGates = detail.humanGates || detail.human_gates || [];
+      const resourceLocks = detail.resourceLocks || detail.resource_locks || [];
+      const retryableTaskIds = detail.retryableTaskIds || detail.retryable_task_ids || [];
+      const total = (detail.tasks || []).length || executionTaskIdList(execution.selectedTaskIds || execution.selected_task_ids).length;
+      const runId = execution.executionRunId || execution.execution_run_id || execution.workflowId || execution.workflow_id || '-';
+      const canContinue = Boolean(detail.continuable) && !state.workItemActionPending;
+      const canCancel = Boolean(detail.cancellable) && !state.workItemActionPending;
+      const canRetry = retryableTaskIds.length > 0 && !state.workItemActionPending;
+      const categoryBadges = blockedDetails.length
+        ? `<div class="task-parallel-badges">${blockedDetails.slice(0, 8).map((item) => `<span class="badge ${item.category === 'resource' || item.category === 'human' ? 'warn' : 'neutral'}">${escapeHtml(blockedCategoryLabel(item.category))}: ${escapeHtml(shortId(item.taskId || item.task_id || '-'))}</span>`).join('')}</div>`
+        : '<p class="muted">当前没有 blocked detail。</p>';
+      return `
+        <section class="work-item-module work-item-module--soft">
+          <div class="work-item-module-header">
+            <div>
+              <span class="work-item-module-kicker">Execution Run</span>
+              <h3>Execution Run 控制面</h3>
+              <p class="muted">后端聚合当前 run 状态、阻塞原因和下一步动作，UI 不再自行拼接多组底层接口。</p>
+            </div>
+            <span class="badge ${badgeClass(execution.status)}">${escapeHtml(execution.status || '-')}</span>
+          </div>
+          <div class="callout stack">
+            <div>
+              <strong>Next action：${escapeHtml(executionRunActionLabel(nextAction.action))}</strong>
+              <p class="muted">${escapeHtml(nextAction.reason || nextAction.label || '暂无下一步说明。')}</p>
+            </div>
+            <div class="work-item-action-bar">
+              <button type="button" data-work-item-execution-continue ${canContinue ? '' : 'disabled'}>Continue</button>
+              <button type="button" class="secondary" data-work-item-execution-retry ${canRetry ? '' : 'disabled'}>Retry failed</button>
+              <button type="button" class="secondary" data-work-item-execution-cancel ${canCancel ? '' : 'disabled'}>Cancel</button>
+            </div>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Run</small><div>${escapeHtml(shortId(runId))}</div></div>
+            <div class="detail-item"><small class="muted">Tasks</small><div>${escapeHtml(total)}</div></div>
+            <div class="detail-item"><small class="muted">Running</small><div>${escapeHtml((detail.running || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Succeeded</small><div>${escapeHtml((detail.succeeded || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Failed</small><div>${escapeHtml((detail.failed || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Blocked</small><div>${escapeHtml((detail.blocked || []).length)}</div></div>
+            <div class="detail-item"><small class="muted">Human gates</small><div>${escapeHtml(humanGates.length)}</div></div>
+            <div class="detail-item"><small class="muted">Resource locks</small><div>${escapeHtml(resourceLocks.length)}</div></div>
+          </div>
+          ${categoryBadges}
+          ${renderExecutionRunTaskList('Running tasks', detail.running)}
+          ${renderExecutionRunTaskList('Blocked tasks', detail.blocked)}
+          ${humanGates.length ? `<details><summary>Related human gates</summary><ul>${humanGates.map((gate) => `<li>${escapeHtml(gate.id)} <span class="badge ${badgeClass(gate.status)}">${escapeHtml(gate.status)}</span> ${escapeHtml(gate.risk_reason || '')}</li>`).join('')}</ul></details>` : ''}
+          ${resourceLocks.length ? `<details><summary>Related resource locks</summary><ul>${resourceLocks.map((lock) => `<li>${escapeHtml(lock.resource_key || lock.resourceKey || lock.id)} <span class="badge ${badgeClass(lock.status)}">${escapeHtml(lock.status)}</span></li>`).join('')}</ul></details>` : ''}
+        </section>
+      `;
+    }
+
+    function renderWorkItemExecutionRunPanel() {
+      return renderExecutionRunDetailPanel(state.selectedWorkItemExecutionDetail);
+    }
+
     function renderWorkItemMaterializedTasks() {
       const target = document.querySelector('#work-item-materialized-tasks');
       if (!target) return;
@@ -9335,7 +9438,7 @@ def ui() -> str:
             <span class="badge neutral">${escapeHtml(materializedEntries.length)} tasks</span>
           </div>
           ${autoStartErrorCallout}
-          ${renderExecutionRunProgressSummary(state.selectedWorkItemExecutionRun)}
+          ${renderWorkItemExecutionRunPanel()}
           <div class="callout stack">
             <div>
               <strong>Ready 任务启动</strong>
@@ -10132,11 +10235,12 @@ def ui() -> str:
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
-        const [detail, approvals, structure, executionPlan, executionRun, patchQueue, integrationStatus] = await Promise.all([
+        const [detail, approvals, structure, executionPlan, executionDetail, executionRunFallback, patchQueue, integrationStatus] = await Promise.all([
           api(`${base}/plans/${encodedPlanId}`),
           api(`${base}/plans/${encodedPlanId}/approvals`),
           api(`${base}/plans/${encodedPlanId}/structure`),
           optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`),
+          optionalApi(`${base}/plans/${encodedPlanId}/execution/detail`),
           optionalApi(`${base}/plans/${encodedPlanId}/execution/status`),
           optionalApi(`${base}/patch-queue?plan_id=${encodedPlanId}`),
           optionalApi(`${base}/integration/status?plan_id=${encodedPlanId}`),
@@ -10145,7 +10249,8 @@ def ui() -> str:
         state.selectedWorkItemApprovals = approvals;
         state.selectedWorkItemStructure = structure;
         state.selectedWorkItemExecutionPlan = executionPlan;
-        state.selectedWorkItemExecutionRun = executionRun;
+        state.selectedWorkItemExecutionDetail = executionDetail;
+        state.selectedWorkItemExecutionRun = executionDetail?.execution || executionRunFallback;
         state.selectedWorkItemPatchQueue = patchQueue;
         state.selectedWorkItemIntegrationStatus = integrationStatus;
       } else {
@@ -10154,6 +10259,7 @@ def ui() -> str:
         state.selectedWorkItemStructure = null;
         state.selectedWorkItemExecutionPlan = null;
         state.selectedWorkItemExecutionRun = null;
+        state.selectedWorkItemExecutionDetail = null;
         state.selectedWorkItemPatchQueue = null;
         state.selectedWorkItemIntegrationStatus = null;
       }
@@ -10803,6 +10909,71 @@ def ui() -> str:
       }
     }
 
+    async function continueSelectedWorkItemPlanExecution() {
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已启动 execution run 的 WorkItem Plan。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        const detail = await api(`${base}/plans/${encodeURIComponent(planId)}/execution/continue`, { method: 'POST' });
+        state.selectedWorkItemExecutionDetail = detail;
+        state.selectedWorkItemExecutionRun = detail.execution;
+        showMessage(`已继续执行：${executionRunActionLabel(detail.nextAction?.action || detail.next_action?.action)}`, 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`继续 Execution Run 失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    async function cancelSelectedWorkItemPlanExecution() {
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已启动 execution run 的 WorkItem Plan。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        await api(`${base}/plans/${encodeURIComponent(planId)}/execution/cancel`, { method: 'POST' });
+        showMessage('已取消 Execution Run。', 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`取消 Execution Run 失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
+    async function retrySelectedWorkItemPlanExecution() {
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId();
+      if (!base || !planId) {
+        showMessage('请先选择已启动 execution run 的 WorkItem Plan。', 'warn');
+        return;
+      }
+      clearMessage();
+      setWorkItemActionPending(true);
+      try {
+        await api(`${base}/plans/${encodeURIComponent(planId)}/execution/retry`, {
+          method: 'POST',
+          body: JSON.stringify({ failedOnly: true }),
+        });
+        showMessage('已重试 Execution Run 的失败任务。', 'ok');
+        await refreshSelectedWorkItemAfterMutation();
+      } catch (error) {
+        showMessage(`重试 Execution Run 失败：${error.message}`, workItemMutationMessageKind(error));
+      } finally {
+        setWorkItemActionPending(false);
+      }
+    }
+
     function handleWorkItemApprovalsClick(event) {
       const button = event.target.closest('[data-work-item-gate-stage]');
       if (!button) return;
@@ -10810,6 +10981,21 @@ def ui() -> str:
     }
 
     function handleWorkItemMaterializedTasksClick(event) {
+      const continueExecutionButton = event.target.closest('[data-work-item-execution-continue]');
+      if (continueExecutionButton) {
+        continueSelectedWorkItemPlanExecution();
+        return;
+      }
+      const retryExecutionButton = event.target.closest('[data-work-item-execution-retry]');
+      if (retryExecutionButton) {
+        retrySelectedWorkItemPlanExecution();
+        return;
+      }
+      const cancelExecutionButton = event.target.closest('[data-work-item-execution-cancel]');
+      if (cancelExecutionButton) {
+        cancelSelectedWorkItemPlanExecution();
+        return;
+      }
       const dryRunButton = event.target.closest('[data-work-item-plan-start-ready-dry-run]');
       if (dryRunButton) {
         startSelectedWorkItemPlanReadyTasks({ dryRun: true });
@@ -14895,6 +15081,28 @@ def get_project_work_item_plan_execution_status(
     return to_work_item_plan_execution_response(execution)
 
 
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/detail",
+    response_model=ExecutionRunDetailResponse,
+)
+def get_project_work_item_plan_execution_detail(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> ExecutionRunDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    detail = build_execution_run_detail(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        repository=repository,
+    )
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    return detail
+
+
 @router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/cancel",
     response_model=WorkItemPlanExecutionRunResponse,
@@ -14995,6 +15203,53 @@ async def retry_project_work_item_plan_execution(
         repository.fail_work_item_plan_execution_run(work_item_id, plan_id, error={"reason": str(exc)})
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
     return to_work_item_plan_execution_response(execution)
+
+
+@router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/continue",
+    response_model=ExecutionRunDetailResponse,
+)
+async def continue_project_work_item_plan_execution(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+) -> ExecutionRunDetailResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
+    if execution is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    try:
+        await continue_work_item_plan_execution_run(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            trigger="api_execution_continue",
+        )
+    except WorkItemPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except (WorkItemPlanConflictError, StartMaterializedPlanConflictError) as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except StartMaterializedPlanNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    detail = build_execution_run_detail(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        repository=repository,
+    )
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
+    return detail
 
 
 @router.post(
