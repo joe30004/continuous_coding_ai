@@ -5298,6 +5298,23 @@ class TaskRepository:
         raw_plan = _decode_json(row["raw_plan_json"]) or {}
         return _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
 
+    def get_work_item_plan_execution_run_by_id(self, execution_run_id: str) -> WorkItemPlanExecutionRunRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                "SELECT id, work_item_id, raw_plan_json FROM work_item_plans WHERE raw_plan_json IS NOT NULL"
+            ).fetchall()
+        for row in rows:
+            work_item_id = str(row["work_item_id"])
+            plan_id = str(row["id"])
+            raw_plan = _decode_json(row["raw_plan_json"]) or {}
+            execution = _work_item_plan_execution_run_from_payload(work_item_id, plan_id, raw_plan.get("executionRun"))
+            if execution is None:
+                continue
+            synthetic_id = execution.workflow_id or f"{execution.work_item_id}:{execution.plan_id}:attempt-{execution.attempt}"
+            if execution_run_id in {synthetic_id, execution.workflow_id}:
+                return execution
+        return None
+
     def is_work_item_plan_parent_execution_active(self, work_item_id: str, plan_id: str) -> bool:
         execution = self.get_work_item_plan_execution_run(work_item_id, plan_id)
         return bool(
@@ -9240,6 +9257,73 @@ class TaskRepository:
                 tuple(expired_ids),
             ).fetchall()
         return [_resource_lock_from_row(row) for row in expired_rows]
+
+    def release_resource_locks_for_terminal_task_holders(
+        self,
+        *,
+        limit: int = 200,
+        now: str | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> list[ResourceLockRecord]:
+        limit = max(1, min(limit, 500))
+        released_at = now or current_timestamp()
+        released_ids: list[str] = []
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """
+                SELECT resource_locks.*, tasks.status AS holder_task_status
+                FROM resource_locks
+                JOIN tasks ON tasks.id = resource_locks.task_id
+                WHERE resource_locks.status = ?
+                  AND resource_locks.task_id IS NOT NULL
+                  AND tasks.status IN (?, ?, ?, ?)
+                ORDER BY resource_locks.acquired_at ASC
+                LIMIT ?
+                """,
+                (
+                    RESOURCE_LOCK_ACTIVE,
+                    TASK_STATUS_SUCCEEDED,
+                    TASK_STATUS_FAILED,
+                    TASK_STATUS_DEAD_LETTER,
+                    TASK_STATUS_CANCELLED,
+                    limit,
+                ),
+            ).fetchall()
+            for row in rows:
+                existing_metadata = _decode_json(row["metadata_json"]) or {}
+                existing_metadata.update(
+                    {
+                        "release_reason": "holder_terminal",
+                        "released_by": "reconciler",
+                        "holder_task_status": row["holder_task_status"],
+                    }
+                )
+                if metadata:
+                    existing_metadata.update(metadata)
+                connection.execute(
+                    """
+                    UPDATE resource_locks
+                    SET status = ?, released_at = ?, metadata_json = ?
+                    WHERE id = ? AND status = ?
+                    """,
+                    (
+                        RESOURCE_LOCK_RELEASED,
+                        released_at,
+                        _bounded_json_dumps(existing_metadata),
+                        row["id"],
+                        RESOURCE_LOCK_ACTIVE,
+                    ),
+                )
+                released_ids.append(row["id"])
+            if not released_ids:
+                return []
+            placeholders = ",".join("?" for _ in released_ids)
+            released_rows = connection.execute(
+                f"SELECT * FROM resource_locks WHERE id IN ({placeholders}) ORDER BY released_at ASC",
+                tuple(released_ids),
+            ).fetchall()
+        return [_resource_lock_from_row(row) for row in released_rows]
 
     def list_active_resource_locks_for_task(self, task_id: str) -> list[ResourceLockRecord]:
         with open_connection(self.sqlite_path) as connection:

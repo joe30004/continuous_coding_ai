@@ -332,6 +332,7 @@ async def begin_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, A
         failure_policy=str(payload.get("failure_policy") or WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST),
         max_parallel=payload.get("max_parallel"),
         force_new_attempt=bool(payload.get("force_new_attempt")),
+        selected_task_ids=payload.get("selected_task_ids") if isinstance(payload.get("selected_task_ids"), list) else None,
     )
     refreshed = _refresh_plan_execution_snapshot(repository, record.work_item_id, record.plan_id)
     return refreshed or _plan_execution_payload(record) or {}
@@ -348,6 +349,7 @@ async def select_work_item_plan_ready_batch(payload: dict[str, Any]) -> dict[str
         repository=repository,
         settings=settings,
         max_parallel=payload.get("max_parallel"),
+        task_ids=payload.get("selected_task_ids") if isinstance(payload.get("selected_task_ids"), list) else None,
     )
     _refresh_plan_execution_snapshot(
         repository,

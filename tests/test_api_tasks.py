@@ -1464,7 +1464,8 @@ def test_service_scheduler_execution_cancel_stops_future_auto_start_without_temp
     assert cancel_response.status_code == 200
     cancelled = cancel_response.json()
     assert cancelled["status"] == "cancelled"
-    assert temporal.handles == {}
+    child_handle = temporal.handles[f"task-{upstream_link.task_id}"]
+    assert child_handle.cancelled is True
     repository.update_task_status(upstream_link.task_id, TASK_STATUS_SUCCEEDED)
     status_response = client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/status"

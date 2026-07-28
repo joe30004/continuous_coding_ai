@@ -15,6 +15,8 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
+    WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING,
     WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_FAILED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED,
@@ -233,6 +235,14 @@ async def continue_work_item_plan_execution_run(
             reason="not_service_scheduler",
             execution=execution,
         )
+    if execution.status in {WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING, WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED}:
+        return _inactive_result(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            reason="execution_run_cancelling" if execution.status == WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING else "execution_run_inactive",
+            execution=execution,
+        )
     if execution.status not in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
         return _inactive_result(
             project_id=project_id,
@@ -322,6 +332,8 @@ def refresh_service_scheduler_execution_run_terminal_state(
     if execution is None:
         return None
     if execution.mode != WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER:
+        return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
+    if execution.status in {WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING, WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED}:
         return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)
     if execution.status not in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
         return repository.update_work_item_plan_execution_snapshot(work_item_id, plan_id)

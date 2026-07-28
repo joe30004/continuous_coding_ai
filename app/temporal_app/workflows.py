@@ -260,11 +260,12 @@ class TaskWorkflow:
 class WorkItemPlanExecutionWorkflow:
     def __init__(self) -> None:
         self._cancel_requested = False
+        self._cancel_reason: dict | None = None
 
     @workflow.signal
     async def cancel(self, reason: dict | None = None) -> None:
-        del reason
         self._cancel_requested = True
+        self._cancel_reason = reason or {"reason": "cancelled by signal"}
 
     @workflow.run
     async def run(
@@ -286,6 +287,7 @@ class WorkItemPlanExecutionWorkflow:
             "failure_policy": options.get("failure_policy") or "fail_fast",
             "max_parallel": options.get("max_parallel"),
             "force_new_attempt": bool(options.get("force_new_attempt")),
+            "selected_task_ids": options.get("selected_task_ids") if isinstance(options.get("selected_task_ids"), list) else None,
         }
         execution = await workflow.execute_activity(
             "begin_work_item_plan_execution",
@@ -344,7 +346,7 @@ class WorkItemPlanExecutionWorkflow:
             if self._cancel_requested:
                 return await workflow.execute_activity(
                     "cancel_work_item_plan_execution",
-                    args=[{**base_payload, "error": {"reason": "cancelled by signal"}}],
+                    args=[{**base_payload, "error": self._cancel_reason or {"reason": "cancelled by signal"}}],
                     start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )
@@ -381,6 +383,13 @@ class WorkItemPlanExecutionWorkflow:
                 )
 
             child_results = await asyncio.gather(*(run_child(task_id) for task_id in selected))
+            if self._cancel_requested:
+                return await workflow.execute_activity(
+                    "cancel_work_item_plan_execution",
+                    args=[{**base_payload, "error": self._cancel_reason or {"reason": "cancelled by signal"}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
             if any(result.get("normalized_status") == "failed" for result in child_results):
                 return await workflow.execute_activity(
                     "fail_work_item_plan_execution",
@@ -396,6 +405,13 @@ class WorkItemPlanExecutionWorkflow:
                     retry_policy=SHORT_RETRY,
                 )
             execution = child_results[-1].get("execution") if child_results else execution
+            if self._cancel_requested:
+                return await workflow.execute_activity(
+                    "cancel_work_item_plan_execution",
+                    args=[{**base_payload, "error": self._cancel_reason or {"reason": "cancelled by signal"}}],
+                    start_to_close_timeout=PLAN_EXECUTION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
             integration_workflow_id = f"{workflow_id}-integration-batch-{batch_index}"
             integration_options = {
                 "scope": "work_item_plan_batch",

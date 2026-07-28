@@ -29,6 +29,7 @@ from app.api.schemas import (
     BuiltinNodeResponse,
     BulkStartMaterializedPlanExecutionRunRequest,
     BulkStartMaterializedPlanExecutionRunResponse,
+    CancelExecutionRunRequest,
     CancelTaskRequest,
     CancelTaskResponse,
     ClarifyWorkItemPlanRequest,
@@ -76,6 +77,8 @@ from app.api.schemas import (
     RepairWorkPackageRetryRequest,
     ReparallelizeWorkItemPlanRequest,
     ReparallelizeWorkItemPlanResponse,
+    RecoveryOperationRequest,
+    RecoveryOperationResponse,
     ResourceLockResponse,
     RunSchedulerRequest,
     TaskBlockerResponse,
@@ -150,8 +153,10 @@ from app.db.repository import (
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CANCELLED,
     TASK_STATUS_DEAD_LETTER,
+    TASK_STATUS_FAILED,
     TASK_STATUS_NEEDS_HUMAN,
     TASK_STATUS_QUEUED,
+    TASK_STATUS_RETRY_LATER,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     TASK_STATUS_WAITING_FOR_APPROVAL,
@@ -210,6 +215,12 @@ from app.services.project_agent_starter import (
     ProjectAgentStartTemporalError,
     ensure_project_agent_workflow,
     signal_project_agent_workflow,
+)
+from app.services.recovery_protocol import (
+    RecoveryOperationResult,
+    recover_execution_run,
+    recover_task_start,
+    recover_work_item,
 )
 from app.services.task_event_stream import TaskEventStreamService
 from app.services.task_starter import (
@@ -702,6 +713,18 @@ def to_materialize_work_item_plan_response(
 
 def execution_run_id(execution) -> str:
     return execution.workflow_id or f"{execution.work_item_id}:{execution.plan_id}:attempt-{execution.attempt}"
+
+
+def to_recovery_operation_response(result: RecoveryOperationResult) -> RecoveryOperationResponse:
+    return RecoveryOperationResponse(
+        target_type=result.target_type,
+        target_id=result.target_id,
+        action=result.action,
+        status=result.status,
+        reason=result.reason,
+        affected_task_ids=result.affected_task_ids,
+        details=result.details,
+    )
 
 
 def to_work_item_plan_execution_response(execution) -> WorkItemPlanExecutionRunResponse:
@@ -14748,6 +14771,58 @@ def get_project_work_item_recovery_actions(
 
 
 @router.post(
+    "/projects/{project_id}/work-items/{work_item_id}/recover",
+    response_model=RecoveryOperationResponse,
+)
+async def recover_project_work_item(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[RecoveryOperationRequest | None, Body()] = None,
+    plan_id: str | None = None,
+) -> RecoveryOperationResponse:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    request = request or RecoveryOperationRequest()
+    result = await recover_work_item(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        action=request.action,
+        target_id=request.target_id,
+        reason=request.reason,
+        dry_run=request.dry_run,
+        repository=repository,
+        settings=settings,
+        temporal_client=temporal_client,
+    )
+    return to_recovery_operation_response(result)
+
+
+@router.post("/execution-runs/{execution_run_id}/recover", response_model=RecoveryOperationResponse)
+async def recover_execution_run_endpoint(
+    execution_run_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[RecoveryOperationRequest | None, Body()] = None,
+) -> RecoveryOperationResponse:
+    request = request or RecoveryOperationRequest()
+    result = await recover_execution_run(
+        execution_run_id=execution_run_id,
+        reason=request.reason,
+        dry_run=request.dry_run,
+        repository=repository,
+        settings=settings,
+        temporal_client=temporal_client,
+    )
+    if result.reason == "execution_run_not_found":
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution run not found")
+    return to_recovery_operation_response(result)
+
+
+@router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/generate",
     response_model=WorkItemPlanDetailResponse,
 )
@@ -15421,26 +15496,56 @@ async def cancel_project_work_item_plan_execution(
     plan_id: str,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    request: Annotated[CancelExecutionRunRequest | None, Body()] = None,
 ) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
     if execution is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
-    if (
-        execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
-        and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT
-        and execution.workflow_id
-    ):
+    reason = (request.reason if request else None) or "cancelled by api"
+    error = {"reason": reason, "source": "api"}
+    if execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
+        execution = repository.cancel_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            cancelling=True,
+            error=error,
+        ) or execution
+    if execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT and execution.workflow_id:
         handle = temporal_client.get_workflow_handle(execution.workflow_id)
+        signal = getattr(handle, "signal", None)
+        if signal is not None:
+            signal_result = signal("cancel", error)
+            if isawaitable(signal_result):
+                await signal_result
         cancel = getattr(handle, "cancel", None)
         if cancel is not None:
-            result = cancel()
+            try:
+                result = cancel(error)
+            except TypeError:
+                result = cancel()
             if isawaitable(result):
                 await result
+    for task_id in list(dict.fromkeys(execution.running_task_ids)):
+        task = repository.get_task(task_id)
+        if task is None or task.status not in TASK_CANCELLABLE_STATUSES:
+            continue
+        workflow_id = task.workflow_id
+        if workflow_id:
+            try:
+                handle = temporal_client.get_workflow_handle(workflow_id)
+                cancel = getattr(handle, "cancel", None)
+                if cancel is not None:
+                    result = cancel()
+                    if isawaitable(result):
+                        await result
+            except Exception:
+                pass
+        repository.cancel_task(task_id, reason=reason, source="execution_cancel_api")
     execution = repository.cancel_work_item_plan_execution_run(
         work_item_id,
         plan_id,
-        error={"reason": "cancelled by api"},
+        error=error,
     ) or execution
     return to_work_item_plan_execution_response(execution)
 
@@ -15465,13 +15570,36 @@ async def retry_project_work_item_plan_execution(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Plan execution has not been started")
     if execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Plan execution is still active")
-    for task_id in [*execution.failed_task_ids, *execution.blocked_task_ids]:
+    succeeded_task_ids = set(execution.succeeded_task_ids)
+    if request.failed_only:
+        retry_task_ids = [*execution.failed_task_ids, *execution.blocked_task_ids]
+    else:
+        retry_task_ids = [task_id for task_id in execution.selected_task_ids if task_id not in succeeded_task_ids]
+    reset_task_ids: list[str] = []
+    skipped_task_ids: list[str] = []
+    for task_id in list(dict.fromkeys(retry_task_ids)):
+        if task_id in succeeded_task_ids:
+            skipped_task_ids.append(task_id)
+            continue
+        task = repository.get_task(task_id)
+        if task is None:
+            skipped_task_ids.append(task_id)
+            continue
+        if task.status not in {TASK_STATUS_FAILED, TASK_STATUS_RETRY_LATER, TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK}:
+            skipped_task_ids.append(task_id)
+            continue
         try:
             repository.reset_materialized_work_item_task_for_retry(work_item_id, task_id, actor="api")
+            reset_task_ids.append(task_id)
         except WorkItemPlanConflictError:
-            continue
+            skipped_task_ids.append(task_id)
         except TaskNotFoundError:
-            continue
+            skipped_task_ids.append(task_id)
+    selected_task_ids = (
+        reset_task_ids
+        if request.failed_only
+        else [task_id for task_id in execution.selected_task_ids if task_id not in succeeded_task_ids]
+    )
     next_attempt = execution.attempt + 1
     workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}-attempt-{next_attempt}"
     try:
@@ -15483,6 +15611,7 @@ async def retry_project_work_item_plan_execution(
             failure_policy=request.failure_policy,
             max_parallel=request.max_parallel,
             force_new_attempt=True,
+            selected_task_ids=selected_task_ids,
         )
         handle = await temporal_client.start_workflow(
             WorkItemPlanExecutionWorkflow.run,
@@ -15495,6 +15624,9 @@ async def retry_project_work_item_plan_execution(
                 "failure_policy": request.failure_policy,
                 "max_parallel": request.max_parallel,
                 "force_new_attempt": True,
+                "selected_task_ids": selected_task_ids,
+                "retry_reset_task_ids": reset_task_ids,
+                "retry_skipped_task_ids": skipped_task_ids,
             },
             id=workflow_id,
             task_queue=settings.temporal_task_queue,
@@ -17160,6 +17292,33 @@ async def start_task(
         workflow_id=result.workflow_id,
         status=result.status,
     )
+
+
+@router.post("/tasks/{task_id}/recover-start", response_model=RecoveryOperationResponse)
+async def recover_task_start_endpoint(
+    task_id: str,
+    repository: RepositoryDep,
+    settings: SettingsDep,
+    temporal_client: TemporalClientDep,
+    request: Annotated[RecoveryOperationRequest | None, Body()] = None,
+) -> RecoveryOperationResponse:
+    request = request or RecoveryOperationRequest()
+    try:
+        result = await recover_task_start(
+            task_id=task_id,
+            reason=request.reason,
+            dry_run=request.dry_run,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+        )
+    except TaskStartNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except TaskStartConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except TaskStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    return to_recovery_operation_response(result)
 
 
 @router.post("/tasks/{task_id}/cancel", response_model=CancelTaskResponse)

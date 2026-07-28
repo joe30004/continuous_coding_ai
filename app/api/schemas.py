@@ -622,6 +622,31 @@ class WorkItemPlanExecutionRetryRequest(BaseModel):
     failure_policy: Literal["fail_fast"] = Field(default="fail_fast", alias="failurePolicy")
 
 
+class CancelExecutionRunRequest(BaseModel):
+    reason: str | None = None
+
+
+class RecoveryOperationRequest(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    action: str | None = None
+    target_id: str | None = Field(default=None, alias="targetId")
+    reason: str | None = None
+    dry_run: bool = Field(default=False, alias="dryRun")
+
+
+class RecoveryOperationResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    target_type: str = Field(alias="targetType")
+    target_id: str = Field(alias="targetId")
+    action: str
+    status: Literal["performed", "noop"]
+    reason: str | None = None
+    affected_task_ids: list[str] = Field(default_factory=list, alias="affectedTaskIds")
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
 class WorkItemPlanExecutionRunResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 

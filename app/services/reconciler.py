@@ -215,9 +215,35 @@ async def reconcile_once(
     try:
         lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
         reclaim_batch_size = int(getattr(lock_config, "resource_lock_reclaim_batch_size", 200) or 200)
+        terminal_released_locks = repository.release_resource_locks_for_terminal_task_holders(limit=reclaim_batch_size)
+        affected_projects = {lock.project_id for lock in terminal_released_locks}
+        for lock in terminal_released_locks:
+            if not lock.task_id:
+                continue
+            payload = {
+                "lock_id": lock.id,
+                "project_id": lock.project_id,
+                "resource_key": lock.resource_key,
+                "mode": lock.mode,
+                "holder_type": lock.holder_type,
+                "holder_id": lock.holder_id,
+                "task_id": lock.task_id,
+                "workflow_run_id": lock.workflow_run_id,
+                "acquired_at": lock.acquired_at,
+                "released_at": lock.released_at,
+                "released_by": "reconciler",
+                "reason": "holder_terminal",
+            }
+            repository.append_event(
+                lock.task_id,
+                "RESOURCE_LOCK_RELEASED",
+                "Resource lock was released after holder reached a terminal state",
+                payload,
+                idempotency_key=f"resource-lock-holder-terminal:{lock.id}",
+            )
         expired_locks = repository.expire_stale_resource_locks(limit=reclaim_batch_size)
         resource_locks_expired = len(expired_locks)
-        affected_projects = {lock.project_id for lock in expired_locks}
+        affected_projects.update(lock.project_id for lock in expired_locks)
         for lock in expired_locks:
             if not lock.task_id:
                 continue
