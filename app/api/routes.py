@@ -1433,8 +1433,18 @@ def ui() -> str:
       min-width: 0;
       padding: 0.58rem;
     }
-    .lane-header { margin-bottom: 0.55rem; }
+    .lane-header {
+      align-items: start;
+      margin-bottom: 0.4rem;
+    }
     .lane-header h3 { color: #334155; font-size: 0.82rem; text-transform: uppercase; }
+    .lane-title { display: grid; gap: 0.12rem; }
+    .lane-status-breakdown {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.3rem;
+      margin: 0 0 0.55rem;
+    }
     .task-stack {
       display: grid;
       gap: 0.48rem;
@@ -3282,7 +3292,14 @@ def ui() -> str:
   </div>
   <script>
     const STATUSES = ['FAILED', 'RETRY_LATER', 'BLOCKED_BY_RESOURCE_LOCK', 'NEEDS_HUMAN', 'RUNNING', 'QUEUED', 'CREATED', 'SUCCEEDED'];
-    const FILTERS = ['ALL', ...STATUSES];
+    const TASK_STATUS_GROUPS = [
+      { key: 'failed', label: 'Failed', note: '失败', statuses: ['FAILED'] },
+      { key: 'blocked_retry', label: 'Blocked / retry', note: '资源锁、人工或稍后重试', statuses: ['BLOCKED_BY_RESOURCE_LOCK', 'NEEDS_HUMAN', 'RETRY_LATER'] },
+      { key: 'active', label: 'In progress', note: '排队或运行中', statuses: ['RUNNING', 'QUEUED'] },
+      { key: 'created', label: 'Created', note: '尚未启动', statuses: ['CREATED'] },
+      { key: 'succeeded', label: 'Succeeded', note: '已完成', statuses: ['SUCCEEDED'] },
+    ];
+    const FILTERS = [{ key: 'ALL', label: 'All', note: '全部任务', statuses: STATUSES }, ...TASK_STATUS_GROUPS];
     const ARTIFACT_STAGE_BY_TYPE = {
       INTAKE_SUMMARY: 'INTAKE',
       EXPLORE_REPORT: 'EXPLORE',
@@ -7281,17 +7298,19 @@ def ui() -> str:
 
     function renderFilters() {
       document.querySelector('#status-filter').innerHTML = FILTERS.map((filter) => {
-        const active = filter === state.selectedFilter ? 'active' : '';
+        const active = filter.key === state.selectedFilter ? 'active' : '';
+        const title = filter.note || filter.statuses.join(', ');
         return `
           <button type="button" class="filter-button ${active}"
-            data-filter="${escapeHtml(filter)}">
-            ${escapeHtml(filter)}
+            data-filter="${escapeHtml(filter.key)}"
+            title="${escapeHtml(title)}">
+            ${escapeHtml(filter.label)}
           </button>
         `;
       }).join('');
       document.querySelectorAll('[data-filter]').forEach((button) => {
         button.addEventListener('click', () => {
-          state.selectedFilter = button.dataset.filter;
+          state.selectedFilter = button.dataset.filter || 'ALL';
           renderFilters();
           renderBoard();
         });
@@ -7443,18 +7462,42 @@ def ui() -> str:
       `;
     }
 
-    function renderLane(status) {
-      const tasks = state.tasksByStatus[status] || [];
-      const visible = state.selectedFilter === 'ALL' || state.selectedFilter === status;
+    function statusGroupByKey(key) {
+      return FILTERS.find((filter) => filter.key === key) || FILTERS[0];
+    }
+
+    function selectedStatusFilter() {
+      return statusGroupByKey(state.selectedFilter).statuses;
+    }
+
+    function tasksForStatusGroup(group) {
+      return group.statuses.flatMap((status) => state.tasksByStatus[status] || []);
+    }
+
+    function renderLaneStatusBreakdown(counts, statuses) {
+      const badges = statuses.filter((status) => counts[status]).map((status) => `
+        <span class="badge ${badgeClass(status)}">${escapeHtml(status)} ${escapeHtml(counts[status])}</span>
+      `).join('');
+      return badges ? `<div class="lane-status-breakdown">${badges}</div>` : '';
+    }
+
+    function renderStatusGroupLane(group) {
+      const visible = state.selectedFilter === 'ALL' || state.selectedFilter === group.key;
       if (!visible) return '';
-      const empty = `<p class="muted">暂无 ${escapeHtml(status)} 任务。</p>`;
+      const tasks = tasksForStatusGroup(group);
+      const counts = statusCountsForTasks(tasks);
+      const empty = `<p class="muted">暂无 ${escapeHtml(group.label)} 任务。</p>`;
       const content = tasks.length ? tasks.map(taskCard).join('') : empty;
       return `
-        <section class="lane" aria-label="${escapeHtml(status)} tasks">
+        <section class="lane" aria-label="${escapeHtml(group.label)} tasks">
           <div class="row lane-header">
-            <h3>${escapeHtml(status)}</h3>
-            <span class="badge ${badgeClass(status)}">${tasks.length}</span>
+            <div class="lane-title">
+              <h3>${escapeHtml(group.label)}</h3>
+              <small class="muted">${escapeHtml(group.note)}</small>
+            </div>
+            <span class="badge ${badgeClass(group.statuses[0])}">${tasks.length}</span>
           </div>
+          ${renderLaneStatusBreakdown(counts, group.statuses)}
           <div class="task-stack">
             ${content}
           </div>
@@ -7514,9 +7557,8 @@ def ui() -> str:
     }
 
     function visibleTasksForBoard() {
-      const tasks = allTasks();
-      if (state.selectedFilter === 'ALL') return tasks;
-      return tasks.filter((task) => task.status === state.selectedFilter);
+      const statuses = selectedStatusFilter();
+      return allTasks().filter((task) => statuses.includes(task.status));
     }
 
     function groupTasksByWorkItem(tasks = visibleTasksForBoard()) {
@@ -7622,10 +7664,8 @@ def ui() -> str:
     }
 
     function visibleCreatedTaskIds() {
-      const tasks = state.selectedFilter === 'ALL'
-        ? state.tasksByStatus.CREATED || []
-        : (state.selectedFilter === 'CREATED' ? state.tasksByStatus.CREATED || [] : []);
-      return tasks.filter(isTaskBatchStartable).map((task) => task.id);
+      if (!selectedStatusFilter().includes('CREATED')) return [];
+      return (state.tasksByStatus.CREATED || []).filter(isTaskBatchStartable).map((task) => task.id);
     }
 
     function selectedTaskObjects() {
@@ -7721,7 +7761,7 @@ def ui() -> str:
       const board = document.querySelector('#task-board');
       const groupedView = state.taskBoardView === 'workItem';
       board.className = groupedView ? 'task-board task-board--work-items' : 'task-board';
-      board.innerHTML = groupedView ? renderWorkItemGroupedBoard() : STATUSES.map(renderLane).join('');
+      board.innerHTML = groupedView ? renderWorkItemGroupedBoard() : TASK_STATUS_GROUPS.map(renderStatusGroupLane).join('');
       document.querySelectorAll('[data-task-id]').forEach((item) => {
         item.addEventListener('click', () => selectTask(item.dataset.taskId));
         item.addEventListener('keydown', (event) => {

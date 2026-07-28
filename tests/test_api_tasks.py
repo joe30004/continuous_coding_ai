@@ -3018,6 +3018,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "RETRY_LATER" in response.text
     assert "BLOCKED_BY_RESOURCE_LOCK" in response.text
     assert "NEEDS_HUMAN" in response.text
+    assert "TASK_STATUS_GROUPS" in response.text
+    assert "Blocked / retry" in response.text
+    assert "In progress" in response.text
+    assert "selectedStatusFilter" in response.text
+    assert "renderStatusGroupLane" in response.text
+    assert "const FILTERS = ['ALL', ...STATUSES];" not in response.text
+    assert "STATUSES.map(renderLane)" not in response.text
     assert "renderResourceLocks" in response.text
     assert "renderResourceLockBlocking" in response.text
     assert "overview.parallelization?.diagnostics" in response.text
@@ -3316,10 +3323,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "work-item-materialized-tasks" in response.text
     assert "selectedWorkItemMaterializationPreviewError" in response.text
     assert "workItemMaterializationMode" in response.text
-    assert "return document.querySelector('#work-item-materialization-mode')?.value || 'multi_task'" in response.text
-    assert '<option value="multi_task" selected>multi_task</option>' in response.text
-    assert '<option value="single_pipeline_task">single_pipeline_task</option>' in response.text
-    assert '<option value="execution_plan">execution_plan</option>' in response.text
+    assert "document.querySelector('#work-item-materialization-mode')?.value || state.selectedWorkItemMaterializationMode || 'multi_task'" in response.text
+    assert "MATERIALIZATION_MODES.map((mode)" in response.text
+    assert "mode === state.selectedWorkItemMaterializationMode ? 'selected' : ''" in response.text
+    assert "'multi_task', 'single_pipeline_task', 'execution_plan'" in response.text
     assert "renderWorkItemMaterializationPreview" in response.text
     assert "renderMaterializationPreviewParallelBoard" in response.text
     assert "renderMaterializedTaskParallelBoard" in response.text
