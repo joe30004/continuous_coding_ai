@@ -78,6 +78,7 @@ from app.api.schemas import (
     ReparallelizeWorkItemPlanResponse,
     ResourceLockResponse,
     RunSchedulerRequest,
+    TaskBlockerResponse,
     RunSchedulerResponse,
     RuntimeLimitsResponse,
     RuntimeLimitsValues,
@@ -146,6 +147,14 @@ from app.db.repository import (
     SCHEDULER_FIRING_SUCCEEDED,
     STARTABLE_STATUSES,
     TASK_CANCELLABLE_STATUSES,
+    TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    TASK_STATUS_CANCELLED,
+    TASK_STATUS_DEAD_LETTER,
+    TASK_STATUS_NEEDS_HUMAN,
+    TASK_STATUS_QUEUED,
+    TASK_STATUS_RUNNING,
+    TASK_STATUS_SUCCEEDED,
+    TASK_STATUS_WAITING_FOR_APPROVAL,
     WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
@@ -426,6 +435,178 @@ def resource_lock_blocking_from_task_detail(detail) -> dict[str, Any] | None:
             if "RESOURCE_LOCK" in error_type.upper() or "resource_lock" in reason.lower():
                 return run.error
     return None
+
+
+def _payload_value(payload: dict[str, Any] | None, *keys: str) -> Any:
+    if not isinstance(payload, dict):
+        return None
+    for key in keys:
+        if key in payload and payload[key] not in (None, ""):
+            return payload[key]
+    return None
+
+
+def _resource_lock_matches_blocking_payload(lock, payload: dict[str, Any]) -> bool:
+    lock_id = _payload_value(payload, "blocking_lock_id", "blockingLockId", "lock_id", "lockId")
+    blocking_task_id = _payload_value(payload, "blocking_task_id", "blockingTaskId", "conflicting_task_id", "conflictingTaskId")
+    blocking_resource_key = _payload_value(
+        payload,
+        "blocking_resource_key",
+        "blockingResourceKey",
+        "resource_key",
+        "resourceKey",
+        "requested_resource_key",
+        "requestedResourceKey",
+    )
+    blocking_holder_id = _payload_value(payload, "blocking_holder_id", "blockingHolderId", "holder_id", "holderId")
+    return bool(
+        (lock_id and lock.id == lock_id)
+        or (blocking_task_id and lock.task_id == blocking_task_id)
+        or (blocking_resource_key and lock.resource_key == blocking_resource_key)
+        or (blocking_holder_id and lock.holder_id == blocking_holder_id)
+    )
+
+
+def _resource_lock_blocker_from_payload(
+    payload: dict[str, Any] | None,
+    *,
+    active_locks: list[Any] | None = None,
+    task_status: str | None = None,
+) -> TaskBlockerResponse | None:
+    active_locks = active_locks or []
+    if not isinstance(payload, dict):
+        if task_status != TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK:
+            return None
+        return TaskBlockerResponse(
+            kind="resource_lock",
+            reason="resource_lock_blocked",
+            message="Task is blocked by a resource lock, but no detailed lock payload is available.",
+            next_action="wait_for_lock_release",
+        )
+
+    matching_lock = next(
+        (lock for lock in active_locks if _resource_lock_matches_blocking_payload(lock, payload)),
+        None,
+    )
+    resource_key = _payload_value(payload, "requested_resource_key", "requestedResourceKey", "resource_key", "resourceKey")
+    blocking_resource_key = _payload_value(payload, "blocking_resource_key", "blockingResourceKey")
+    requested_mode = _payload_value(payload, "requested_mode", "requestedMode")
+    blocking_mode = _payload_value(payload, "blocking_mode", "blockingMode")
+    blocking_holder_id = _payload_value(payload, "blocking_holder_id", "blockingHolderId")
+    blocking_task_id = _payload_value(payload, "blocking_task_id", "blockingTaskId", "conflicting_task_id", "conflictingTaskId")
+    heartbeat_at = _payload_value(
+        payload,
+        "blocking_lock_heartbeat_at",
+        "blockingLockHeartbeatAt",
+        "lock_heartbeat_at",
+        "lockHeartbeatAt",
+        "heartbeat_at",
+        "heartbeatAt",
+    )
+    expires_at = _payload_value(
+        payload,
+        "blocking_lock_expires_at",
+        "blockingLockExpiresAt",
+        "lock_expires_at",
+        "lockExpiresAt",
+        "expires_at",
+        "expiresAt",
+    )
+    if matching_lock is not None:
+        blocking_resource_key = blocking_resource_key or matching_lock.resource_key
+        blocking_mode = blocking_mode or matching_lock.mode
+        blocking_holder_id = blocking_holder_id or matching_lock.holder_id
+        blocking_task_id = blocking_task_id or matching_lock.task_id
+        heartbeat_at = heartbeat_at or matching_lock.heartbeat_at
+        expires_at = expires_at or matching_lock.expires_at
+    reason = str(_payload_value(payload, "reason", "conflict_reason", "conflictReason", "message") or "resource_lock_conflict")
+    blocked_resource = resource_key or blocking_resource_key or "requested resource"
+    holder = blocking_task_id or blocking_holder_id or "another holder"
+    return TaskBlockerResponse(
+        kind="resource_lock",
+        reason=reason,
+        message=f"Task cannot start because {blocked_resource} is held by {holder}.",
+        resource_key=resource_key or blocking_resource_key,
+        requested_mode=requested_mode,
+        blocking_resource_key=blocking_resource_key or resource_key,
+        blocking_mode=blocking_mode,
+        blocking_holder_id=blocking_holder_id,
+        blocking_task_id=blocking_task_id,
+        blocking_lock_heartbeat_at=heartbeat_at,
+        blocking_lock_expires_at=expires_at,
+        next_action="wait_for_lock_release",
+    )
+
+
+def task_blockers_from_detail(repository: TaskRepository, detail) -> list[TaskBlockerResponse]:
+    blockers: list[TaskBlockerResponse] = []
+    task = detail.task
+    task_id = task.id
+    project_active_locks = repository.list_active_resource_locks(project_id=task.project_id, limit=500) if task.project_id else []
+    task_active_locks = repository.list_active_resource_locks_for_task(task_id)
+    active_locks = list({lock.id: lock for lock in [*project_active_locks, *task_active_locks]}.values())
+
+    dependencies = repository.list_unsatisfied_task_dependencies(task_id)
+    if dependencies:
+        upstream_task_ids = list(dict.fromkeys(dependency.upstream_task_id for dependency in dependencies))
+        blockers.append(
+            TaskBlockerResponse(
+                kind="dependency",
+                reason="unsatisfied_dependencies",
+                message="Task is waiting for upstream tasks to succeed.",
+                upstream_task_ids=upstream_task_ids,
+                next_action="wait_for_upstream_tasks",
+            )
+        )
+
+    lock_blocker = _resource_lock_blocker_from_payload(
+        resource_lock_blocking_from_task_detail(detail),
+        active_locks=active_locks,
+        task_status=task.status,
+    )
+    if lock_blocker is not None:
+        blockers.append(lock_blocker)
+
+    human_gates = [
+        approval
+        for approval in repository.list_approval_requests(
+            task_id=task_id,
+            status=APPROVAL_STATUS_PENDING,
+            limit=200,
+        )
+        if (approval.metadata or {}).get("kind") == "HUMAN_GATE"
+    ]
+    if human_gates or task.status in {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL}:
+        blockers.append(
+            TaskBlockerResponse(
+                kind="human_gate",
+                reason="human_gate_pending",
+                message="Task is waiting for a human approval gate.",
+                next_action="resolve_human_gate",
+            )
+        )
+
+    if repository.is_materialized_task_blocked_by_spec_freeze(task_id):
+        blockers.append(
+            TaskBlockerResponse(
+                kind="spec_freeze",
+                reason="spec_freeze_not_approved",
+                message="Task is blocked until the materialized plan spec freeze is approved.",
+                next_action="approve_spec_freeze",
+            )
+        )
+
+    if task.status in {TASK_STATUS_QUEUED, TASK_STATUS_RUNNING, TASK_STATUS_SUCCEEDED, TASK_STATUS_CANCELLED, TASK_STATUS_DEAD_LETTER}:
+        blockers.append(
+            TaskBlockerResponse(
+                kind="workflow_state",
+                reason="task_not_startable",
+                message=f"Task cannot be started while status is {task.status}.",
+                next_action="inspect_task_status",
+            )
+        )
+
+    return blockers
 
 
 def to_task_template_pipeline_step_response(step) -> TaskTemplatePipelineStepResponse:
@@ -2377,6 +2558,7 @@ def ui() -> str:
             </label>
           </div>
           <div id="project-config" class="config-grid"></div>
+          <div id="project-resource-locks" class="stack"></div>
           <form id="project-form" class="stack">
             <label>项目名称
               <input id="project-name" maxlength="200" required
@@ -3397,12 +3579,15 @@ def ui() -> str:
       projectAgentRuns: [],
       projectAgentState: [],
       projectAgentBacklog: [],
+      projectResourceLocks: [],
+      projectStaleResourceLocks: [],
       selectedTaskId: null,
       selectedTaskWorkItemId: 'ALL',
       selectedTaskIds: new Set(),
       selectedTaskDetail: null,
       selectedTaskWorkflowDefinition: null,
       selectedTaskHumanGates: [],
+      selectedTaskBlockers: [],
       taskExecutionEventSource: null,
       taskExecutionEvents: [],
       taskExecutionLastEventId: null,
@@ -4975,6 +5160,47 @@ def ui() -> str:
       `).join('');
     }
 
+    function renderProjectResourceLocks() {
+      const target = document.querySelector('#project-resource-locks');
+      if (!target) return;
+      if (!selectedProject()) {
+        target.innerHTML = '';
+        return;
+      }
+      const activeLocks = state.projectResourceLocks || [];
+      const staleLocks = state.projectStaleResourceLocks || [];
+      target.innerHTML = `
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Active Locks panel</h3>
+              <p class="muted">Resource Lock 控制面：查看谁持有锁、holder task link、heartbeat 与过期时间。</p>
+            </div>
+            <span class="badge ${staleLocks.length ? 'warn' : 'primary-soft'}">${escapeHtml(activeLocks.length)} active · ${escapeHtml(staleLocks.length)} stale</span>
+          </div>
+          ${staleLocks.length ? renderResourceLocks(staleLocks, { title: 'Stale lock warning', staleWarning: true }) : '<p class="muted">暂无 stale locks。</p>'}
+          ${activeLocks.length ? renderResourceLocks(activeLocks, { title: 'Active Locks' }) : '<p class="muted">当前项目暂无 active resource locks。</p>'}
+        </section>
+      `;
+    }
+
+    async function loadProjectResourceLocks() {
+      if (!state.selectedProjectId) {
+        state.projectResourceLocks = [];
+        state.projectStaleResourceLocks = [];
+        renderProjectResourceLocks();
+        return;
+      }
+      const projectId = encodeURIComponent(state.selectedProjectId);
+      const [activeLocks, staleLocks] = await Promise.all([
+        api(`/projects/${projectId}/resource-locks/active`),
+        api(`/projects/${projectId}/resource-locks/stale`),
+      ]);
+      state.projectResourceLocks = activeLocks || [];
+      state.projectStaleResourceLocks = staleLocks || [];
+      renderProjectResourceLocks();
+    }
+
     function renderTaskProjectScope() {
       const target = document.querySelector('#task-project-scope');
       if (!target) return;
@@ -5196,6 +5422,7 @@ def ui() -> str:
       }
       renderProjects();
       renderProjectConfig();
+      renderProjectResourceLocks();
       renderTaskProjectScope();
     }
 
@@ -9389,7 +9616,7 @@ def ui() -> str:
           ${renderExecutionRunTaskList('Running tasks', detail.running)}
           ${renderExecutionRunTaskList('Blocked tasks', detail.blocked)}
           ${humanGates.length ? `<details><summary>Related human gates</summary><ul>${humanGates.map((gate) => `<li>${escapeHtml(gate.id)} <span class="badge ${badgeClass(gate.status)}">${escapeHtml(gate.status)}</span> ${escapeHtml(gate.risk_reason || '')}</li>`).join('')}</ul></details>` : ''}
-          ${resourceLocks.length ? `<details><summary>Related resource locks</summary><ul>${resourceLocks.map((lock) => `<li>${escapeHtml(lock.resource_key || lock.resourceKey || lock.id)} <span class="badge ${badgeClass(lock.status)}">${escapeHtml(lock.status)}</span></li>`).join('')}</ul></details>` : ''}
+          ${renderResourceLocks(resourceLocks, { title: 'Related resource locks' })}
         </section>
       `;
     }
@@ -11316,11 +11543,26 @@ def ui() -> str:
       return lock?.[camelKey] ?? lock?.[snakeKey] ?? null;
     }
 
-    function renderResourceLocks(locks) {
+    function renderTaskLink(taskId) {
+      if (!taskId || taskId === '-') return escapeHtml(taskId || '-');
+      return `<a href="${taskDetailRouteHash(taskId)}" data-task-id="${escapeHtml(taskId)}">${escapeHtml(shortId(taskId))}</a>`;
+    }
+
+    function isStaleResourceLock(lock) {
+      const status = String(lock?.status || '').toUpperCase();
+      const expiresAt = resourceLockValue(lock, 'expiresAt', 'expires_at');
+      if (status !== 'ACTIVE' || !expiresAt) return false;
+      const parsed = Date.parse(expiresAt);
+      return Number.isFinite(parsed) && parsed <= Date.now();
+    }
+
+    function renderResourceLocks(locks, { title = 'Resource locks', staleWarning = false } = {}) {
       if (!Array.isArray(locks) || !locks.length) return '';
+      const hasStale = staleWarning || locks.some(isStaleResourceLock);
       return `
-        <div class="callout stack">
-          <strong>Resource locks</strong>
+        <div class="callout ${hasStale ? 'warn' : ''} stack">
+          <strong>${escapeHtml(title)}</strong>
+          ${hasStale ? '<p class="muted">Stale lock warning：部分 active locks 的 TTL 已过期但尚未被 reconciler 回收。</p>' : ''}
           <div class="artifact-list">
             ${locks.map((lock) => {
               const resourceKey = resourceLockValue(lock, 'resourceKey', 'resource_key') || '-';
@@ -11328,17 +11570,22 @@ def ui() -> str:
               const holderId = resourceLockValue(lock, 'holderId', 'holder_id') || '-';
               const taskId = resourceLockValue(lock, 'taskId', 'task_id') || '-';
               const workflowRunId = resourceLockValue(lock, 'workflowRunId', 'workflow_run_id') || '-';
+              const acquiredAt = resourceLockValue(lock, 'acquiredAt', 'acquired_at') || '-';
+              const heartbeatAt = resourceLockValue(lock, 'heartbeatAt', 'heartbeat_at') || '-';
               const expiresAt = resourceLockValue(lock, 'expiresAt', 'expires_at') || '-';
+              const stale = isStaleResourceLock(lock);
               return `
-                <article class="artifact stage-card">
+                <article class="artifact stage-card ${stale ? 'warn' : ''}">
                   <div class="row">
                     <strong class="workflow-table-mono">${escapeHtml(resourceKey)}</strong>
-                    <span class="badge ${badgeClass(lock.status || 'active')}">${escapeHtml(lock.mode || '-')} · ${escapeHtml(lock.status || '-')}</span>
+                    <span class="badge ${stale ? 'warn' : badgeClass(lock.status || 'active')}">${escapeHtml(lock.mode || '-')} · ${escapeHtml(lock.status || '-')}${stale ? ' · stale' : ''}</span>
                   </div>
                   <div class="detail-grid">
                     <div class="detail-item"><small class="muted">Holder</small><div>${escapeHtml(holderType)} · ${escapeHtml(shortId(holderId))}</div></div>
-                    <div class="detail-item"><small class="muted">Task</small><div>${escapeHtml(shortId(taskId))}</div></div>
+                    <div class="detail-item"><small class="muted">Holder task link</small><div>${renderTaskLink(taskId)}</div></div>
                     <div class="detail-item"><small class="muted">Workflow Run</small><div>${escapeHtml(shortId(workflowRunId))}</div></div>
+                    <div class="detail-item"><small class="muted">Acquired</small><div>${escapeHtml(acquiredAt)}</div></div>
+                    <div class="detail-item"><small class="muted">Heartbeat</small><div>${escapeHtml(heartbeatAt)}</div></div>
                     <div class="detail-item"><small class="muted">Expires</small><div>${escapeHtml(expiresAt)}</div></div>
                   </div>
                   ${lock.metadata ? `<pre class="log-content">${escapeHtml(formatPayload(lock.metadata))}</pre>` : ''}
@@ -11355,20 +11602,71 @@ def ui() -> str:
       const blocking = detail.resourceLockBlocking || detail.resource_lock_blocking || null;
       if (task.status !== 'BLOCKED_BY_RESOURCE_LOCK' && !blocking) return '';
       const resourceKey = blocking?.resource_key || blocking?.resourceKey || blocking?.requested_resource_key || blocking?.requestedResourceKey || '-';
+      const requestedMode = blocking?.requested_mode || blocking?.requestedMode || '-';
+      const blockingResourceKey = blocking?.blocking_resource_key || blocking?.blockingResourceKey || resourceKey;
+      const blockingMode = blocking?.blocking_mode || blocking?.blockingMode || '-';
+      const blockingHolderId = blocking?.blocking_holder_id || blocking?.blockingHolderId || blocking?.holder_id || blocking?.holderId || '-';
       const blockingTaskId = blocking?.blocking_task_id || blocking?.blockingTaskId || blocking?.conflicting_task_id || blocking?.conflictingTaskId || '-';
       const conflictReason = blocking?.conflict_reason || blocking?.conflictReason || blocking?.reason || blocking?.message || 'resource_lock_conflict';
-      const expiresAt = blocking?.expires_at || blocking?.expiresAt || blocking?.lock_expires_at || blocking?.lockExpiresAt || '-';
+      const heartbeatAt = blocking?.blocking_lock_heartbeat_at || blocking?.blockingLockHeartbeatAt || blocking?.lock_heartbeat_at || blocking?.lockHeartbeatAt || blocking?.heartbeat_at || blocking?.heartbeatAt || '-';
+      const expiresAt = blocking?.blocking_lock_expires_at || blocking?.blockingLockExpiresAt || blocking?.expires_at || blocking?.expiresAt || blocking?.lock_expires_at || blocking?.lockExpiresAt || '-';
       return `
         <div class="callout warn stack">
           <strong>Blocked by resource lock</strong>
           <div class="detail-grid">
-            <div class="detail-item"><small class="muted">Resource</small><div class="workflow-table-mono">${escapeHtml(resourceKey)}</div></div>
-            <div class="detail-item"><small class="muted">Blocking task</small><div>${escapeHtml(shortId(blockingTaskId))}</div></div>
+            <div class="detail-item"><small class="muted">Requested resource</small><div class="workflow-table-mono">${escapeHtml(resourceKey)} · ${escapeHtml(requestedMode)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking resource</small><div class="workflow-table-mono">${escapeHtml(blockingResourceKey)} · ${escapeHtml(blockingMode)}</div></div>
+            <div class="detail-item"><small class="muted">Blocking holder</small><div>${escapeHtml(shortId(blockingHolderId))}</div></div>
+            <div class="detail-item"><small class="muted">Blocking task</small><div>${renderTaskLink(blockingTaskId)}</div></div>
             <div class="detail-item"><small class="muted">Conflict reason</small><div>${escapeHtml(conflictReason)}</div></div>
+            <div class="detail-item"><small class="muted">Heartbeat</small><div>${escapeHtml(heartbeatAt)}</div></div>
             <div class="detail-item"><small class="muted">Lock expires</small><div>${escapeHtml(expiresAt)}</div></div>
           </div>
           <p class="muted">下一步：等待锁释放后重试该任务，或重新运行 start-ready 调度。</p>
           ${blocking ? `<details><summary>Resource lock payload</summary><pre class="log-content">${escapeHtml(formatPayload(blocking))}</pre></details>` : ''}
+        </div>
+      `;
+    }
+
+    function blockerValue(blocker, camelKey, snakeKey) {
+      return blocker?.[camelKey] ?? blocker?.[snakeKey] ?? null;
+    }
+
+    function renderTaskBlockers(blockers) {
+      if (!Array.isArray(blockers) || !blockers.length) return '';
+      return `
+        <div class="callout warn stack">
+          <strong>Task Blockers</strong>
+          <div class="artifact-list">
+            ${blockers.map((blocker) => {
+              const kind = blocker.kind || 'workflow_state';
+              const resourceKey = blockerValue(blocker, 'resourceKey', 'resource_key');
+              const blockingResourceKey = blockerValue(blocker, 'blockingResourceKey', 'blocking_resource_key');
+              const blockingTaskId = blockerValue(blocker, 'blockingTaskId', 'blocking_task_id');
+              const heartbeatAt = blockerValue(blocker, 'blockingLockHeartbeatAt', 'blocking_lock_heartbeat_at');
+              const expiresAt = blockerValue(blocker, 'blockingLockExpiresAt', 'blocking_lock_expires_at');
+              const upstreamTaskIds = blockerValue(blocker, 'upstreamTaskIds', 'upstream_task_ids') || [];
+              return `
+                <article class="artifact stage-card">
+                  <div class="row">
+                    <strong>${escapeHtml(kind)}</strong>
+                    <span class="badge warn">${escapeHtml(blocker.reason || '-')}</span>
+                  </div>
+                  <p class="muted">${escapeHtml(blocker.message || '')}</p>
+                  <div class="detail-grid">
+                    ${resourceKey ? `<div class="detail-item"><small class="muted">Requested resource</small><div class="workflow-table-mono">${escapeHtml(resourceKey)} · ${escapeHtml(blockerValue(blocker, 'requestedMode', 'requested_mode') || '-')}</div></div>` : ''}
+                    ${blockingResourceKey ? `<div class="detail-item"><small class="muted">Blocking resource</small><div class="workflow-table-mono">${escapeHtml(blockingResourceKey)} · ${escapeHtml(blockerValue(blocker, 'blockingMode', 'blocking_mode') || '-')}</div></div>` : ''}
+                    ${blockerValue(blocker, 'blockingHolderId', 'blocking_holder_id') ? `<div class="detail-item"><small class="muted">Blocking holder</small><div>${escapeHtml(shortId(blockerValue(blocker, 'blockingHolderId', 'blocking_holder_id')))}</div></div>` : ''}
+                    ${blockingTaskId ? `<div class="detail-item"><small class="muted">Blocking task</small><div>${renderTaskLink(blockingTaskId)}</div></div>` : ''}
+                    ${heartbeatAt ? `<div class="detail-item"><small class="muted">Heartbeat</small><div>${escapeHtml(heartbeatAt)}</div></div>` : ''}
+                    ${expiresAt ? `<div class="detail-item"><small class="muted">Expires</small><div>${escapeHtml(expiresAt)}</div></div>` : ''}
+                    ${upstreamTaskIds.length ? `<div class="detail-item"><small class="muted">Upstream tasks</small><div>${upstreamTaskIds.map(renderTaskLink).join(', ')}</div></div>` : ''}
+                    ${blockerValue(blocker, 'nextAction', 'next_action') ? `<div class="detail-item"><small class="muted">Next action</small><div>${escapeHtml(blockerValue(blocker, 'nextAction', 'next_action'))}</div></div>` : ''}
+                  </div>
+                </article>
+              `;
+            }).join('')}
+          </div>
         </div>
       `;
     }
@@ -12253,7 +12551,8 @@ def ui() -> str:
         <div class="callout bad"><strong>失败原因：</strong>${escapeHtml(failureReason)}</div>
       ` : '';
       const resourceLockBlockingHtml = renderResourceLockBlocking(detail);
-      const resourceLocksHtml = renderResourceLocks(detail.activeLocks || detail.active_locks || []);
+      const taskBlockersHtml = renderTaskBlockers(state.selectedTaskBlockers);
+      const resourceLocksHtml = renderResourceLocks(detail.activeLocks || detail.active_locks || [], { title: 'Task active locks' });
       const eventsHtml = events.length
         ? events.map(renderEvent).join('')
         : '<p class="muted">暂无事件。</p>';
@@ -12282,6 +12581,7 @@ def ui() -> str:
         <p>${escapeHtml(task.description)}</p>
         ${failureHtml}
         ${resourceLockBlockingHtml}
+        ${taskBlockersHtml}
         ${resourceLocksHtml}
         ${humanGatesHtml}
         ${deliveryReportHtml}
@@ -12361,6 +12661,12 @@ def ui() -> str:
       } catch (error) {
         state.selectedTaskHumanGates = [];
         showMessage(`Human gates 加载失败：${error.message}`, 'warn');
+      }
+      try {
+        state.selectedTaskBlockers = await api(`/tasks/${taskId}/blockers`);
+      } catch (error) {
+        state.selectedTaskBlockers = [];
+        showMessage(`Task Blockers 加载失败：${error.message}`, 'warn');
       }
       let workflowDefinition = null;
       try {
@@ -13168,6 +13474,7 @@ def ui() -> str:
           await loadBoard();
         } else if (state.route === 'projects') {
           await loadProjects();
+          await loadProjectResourceLocks();
         } else if (state.route === 'project-agent') {
           await loadProjects();
           await loadProjectAgent();
@@ -13243,6 +13550,7 @@ def ui() -> str:
       resetTaskExecutionStream();
       state.selectedProjectId = projectId || null;
       state.selectedTaskId = null;
+      state.selectedTaskBlockers = [];
       state.selectedTaskWorkItemId = 'ALL';
       state.selectedWorkItemId = null;
       state.workItemSearch = '';
@@ -16387,6 +16695,130 @@ def list_tasks(
     )
     parallel_statuses = repository.task_parallel_statuses([task.id for task in tasks])
     return [to_task_summary(task, parallel_statuses.get(task.id)) for task in tasks]
+
+
+@router.get("/resource-locks/active", response_model=list[ResourceLockResponse])
+def list_global_active_resource_locks(
+    repository: RepositoryDep,
+    resource_key_prefix: Annotated[str | None, Query(alias="resourceKeyPrefix")] = None,
+    holder_type: Annotated[str | None, Query(alias="holderType")] = None,
+    task_id: Annotated[str | None, Query(alias="taskId")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[ResourceLockResponse]:
+    return [
+        to_resource_lock_response(lock)
+        for lock in repository.list_active_resource_locks(
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/projects/{project_id}/resource-locks", response_model=list[ResourceLockResponse])
+def list_project_resource_locks(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    resource_key_prefix: Annotated[str | None, Query(alias="resourceKeyPrefix")] = None,
+    holder_type: Annotated[str | None, Query(alias="holderType")] = None,
+    task_id: Annotated[str | None, Query(alias="taskId")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[ResourceLockResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_resource_lock_response(lock)
+        for lock in repository.list_resource_locks(
+            project_id=project_id,
+            status=status_filter,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/projects/{project_id}/resource-locks/active", response_model=list[ResourceLockResponse])
+def list_project_active_resource_locks(
+    project_id: str,
+    repository: RepositoryDep,
+    resource_key_prefix: Annotated[str | None, Query(alias="resourceKeyPrefix")] = None,
+    holder_type: Annotated[str | None, Query(alias="holderType")] = None,
+    task_id: Annotated[str | None, Query(alias="taskId")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[ResourceLockResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_resource_lock_response(lock)
+        for lock in repository.list_active_resource_locks(
+            project_id=project_id,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/projects/{project_id}/resource-locks/timeline", response_model=list[ResourceLockResponse])
+def list_project_resource_lock_timeline(
+    project_id: str,
+    repository: RepositoryDep,
+    status_filter: Annotated[str | None, Query(alias="status")] = None,
+    resource_key_prefix: Annotated[str | None, Query(alias="resourceKeyPrefix")] = None,
+    holder_type: Annotated[str | None, Query(alias="holderType")] = None,
+    task_id: Annotated[str | None, Query(alias="taskId")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[ResourceLockResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_resource_lock_response(lock)
+        for lock in repository.list_resource_locks(
+            project_id=project_id,
+            status=status_filter,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+            newest_first=True,
+        )
+    ]
+
+
+@router.get("/projects/{project_id}/resource-locks/stale", response_model=list[ResourceLockResponse])
+def list_project_stale_resource_locks(
+    project_id: str,
+    repository: RepositoryDep,
+    resource_key_prefix: Annotated[str | None, Query(alias="resourceKeyPrefix")] = None,
+    holder_type: Annotated[str | None, Query(alias="holderType")] = None,
+    task_id: Annotated[str | None, Query(alias="taskId")] = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 200,
+) -> list[ResourceLockResponse]:
+    if repository.get_project(project_id) is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    return [
+        to_resource_lock_response(lock)
+        for lock in repository.list_stale_resource_locks(
+            project_id=project_id,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+        )
+    ]
+
+
+@router.get("/tasks/{task_id}/blockers", response_model=list[TaskBlockerResponse])
+def list_task_blockers(task_id: str, repository: RepositoryDep) -> list[TaskBlockerResponse]:
+    detail = repository.get_task_detail(task_id)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    return task_blockers_from_detail(repository, detail)
 
 
 @router.get("/tasks/{task_id}/human-gates", response_model=list[ApprovalRequestResponse])

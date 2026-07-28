@@ -136,19 +136,42 @@ def _blocked_detail_response(detail: dict[str, Any]) -> ExecutionRunBlockedDetai
         category=_blocked_category(detail),
         upstream_task_ids=_value(detail, "upstream_task_ids", "upstreamTaskIds"),
         gate_stages=_value(detail, "gate_stages", "gateStages"),
-        resource_key=_value(detail, "resource_key", "resourceKey"),
-        conflicting_task_id=_value(detail, "conflicting_task_id", "conflictingTaskId"),
-        conflict_reason=_value(detail, "conflict_reason", "conflictReason"),
+        resource_key=_value(detail, "resource_key", "resourceKey")
+        or _value(detail, "requested_resource_key", "requestedResourceKey")
+        or _value(detail, "blocking_resource_key", "blockingResourceKey"),
+        conflicting_task_id=_value(detail, "conflicting_task_id", "conflictingTaskId")
+        or _value(detail, "blocking_task_id", "blockingTaskId"),
+        conflict_reason=_value(detail, "conflict_reason", "conflictReason") or _value(detail, "reason"),
         parallelization_hint=_value(detail, "parallelization_hint", "parallelizationHint"),
     )
 
 
+def _resource_lock_blocking_from_task_detail(detail) -> dict[str, Any] | None:
+    for event in reversed(detail.events):
+        if event.type == "TASK_BLOCKED_BY_RESOURCE_LOCK" and isinstance(event.payload, dict):
+            return event.payload
+    for run in reversed(detail.workflow_runs):
+        if isinstance(run.error, dict):
+            error_type = str(run.error.get("type") or run.error.get("error_type") or "")
+            reason = str(run.error.get("reason") or run.error.get("message") or "")
+            if "RESOURCE_LOCK" in error_type.upper() or "resource_lock" in reason.lower():
+                return run.error
+    return None
+
+
 def _filter_related_locks(locks, task_ids: set[str], blocked_details: list[ExecutionRunBlockedDetailResponse]):
     resource_keys = {detail.resource_key for detail in blocked_details if detail.resource_key}
+    conflicting_task_ids = {
+        detail.conflicting_task_id for detail in blocked_details if detail.conflicting_task_id
+    }
     filtered = []
+    seen_ids: set[str] = set()
     for lock in locks:
-        if lock.task_id in task_ids or lock.resource_key in resource_keys:
+        if lock.id in seen_ids:
+            continue
+        if lock.task_id in task_ids or lock.task_id in conflicting_task_ids or lock.resource_key in resource_keys:
             filtered.append(lock)
+            seen_ids.add(lock.id)
     return filtered
 
 
@@ -307,13 +330,18 @@ def build_execution_run_detail(
                 )
             )
         elif task.status == TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK:
-            blocked_details.append(
-                ExecutionRunBlockedDetailResponse(
-                    task_id=task.id,
-                    reason="resource_lock_blocked",
-                    category="resource",
+            detail = repository.get_task_detail(task.id)
+            payload = _resource_lock_blocking_from_task_detail(detail) if detail is not None else None
+            if payload is not None:
+                blocked_details.append(_blocked_detail_response({"task_id": task.id, **payload}))
+            else:
+                blocked_details.append(
+                    ExecutionRunBlockedDetailResponse(
+                        task_id=task.id,
+                        reason="resource_lock_blocked",
+                        category="resource",
+                    )
                 )
-            )
 
     human_gate_records = repository.list_human_gate_approval_requests(
         project_id=project_id,
@@ -326,7 +354,10 @@ def build_execution_run_detail(
         if approval.task_id in selected_task_id_set
     ]
 
-    related_lock_records = _filter_related_locks(context.active_resource_locks, selected_task_id_set, blocked_details)
+    active_lock_records = list(context.active_resource_locks)
+    if any(detail.category == "resource" for detail in blocked_details):
+        active_lock_records.extend(repository.list_active_resource_locks(project_id=project_id, limit=500))
+    related_lock_records = _filter_related_locks(active_lock_records, selected_task_id_set, blocked_details)
     resource_locks = [ResourceLockResponse(**lock.__dict__) for lock in related_lock_records]
 
     retryable_task_ids = [

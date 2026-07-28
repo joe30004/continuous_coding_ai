@@ -9253,28 +9253,99 @@ class TaskRepository:
             ).fetchall()
         return [_resource_lock_from_row(row) for row in rows]
 
+    def list_resource_locks(
+        self,
+        *,
+        project_id: str | None = None,
+        status: str | None = None,
+        resource_key_prefix: str | None = None,
+        holder_type: str | None = None,
+        task_id: str | None = None,
+        limit: int = 200,
+        newest_first: bool = False,
+    ) -> list[ResourceLockRecord]:
+        limit = max(1, min(limit, 500))
+        clauses: list[str] = []
+        parameters: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            parameters.append(project_id)
+        if status is not None:
+            clauses.append("status = ?")
+            parameters.append(status)
+        if resource_key_prefix is not None:
+            clauses.append("resource_key LIKE ?")
+            parameters.append(f"{resource_key_prefix}%")
+        if holder_type is not None:
+            clauses.append("holder_type = ?")
+            parameters.append(holder_type)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            parameters.append(task_id)
+        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order_direction = "DESC" if newest_first else "ASC"
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM resource_locks
+                {where_clause}
+                ORDER BY acquired_at {order_direction}, id {order_direction}
+                LIMIT ?
+                """,
+                (*parameters, limit),
+            ).fetchall()
+        return [_resource_lock_from_row(row) for row in rows]
+
     def list_active_resource_locks(
         self,
         *,
         project_id: str | None = None,
         resource_key_prefix: str | None = None,
+        holder_type: str | None = None,
+        task_id: str | None = None,
         limit: int = 200,
     ) -> list[ResourceLockRecord]:
+        return self.list_resource_locks(
+            project_id=project_id,
+            status=RESOURCE_LOCK_ACTIVE,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+        )
+
+    def list_stale_resource_locks(
+        self,
+        *,
+        project_id: str | None = None,
+        resource_key_prefix: str | None = None,
+        holder_type: str | None = None,
+        task_id: str | None = None,
+        limit: int = 200,
+        now: str | None = None,
+    ) -> list[ResourceLockRecord]:
         limit = max(1, min(limit, 500))
-        clauses = ["status = ?"]
-        parameters: list[Any] = [RESOURCE_LOCK_ACTIVE]
+        cutoff = now or current_timestamp()
+        clauses = ["status = ?", "expires_at IS NOT NULL", "expires_at <= ?"]
+        parameters: list[Any] = [RESOURCE_LOCK_ACTIVE, cutoff]
         if project_id is not None:
             clauses.append("project_id = ?")
             parameters.append(project_id)
         if resource_key_prefix is not None:
             clauses.append("resource_key LIKE ?")
             parameters.append(f"{resource_key_prefix}%")
+        if holder_type is not None:
+            clauses.append("holder_type = ?")
+            parameters.append(holder_type)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            parameters.append(task_id)
         with open_connection(self.sqlite_path) as connection:
             rows = connection.execute(
                 f"""
                 SELECT * FROM resource_locks
                 WHERE {' AND '.join(clauses)}
-                ORDER BY acquired_at ASC
+                ORDER BY expires_at ASC, acquired_at ASC, id ASC
                 LIMIT ?
                 """,
                 (*parameters, limit),

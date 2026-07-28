@@ -763,6 +763,32 @@ class ResourceLockResponse(BaseModel):
     metadata: dict[str, Any] | None
 
 
+TaskBlockerKind = Literal[
+    "dependency",
+    "resource_lock",
+    "capacity",
+    "human_gate",
+    "spec_freeze",
+    "workflow_state",
+]
+
+
+class TaskBlockerResponse(BaseModel):
+    kind: TaskBlockerKind
+    reason: str
+    message: str
+    upstream_task_ids: list[str] = Field(default_factory=list)
+    resource_key: str | None = None
+    requested_mode: str | None = None
+    blocking_resource_key: str | None = None
+    blocking_mode: str | None = None
+    blocking_holder_id: str | None = None
+    blocking_task_id: str | None = None
+    blocking_lock_heartbeat_at: str | None = None
+    blocking_lock_expires_at: str | None = None
+    next_action: str | None = None
+
+
 class WorkItemProgressSummaryResponse(BaseModel):
     total_steps: int
     completed_steps: int

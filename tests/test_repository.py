@@ -1642,6 +1642,115 @@ def test_repository_lists_and_releases_multiple_capability_locks(sqlite_path):
     assert repository.list_active_resource_locks_for_task(first_task.id) == []
 
 
+def test_repository_lists_resource_locks_with_control_plane_filters(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    first_project = repository.create_project("First", "/repo/first")
+    second_project = repository.create_project("Second", "/repo/second")
+    first_task = repository.create_task("Dependencies", "Update deps", project_id=first_project.id)
+    second_task = repository.create_task("Docs", "Update docs", project_id=first_project.id)
+    other_task = repository.create_task("Other", "Other repo", project_id=second_project.id)
+
+    dependency_lock = repository.acquire_resource_lock(
+        project_id=first_project.id,
+        resource_key=f"capability:{first_project.id}:dependencies",
+        holder_type="task_workflow",
+        holder_id=first_task.id,
+        task_id=first_task.id,
+    )
+    docs_lock = repository.acquire_resource_lock(
+        project_id=first_project.id,
+        resource_key=f"path:{first_project.id}:docs/**",
+        holder_type="integration",
+        holder_id="integration-run",
+        task_id=second_task.id,
+    )
+    repository.acquire_resource_lock(
+        project_id=second_project.id,
+        resource_key=f"capability:{second_project.id}:dependencies",
+        holder_type="task_workflow",
+        holder_id=other_task.id,
+        task_id=other_task.id,
+    )
+    repository.release_resource_locks_for_holder(holder_type="integration", holder_id="integration-run")
+
+    active_dependencies = repository.list_resource_locks(
+        project_id=first_project.id,
+        status=RESOURCE_LOCK_ACTIVE,
+        resource_key_prefix=f"capability:{first_project.id}:",
+        holder_type="task_workflow",
+        task_id=first_task.id,
+    )
+    assert active_dependencies == [dependency_lock]
+    released = repository.list_resource_locks(project_id=first_project.id, status=RESOURCE_LOCK_RELEASED)
+    assert [lock.id for lock in released] == [docs_lock.id]
+    assert repository.list_active_resource_locks(project_id=first_project.id, holder_type="integration") == []
+    assert len(repository.list_resource_locks(project_id=first_project.id, limit=1)) == 1
+
+
+def test_repository_lists_stale_resource_locks_without_mutating(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("First", "/repo/first")
+    stale_task = repository.create_task("Stale", "Expired lock", project_id=project.id)
+    fresh_task = repository.create_task("Fresh", "Fresh lock", project_id=project.id)
+    timeless_task = repository.create_task("Timeless", "No TTL", project_id=project.id)
+    released_task = repository.create_task("Released", "Released stale", project_id=project.id)
+
+    stale_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:stale",
+        holder_type="task_workflow",
+        holder_id=stale_task.id,
+        task_id=stale_task.id,
+        ttl_seconds=1,
+    )
+    fresh_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:fresh",
+        holder_type="task_workflow",
+        holder_id=fresh_task.id,
+        task_id=fresh_task.id,
+        ttl_seconds=3600,
+    )
+    repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:timeless",
+        holder_type="task_workflow",
+        holder_id=timeless_task.id,
+        task_id=timeless_task.id,
+    )
+    released_lock = repository.acquire_resource_lock(
+        project_id=project.id,
+        resource_key=f"capability:{project.id}:released",
+        holder_type="task_workflow",
+        holder_id=released_task.id,
+        task_id=released_task.id,
+        ttl_seconds=1,
+    )
+    repository.release_resource_locks_for_holder(holder_type="task_workflow", holder_id=released_task.id)
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE resource_locks SET expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", stale_lock.id),
+        )
+        connection.execute(
+            "UPDATE resource_locks SET expires_at = ? WHERE id = ?",
+            ("2999-01-01T00:00:00+00:00", fresh_lock.id),
+        )
+
+    stale = repository.list_stale_resource_locks(
+        project_id=project.id,
+        now="2026-07-28T09:00:00+00:00",
+    )
+
+    assert [lock.id for lock in stale] == [stale_lock.id]
+    assert fresh_lock.id not in {lock.id for lock in stale}
+    assert repository.list_resource_locks(project_id=project.id, status=RESOURCE_LOCK_RELEASED)[0].id == released_lock.id
+    with open_connection(sqlite_path) as connection:
+        row = connection.execute("SELECT status, released_at FROM resource_locks WHERE id = ?", (stale_lock.id,)).fetchone()
+    assert row["status"] == RESOURCE_LOCK_ACTIVE
+    assert row["released_at"] is None
+
+
 def test_repository_creates_and_updates_project_agent_idempotently(sqlite_path):
     repository = TaskRepository(sqlite_path)
     project = repository.create_project("Agent", "/repo/agent")

@@ -18,6 +18,7 @@ from app.api.routes import (
     get_work_item_plan_generation_service,
 )
 from app.config import Settings, get_settings
+from app.db.connection import open_connection
 from app.db.repository import (
     APPROVAL_STATUS_APPROVED,
     APPROVAL_STATUS_CHANGES_REQUESTED,
@@ -3101,6 +3102,106 @@ def test_task_detail_includes_resource_lock_blocking_context(sqlite_path):
     assert body["resourceLockBlocking"]["resource_key"] == lock.resource_key
     assert body["resourceLockBlocking"]["blocking_task_id"] == "blocking-task-1"
 
+    blockers_response = client.get(f"/tasks/{task['id']}/blockers")
+
+    assert blockers_response.status_code == 200
+    blockers = blockers_response.json()
+    resource_blocker = next(blocker for blocker in blockers if blocker["kind"] == "resource_lock")
+    assert resource_blocker["resource_key"] == lock.resource_key
+    assert resource_blocker["blocking_resource_key"] == lock.resource_key
+    assert resource_blocker["blocking_task_id"] == "blocking-task-1"
+    assert resource_blocker["blocking_holder_id"] == "workflow-blocker"
+    assert resource_blocker["blocking_mode"] == "exclusive"
+    assert resource_blocker["blocking_lock_heartbeat_at"] == lock.heartbeat_at
+    assert resource_blocker["blocking_lock_expires_at"] == lock.expires_at
+    assert resource_blocker["next_action"] == "wait_for_lock_release"
+
+
+def test_resource_lock_control_plane_endpoints(sqlite_path):
+    client = build_client(sqlite_path)
+    project, task = create_project_task(client, title="Lock API", description="Expose locks")
+    repository = TaskRepository(sqlite_path)
+    active_lock = repository.acquire_resource_lock(
+        project_id=project["id"],
+        resource_key=f"capability:{project['id']}:dependencies",
+        holder_type="task_workflow",
+        holder_id=task["id"],
+        task_id=task["id"],
+        ttl_seconds=3600,
+    )
+    released_lock = repository.acquire_resource_lock(
+        project_id=project["id"],
+        resource_key=f"path:{project['id']}:docs/**",
+        holder_type="integration",
+        holder_id="integration-run",
+        task_id=None,
+    )
+    repository.release_resource_locks_for_holder(holder_type="integration", holder_id="integration-run")
+
+    active_response = client.get(f"/projects/{project['id']}/resource-locks/active")
+    global_response = client.get("/resource-locks/active", params={"taskId": task["id"]})
+    released_response = client.get(
+        f"/projects/{project['id']}/resource-locks",
+        params={"status": "RELEASED"},
+    )
+    timeline_response = client.get(f"/projects/{project['id']}/resource-locks/timeline")
+
+    assert active_response.status_code == 200
+    assert active_response.json()[0]["resource_key"] == active_lock.resource_key
+    assert active_response.json()[0]["holder_id"] == task["id"]
+    assert active_response.json()[0]["heartbeat_at"] == active_lock.heartbeat_at
+    assert active_response.json()[0]["expires_at"] == active_lock.expires_at
+    assert global_response.status_code == 200
+    assert [lock["id"] for lock in global_response.json()] == [active_lock.id]
+    assert released_response.status_code == 200
+    assert [lock["id"] for lock in released_response.json()] == [released_lock.id]
+    assert timeline_response.status_code == 200
+    assert {lock["id"] for lock in timeline_response.json()} >= {active_lock.id, released_lock.id}
+
+
+def test_stale_resource_lock_endpoint_is_read_only(sqlite_path):
+    client = build_client(sqlite_path)
+    project, task = create_project_task(client, title="Stale Lock", description="Expired active lock")
+    repository = TaskRepository(sqlite_path)
+    stale_lock = repository.acquire_resource_lock(
+        project_id=project["id"],
+        resource_key=f"capability:{project['id']}:stale",
+        holder_type="task_workflow",
+        holder_id=task["id"],
+        task_id=task["id"],
+        ttl_seconds=1,
+    )
+    fresh_task = repository.create_task("Fresh", "Fresh lock", project_id=project["id"])
+    fresh_lock = repository.acquire_resource_lock(
+        project_id=project["id"],
+        resource_key=f"capability:{project['id']}:fresh",
+        holder_type="task_workflow",
+        holder_id=fresh_task.id,
+        task_id=fresh_task.id,
+        ttl_seconds=3600,
+    )
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE resource_locks SET expires_at = ? WHERE id = ?",
+            ("2000-01-01T00:00:00+00:00", stale_lock.id),
+        )
+        connection.execute(
+            "UPDATE resource_locks SET expires_at = ? WHERE id = ?",
+            ("2999-01-01T00:00:00+00:00", fresh_lock.id),
+        )
+
+    response = client.get(f"/projects/{project['id']}/resource-locks/stale")
+
+    assert response.status_code == 200
+    assert [lock["id"] for lock in response.json()] == [stale_lock.id]
+    with open_connection(sqlite_path) as connection:
+        row = connection.execute(
+            "SELECT status, released_at FROM resource_locks WHERE id = ?",
+            (stale_lock.id,),
+        ).fetchone()
+    assert row["status"] == "ACTIVE"
+    assert row["released_at"] is None
+
 
 def test_ui_prototype_renders(sqlite_path):
     client = build_client(sqlite_path)
@@ -3194,6 +3295,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "STATUSES.map(renderLane)" not in response.text
     assert "renderResourceLocks" in response.text
     assert "renderResourceLockBlocking" in response.text
+    assert "/resource-locks/active" in response.text
+    assert "/resource-locks/stale" in response.text
+    assert "`/tasks/${taskId}/blockers`" in response.text
+    assert "Active Locks panel" in response.text
+    assert "Task Blockers" in response.text
+    assert "Stale lock warning" in response.text
+    assert "Holder task link" in response.text
     assert "overview.parallelization?.diagnostics" in response.text
     assert "renderParallelizationDiagnostics(parallelizationDiagnostics)" in response.text
     assert "renderParallelCapacityCallout" in response.text
