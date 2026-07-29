@@ -431,6 +431,45 @@ class ProjectRecord:
 
 
 @dataclass(frozen=True)
+class UserRecord:
+    id: str
+    display_name: str
+    email: str | None
+    external_id: str | None
+    role: str
+    active: bool
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class ProjectMembershipRecord:
+    id: str
+    project_id: str
+    user_id: str
+    role: str
+    created_at: str
+    updated_at: str
+
+
+@dataclass(frozen=True)
+class AuditEventRecord:
+    id: str
+    actor_user_id: str | None
+    actor_display: str | None
+    action: str
+    target_type: str
+    target_id: str | None
+    project_id: str | None
+    before: dict[str, Any] | None
+    after: dict[str, Any] | None
+    reason: str | None
+    request_id: str | None
+    status: str
+    created_at: str
+
+
+@dataclass(frozen=True)
 class ProjectAgentRecord:
     id: str
     project_id: str
@@ -1726,6 +1765,48 @@ def _project_from_row(row: Any) -> ProjectRecord:
     )
 
 
+def _user_from_row(row: Any) -> UserRecord:
+    return UserRecord(
+        id=row["id"],
+        display_name=row["display_name"],
+        email=row["email"],
+        external_id=row["external_id"],
+        role=row["role"],
+        active=bool(row["active"]),
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _project_membership_from_row(row: Any) -> ProjectMembershipRecord:
+    return ProjectMembershipRecord(
+        id=row["id"],
+        project_id=row["project_id"],
+        user_id=row["user_id"],
+        role=row["role"],
+        created_at=_format_timestamp(row["created_at"]),
+        updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _audit_event_from_row(row: Any) -> AuditEventRecord:
+    return AuditEventRecord(
+        id=row["id"],
+        actor_user_id=row["actor_user_id"],
+        actor_display=row["actor_display"],
+        action=row["action"],
+        target_type=row["target_type"],
+        target_id=row["target_id"],
+        project_id=row["project_id"],
+        before=_decode_json(row["before_json"]),
+        after=_decode_json(row["after_json"]),
+        reason=row["reason"],
+        request_id=row["request_id"],
+        status=row["status"],
+        created_at=_format_timestamp(row["created_at"]),
+    )
+
+
 def _project_agent_from_row(row: Any) -> ProjectAgentRecord:
     return ProjectAgentRecord(
         id=row["id"],
@@ -2809,6 +2890,8 @@ class TaskRepository:
         repo_path: str,
         description: str | None = None,
         default_branch: str = DEFAULT_PROJECT_BRANCH,
+        *,
+        owner_user_id: str | None = None,
     ) -> ProjectRecord:
         project_id = str(uuid4())
         now = current_timestamp()
@@ -2828,6 +2911,24 @@ class TaskRepository:
                 """,
                 (project_id, name, repo_path, description, default_branch, now, now),
             )
+            if owner_user_id is not None:
+                connection.execute(
+                    """
+                    INSERT INTO project_memberships (
+                      id,
+                      project_id,
+                      user_id,
+                      role,
+                      created_at,
+                      updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id, user_id) DO UPDATE SET
+                      role = excluded.role,
+                      updated_at = excluded.updated_at
+                    """,
+                    (str(uuid4()), project_id, owner_user_id, "owner", now, now),
+                )
             row = connection.execute(
                 "SELECT * FROM projects WHERE id = ?",
                 (project_id,),
@@ -2854,6 +2955,228 @@ class TaskRepository:
                 (limit,),
             ).fetchall()
         return [_project_from_row(row) for row in rows]
+
+    def upsert_user(
+        self,
+        *,
+        user_id: str,
+        display_name: str,
+        email: str | None = None,
+        external_id: str | None = None,
+        role: str = "user",
+        active: bool = True,
+    ) -> UserRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO users (
+                  id,
+                  display_name,
+                  email,
+                  external_id,
+                  role,
+                  active,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  display_name = excluded.display_name,
+                  email = excluded.email,
+                  external_id = excluded.external_id,
+                  role = excluded.role,
+                  active = excluded.active,
+                  updated_at = excluded.updated_at
+                """,
+                (user_id, display_name, email, external_id, role, int(active), now, now),
+            )
+            row = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _user_from_row(row)
+
+    def get_user(self, user_id: str) -> UserRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        return _user_from_row(row) if row else None
+
+    def get_user_by_email(self, email: str) -> UserRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute("SELECT * FROM users WHERE email = ?", (email,)).fetchone()
+        return _user_from_row(row) if row else None
+
+    def get_user_by_external_id(self, external_id: str) -> UserRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM users WHERE external_id = ?",
+                (external_id,),
+            ).fetchone()
+        return _user_from_row(row) if row else None
+
+    def add_project_membership(
+        self,
+        *,
+        project_id: str,
+        user_id: str,
+        role: str,
+    ) -> ProjectMembershipRecord:
+        membership_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO project_memberships (
+                  id,
+                  project_id,
+                  user_id,
+                  role,
+                  created_at,
+                  updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(project_id, user_id) DO UPDATE SET
+                  role = excluded.role,
+                  updated_at = excluded.updated_at
+                """,
+                (membership_id, project_id, user_id, role, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM project_memberships WHERE project_id = ? AND user_id = ?",
+                (project_id, user_id),
+            ).fetchone()
+        return _project_membership_from_row(row)
+
+    def get_project_membership(
+        self,
+        project_id: str,
+        user_id: str,
+    ) -> ProjectMembershipRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                "SELECT * FROM project_memberships WHERE project_id = ? AND user_id = ?",
+                (project_id, user_id),
+            ).fetchone()
+        return _project_membership_from_row(row) if row else None
+
+    def list_project_memberships(
+        self,
+        *,
+        project_id: str | None = None,
+        user_id: str | None = None,
+        limit: int = 200,
+    ) -> list[ProjectMembershipRecord]:
+        limit = max(1, min(limit, 500))
+        clauses = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(user_id)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM project_memberships
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+        return [_project_membership_from_row(row) for row in rows]
+
+    def record_audit_event(
+        self,
+        *,
+        action: str,
+        target_type: str,
+        actor_user_id: str | None = None,
+        actor_display: str | None = None,
+        target_id: str | None = None,
+        project_id: str | None = None,
+        before: dict[str, Any] | None = None,
+        after: dict[str, Any] | None = None,
+        reason: str | None = None,
+        request_id: str | None = None,
+        status: str = "succeeded",
+    ) -> AuditEventRecord:
+        event_id = str(uuid4())
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute(
+                """
+                INSERT INTO audit_events (
+                  id,
+                  actor_user_id,
+                  actor_display,
+                  action,
+                  target_type,
+                  target_id,
+                  project_id,
+                  before_json,
+                  after_json,
+                  reason,
+                  request_id,
+                  status,
+                  created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_id,
+                    actor_user_id,
+                    actor_display,
+                    action,
+                    target_type,
+                    target_id,
+                    project_id,
+                    _json_dumps(before),
+                    _json_dumps(after),
+                    reason,
+                    request_id,
+                    status,
+                    now,
+                ),
+            )
+            row = connection.execute(
+                "SELECT * FROM audit_events WHERE id = ?",
+                (event_id,),
+            ).fetchone()
+        return _audit_event_from_row(row)
+
+    def list_audit_events(
+        self,
+        *,
+        project_id: str | None = None,
+        actor_user_id: str | None = None,
+        action: str | None = None,
+        limit: int = 200,
+    ) -> list[AuditEventRecord]:
+        limit = max(1, min(limit, 500))
+        clauses = []
+        params: list[Any] = []
+        if project_id is not None:
+            clauses.append("project_id = ?")
+            params.append(project_id)
+        if actor_user_id is not None:
+            clauses.append("actor_user_id = ?")
+            params.append(actor_user_id)
+        if action is not None:
+            clauses.append("action = ?")
+            params.append(action)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM audit_events
+                {where_sql}
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (*params, limit),
+            ).fetchall()
+        return [_audit_event_from_row(row) for row in rows]
 
     def create_work_item(
         self,

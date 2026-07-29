@@ -30,6 +30,10 @@ WorkItem
 - `DOCS/current-architecture-overview.md`：当前架构、核心实体、状态流转和缺口。
 - `DOCS/tasks/README.md`：`DOCS/tasks` 主要阶段文档的状态矩阵。
 - `DOCS/current-system-gaps-and-improvement-directions.md`：后续 hardening 方向。
+- `DOCS/production-deployment.md`：团队内部生产试运行部署、认证、健康检查和运维说明。
+- `DOCS/environment-reference.md`：环境变量完整参考。
+- `DOCS/sqlite-to-postgres-migration-evaluation.md`：SQLite 到 Postgres 迁移评估。
+- `DOCS/data-retention-and-cost-policy.md`：数据保留与成本治理策略。
 
 ## 能力状态
 
@@ -184,7 +188,7 @@ http://localhost:8000/ui
 python scripts/smoke_check.py
 ```
 
-脚本会通过真实 HTTP API 检查 `/health`、`/ready`、任务创建、任务启动，以及在 worker 可用时检查任务最终产物。
+脚本会通过真实 HTTP API 检查 `/live`、`/health`、`/ready`、任务创建、任务启动，以及在 worker 可用时检查任务最终产物。启用 `API_AUTH_ENABLED=true` 时，可传入 `--api-key` 或设置 `TASK_MANAGER_SMOKE_API_KEY`。
 
 ### Temporal 未启动
 
@@ -202,6 +206,7 @@ python scripts/smoke_check.py --expect degraded
 
 预期结果：
 
+- `/live` 返回 `200`。
 - `/health` 返回 `200`。
 - `/ready` 返回 `503`，其中 SQLite 为 `ok`，Temporal 为 `unavailable`，Worker 状态会单独展示。
 - `POST /projects` 创建或复用 smoke check 项目成功。
@@ -259,6 +264,7 @@ python scripts/smoke_check.py --expect worker
 仍可手动使用 curl 检查 API：
 
 ```bash
+curl http://localhost:8000/live
 curl http://localhost:8000/health
 curl http://localhost:8000/ready
 curl -X POST http://localhost:8000/projects \

@@ -26,7 +26,7 @@
 | `project-hardening-phase-04-retry-cancel-recovery-protocol.md` | 失败、取消、重试、恢复协议 | `partial` | `app/services/execution_run_continuation.py`; `app/services/task_starter.py`; `app/temporal_app/activities.py`; `app/api/routes.py` | `tests/test_reconciler.py`; `tests/test_worker_runtime.py`; `tests/test_api_tasks.py` | 明确 Task / WorkflowRun / ExecutionRun / ResourceLock 状态机。 |
 | `project-hardening-phase-05-ui-api-repository-modularization.md` | UI/API/repository 模块化 | `planned` | `app/api/routes.py`; `app/db/repository.py` | `tests/test_api_tasks.py`; `tests/test_repository.py` | 拆分大文件和服务边界。 |
 | `project-hardening-phase-06-real-agent-execution-loop.md` | 真实 agent 执行闭环 | `partial` | `requirement_planning/adapters/claude_cli/runtime.py`; `app/temporal_app/project_agent_activities.py`; `app/services/project_agent_starter.py` | `tests/test_requirement_planning_claude_cli.py`; `tests/test_project_agent_activities.py`; `tests/test_worker_runtime.py` | 验证真实 CLI/backend、权限、限流和恢复。 |
-| `project-hardening-phase-07-production-readiness.md` | 生产化准备 | `planned` | 待定 | 待定 | 在 Phase 01-06 稳定后补监控、迁移、部署、备份。 |
+| `project-hardening-phase-07-production-readiness.md` | 生产化准备 | `partial` | `app/api/auth.py`; `app/db/schema.py`; `app/db/repository.py`; `app/api/routes_legacy.py`; `scripts/smoke_check.py`; `Dockerfile`; `docker-compose.yml`; `DOCS/production-deployment.md` | `tests/test_api_auth.py`; `tests/test_repository_auth_audit.py`; `tests/test_api_health_diagnostics.py`; `scripts/smoke_check.py --expect degraded` | 继续扩展 OIDC、细粒度 RBAC、自动 retention cleanup、Postgres 双栈和 browser E2E。 |
 | `project-hardening-phase-08-implementation-sequence.md` | hardening 执行顺序 | `planned` | N/A | N/A | 随各 phase 完成持续更新。 |
 
 ## Requirement Planning 阶段

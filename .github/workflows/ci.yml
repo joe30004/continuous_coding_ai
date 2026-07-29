@@ -23,3 +23,22 @@ jobs:
       - run: python -m pip install -e ".[dev]"
       - run: python -m ruff check app tests requirement_planning scripts
       - run: python -m pytest -q
+      - name: Run degraded API smoke
+        run: |
+          SQLITE_PATH="$RUNNER_TEMP/task-manager-smoke.db" uvicorn app.main:app --host 127.0.0.1 --port 8000 > "$RUNNER_TEMP/task-manager-smoke.log" 2>&1 &
+          server_pid=$!
+          trap 'kill $server_pid' EXIT
+          for attempt in {1..30}; do
+            if python - <<'PY'
+import urllib.request
+try:
+    urllib.request.urlopen('http://127.0.0.1:8000/live', timeout=1).read()
+except Exception:
+    raise SystemExit(1)
+PY
+            then
+              break
+            fi
+            sleep 1
+          done
+          python scripts/smoke_check.py --expect degraded

@@ -1,5 +1,6 @@
 import argparse
 import json
+import os
 import sys
 import time
 import urllib.error
@@ -13,6 +14,7 @@ EXPECTED_ARTIFACT_TYPES = {
     "VERIFY_RESULT",
     "DELIVERY_REPORT",
 }
+_AUTH_TOKEN: str | None = None
 
 
 class SmokeFailure(Exception):
@@ -42,6 +44,8 @@ def request_json(base_url: str, method: str, path: str, body: dict[str, Any] | N
     url = base_url.rstrip("/") + path
     data = None
     headers = {}
+    if _AUTH_TOKEN:
+        headers["Authorization"] = f"Bearer {_AUTH_TOKEN}"
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -63,7 +67,15 @@ def assert_status(label: str, actual: int, expected: int, body: Any) -> None:
     )
 
 
+def check_live(base_url: str) -> None:
+    status_code, body = request_json(base_url, "GET", "/live")
+    assert_status("GET /live", status_code, 200, body)
+    require(body == {"status": "alive"}, f"GET /live returned unexpected body: {body}")
+    log_ok("/live returned 200 alive")
+
+
 def check_health(base_url: str) -> None:
+    check_live(base_url)
     status_code, body = request_json(base_url, "GET", "/health")
     assert_status("GET /health", status_code, 200, body)
     require(body == {"status": "ok"}, f"GET /health returned unexpected body: {body}")
@@ -345,11 +357,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--project-name", default="Smoke Project")
     parser.add_argument("--project-repo-path", default=".")
     parser.add_argument("--project-default-branch", default="main")
+    parser.add_argument(
+        "--api-key",
+        default=os.environ.get("TASK_MANAGER_SMOKE_API_KEY"),
+        help="Bearer token for APIs protected by API_AUTH_ENABLED.",
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = parse_args()
+    global _AUTH_TOKEN
+    _AUTH_TOKEN = args.api_key
     try:
         if args.expect == "degraded":
             run_degraded(args)

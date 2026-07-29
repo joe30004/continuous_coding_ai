@@ -7,6 +7,16 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, StreamingResponse
 
+from app.api.auth import (
+    PROJECT_ROLE_MAINTAINER,
+    PROJECT_ROLE_REVIEWER,
+    PROJECT_ROLE_VIEWER,
+    AuthenticatedUser,
+    audit_event,
+    authenticate_request,
+    require_project_role,
+    require_system_admin,
+)
 from app.api.schemas import (
     AgentBackendResponse,
     ApprovalDecisionRequest,
@@ -266,6 +276,17 @@ def get_repository(settings: SettingsDep) -> TaskRepository:
 
 
 RepositoryDep = Annotated[TaskRepository, Depends(get_repository)]
+
+
+def get_current_user(
+    request: Request,
+    settings: SettingsDep,
+    repository: RepositoryDep,
+) -> AuthenticatedUser:
+    return authenticate_request(request, settings, repository)
+
+
+CurrentUserDep = Annotated[AuthenticatedUser, Depends(get_current_user)]
 
 
 async def resolve_temporal_client(request: Request) -> object:
@@ -1165,13 +1186,22 @@ def _tail_text(path: Path, tail_chars: int) -> tuple[str, bool]:
     return text[-tail_chars:], True
 
 
+@router.get("/live")
+def live() -> dict[str, str]:
+    return {"status": "alive"}
+
+
 @router.get("/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
 @router.get("/diagnostics/logs", response_model=list[DiagnosticLogSummary])
-def list_diagnostics_logs(settings: SettingsDep) -> list[DiagnosticLogSummary]:
+def list_diagnostics_logs(
+    settings: SettingsDep,
+    current_user: CurrentUserDep,
+) -> list[DiagnosticLogSummary]:
+    require_system_admin(current_user)
     if not settings.diagnostics_enabled:
         return []
     root = _diagnostics_root(settings)
@@ -1189,8 +1219,10 @@ def list_diagnostics_logs(settings: SettingsDep) -> list[DiagnosticLogSummary]:
 def read_diagnostics_log(
     log_name: str,
     settings: SettingsDep,
+    current_user: CurrentUserDep,
     tail_chars: Annotated[int | None, Query(ge=1, le=_MAX_LOG_TAIL_CHARS)] = None,
 ) -> DiagnosticLogReadResponse:
+    require_system_admin(current_user)
     if not settings.diagnostics_enabled:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Log file not found")
     path = _safe_diagnostics_log_path(settings, log_name)
@@ -1294,7 +1326,10 @@ def get_runtime_limits(settings: SettingsDep) -> RuntimeLimitsResponse:
 def update_runtime_limits(
     request: UpdateRuntimeLimitsRequest,
     settings: SettingsDep,
+    repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> RuntimeLimitsResponse:
+    require_system_admin(current_user)
     try:
         _path, _exists, yaml_text = read_runtime_limits_text(settings)
         current, _errors = validate_runtime_limits_yaml(yaml_text)
@@ -1316,7 +1351,16 @@ def update_runtime_limits(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    return runtime_limits_response(settings)
+    response = runtime_limits_response(settings)
+    audit_event(
+        repository,
+        current_user,
+        action="runtime_limits.update",
+        target_type="runtime_limits",
+        before={"yaml_bytes": len(yaml_text.encode("utf-8"))},
+        after={"updated_fields": sorted(request.model_fields_set)},
+    )
+    return response
 
 
 @router.get("/human-gate-policy", response_model=HumanGatePolicyConfigResponse)
@@ -1328,15 +1372,28 @@ def get_human_gate_policy(settings: SettingsDep) -> HumanGatePolicyConfigRespons
 def update_human_gate_policy(
     request: UpdateHumanGatePolicyConfigRequest,
     settings: SettingsDep,
+    repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> HumanGatePolicyConfigResponse:
+    require_system_admin(current_user)
     try:
+        _path, _exists, before_text = read_human_gate_policy_config_text(settings)
         write_human_gate_policy_config(request.model_dump(mode="json"), settings)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    return human_gate_policy_config_response(settings)
+    response = human_gate_policy_config_response(settings)
+    audit_event(
+        repository,
+        current_user,
+        action="human_gate_policy.update",
+        target_type="human_gate_policy",
+        before={"yaml_bytes": len(before_text.encode("utf-8"))},
+        after={"updated": True},
+    )
+    return response
 
 
 @router.get("/backend-profiles", response_model=BackendProfilesResponse)
@@ -1360,15 +1417,28 @@ def validate_backend_profiles(
 def update_backend_profiles(
     request: UpdateBackendProfilesRequest,
     settings: SettingsDep,
+    repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> BackendProfilesResponse:
+    require_system_admin(current_user)
     try:
+        _path, _exists, before_text = read_backend_profiles_text(settings)
         write_backend_profiles_text(request.yaml_text, settings)
     except Exception as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
-    return backend_profiles_response(settings)
+    response = backend_profiles_response(settings)
+    audit_event(
+        repository,
+        current_user,
+        action="backend_profiles.update",
+        target_type="backend_profiles",
+        before={"yaml_bytes": len(before_text.encode("utf-8"))},
+        after={"yaml_bytes": len(request.yaml_text.encode("utf-8"))},
+    )
+    return response
 
 
 @router.get("/workflows", response_model=list[WorkflowDefinitionSummary])
@@ -1569,12 +1639,26 @@ def validate_workflow_definition(request: ValidateWorkflowRequest) -> ValidateWo
 
 
 @router.post("/projects", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
-def create_project(request: CreateProjectRequest, repository: RepositoryDep) -> ProjectResponse:
+def create_project(
+    request: CreateProjectRequest,
+    repository: RepositoryDep,
+    current_user: CurrentUserDep,
+) -> ProjectResponse:
     project = repository.create_project(
         request.name,
         request.repo_path,
         request.description,
         request.default_branch,
+        owner_user_id=current_user.id if current_user.authenticated else None,
+    )
+    audit_event(
+        repository,
+        current_user,
+        action="project.create",
+        target_type="project",
+        target_id=project.id,
+        project_id=project.id,
+        after={"name": project.name, "repo_path": project.repo_path},
     )
     return to_project_response(project)
 
@@ -1582,13 +1666,19 @@ def create_project(request: CreateProjectRequest, repository: RepositoryDep) -> 
 @router.get("/projects", response_model=list[ProjectResponse])
 def list_projects(
     repository: RepositoryDep,
+    _current_user: CurrentUserDep,
     limit: Annotated[int, Query(ge=1, le=200)] = 100,
 ) -> list[ProjectResponse]:
     return [to_project_response(project) for project in repository.list_projects(limit=limit)]
 
 
 @router.get("/projects/{project_id}", response_model=ProjectResponse)
-def get_project(project_id: str, repository: RepositoryDep) -> ProjectResponse:
+def get_project(
+    project_id: str,
+    repository: RepositoryDep,
+    current_user: CurrentUserDep,
+) -> ProjectResponse:
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_VIEWER)
     project = repository.get_project(project_id)
     if project is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
@@ -1604,20 +1694,31 @@ def create_project_work_item(
     project_id: str,
     request: CreateWorkItemRequest,
     repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> WorkItemResponse:
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_MAINTAINER)
     try:
         work_item = repository.create_work_item(
             project_id=project_id,
             title=request.title,
             description=request.description,
             source=request.source,
-            requester=request.requester,
+            requester=current_user.audit_display if current_user.authenticated else request.requester,
             metadata=request.metadata,
         )
     except WorkItemNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    audit_event(
+        repository,
+        current_user,
+        action="work_item.create",
+        target_type="work_item",
+        target_id=work_item.id,
+        project_id=project_id,
+        after={"title": work_item.title, "source": work_item.source},
+    )
     return to_work_item_response(work_item)
 
 
@@ -2280,14 +2381,28 @@ def generate_project_work_item_plan(
     project_id: str,
     work_item_id: str,
     repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_MAINTAINER)
     try:
-        detail = repository.generate_work_item_plan(work_item_id)
+        detail = repository.generate_work_item_plan(
+            work_item_id,
+            created_by=current_user.audit_display if current_user.authenticated else "claude_cli",
+        )
     except WorkItemNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item not found") from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    audit_event(
+        repository,
+        current_user,
+        action="work_item_plan.generate",
+        target_type="work_item",
+        target_id=work_item_id,
+        project_id=project_id,
+        after={"plan_id": detail.plan.id},
+    )
     return to_work_item_plan_detail_response(detail)
 
 
@@ -2302,8 +2417,10 @@ async def start_project_work_item_plan_generation_job(
     request: Request,
     repository: RepositoryDep,
     service: WorkItemPlanGenerationServiceDep,
+    current_user: CurrentUserDep,
 ) -> WorkItemPlanGenerationJobResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_MAINTAINER)
 
     def stream_url_factory(job_id: str) -> str:
         return str(
@@ -2321,7 +2438,11 @@ async def start_project_work_item_plan_generation_job(
             settings=repository.settings,
             planning_human_gate_mode=repository._planning_human_gate_mode_override,
         )
-        detail = worker_repository.generate_work_item_plan(work_item_id, progress_callback=progress_callback)
+        detail = worker_repository.generate_work_item_plan(
+            work_item_id,
+            created_by=current_user.audit_display if current_user.authenticated else "claude_cli",
+            progress_callback=progress_callback,
+        )
         return to_work_item_plan_detail_response(detail).model_dump(mode="json")
 
     job = service.start_job(
@@ -2467,20 +2588,31 @@ def approve_project_work_item_plan(
     work_item_id: str,
     plan_id: str,
     repository: RepositoryDep,
+    current_user: CurrentUserDep,
     request: ApproveWorkItemPlanRequest | None = None,
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_REVIEWER)
     try:
         detail = repository.approve_work_item_plan(
             work_item_id,
             plan_id,
-            approver=request.decided_by if request else None,
+            approver=current_user.audit_display if current_user.authenticated else (request.decided_by if request else None),
             comment=request.comment if request else None,
         )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    audit_event(
+        repository,
+        current_user,
+        action="work_item_plan.approve",
+        target_type="work_item_plan",
+        target_id=plan_id,
+        project_id=project_id,
+        reason=request.comment if request else None,
+    )
     return to_work_item_plan_detail_response(detail)
 
 
@@ -2494,19 +2626,30 @@ def reject_project_work_item_plan(
     plan_id: str,
     request: RejectWorkItemPlanRequest,
     repository: RepositoryDep,
+    current_user: CurrentUserDep,
 ) -> WorkItemPlanDetailResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_REVIEWER)
     try:
         detail = repository.reject_work_item_plan(
             work_item_id,
             plan_id,
             reason=request.reason,
-            approver=request.decided_by,
+            approver=current_user.audit_display if current_user.authenticated else request.decided_by,
         )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    audit_event(
+        repository,
+        current_user,
+        action="work_item_plan.reject",
+        target_type="work_item_plan",
+        target_id=plan_id,
+        project_id=project_id,
+        reason=request.reason,
+    )
     return to_work_item_plan_detail_response(detail)
 
 
@@ -3802,15 +3945,17 @@ async def approve_approval_request(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     existing = repository.get_approval_request(approval_request_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    require_project_role(repository, current_user, existing.project_id, PROJECT_ROLE_REVIEWER)
     if existing.status != APPROVAL_STATUS_PENDING:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
     approval_request = repository.approve_approval_request(
         approval_request_id,
-        approved_by=request.decided_by,
+        approved_by=current_user.audit_display if current_user.authenticated else request.decided_by,
         reason=request.reason,
     )
     if approval_request is None:
@@ -3819,6 +3964,15 @@ async def approve_approval_request(
         approval_request,
         repository,
         temporal_client,
+    )
+    audit_event(
+        repository,
+        current_user,
+        action="approval.approve",
+        target_type="approval_request",
+        target_id=approval_request_id,
+        project_id=approval_request.project_id,
+        reason=request.reason,
     )
     return ApprovalDecisionResponse(
         approval_request=to_approval_request_response(approval_request),
@@ -3834,15 +3988,17 @@ async def request_changes_approval_request(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     existing = repository.get_approval_request(approval_request_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    require_project_role(repository, current_user, existing.project_id, PROJECT_ROLE_REVIEWER)
     if existing.status != APPROVAL_STATUS_PENDING:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
     approval_request = repository.request_changes_approval_request(
         approval_request_id,
-        requested_by=request.decided_by,
+        requested_by=current_user.audit_display if current_user.authenticated else request.decided_by,
         reason=request.reason,
     )
     if approval_request is None:
@@ -3851,6 +4007,15 @@ async def request_changes_approval_request(
         approval_request,
         repository,
         temporal_client,
+    )
+    audit_event(
+        repository,
+        current_user,
+        action="approval.request_changes",
+        target_type="approval_request",
+        target_id=approval_request_id,
+        project_id=approval_request.project_id,
+        reason=request.reason,
     )
     return ApprovalDecisionResponse(
         approval_request=to_approval_request_response(approval_request),
@@ -3866,15 +4031,17 @@ async def reject_approval_request(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     existing = repository.get_approval_request(approval_request_id)
     if existing is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Approval request not found")
+    require_project_role(repository, current_user, existing.project_id, PROJECT_ROLE_REVIEWER)
     if existing.status != APPROVAL_STATUS_PENDING:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Approval request is already decided")
     approval_request = repository.reject_approval_request(
         approval_request_id,
-        rejected_by=request.decided_by,
+        rejected_by=current_user.audit_display if current_user.authenticated else request.decided_by,
         reason=request.reason,
     )
     if approval_request is None:
@@ -3883,6 +4050,15 @@ async def reject_approval_request(
         approval_request,
         repository,
         temporal_client,
+    )
+    audit_event(
+        repository,
+        current_user,
+        action="approval.reject",
+        target_type="approval_request",
+        target_id=approval_request_id,
+        project_id=approval_request.project_id,
+        reason=request.reason,
     )
     return ApprovalDecisionResponse(
         approval_request=to_approval_request_response(approval_request),
@@ -3907,6 +4083,7 @@ async def approve_human_gate(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     _require_human_gate_approval(approval_request_id, repository)
     return await approve_approval_request(
@@ -3914,6 +4091,7 @@ async def approve_human_gate(
         request,
         repository,
         temporal_client,
+        current_user,
     )
 
 
@@ -3923,6 +4101,7 @@ async def request_changes_human_gate(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     _require_human_gate_approval(approval_request_id, repository)
     return await request_changes_approval_request(
@@ -3930,6 +4109,7 @@ async def request_changes_human_gate(
         request,
         repository,
         temporal_client,
+        current_user,
     )
 
 
@@ -3939,6 +4119,7 @@ async def reject_human_gate(
     request: ApprovalDecisionRequest,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> ApprovalDecisionResponse:
     _require_human_gate_approval(approval_request_id, repository)
     return await reject_approval_request(
@@ -3946,6 +4127,7 @@ async def reject_human_gate(
         request,
         repository,
         temporal_client,
+        current_user,
     )
 
 
@@ -4181,9 +4363,11 @@ async def create_project_task(
     http_request: Request,
     repository: RepositoryDep,
     settings: SettingsDep,
+    current_user: CurrentUserDep,
 ) -> TaskResponse:
     if repository.get_project(project_id) is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+    require_project_role(repository, current_user, project_id, PROJECT_ROLE_MAINTAINER)
     try:
         pipeline_steps = (
             [step.model_dump() for step in request.pipeline.steps]
@@ -4219,6 +4403,15 @@ async def create_project_task(
         except TaskStartTemporalError as exc:
             raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
         task = repository.get_task(task.id) or task
+    audit_event(
+        repository,
+        current_user,
+        action="task.create",
+        target_type="task",
+        target_id=task.id,
+        project_id=project_id,
+        after={"title": task.title, "auto_start": request.auto_start},
+    )
     return to_task_response(task)
 
 
@@ -4723,7 +4916,12 @@ async def start_task(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
 ) -> StartTaskResponse:
+    task = repository.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    require_project_role(repository, current_user, task.project_id, PROJECT_ROLE_MAINTAINER)
     try:
         result = await start_existing_task_workflow(
             task_id=task_id,
@@ -4737,6 +4935,15 @@ async def start_task(
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
     except TaskStartTemporalError as exc:
         raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    audit_event(
+        repository,
+        current_user,
+        action="task.start",
+        target_type="task",
+        target_id=result.task_id,
+        project_id=task.project_id,
+        after={"workflow_id": result.workflow_id, "status": result.status},
+    )
     return StartTaskResponse(
         task_id=result.task_id,
         workflow_id=result.workflow_id,
@@ -4776,11 +4983,13 @@ async def cancel_task(
     task_id: str,
     repository: RepositoryDep,
     temporal_client: TemporalClientDep,
+    current_user: CurrentUserDep,
     request: Annotated[CancelTaskRequest | None, Body()] = None,
 ) -> CancelTaskResponse:
     task = repository.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
+    require_project_role(repository, current_user, task.project_id, PROJECT_ROLE_MAINTAINER)
     if task.status not in TASK_CANCELLABLE_STATUSES:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Task is not cancellable")
     latest_workflow_run = repository.get_latest_workflow_run_for_task(task_id)
@@ -4803,6 +5012,16 @@ async def cancel_task(
 
     reason = (request.reason if request else None) or "cancelled by api"
     updated = repository.cancel_task(task_id, reason=reason, source="api") or task
+    audit_event(
+        repository,
+        current_user,
+        action="task.cancel",
+        target_type="task",
+        target_id=updated.id,
+        project_id=updated.project_id,
+        reason=reason,
+        after={"status": updated.status},
+    )
     return CancelTaskResponse(
         task_id=updated.id,
         workflow_id=updated.workflow_id,

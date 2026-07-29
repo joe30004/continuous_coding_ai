@@ -1,0 +1,16 @@
+.git
+.venv
+__pycache__
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+*.pyc
+*.db
+*.db-shm
+*.db-wal
+task_manager.db*
+.claude/run-logs
+.claude/worktrees
+.playwright-mcp
+*.png

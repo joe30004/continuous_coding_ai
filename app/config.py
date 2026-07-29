@@ -43,6 +43,12 @@ class Settings(BaseSettings):
     diagnostics_log_max_bytes: int = 5_000_000
     diagnostics_log_backup_count: int = 3
     diagnostics_failure_tail_chars: int = 4000
+    api_auth_enabled: bool = False
+    api_dev_token: str = ""
+    api_bootstrap_admin_user_id: str = "admin"
+    api_bootstrap_admin_display_name: str = "API Admin"
+    api_bootstrap_admin_email: str = ""
+    api_trusted_identity_headers_enabled: bool = False
 
     @field_validator("sqlite_path", "runtime_limits_path", "human_gate_policy_config_path", "diagnostics_log_dir")
     @classmethod

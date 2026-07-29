@@ -3025,6 +3025,15 @@ def test_diagnostics_logs_rejects_symlinks(sqlite_path, tmp_path):
     assert client.get("/diagnostics/logs/api.log").status_code == 404
 
 
+def test_live_reports_process_alive(sqlite_path):
+    client = build_client(sqlite_path)
+
+    response = client.get("/live")
+
+    assert response.status_code == 200
+    assert response.json() == {"status": "alive"}
+
+
 def test_health_remains_ok(sqlite_path):
     client = build_client(sqlite_path)
 

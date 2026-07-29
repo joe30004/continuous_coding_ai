@@ -16,6 +16,7 @@ from app.api.routes_legacy import (
 from app.db.connection import check_connection
 
 _EXTRACTED_PATHS = {
+    "/live",
     "/health",
     "/ready",
     "/diagnostics/logs",

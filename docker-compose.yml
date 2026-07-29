@@ -1,0 +1,38 @@
+services:
+  api:
+    build: .
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+    ports:
+      - "8000:8000"
+    environment:
+      SQLITE_PATH: /data/task_manager.db
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-host.docker.internal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-task-manager}
+      DIAGNOSTICS_LOG_DIR: /logs
+      API_AUTH_ENABLED: ${API_AUTH_ENABLED:-false}
+      API_DEV_TOKEN: ${API_DEV_TOKEN:-}
+    volumes:
+      - task-manager-data:/data
+      - task-manager-logs:/logs
+
+  worker:
+    build: .
+    command: python -m app.temporal_app.worker
+    environment:
+      SQLITE_PATH: /data/task_manager.db
+      TEMPORAL_ADDRESS: ${TEMPORAL_ADDRESS:-host.docker.internal:7233}
+      TEMPORAL_NAMESPACE: ${TEMPORAL_NAMESPACE:-default}
+      TEMPORAL_TASK_QUEUE: ${TEMPORAL_TASK_QUEUE:-task-manager}
+      DIAGNOSTICS_LOG_DIR: /logs
+      API_AUTH_ENABLED: ${API_AUTH_ENABLED:-false}
+      API_DEV_TOKEN: ${API_DEV_TOKEN:-}
+    volumes:
+      - task-manager-data:/data
+      - task-manager-logs:/logs
+    depends_on:
+      - api
+
+volumes:
+  task-manager-data:
+  task-manager-logs:

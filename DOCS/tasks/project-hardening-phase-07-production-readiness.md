@@ -1,5 +1,7 @@
 # Phase 07：生产化准备
 
+> 状态：partial（2026-07-29）。已补入基础 token / trusted-header 认证、项目角色与审计事件持久化骨架、关键操作权限/审计抽样覆盖、`/live`、degraded smoke CI、Docker/compose 入口，以及生产部署、环境变量、SQLite→Postgres 评估、数据保留与成本策略文档。OIDC、细粒度 RBAC、自动 retention cleanup、Postgres 双栈和 browser E2E 仍属于后续方向。
+
 ## 背景
 
 如果项目只作为本地个人工具，SQLite、prototype UI 和本地 Temporal dev server 可以继续支撑。但如果要进入团队或生产使用，还需要补齐认证、权限、审计、多用户隔离、数据库迁移、部署和运行治理能力。

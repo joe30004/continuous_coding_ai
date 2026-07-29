@@ -12,6 +12,7 @@ from test_api_tasks import (
     test_diagnostics_logs_rejects_unsafe_names as test_diagnostics_logs_rejects_unsafe_names,
 )
 from test_api_tasks import test_health_remains_ok as test_health_remains_ok
+from test_api_tasks import test_live_reports_process_alive as test_live_reports_process_alive
 from test_api_tasks import (
     test_ready_reports_both_failures_without_short_circuit as test_ready_reports_both_failures_without_short_circuit,
 )
