@@ -101,7 +101,7 @@ def test_execution_retry_failed_only_skips_succeeded_tasks(sqlite_path):
     assert retried.workflow_id is None
     args, kwargs = temporal.calls[-1]
     assert args[0] is WorkItemPlanExecutionWorkflow.run
-    assert args[4]["selected_task_ids"] == [task_ids[1]]
+    assert kwargs["args"][3]["selected_task_ids"] == [task_ids[1]]
     assert kwargs["id"].endswith("attempt-2")
 
 
@@ -141,7 +141,7 @@ def test_execution_retry_full_selected_excludes_succeeded_tasks(sqlite_path):
     assert repository.get_task(task_ids[0]).status == TASK_STATUS_SUCCEEDED
     assert repository.get_task(task_ids[1]).status == TASK_STATUS_CREATED
     assert repository.get_task(task_ids[2]).status == TASK_STATUS_CREATED
-    assert temporal.calls[-1][0][4]["selected_task_ids"] == task_ids[1:]
+    assert temporal.calls[-1][1]["args"][3]["selected_task_ids"] == task_ids[1:]
 
 
 def test_service_scheduler_cancel_blocks_downstream_continuation(sqlite_path):

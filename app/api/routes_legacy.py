@@ -821,10 +821,7 @@ async def _start_work_item_plan_execution_workflow(
         try:
             handle = await temporal_client.start_workflow(
                 WorkItemPlanExecutionWorkflow.run,
-                project_id,
-                work_item_id,
-                plan_id,
-                options,
+                args=[project_id, work_item_id, plan_id, options],
                 id=workflow_id,
                 task_queue=settings.temporal_task_queue,
             )
@@ -2038,10 +2035,7 @@ async def _start_integration_workflow(
     try:
         handle = await temporal_client.start_workflow(
             IntegrationArbiterWorkflow.run,
-            project_id,
-            work_item_id,
-            plan_id,
-            options,
+            args=[project_id, work_item_id, plan_id, options],
             id=workflow_id,
             task_queue=settings.temporal_task_queue,
         )
@@ -3231,19 +3225,21 @@ async def retry_project_work_item_plan_execution(
         )
         handle = await temporal_client.start_workflow(
             WorkItemPlanExecutionWorkflow.run,
-            project_id,
-            work_item_id,
-            plan_id,
-            {
-                "workflow_id": workflow_id,
-                "mode": WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
-                "failure_policy": request.failure_policy,
-                "max_parallel": request.max_parallel,
-                "force_new_attempt": True,
-                "selected_task_ids": selected_task_ids,
-                "retry_reset_task_ids": reset_task_ids,
-                "retry_skipped_task_ids": skipped_task_ids,
-            },
+            args=[
+                project_id,
+                work_item_id,
+                plan_id,
+                {
+                    "workflow_id": workflow_id,
+                    "mode": WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+                    "failure_policy": request.failure_policy,
+                    "max_parallel": request.max_parallel,
+                    "force_new_attempt": True,
+                    "selected_task_ids": selected_task_ids,
+                    "retry_reset_task_ids": reset_task_ids,
+                    "retry_skipped_task_ids": skipped_task_ids,
+                },
+            ],
             id=workflow_id,
             task_queue=settings.temporal_task_queue,
         )

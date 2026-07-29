@@ -2034,6 +2034,20 @@ def test_work_item_integration_start_records_run(sqlite_path):
     assert body["workflowId"].startswith(f"integration-arbiter-{work_item['id']}-{plan_id}")
     assert body["status"] == "running"
     assert temporal.calls
+    args, kwargs = temporal.calls[0]
+    assert len(args) == 1
+    assert kwargs["args"] == [
+        project["id"],
+        work_item["id"],
+        plan_id,
+        {
+            "workflow_id": body["workflowId"],
+            "force_new_attempt": False,
+            "full_verification_commands": ["pytest"],
+            "stop_on_first_repair": True,
+            "max_repair_attempts": 2,
+        },
+    ]
     run = TaskRepository(sqlite_path).get_latest_integration_run(work_item["id"], plan_id)
     assert run is not None
     assert run.workflow_id == body["workflowId"]
