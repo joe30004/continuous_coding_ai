@@ -6,6 +6,7 @@ from typing import Annotated, Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, StreamingResponse
+from pydantic import ValidationError
 
 from app.api.auth import (
     PROJECT_ROLE_MAINTAINER,
@@ -2351,6 +2352,28 @@ async def recover_project_work_item(
     return to_recovery_operation_response(result)
 
 
+@router.get("/execution-runs/{execution_run_id}/detail", response_model=ExecutionRunDetailResponse)
+def get_execution_run_detail(
+    execution_run_id: str,
+    repository: RepositoryDep,
+) -> ExecutionRunDetailResponse:
+    execution = repository.get_work_item_plan_execution_run_by_id(execution_run_id)
+    if execution is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution run not found")
+    work_item = repository.get_work_item(execution.work_item_id)
+    if work_item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution run not found")
+    detail = build_execution_run_detail(
+        project_id=work_item.project_id,
+        work_item_id=execution.work_item_id,
+        plan_id=execution.plan_id,
+        repository=repository,
+    )
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Execution run not found")
+    return detail
+
+
 @router.post("/execution-runs/{execution_run_id}/recover", response_model=RecoveryOperationResponse)
 async def recover_execution_run_endpoint(
     execution_run_id: str,
@@ -3296,10 +3319,14 @@ async def bulk_start_project_work_item_plan_execution_run(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
-    request: BulkStartMaterializedPlanExecutionRunRequest,
+    request: Annotated[dict[str, Any], Body()],
 ) -> BulkStartMaterializedPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
-    requested_task_ids = _dedupe_task_ids(request.task_ids)
+    try:
+        parsed_request = BulkStartMaterializedPlanExecutionRunRequest.model_validate(request)
+    except ValidationError as exc:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=exc.errors()) from exc
+    requested_task_ids = _dedupe_task_ids(parsed_request.task_ids)
     if not requested_task_ids:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="taskIds must contain at least one task id")
     detail = repository.get_work_item_plan_detail(work_item_id, plan_id)
@@ -3331,9 +3358,9 @@ async def bulk_start_project_work_item_plan_execution_run(
             plan_id=plan_id,
             mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
             workflow_id=workflow_id,
-            max_parallel=request.max_parallel,
+            max_parallel=parsed_request.max_parallel,
             selected_task_ids=includable_task_ids,
-            start_mode=request.start_mode,
+            start_mode=parsed_request.start_mode,
         )
         continuation = await continue_work_item_plan_execution_run(
             project_id=project_id,

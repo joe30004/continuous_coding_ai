@@ -2,27 +2,28 @@
 
 ## 背景
 
-当前 Execution Run 已经有数据结构和局部 API，但还没有形成用户一眼能看懂的控制面。用户需要知道一个 WorkItem 当前执行到哪里、为什么卡住、下一步该做什么。
+当前 Execution Run 已经形成 plan-scoped detail/continue、全局 run-id detail wrapper、next action 和 UI 面板的控制面闭环。用户可以通过聚合接口知道一个 WorkItem 当前执行到哪里、为什么卡住、下一步该做什么。
 
 当前已有链路：
 
 - 启动 execution：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/start`
 - 查询 status：`GET /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/status`
+- 查询 plan-scoped detail：`GET /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/detail`
+- 查询 run-id detail：`GET /execution-runs/{execution_run_id}/detail`
 - cancel：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/cancel`
 - retry：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/retry`
+- continue：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/continue`
 - selected task execution run：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution-runs`
 - start-ready：`POST /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/start-ready`
 
 相关代码：
 
-- `app/api/routes.py:14846`
-- `app/api/routes.py:14876`
-- `app/api/routes.py:14898`
-- `app/api/routes.py:14932`
-- `app/api/routes.py:15000`
-- `app/api/routes.py:15079`
+- `app/api/routes_legacy.py` 中的 execution run handlers。
+- `app/api/routes/execution_runs.py` 中的 execution run route bridge。
+- `app/services/execution_run_detail.py`
 - `app/services/execution_run_continuation.py`
-- `app/db/repository.py:580`
+- `app/db/repository.py` 中的 `WorkItemPlanExecutionRunRecord` 与 `get_work_item_plan_execution_run_by_id(...)`。
+- `app/static/ui/app.js` 中的 `renderExecutionRunDetailPanel(...)`。
 
 ## 阶段目标
 
@@ -73,11 +74,13 @@ class ExecutionRunDetailResponse(BaseModel):
 GET /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/detail
 ```
 
-后续可再新增全局资源路径：
+已新增全局资源 detail 路径：
 
 ```http
-GET /execution-runs/{execution_run_id}
+GET /execution-runs/{execution_run_id}/detail
 ```
+
+该路径复用当前 plan-scoped detail 聚合；当前 run 仍存储在 `work_item_plans.raw_plan_json.executionRun`，不是独立历史表。
 
 ### Step 3：补 next action 计算
 

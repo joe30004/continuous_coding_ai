@@ -36,6 +36,7 @@ _EXTRACTED_PATHS = {
     "/human-gates/{approval_request_id}/approve",
     "/human-gates/{approval_request_id}/request-changes",
     "/human-gates/{approval_request_id}/reject",
+    "/execution-runs/{execution_run_id}/detail",
     "/execution-runs/{execution_run_id}/recover",
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/start",
     "/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/execution/status",

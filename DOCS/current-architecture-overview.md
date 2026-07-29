@@ -352,14 +352,15 @@ Human Gate 是执行安全边界，不只是 UI 待办。它可能出现在：
 
 ### 下一阶段优先级
 
-1. **Phase 01：质量基线和 CI**
-   - 固化可运行测试集合。
-   - 修复测试/ruff/类型检查基线。
-   - 避免后续 hardening 在红灯状态上继续叠加。
+1. **Phase 01：质量基线和 CI（已完成当前基线）**
+   - Ruff、pytest collection 和 full pytest 已作为当前门禁固定。
+   - CI 已覆盖 Python 3.12、Node 22、Ruff、pytest 和 degraded smoke。
+   - 默认 pytest 收集会跳过 focused re-export 测试文件，避免同一批 API 测试重复运行；显式指定 focused 文件时仍可单独运行。
 
-2. **Phase 02：Execution Run 控制面**
-   - 将 execution run 提升为一等资源。
-   - 补 timeline、continue、cancel、retry-failed、blocked reason、scheduler decision events。
+2. **Phase 02：Execution Run 控制面（已完成当前控制面切片）**
+   - Plan-scoped detail/continue、全局 run-id detail wrapper、next action、retry/cancel/continue 可用性和 UI 面板已形成闭环。
+   - 当前 run 仍存储在 `work_item_plans.raw_plan_json.executionRun`；后续如需完整历史，再引入独立 execution run 表。
+   - 后续继续补 timeline、scheduler decision events 和更细 recovery 解释。
 
 3. **Phase 03：Resource Lock 控制面**
    - active locks API、lock timeline、task blockers、stale lock、conflict explanation。

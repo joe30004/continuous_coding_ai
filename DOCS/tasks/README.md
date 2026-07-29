@@ -1,6 +1,6 @@
 # DOCS/tasks 状态矩阵
 
-日期：2026-07-28
+日期：2026-07-29
 
 本目录混合了已落地阶段、后续 hardening 计划、一次性问题分析、历史设计快照和实验方向。后续开发应优先以根 `README.md`、`DOCS/current-architecture-overview.md` 和本状态矩阵为入口，不要直接把单篇历史阶段文档当作当前事实。
 
@@ -20,9 +20,9 @@
 | 文档 | 主题 | 状态 | 代码入口 | 测试入口 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
 | `project-hardening-phase-00-documentation-product-alignment.md` | 产品定义与文档状态对齐 | `implemented` | `README.md`; `DOCS/current-architecture-overview.md`; `DOCS/tasks/README.md` | 文档 review | 进入 Phase 01 质量基线。 |
-| `project-hardening-phase-01-quality-baseline-and-ci.md` | 测试 / lint / CI 基线 | `planned` | 待定 | 待定 | 固化当前可运行测试集合。 |
-| `project-hardening-phase-02-execution-run-control-plane.md` | Execution Run 一等控制面 | `partial` | `app/services/execution_run_continuation.py`; `app/api/routes.py`; `app/temporal_app/workflows.py` | `tests/test_api_tasks.py`; `tests/test_temporal_activities.py`; `tests/test_reconciler.py` | 补独立 run API、timeline、continue、blocked reason。 |
-| `project-hardening-phase-03-resource-lock-control-plane.md` | Resource Lock 治理与解释 | `partial` | `app/db/repository.py`; `app/services/materialized_dag_scheduler.py`; `app/temporal_app/activities.py`; `app/api/routes.py` | `tests/test_repository.py`; `tests/test_temporal_activities.py`; `tests/test_materialized_plan_scheduler.py` | 补 active locks、lock timeline、task blockers、stale lock API。 |
+| `project-hardening-phase-01-quality-baseline-and-ci.md` | 测试 / lint / CI 基线 | `implemented` | `.github/workflows/ci.yml`; `pyproject.toml`; `tests/conftest.py` | `python -m ruff check app tests requirement_planning scripts`; `python -m pytest -q` | 继续监控 full suite 时长，避免 focused re-export tests 在默认收集时重复执行。 |
+| `project-hardening-phase-02-execution-run-control-plane.md` | Execution Run 一等控制面 | `implemented` | `app/services/execution_run_detail.py`; `app/services/execution_run_continuation.py`; `app/api/routes_legacy.py`; `app/api/routes/execution_runs.py`; `app/static/ui/app.js` | `tests/test_api_execution_runs.py`; `tests/test_api_tasks.py`; `tests/test_execution_run_retry_cancel.py` | 后续在 Phase 03/04 中继续补 scheduler decision timeline 和 recovery 解释。 |
+| `project-hardening-phase-03-resource-lock-control-plane.md` | Resource Lock 治理与解释 | `partial` | `app/db/repositories/resource_locks.py`; `app/db/repository.py`; `app/services/materialized_dag_scheduler.py`; `app/temporal_app/activities.py`; `app/api/routes_legacy.py`; `app/api/routes/resource_locks.py` | `tests/test_api_resource_locks.py`; `tests/test_repository_resource_locks.py`; `tests/test_resource_lock_recovery.py`; `tests/test_temporal_activities.py` | 统一 predicted/runtime blocker payload，补 audited reclaim 策略。 |
 | `project-hardening-phase-04-retry-cancel-recovery-protocol.md` | 失败、取消、重试、恢复协议 | `partial` | `app/services/execution_run_continuation.py`; `app/services/task_starter.py`; `app/temporal_app/activities.py`; `app/api/routes.py` | `tests/test_reconciler.py`; `tests/test_worker_runtime.py`; `tests/test_api_tasks.py` | 明确 Task / WorkflowRun / ExecutionRun / ResourceLock 状态机。 |
 | `project-hardening-phase-05-ui-api-repository-modularization.md` | UI/API/repository 模块化 | `planned` | `app/api/routes.py`; `app/db/repository.py` | `tests/test_api_tasks.py`; `tests/test_repository.py` | 拆分大文件和服务边界。 |
 | `project-hardening-phase-06-real-agent-execution-loop.md` | 真实 agent 执行闭环 | `partial` | `requirement_planning/adapters/claude_cli/runtime.py`; `app/temporal_app/project_agent_activities.py`; `app/services/project_agent_starter.py` | `tests/test_requirement_planning_claude_cli.py`; `tests/test_project_agent_activities.py`; `tests/test_worker_runtime.py` | 验证真实 CLI/backend、权限、限流和恢复。 |

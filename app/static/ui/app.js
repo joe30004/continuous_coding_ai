@@ -6095,6 +6095,18 @@
       const retryableTaskIds = detail.retryableTaskIds || detail.retryable_task_ids || [];
       const total = (detail.tasks || []).length || executionTaskIdList(execution.selectedTaskIds || execution.selected_task_ids).length;
       const runId = execution.executionRunId || execution.execution_run_id || execution.workflowId || execution.workflow_id || '-';
+      const nextActionTargetType = nextAction.targetType || nextAction.target_type || null;
+      const nextActionTargetIds = Array.isArray(nextAction.targetIds || nextAction.target_ids)
+        ? nextAction.targetIds || nextAction.target_ids
+        : [];
+      const nextActionEnabled = Boolean(nextAction.enabled);
+      const nextActionRequiresHumanApproval = Boolean(nextAction.requiresHumanApproval || nextAction.requires_human_approval);
+      const nextActionMeta = [
+        nextActionTargetType ? `Target: ${nextActionTargetType}` : null,
+        nextActionTargetIds.length ? `IDs: ${nextActionTargetIds.slice(0, 3).map((id) => shortId(id)).join(', ')}${nextActionTargetIds.length > 3 ? ` +${nextActionTargetIds.length - 3}` : ''}` : null,
+        nextActionEnabled ? 'Enabled' : 'Blocked',
+        nextActionRequiresHumanApproval ? 'Requires human approval' : null,
+      ].filter(Boolean);
       const canContinue = Boolean(detail.continuable) && !state.workItemActionPending;
       const canCancel = Boolean(detail.cancellable) && !state.workItemActionPending;
       const canRetry = retryableTaskIds.length > 0 && !state.workItemActionPending;
@@ -6115,6 +6127,7 @@
             <div>
               <strong>Next action：${escapeHtml(executionRunActionLabel(nextAction.action))}</strong>
               <p class="muted">${escapeHtml(nextAction.reason || nextAction.label || '暂无下一步说明。')}</p>
+              ${nextActionMeta.length ? `<p class="muted">${escapeHtml(nextActionMeta.join(' · '))}</p>` : ''}
             </div>
             <div class="work-item-action-bar">
               <button type="button" data-work-item-execution-continue ${canContinue ? '' : 'disabled'}>Continue</button>

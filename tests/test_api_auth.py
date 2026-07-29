@@ -7,12 +7,10 @@ from app.api.auth import PROJECT_ROLE_REVIEWER
 from app.api.routes_legacy import get_repository, get_settings, get_temporal_client
 from app.config import Settings
 from app.db.repository import TaskRepository
-from app.db.schema import init_db
 from app.main import create_app
 
 
 def build_auth_client(sqlite_path, tmp_path, *, token="secret-token"):
-    init_db(sqlite_path)
     settings = Settings(
         sqlite_path=sqlite_path,
         api_auth_enabled=True,

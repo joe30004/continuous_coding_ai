@@ -36,7 +36,6 @@ from app.db.repository import (
     WORKFLOW_RUN_RETRY_LATER,
     TaskRepository,
 )
-from app.db.schema import init_db
 from app.main import create_app
 from app.services import task_starter
 from app.services.task_event_stream import TaskEventStreamService
@@ -115,7 +114,6 @@ def build_client(
     task_event_stream_service=None,
     planning_human_gate_mode=None,
 ) -> TestClient:
-    init_db(sqlite_path)
     app = create_app()
     settings_dependency = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
     app.dependency_overrides[get_settings] = settings_dependency
@@ -1380,6 +1378,8 @@ def test_project_work_item_plan_execution_detail_and_continue(sqlite_path):
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/detail"
     )
     assert not_started.status_code == 404
+    unknown_run = client.get("/execution-runs/missing-run/detail")
+    assert unknown_run.status_code == 404
 
     repository = TaskRepository(sqlite_path)
     context = repository.get_work_item_execution_context(work_item["id"], plan_id)
@@ -1399,6 +1399,10 @@ def test_project_work_item_plan_execution_detail_and_continue(sqlite_path):
     )
     assert detail_response.status_code == 200
     detail = detail_response.json()
+    execution_run_id = detail["execution"]["executionRunId"]
+    run_detail_response = client.get(f"/execution-runs/{execution_run_id}/detail")
+    assert run_detail_response.status_code == 200
+    assert run_detail_response.json() == detail
     assert detail["execution"]["selectedTaskIds"] == selected_ids
     assert detail["workItem"]["id"] == work_item["id"]
     assert detail["plan"]["id"] == plan_id
@@ -3269,6 +3273,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/execution/continue" in ui_source
     assert "Execution Run 控制面" in ui_source
     assert "Next action" in ui_source
+    assert "nextActionTargetType" in ui_source
+    assert "nextActionTargetIds" in ui_source
+    assert "nextActionRequiresHumanApproval" in ui_source
     assert "data-work-item-execution-continue" in ui_source
     assert "data-work-item-execution-retry" in ui_source
     assert "data-work-item-execution-cancel" in ui_source

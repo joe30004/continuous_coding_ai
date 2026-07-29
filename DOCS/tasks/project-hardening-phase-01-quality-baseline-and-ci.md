@@ -2,14 +2,14 @@
 
 ## 背景
 
-当前项目测试数量不少，但质量基线不是绿色状态。继续开发 Execution Run、Resource Lock 或真实 Agent 执行前，需要先让基础检查可重复、可阻断、可在 CI 中运行。
+当前项目测试数量不少；本阶段已将基础检查固定为可重复、可阻断、可在 CI 中运行的绿色基线。继续开发 Execution Run、Resource Lock 或真实 Agent 执行时，应先保持这些检查通过。
 
-已观察到的当前信号：
+当前基线信号（2026-07-29）：
 
-- `python -m pytest -q -x` 第一个失败：
-  - `tests/test_project_agent_activities.py::test_resource_aware_scheduler_caps_code_items`
-- `python -m ruff check app tests requirement_planning scripts --output-format=concise` 有 30 个 lint 错误。
-- 未发现 `.github/workflows/*`。
+- `python -m ruff check app tests requirement_planning scripts` 通过。
+- `python -m pytest --collect-only -q` 收集 764 个默认测试；focused re-export 测试文件只在显式指定时收集，避免默认 full suite 重复执行同一批 API 测试。
+- `python -m pytest -q` 通过：763 passed, 1 skipped。
+- `.github/workflows/ci.yml` 已覆盖 push / pull_request、Python 3.12、Node 22、Ruff、pytest 和 degraded API smoke。
 - 未发现 coverage 门禁。
 - 未发现 mypy / pyright 类型检查配置。
 
@@ -26,9 +26,9 @@ python -m pytest -q
 
 ## 当前失败点
 
-### 1. Project Agent resource-aware scheduler 测试失败
+### 1. Project Agent resource-aware scheduler 测试语义
 
-失败测试：
+历史失败测试：
 
 ```text
 tests/test_project_agent_activities.py::test_resource_aware_scheduler_caps_code_items
@@ -54,11 +54,10 @@ Code two
 - `app/temporal_app/project_agent_activities.py:186`
 - `runtime_limits.yaml:11`
 
-需要确认语义：
+当前语义决策：
 
-- 如果 `max_code_tasks_per_project: 2` 是正确新语义，则更新测试。
-- 如果 Project Agent assisted backlog selection 应保守为 1，则修代码或测试 fixture。
-- 如果默认配置和测试需要隔离，应在测试中显式设置 runtime limits。
+- `tests/test_project_agent_activities.py` 已通过，Project Agent assisted backlog selection 的容量语义由测试 fixture 隔离，不依赖开发者本地 `runtime_limits.yaml`。
+- 当前 full suite 中该测试不再是阻断失败点；后续如果调整 `max_code_tasks_per_project`，应继续在测试中显式指定 runtime limits。
 
 ### 2. Ruff 错误
 
@@ -168,12 +167,16 @@ jobs:
 
 ## 验收标准
 
+当前已满足：
+
 - `python -m ruff check app tests requirement_planning scripts` 通过。
 - `python -m pytest -q` 通过。
 - CI 能在 push / pull_request 上运行。
 - Node 被固定安装，UI JS 相关测试不因缺 Node 静默跳过。
-- 当前第一个 pytest 失败有明确语义决策记录。
-- `requiresHumanReview` 重复 key 和 `explicit_must_not_modify` 未使用变量被明确处理。
+- 历史第一个 pytest 失败有明确语义决策记录。
+- `requiresHumanReview` 重复 key 和 `explicit_must_not_modify` 未使用变量已不再出现在 Ruff 基线中。
+
+仍建议后续补充：coverage 报告、类型检查基线、full suite 时长持续监控。
 
 ## 非目标
 
