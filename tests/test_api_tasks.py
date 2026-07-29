@@ -3784,7 +3784,7 @@ def test_ui_embedded_script_prefers_specific_failure_reason(sqlite_path, tmp_pat
     assert response.status_code == 200
     assert script_response.status_code == 200
     helper_match = re.search(
-        r"(?P<script>function errorReason\(error\).*?)\n    function eventSummary\(event\)",
+        r"(?P<script>function errorReason\(error\).*?)\n    function renderTaskWorkItems\(detail\)",
         script_response.text,
         flags=re.S,
     )
@@ -3793,9 +3793,33 @@ def test_ui_embedded_script_prefers_specific_failure_reason(sqlite_path, tmp_pat
 function eventStage(event) {
   return event.payload?.stage || event.payload?.graph_stage || event.payload?.step || null;
 }
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (char) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[char]));
+}
+function formatPayload(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string') return value;
+  return JSON.stringify(value, null, 2);
+}
+function badgeClass(status) {
+  if (['ok', 'ready', 'SUCCEEDED', 'COMPLETED', 'APPROVED', 'approved', 'materialized', 'succeeded'].includes(status)) return 'ok';
+  if (['unavailable', 'not_ready', 'failed', 'FAILED', 'REJECTED', 'rejected', 'EXPIRED'].includes(status)) return 'bad';
+  return 'neutral';
+}
+function artifactsForNodeRun() { return []; }
+function renderArtifact() { return ''; }
+function renderEvent() { return ''; }
+function renderNodeRunDetails() { return ''; }
 """
     assertions = """
 const graphThenGeneric = failureReasonFromDetail({
+  task: { status: 'FAILED' },
   events: [
     { type: 'GRAPH_STEP_FAILED', message: 'Graph step failed: EXPLORE', payload: { stage: 'EXPLORE', error_type: 'RuntimeError', error: 'explore failed' } },
     { type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } },
@@ -3806,7 +3830,32 @@ const graphThenGeneric = failureReasonFromDetail({
 if (graphThenGeneric !== 'EXPLORE failed: RuntimeError: explore failed') {
   throw new Error(`unexpected graph reason: ${graphThenGeneric}`);
 }
+const verifyThenGenericGraph = failureReasonFromDetail({
+  task: { status: 'FAILED' },
+  events: [
+    { type: 'VERIFY_FAILED', payload: { command: 'python -m pytest', exit_code: 5, stage_status: 'FAILED' } },
+    { type: 'GRAPH_STEP_FAILED', payload: { stage: 'VERIFY', error_type: 'RuntimeError', error: 'Workflow node returned FAILED status' } },
+  ],
+  workflow_runs: [],
+  workflow_node_runs: [],
+});
+if (verifyThenGenericGraph !== 'Verification failed: python -m pytest exited with 5') {
+  throw new Error(`unexpected verify reason: ${verifyThenGenericGraph}`);
+}
+const succeededWithOldFailure = failureReasonFromDetail({
+  task: { status: 'SUCCEEDED' },
+  events: [
+    { type: 'VERIFY_FAILED', payload: { command: 'python -m pytest', exit_code: 5, stage_status: 'FAILED' } },
+    { type: 'GRAPH_STEP_FAILED', payload: { stage: 'VERIFY', error_type: 'RuntimeError', error: 'Workflow node returned FAILED status' } },
+  ],
+  workflow_runs: [],
+  workflow_node_runs: [],
+});
+if (succeededWithOldFailure !== '') {
+  throw new Error(`unexpected succeeded reason: ${succeededWithOldFailure}`);
+}
 const nodeThenGeneric = failureReasonFromDetail({
+  task: { status: 'FAILED' },
   events: [{ type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } }],
   workflow_runs: [],
   workflow_node_runs: [
@@ -3817,12 +3866,44 @@ if (nodeThenGeneric !== 'agent failed: RuntimeError: agent crashed') {
   throw new Error(`unexpected node reason: ${nodeThenGeneric}`);
 }
 const genericOnly = failureReasonFromDetail({
+  task: { status: 'FAILED' },
   events: [{ type: 'TASK_FAILED', payload: { reason: 'Activity task failed' } }],
   workflow_runs: [],
   workflow_node_runs: [],
 });
 if (genericOnly !== 'Task failed: Activity task failed') {
   throw new Error(`unexpected generic reason: ${genericOnly}`);
+}
+const latestNonPipeline = primaryWorkflowRun({
+  workflow_runs: [
+    { id: 'old-failed', status: 'FAILED', created_at: '2026-07-29T20:05:32+08:00', updated_at: '2026-07-29T20:07:33+08:00' },
+    { id: 'new-success', status: 'SUCCEEDED', created_at: '2026-07-29T20:07:13+08:00', updated_at: '2026-07-29T20:09:46+08:00' },
+  ],
+});
+if (latestNonPipeline.id !== 'new-success') {
+  throw new Error(`expected latest non-pipeline run, got ${latestNonPipeline.id}`);
+}
+const latestPipeline = primaryWorkflowRun({
+  workflow_runs: [
+    { id: 'step-old-failed', pipeline_step_order: 2, status: 'FAILED', created_at: '2026-07-29T20:05:32+08:00', updated_at: '2026-07-29T20:07:33+08:00' },
+    { id: 'step-new-success', pipeline_step_order: 2, status: 'SUCCEEDED', created_at: '2026-07-29T20:07:13+08:00', updated_at: '2026-07-29T20:09:46+08:00' },
+  ],
+});
+if (latestPipeline.id !== 'step-new-success') {
+  throw new Error(`expected latest pipeline fallback run, got ${latestPipeline.id}`);
+}
+const pipelineHtml = renderPipelineStages({
+  pipeline_steps: [{ step_order: 2, step_name: 'IMPLEMENT', workflow_id: 'development_implementation', workflow_version: '1', workflow_sha256: 'sha' }],
+  workflow_runs: [
+    { id: 'old-failed', pipeline_step_order: 2, status: 'FAILED', error: { reason: 'IMPLEMENT failed' }, created_at: '2026-07-29T20:05:32+08:00', updated_at: '2026-07-29T20:07:33+08:00' },
+    { id: 'new-success', pipeline_step_order: 2, status: 'SUCCEEDED', error: null, created_at: '2026-07-29T20:07:13+08:00', updated_at: '2026-07-29T20:09:46+08:00' },
+  ],
+  workflow_node_runs: [],
+  artifacts: [],
+  events: [],
+});
+if (!pipelineHtml.includes('new-success') || pipelineHtml.includes('IMPLEMENT failed')) {
+  throw new Error(`pipeline stage did not render latest successful run: ${pipelineHtml}`);
 }
 """
     script_path = tmp_path / "ui-failure-reason.js"

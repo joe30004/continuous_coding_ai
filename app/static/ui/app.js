@@ -8034,19 +8034,33 @@
       return `Verification failed: ${command} exited with ${exitCode}`;
     }
 
+    function isGenericWorkflowNodeFailureReason(reason) {
+      const normalized = String(reason || '').trim().toLowerCase().replace(/\s+/g, ' ');
+      return normalized === 'workflow node returned failed status'
+        || normalized.endsWith(': workflow node returned failed status');
+    }
+
     function failureReasonFromDetail(detail) {
+      const taskStatus = String(detail.task?.status || '').toUpperCase();
+      if (['SUCCEEDED', 'CANCELLED'].includes(taskStatus)) return '';
+
       const events = [...(detail.events || [])].reverse();
       let taskFailureFallback = '';
       let genericTaskFailureFallback = '';
+      let genericGraphFailureFallback = '';
       for (const event of events) {
         const payload = event.payload || {};
-        if (event.type === 'GRAPH_STEP_FAILED') {
-          const reason = graphStepFailureReason(event);
-          if (reason) return reason;
-        }
         if (event.type === 'VERIFY_FAILED') {
           const reason = verificationFailureReason(event);
           if (reason) return reason;
+        }
+        if (event.type === 'GRAPH_STEP_FAILED') {
+          const reason = graphStepFailureReason(event);
+          if (reason && isGenericWorkflowNodeFailureReason(payload.error)) {
+            genericGraphFailureFallback = genericGraphFailureFallback || reason;
+          } else if (reason) {
+            return reason;
+          }
         }
         if (event.type === 'TASK_FAILED' && payload.reason) {
           const reason = `Task failed: ${payload.reason}`;
@@ -8061,7 +8075,9 @@
       for (const run of failedNodeRuns) {
         if (run.status !== 'FAILED') continue;
         const reason = errorReason(run.error);
-        if (reason) return `${run.node_id || 'Workflow node'} failed: ${reason}`;
+        if (reason && !isGenericWorkflowNodeFailureReason(reason)) {
+          return `${run.node_id || 'Workflow node'} failed: ${reason}`;
+        }
       }
       const failedWorkflowRuns = [...(detail.workflow_runs || [])].reverse();
       for (const run of failedWorkflowRuns) {
@@ -8069,7 +8085,7 @@
         const reason = errorReason(run.error);
         if (reason && !isGenericTemporalFailureReason(reason)) return `Workflow failed: ${reason}`;
       }
-      return taskFailureFallback || genericTaskFailureFallback;
+      return taskFailureFallback || genericGraphFailureFallback || genericTaskFailureFallback;
     }
 
     function resourceLockValue(lock, camelKey, snakeKey) {
@@ -8705,11 +8721,23 @@
       `;
     }
 
+    function compareRunRecency(a, b) {
+      const aTime = Date.parse(a?.updated_at || a?.completed_at || a?.started_at || a?.created_at || '');
+      const bTime = Date.parse(b?.updated_at || b?.completed_at || b?.started_at || b?.created_at || '');
+      const safeATime = Number.isFinite(aTime) ? aTime : 0;
+      const safeBTime = Number.isFinite(bTime) ? bTime : 0;
+      if (safeATime !== safeBTime) return safeATime - safeBTime;
+      return String(a?.id || '').localeCompare(String(b?.id || ''));
+    }
+
+    function latestRunFrom(runs) {
+      return [...(runs || [])].sort(compareRunRecency).pop() || null;
+    }
+
     function primaryWorkflowRun(detail) {
       const runs = detail.workflow_runs || [];
-      return runs.find((run) => run.pipeline_step_order === null || run.pipeline_step_order === undefined)
-        || runs[0]
-        || null;
+      const nonPipelineRuns = runs.filter((run) => run.pipeline_step_order === null || run.pipeline_step_order === undefined);
+      return latestRunFrom(nonPipelineRuns) || latestRunFrom(runs);
     }
 
     function nodeStatus(nodeId, events, artifacts) {
@@ -8848,7 +8876,7 @@
       const artifacts = detail.artifacts || [];
       const events = detail.events || [];
       const stageCards = steps.map((step) => {
-        const run = runs.find((item) => item.pipeline_step_order === step.step_order) || null;
+        const run = latestRunFrom(runs.filter((item) => item.pipeline_step_order === step.step_order));
         const runArtifacts = run
           ? artifacts.filter((artifact) => artifact.workflow_run_id === run.id)
           : [];
