@@ -1,5 +1,6 @@
-from app.db.repository import TASK_STATUS_QUEUED, TaskRepository, WORKFLOW_START_OUTBOX_ACKED
 from test_api_tasks import RecordingTemporalClient, build_client
+
+from app.db.repository import TASK_STATUS_QUEUED, WORKFLOW_START_OUTBOX_ACKED, TaskRepository
 
 
 def test_task_recover_start_recovers_pending_outbox_and_is_idempotent(sqlite_path):

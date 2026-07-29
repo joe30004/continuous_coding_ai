@@ -1,4 +1,5 @@
 import pytest
+from test_reconciler import RecordingTemporalClient
 
 from app.config import Settings
 from app.db.connection import open_connection
@@ -14,7 +15,6 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.services.reconciler import reconcile_once
-from test_reconciler import RecordingTemporalClient
 
 
 @pytest.mark.asyncio

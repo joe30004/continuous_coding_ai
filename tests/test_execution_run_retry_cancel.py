@@ -1,5 +1,7 @@
 from uuid import uuid4
 
+from test_api_tasks import RecordingTemporalClient, build_client
+
 from app.db.connection import open_connection
 from app.db.repository import (
     TASK_STATUS_CREATED,
@@ -9,7 +11,6 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.temporal_app.workflows import WorkItemPlanExecutionWorkflow
-from test_api_tasks import RecordingTemporalClient, build_client
 
 
 def _materialized_execution_client(sqlite_path):

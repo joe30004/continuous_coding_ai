@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
@@ -3208,525 +3209,537 @@ def test_ui_prototype_renders(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/ui")
+    styles_response = client.get("/static/ui/styles.css")
+    script_response = client.get("/static/ui/app.js")
 
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
-    assert "Task Manager" in response.text
-    assert "task-form" in response.text
-    assert "task-create-dialog" in response.text
-    assert "open-task-create-dialog" in response.text
-    assert "openTaskCreateDialog" in response.text
-    assert "closeTaskCreateDialog" in response.text
-    assert "task-template-quick-dialog" in response.text
-    assert "task-template-quick-form" in response.text
-    assert "task-template-quick-select" in response.text
-    assert "task-template-quick-description" in response.text
-    assert "open-task-template-quick-dialog" in response.text
-    assert "close-task-template-quick-dialog" in response.text
-    assert "cancel-task-template-quick-dialog" in response.text
-    assert "openTaskTemplateQuickDialog" in response.text
-    assert "closeTaskTemplateQuickDialog" in response.text
-    assert "createTaskFromTemplate" in response.text
-    assert "showModal" in response.text
-    assert "task-board" in response.text
-    assert "selectedTaskIds" in response.text
-    assert "data-task-select" in response.text
-    assert "data-task-select-id" in response.text
-    assert "<article class=\"task-card" in response.text
-    assert "role=\"button\" tabindex=\"0\"" in response.text
-    assert "item.addEventListener('keydown'" in response.text
-    assert "<button type=\"button\" class=\"task-card" not in response.text
-    assert "batch-start-selected-tasks" in response.text
-    assert "batch-start-selected-tasks-as-dag" in response.text
-    assert "batch-delete-selected-tasks" in response.text
-    assert "select-visible-created-tasks" in response.text
-    assert "select-current-work-item-dag-tasks" in response.text
-    assert "clear-selected-tasks" in response.text
-    assert "startSelectedTasks" in response.text
-    assert "startSelectedTasksAsDagExecutionRun" in response.text
-    assert "selectCurrentWorkItemDagTasks" in response.text
-    assert "selectedDagExecutionContext" in response.text
-    assert "taskPlanId" in response.text
-    assert "/execution-runs" in response.text
-    assert "/execution/detail" in response.text
-    assert "/execution/continue" in response.text
-    assert "Execution Run 控制面" in response.text
-    assert "Next action" in response.text
-    assert "data-work-item-execution-continue" in response.text
-    assert "data-work-item-execution-retry" in response.text
-    assert "data-work-item-execution-cancel" in response.text
-    assert "startMode: 'enqueue'" in response.text
-    assert "按 DAG 启动所选" in response.text
-    assert "deleteSelectedTasks" in response.text
-    assert "batchStartedTaskIds" in response.text
-    assert "batchFailurePreview" in response.text
-    assert "batchHasDependencyFailures" in response.text
-    assert "batchDeletedTaskIds" in response.text
-    assert "batchDeleteFailurePreview" in response.text
-    assert "data-task-delete" in response.text
-    assert "data-task-delete-id" in response.text
-    assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”" in response.text
-    assert "/projects/${state.selectedProjectId}/tasks/start" in response.text
-    assert "/projects/${state.selectedProjectId}/tasks/delete" in response.text
-    assert "taskIds" in response.text
-    assert "dryRun: true" in response.text
-    assert "暂不可启动任务" in response.text
-    assert "物化后立即启动 ready 任务" in response.text
-    assert "autoStartResult" in response.text
-    assert "repeat(auto-fit, minmax(220px, 1fr))" in response.text
-    assert "grid-template-columns: minmax(0, 1fr)" in response.text
-    assert "min-width: 0" in response.text
-    assert "status-filter" in response.text
-    assert "task-project-select" in response.text
-    assert "auto-refresh" in response.text
-    assert "CREATED" in response.text
-    assert "QUEUED" in response.text
-    assert "RUNNING" in response.text
-    assert "SUCCEEDED" in response.text
-    assert "FAILED" in response.text
-    assert "RETRY_LATER" in response.text
-    assert "BLOCKED_BY_RESOURCE_LOCK" in response.text
-    assert "NEEDS_HUMAN" in response.text
-    assert "TASK_STATUS_GROUPS" in response.text
-    assert "Blocked / retry" in response.text
-    assert "In progress" in response.text
-    assert "selectedStatusFilter" in response.text
-    assert "renderStatusGroupLane" in response.text
-    assert "const FILTERS = ['ALL', ...STATUSES];" not in response.text
-    assert "STATUSES.map(renderLane)" not in response.text
-    assert "renderResourceLocks" in response.text
-    assert "renderResourceLockBlocking" in response.text
-    assert "/resource-locks/active" in response.text
-    assert "/resource-locks/stale" in response.text
-    assert "`/tasks/${taskId}/blockers`" in response.text
-    assert "Active Locks panel" in response.text
-    assert "Task Blockers" in response.text
-    assert "Stale lock warning" in response.text
-    assert "Holder task link" in response.text
-    assert "overview.parallelization?.diagnostics" in response.text
-    assert "renderParallelizationDiagnostics(parallelizationDiagnostics)" in response.text
-    assert "renderParallelCapacityCallout" in response.text
-    assert "renderTopSerializationReasons" in response.text
-    assert "renderSharedManifestOwnership" in response.text
-    assert "renderOptimizationEdgeDiagnostics" in response.text
-    assert "renderPreviewConflictEdges" in response.text
-    assert "data-work-item-action=\"reparallelize-plan\"" in response.text
-    assert "Max parallelism" in response.text
-    assert "Actual max wave width" in response.text
-    assert "Reparallelize Plan" in response.text
-    assert "Blocked by resource lock" in response.text
-    assert "Worker" in response.text
-    assert "/ready" in response.text
-    assert "/projects/${state.selectedProjectId}/tasks?status=" in response.text
-    assert "task-project-scope" in response.text
-    assert "ARTIFACT_STAGE_BY_TYPE" in response.text
-    assert "STAGE_ORDER" in response.text
-    assert "stageStatusFromDetail" in response.text
-    assert "failureReasonFromDetail" in response.text
-    assert "renderVerifyOutput" in response.text
-    assert "renderRichText" in response.text
-    assert "renderDisplayText" in response.text
-    assert "renderRichListItems" in response.text
-    assert "work-item-rich-text" in response.text
-    assert "sanitizeUrl" in response.text
-    assert "preview_fields" in response.text
-    assert "stage_status" in response.text
-    assert "last_seen_at" in response.text
-    assert "age_seconds" in response.text
-    assert "reported_status" in response.text
-    assert "Workflow 列表" in response.text
-    assert "page-workflow-view" in response.text
-    assert "page-workflow-edit" in response.text
-    assert "workflow-list" in response.text
-    assert "workflow-count" in response.text
-    assert "DEFAULT_TABLE_PAGE_SIZE" in response.text
-    assert "renderPaginationControls" in response.text
-    assert "data-workflow-page" in response.text
-    assert "data-builtin-page" in response.text
-    assert "workflow-definition-table" in response.text
-    assert "workflow-definition-table--workflows" in response.text
-    assert "workflow-definition-table--builtins" in response.text
-    assert "<th class=\"workflow-table-main\">Workflow</th>" in response.text
-    assert "<th class=\"workflow-table-compact\">Category</th>" in response.text
-    assert "<th class=\"workflow-table-pin\">Pinned</th>" in response.text
-    assert "workflow-search" in response.text
-    assert "workflow-category-filter" in response.text
-    assert "workflow-pinned-filter" in response.text
-    assert "toggleWorkflowPinned" in response.text
-    assert "workflow?.category" in response.text
-    assert "workflow?.pinned" in response.text
-    assert "workflow.sha256" not in response.text
-    assert "workflow-group-dialog" in response.text
-    assert "workflow-group-category" in response.text
-    assert "data-workflow-group" in response.text
-    assert "openWorkflowGroupDialog" in response.text
-    assert "saveWorkflowGroup" in response.text
-    assert "保存分组" in response.text
-    assert "copyWorkflow" in response.text
-    assert "deleteWorkflow" in response.text
-    assert "data-workflow-delete" in response.text
-    assert "workflow.can_delete" in response.text
-    assert " DELETE /workflows" not in response.text
-    assert " COPY" in response.text
-    assert "is_active: true" in response.text
-    assert "workflow-panel" in response.text
-    assert "workflow-select" in response.text
-    assert "task-workflow-select" in response.text
-    assert "task-execution-mode" in response.text
-    assert "task-pipeline-workflow-a-select" in response.text
-    assert "task-pipeline-workflow-b-select" in response.text
-    assert "task-pipeline-workflow-c-select" in response.text
-    assert "workflowExecutionMode" in response.text
-    assert "taskWorkflowOptionsForMode('single')" in response.text
-    assert "taskWorkflowOptionsForMode('pipeline')" in response.text
-    assert "暂无单 Workflow" in response.text
-    assert "暂无多 Workflow" in response.text
-    assert "renderPipelineStages" in response.text
-    assert "pipeline-stage-list" in response.text
-    assert "workflow-draft-form" in response.text
-    assert "workflow-draft-text" in response.text
-    assert "workflow-draft-result" in response.text
-    assert "workflow-title-input" in response.text
-    assert "updateDraftWorkflowTitle" in response.text
-    assert "readDraftYamlMetadataName" in response.text
-    assert "writeDraftYamlMetadataName" in response.text
-    assert "无法更新当前草稿的 metadata.name；请检查 Workflow YAML/JSON。" in response.text
-    assert "workflow-node-select" in response.text
-    assert "workflow-node-builtin-select" in response.text
-    assert "workflow-node-config-form" in response.text
-    assert "workflow-dag-editor" in response.text
-    assert "workflow-permissions-editor" in response.text
-    assert "workflow-phases-panel" in response.text
-    assert "workflow-phases-list" in response.text
-    assert "workflow-phases-status" in response.text
-    assert "navigateWorkflowEdit(button.dataset.workflowPhases, 'phases')" not in response.text
-    assert "renderWorkflowPhasesEditor" in response.text
-    assert "syncWorkflowPhasesFromForm" in response.text
-    assert "setWorkflowNodePhase" in response.text
-    assert "workflow-permissions-form" in response.text
-    assert "workflow-permissions-status" in response.text
-    assert "workflow-permission-hints" in response.text
-    assert "Permissions" in response.text
-    assert "workflow-node-library" in response.text
-    assert "workflow-dag-canvas" in response.text
-    assert "workflow-dag-edges" in response.text
-    assert "workflow-dag-nodes" in response.text
-    assert "renderWorkflowDagEditor" in response.text
-    assert "createWorkflowNodeFromBuiltin" in response.text
-    assert "addGraphEdge" in response.text
-    assert "removeGraphEdge" in response.text
-    assert "deleteWorkflowNode" in response.text
-    assert "data-delete-dag-node" in response.text
-    assert "background-color: #f8fbff" in response.text
-    assert "node.needs" in response.text
-    assert "renderWorkflowNodeConfigEditor" in response.text
-    assert "syncWorkflowNodeConfigFromForm" in response.text
-    assert "replaceSelectedWorkflowNodeBuiltin" in response.text
-    assert "workflow-permissions-llm-allow" in response.text
-    assert "workflow-permissions-filesystem-read" in response.text
-    assert "workflow-permissions-filesystem-write" in response.text
-    assert "workflow-permissions-commands-allow" in response.text
-    assert "workflow-permissions-apply-selected-node" in response.text
-    assert "renderWorkflowPermissionsEditor" in response.text
-    assert "syncWorkflowPermissionsFromForm" in response.text
-    assert "readWorkflowPermissionsFromForm" in response.text
-    assert "writeWorkflowPermissionsToDraft" in response.text
-    assert "spec.permissions" in response.text
-    assert "permissions.llm.allow" in response.text
-    assert "permissions.filesystem.read" in response.text
-    assert "permissions.filesystem.write" in response.text
-    assert "permissions.commands.allow" in response.text
-    assert "PERMISSION_HINTS_BY_CAPABILITY" in response.text
-    assert "permissionHintsForNode" in response.text
-    assert "agentCliCommandHint" in response.text
-    assert "process.exec" in response.text
-    assert "commands.allow" in response.text
-    assert "filesystem.read" in response.text
-    assert "filesystem.write" in response.text
-    assert "llm.allow" in response.text
-    assert "当前需要允许命令：claude" in response.text
-    assert "builtin.config_schema" in response.text
-    assert "saveWorkflowDraft" in response.text
-    assert "validateWorkflowDraft" in response.text
-    assert "publishWorkflowDraft" in response.text
-    assert "execution-graph" in response.text
-    assert "loadWorkflows" in response.text
-    assert "renderExecutionGraph" in response.text
-    assert "workflow_definition_id" in response.text
-    assert "workflow_definition_version" in response.text
-    assert "/workflows/${encodeURIComponent(workflowId)}/validate" in response.text
-    assert "/workflows/${encodeURIComponent(workflowId)}/draft" in response.text
-    assert "/workflows/${encodeURIComponent(workflowId)}/publish" in response.text
-    assert "stdout" in response.text
-    assert "stderr" in response.text
-    assert "Patch 提案" in response.text
-    assert "patch proposal only" in response.text
-    assert "DIFF_REVIEW_PACKAGE" in response.text
-    assert "renderDiffReviewPackage" in response.text
-    assert "HUMAN_GATE：确认代码变更" in response.text
-    assert "/tasks/${taskId}/human-gates" in response.text
-    assert "/human-gates/${approvalRequestId}/${action}" in response.text
-    assert "确认并创建 PR" in response.text
-    assert "要求修改" in response.text
-    assert "拒绝" in response.text
-    assert "Raw artifact JSON" in response.text
-    assert "task-delivery-report" in response.text
-    assert "renderDeliveryReportLink" in response.text
-    assert "/tasks/${encodeURIComponent(taskId)}/delivery-report" in response.text
-    assert "include_delivery_report_payload=false" in response.text
-    assert "renderTaskWorkItems" in response.text
-    assert "work_items" in response.text
-    assert "所属 WorkItem" in response.text
-    assert "workItemRouteHash(workItem.id, 'tasks')" in response.text
-    assert "查看 WorkItem" in response.text
-    assert "app-shell" in response.text
-    assert "sidebar" in response.text
-    assert "main-content" in response.text
-    assert "page-overview" in response.text
-    assert "page-projects" in response.text
-    assert "page-project-agent" in response.text
-    assert "ProjectAgentWorkflow" in response.text
-    assert "project-agent-create-button" in response.text
-    assert "loadProjectAgent" in response.text
-    assert "/projects/${state.selectedProjectId}/agent/start" in response.text
-    assert "assisted mode proposals" in response.text
-    assert "page-workflows" in response.text
-    assert "page-builtins" in response.text
-    assert "builtins-list" in response.text
-    assert "page-builtin-detail" in response.text
-    assert 'data-page="builtin-detail"' in response.text
-    assert "selectedBuiltinKey" in response.text
-    assert "builtinRouteHash" in response.text
-    assert "navigateBuiltinDetail" in response.text
-    assert "renderBuiltinDetail" in response.text
-    assert "data-builtin-key" in response.text
-    assert "data-builtin-view" in response.text
-    assert "<th class=\"workflow-table-main\">Builtin</th>" in response.text
-    assert "<th class=\"workflow-table-compact\">Stage</th>" in response.text
-    assert "<th class=\"workflow-table-list\">Artifact</th>" in response.text
-    assert "loadBuiltins" in response.text
-    assert "renderBuiltins" in response.text
-    assert "/builtins" in response.text
-    assert "page-backends" in response.text
-    assert "backends-list" in response.text
-    assert "loadBackends" in response.text
-    assert "renderBackends" in response.text
-    assert "/backends" in response.text
-    assert "page-backend-profiles" in response.text
-    assert "backend-profiles-text" in response.text
-    assert "page-human-gate-policy" in response.text
-    assert 'data-page="human-gate-policy"' in response.text
-    assert "WorkItem Human Gate 策略" in response.text
-    assert "Human Gate 策略" in response.text
-    assert "runtime-limit-agent-backend-timeout" in response.text
-    assert "runtime-limit-task-graph-timeout" in response.text
-    assert "runtime-limit-max-running-tasks-per-project" in response.text
-    assert "runtime-limit-max-running-tasks-per-work-item" in response.text
-    assert "runtime-limit-max-code-tasks-per-project" in response.text
-    assert "runtime-limit-max-doc-test-tasks-per-project" in response.text
-    assert "task_execution" in response.text
-    assert "max_running_tasks_per_project" in response.text
-    assert "max_running_tasks_per_work_item" in response.text
-    assert "max_code_tasks_per_project" in response.text
-    assert "max_doc_test_tasks_per_project" in response.text
-    assert "loadRuntimeLimits" in response.text
-    assert "saveRuntimeLimits" in response.text
-    assert "/runtime-limits" in response.text
-    assert "WorkItem Human Gate Policy" in response.text
-    assert "planning-human-gate-mode" in response.text
-    assert "loadHumanGatePolicy" in response.text
-    assert "saveHumanGatePolicy" in response.text
-    assert "/human-gate-policy" in response.text
-    assert "always_skip" in response.text
-    assert "policy_based" in response.text
-    assert "always_require" in response.text
-    assert "WorkItem planning gates only" in response.text
-    assert "loadBackendProfiles" in response.text
-    assert "validateBackendProfiles" in response.text
-    assert "saveBackendProfiles" in response.text
-    assert "/backend-profiles" in response.text
-    assert "profile: claude_code" in response.text
-    assert "page-tasks" in response.text
-    assert "page-task-detail" in response.text
-    assert 'data-route="overview"' in response.text
-    assert 'data-route="projects"' in response.text
-    assert 'data-route="workflows"' in response.text
-    assert 'data-route="builtins"' in response.text
-    assert 'data-route="backends"' in response.text
-    assert 'data-route="backend-profiles"' in response.text
-    assert 'data-route="human-gate-policy"' in response.text
-    assert 'data-route="tasks"' in response.text
-    assert 'data-route="human-participation"' in response.text
-    assert 'data-route="logs"' in response.text
-    assert 'data-page="human-participation"' in response.text
-    assert 'data-page="logs"' in response.text
-    assert "page-human-participation" in response.text
-    assert "human-participation-list" in response.text
-    assert "loadHumanParticipation" in response.text
-    assert "renderHumanParticipation" in response.text
-    assert "/projects/${state.selectedProjectId}/human-participation" in response.text
-    assert "work-item-create-form" in response.text
-    assert "work-item-title" in response.text
-    assert "work-item-list-view" in response.text
-    assert "work-item-detail-view" in response.text
-    assert "返回 WorkItems 列表" in response.text
-    assert "/work-items/summaries?limit=200" in response.text
-    assert "progress_percent" in response.text
-    assert "completed_steps" in response.text
-    assert "blocked_steps" in response.text
-    assert "failed_steps" in response.text
-    assert "state.selectedWorkItemId = null;" in response.text
-    assert "work-item-detail-header" in response.text
-    assert "work-item-subnav" in response.text
-    assert "work-item-view-overview" in response.text
-    assert "work-item-view-pipeline" in response.text
-    assert "work-item-view-plan" in response.text
-    assert "work-item-view-packages" in response.text
-    assert "work-item-view-tasks" in response.text
-    assert "work-item-view-diagnostics" in response.text
-    assert "WORK_ITEM_SUBVIEWS" in response.text
-    assert "selectedWorkItemSubview" in response.text
-    assert "workItemRouteHash" in response.text
-    assert "navigateWorkItemSubview" in response.text
-    assert "work-item-actions" in response.text
-    assert "work-item-plan-detail" in response.text
-    assert "data-open-question-answer-index" in response.text
-    assert "data-work-item-plan-clarify-submit" in response.text
-    assert "/clarifications" in response.text
-    assert "submitWorkItemPlanClarifications" in response.text
-    assert "work-item-plan-approvals" in response.text
-    assert "work-item-materialization-preview" in response.text
-    assert "work-item-materialized-tasks" in response.text
-    assert "selectedWorkItemMaterializationPreviewError" in response.text
-    assert "workItemMaterializationMode" in response.text
-    assert "document.querySelector('#work-item-materialization-mode')?.value || state.selectedWorkItemMaterializationMode || 'multi_task'" in response.text
-    assert "MATERIALIZATION_MODES.map((mode)" in response.text
-    assert "mode === state.selectedWorkItemMaterializationMode ? 'selected' : ''" in response.text
-    assert "'multi_task', 'single_pipeline_task', 'execution_plan'" in response.text
-    assert "renderWorkItemMaterializationPreview" in response.text
-    assert "renderMaterializationPreviewParallelBoard" in response.text
-    assert "renderMaterializedTaskParallelBoard" in response.text
-    assert "work-item-parallel-lane" in response.text
-    assert "parallel candidate" in response.text
-    assert "Can run in parallel" in response.text
-    assert "workPackageId" in response.text
-    assert "executionWaveId" in response.text
-    assert "parallelGroup" in response.text
-    assert "integrationRequired" in response.text
-    assert "renderWorkItemPackages" in response.text
-    assert "renderExecutionPlanWaveBoard" in response.text
-    assert "work-item-execution-plan-visual" in response.text
-    assert "work-item-package-board" in response.text
-    assert "data-execution-plan-package" in response.text
-    assert "/execution-plan?plan_id=" in response.text
-    assert "sourcePlanStepIds" in response.text
-    assert "Affected Paths" in response.text
-    assert "Required Capabilities" in response.text
-    assert "Verification Strategy" in response.text
-    assert "Dependencies" in response.text
-    assert "物化预览失败" in response.text
-    assert "event.stopPropagation()" in response.text
-    assert "创建 WorkItem" in response.text
-    assert "生成拆分 Plan" in response.text
-    assert "${base}/plans/generate" in response.text
-    assert "/preview-materialization" in response.text
-    assert "/materialize" in response.text
-    assert "/human-gates/${encodeURIComponent(gateStage)}/approve" in response.text
-    assert "createWorkItem" in response.text
-    assert "runWorkItemAction" in response.text
-    assert "approveSelectedWorkItemGate" in response.text
-    assert "renderWorkItemMaterializedTasks" in response.text
-    assert "分拆任务详情" in response.text
-    assert "Ready 任务启动" in response.text
-    assert "预检可启动任务" in response.text
-    assert "启动 Ready 任务" in response.text
-    assert "data-work-item-plan-start-ready-dry-run" in response.text
-    assert "data-work-item-plan-start-ready" in response.text
-    assert "startSelectedWorkItemPlanReadyTasks" in response.text
-    assert "/execution/start-ready" in response.text
-    assert "data-work-item-task-retry" in response.text
-    assert "retrySelectedWorkItemMaterializedTask" in response.text
-    assert "/tasks/${encodeURIComponent(taskId)}/retry" in response.text
-    assert "重试失败任务" in response.text
-    assert "由“启动 Ready 任务”按依赖调度" in response.text
-    assert "依赖关系概览" in response.text
-    assert "Ready 可启动" in response.text
-    assert "依赖阻塞" in response.text
-    assert "renderMaterializedTaskDependencies" in response.text
-    assert "dependencySummary" in response.text
-    assert "upstreamDependencies" in response.text
-    assert "downstreamDependencies" in response.text
-    assert "/execution-map?plan_id=" in response.text
-    assert "data-work-item-task-start" not in response.text
-    assert "启动 Task</button>" not in response.text
-    assert "data-work-item-task-view" in response.text
-    assert "parallelStatus" in response.text
-    assert "renderTaskParallelStatus" in response.text
-    assert "task-parallel-meta" in response.text
-    assert "selectedWorkItemExecutionRun" in response.text
-    assert "/execution/status" in response.text
-    assert "includedInExecution" in response.text
-    assert "blockedReason" in response.text
-    assert "已纳入执行" in response.text
-    assert "等待依赖" in response.text
-    assert "等待资源锁" in response.text
-    assert "等待并发槽位" in response.text
-    assert "taskBoardView" in response.text
-    assert "renderTaskBoardViewToggle" in response.text
-    assert "renderWorkItemGroupedBoard" in response.text
-    assert "groupTasksByWorkItem" in response.text
-    assert "taskWorkItemId" in response.text
-    assert "独立任务 / 未关联 WorkItem" in response.text
-    assert "按 WorkItem" in response.text
-    assert "workItemRouteHash(group.id, 'tasks')" in response.text
-    assert "/work-items/summaries?limit=200" in response.text
-    assert "limit=200" in response.text
-    assert "loadLogs" in response.text
-    assert "/diagnostics/logs" in response.text
-    assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in response.text
-    assert "'task-detail'" in response.text
-    assert "navigateTaskDetail" in response.text
-    assert "renderDeliveryReport" in response.text
-    assert "交付总结" in response.text
-    assert "人工审批记录" in response.text
-    assert "后续建议" in response.text
-    assert "hashchange" in response.text
-    assert "renderRoute" in response.text
-    assert "getRouteFromHash" in response.text
-    assert "sidebar-toggle" in response.text
-    assert "sidebar-collapsed" in response.text
-    assert "toggleSidebar" in response.text
-    assert "applySidebarState" in response.text
-    assert "sidebarCollapsed" in response.text
-    assert "requiredElement" in response.text
-    assert "bindRequired" in response.text
-    assert "initUi" in response.text
-    assert "UI initialization failed" in response.text
-    assert ".sidebar-nav" in response.text
-    assert "navigate(link.dataset.route)" in response.text
-    assert "正在加载 Agent Backend" in response.text
-    assert "currentValue.join('\\n')" in response.text
-    assert "control.value.split('\\n')" in response.text
-    assert ".split('\\n')" in response.text
-    assert ".join('\\n')" in response.text
+    assert styles_response.status_code == 200
+    assert script_response.status_code == 200
+    ui_source = response.text + styles_response.text + script_response.text
+    assert "/static/ui/styles.css" in ui_source
+    assert "/static/ui/app.js" in ui_source
+    assert "Task Manager" in ui_source
+    assert "task-form" in ui_source
+    assert "task-create-dialog" in ui_source
+    assert "open-task-create-dialog" in ui_source
+    assert "openTaskCreateDialog" in ui_source
+    assert "closeTaskCreateDialog" in ui_source
+    assert "task-template-quick-dialog" in ui_source
+    assert "task-template-quick-form" in ui_source
+    assert "task-template-quick-select" in ui_source
+    assert "task-template-quick-description" in ui_source
+    assert "open-task-template-quick-dialog" in ui_source
+    assert "close-task-template-quick-dialog" in ui_source
+    assert "cancel-task-template-quick-dialog" in ui_source
+    assert "openTaskTemplateQuickDialog" in ui_source
+    assert "closeTaskTemplateQuickDialog" in ui_source
+    assert "createTaskFromTemplate" in ui_source
+    assert "showModal" in ui_source
+    assert "task-board" in ui_source
+    assert "selectedTaskIds" in ui_source
+    assert "data-task-select" in ui_source
+    assert "data-task-select-id" in ui_source
+    assert "<article class=\"task-card" in ui_source
+    assert "role=\"button\" tabindex=\"0\"" in ui_source
+    assert "item.addEventListener('keydown'" in ui_source
+    assert "<button type=\"button\" class=\"task-card" not in ui_source
+    assert "batch-start-selected-tasks" in ui_source
+    assert "batch-start-selected-tasks-as-dag" in ui_source
+    assert "batch-delete-selected-tasks" in ui_source
+    assert "select-visible-created-tasks" in ui_source
+    assert "select-current-work-item-dag-tasks" in ui_source
+    assert "clear-selected-tasks" in ui_source
+    assert "startSelectedTasks" in ui_source
+    assert "startSelectedTasksAsDagExecutionRun" in ui_source
+    assert "selectCurrentWorkItemDagTasks" in ui_source
+    assert "selectedDagExecutionContext" in ui_source
+    assert "taskPlanId" in ui_source
+    assert "/execution-runs" in ui_source
+    assert "/execution/detail" in ui_source
+    assert "/execution/continue" in ui_source
+    assert "Execution Run 控制面" in ui_source
+    assert "Next action" in ui_source
+    assert "data-work-item-execution-continue" in ui_source
+    assert "data-work-item-execution-retry" in ui_source
+    assert "data-work-item-execution-cancel" in ui_source
+    assert "startMode: 'enqueue'" in ui_source
+    assert "按 DAG 启动所选" in ui_source
+    assert "deleteSelectedTasks" in ui_source
+    assert "batchStartedTaskIds" in ui_source
+    assert "batchFailurePreview" in ui_source
+    assert "batchHasDependencyFailures" in ui_source
+    assert "batchDeletedTaskIds" in ui_source
+    assert "batchDeleteFailurePreview" in ui_source
+    assert "data-task-delete" in ui_source
+    assert "data-task-delete-id" in ui_source
+    assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”" in ui_source
+    assert "/projects/${state.selectedProjectId}/tasks/start" in ui_source
+    assert "/projects/${state.selectedProjectId}/tasks/delete" in ui_source
+    assert "taskIds" in ui_source
+    assert "dryRun: true" in ui_source
+    assert "暂不可启动任务" in ui_source
+    assert "物化后立即启动 ready 任务" in ui_source
+    assert "autoStartResult" in ui_source
+    assert "repeat(auto-fit, minmax(220px, 1fr))" in ui_source
+    assert "grid-template-columns: minmax(0, 1fr)" in ui_source
+    assert "min-width: 0" in ui_source
+    assert "status-filter" in ui_source
+    assert "task-project-select" in ui_source
+    assert "auto-refresh" in ui_source
+    assert "CREATED" in ui_source
+    assert "QUEUED" in ui_source
+    assert "RUNNING" in ui_source
+    assert "SUCCEEDED" in ui_source
+    assert "FAILED" in ui_source
+    assert "RETRY_LATER" in ui_source
+    assert "BLOCKED_BY_RESOURCE_LOCK" in ui_source
+    assert "NEEDS_HUMAN" in ui_source
+    assert "TASK_STATUS_GROUPS" in ui_source
+    assert "Blocked / retry" in ui_source
+    assert "In progress" in ui_source
+    assert "selectedStatusFilter" in ui_source
+    assert "renderStatusGroupLane" in ui_source
+    assert "const FILTERS = ['ALL', ...STATUSES];" not in ui_source
+    assert "STATUSES.map(renderLane)" not in ui_source
+    assert "renderResourceLocks" in ui_source
+    assert "renderResourceLockBlocking" in ui_source
+    assert "/resource-locks/active" in ui_source
+    assert "/resource-locks/stale" in ui_source
+    assert "`/tasks/${taskId}/blockers`" in ui_source
+    assert "Active Locks panel" in ui_source
+    assert "Task Blockers" in ui_source
+    assert "Stale lock warning" in ui_source
+    assert "Holder task link" in ui_source
+    assert "overview.parallelization?.diagnostics" in ui_source
+    assert "renderParallelizationDiagnostics(parallelizationDiagnostics)" in ui_source
+    assert "renderParallelCapacityCallout" in ui_source
+    assert "renderTopSerializationReasons" in ui_source
+    assert "renderSharedManifestOwnership" in ui_source
+    assert "renderOptimizationEdgeDiagnostics" in ui_source
+    assert "renderPreviewConflictEdges" in ui_source
+    assert "data-work-item-action=\"reparallelize-plan\"" in ui_source
+    assert "Max parallelism" in ui_source
+    assert "Actual max wave width" in ui_source
+    assert "Reparallelize Plan" in ui_source
+    assert "Blocked by resource lock" in ui_source
+    assert "Worker" in ui_source
+    assert "/ready" in ui_source
+    assert "/projects/${state.selectedProjectId}/tasks?status=" in ui_source
+    assert "task-project-scope" in ui_source
+    assert "ARTIFACT_STAGE_BY_TYPE" in ui_source
+    assert "STAGE_ORDER" in ui_source
+    assert "stageStatusFromDetail" in ui_source
+    assert "failureReasonFromDetail" in ui_source
+    assert "renderVerifyOutput" in ui_source
+    assert "renderRichText" in ui_source
+    assert "renderDisplayText" in ui_source
+    assert "renderRichListItems" in ui_source
+    assert "work-item-rich-text" in ui_source
+    assert "sanitizeUrl" in ui_source
+    assert "preview_fields" in ui_source
+    assert "stage_status" in ui_source
+    assert "last_seen_at" in ui_source
+    assert "age_seconds" in ui_source
+    assert "reported_status" in ui_source
+    assert "Workflow 列表" in ui_source
+    assert "page-workflow-view" in ui_source
+    assert "page-workflow-edit" in ui_source
+    assert "workflow-list" in ui_source
+    assert "workflow-count" in ui_source
+    assert "DEFAULT_TABLE_PAGE_SIZE" in ui_source
+    assert "renderPaginationControls" in ui_source
+    assert "data-workflow-page" in ui_source
+    assert "data-builtin-page" in ui_source
+    assert "workflow-definition-table" in ui_source
+    assert "workflow-definition-table--workflows" in ui_source
+    assert "workflow-definition-table--builtins" in ui_source
+    assert "<th class=\"workflow-table-main\">Workflow</th>" in ui_source
+    assert "<th class=\"workflow-table-compact\">Category</th>" in ui_source
+    assert "<th class=\"workflow-table-pin\">Pinned</th>" in ui_source
+    assert "workflow-search" in ui_source
+    assert "workflow-category-filter" in ui_source
+    assert "workflow-pinned-filter" in ui_source
+    assert "toggleWorkflowPinned" in ui_source
+    assert "workflow?.category" in ui_source
+    assert "workflow?.pinned" in ui_source
+    assert "workflow.sha256" not in ui_source
+    assert "workflow-group-dialog" in ui_source
+    assert "workflow-group-category" in ui_source
+    assert "data-workflow-group" in ui_source
+    assert "openWorkflowGroupDialog" in ui_source
+    assert "saveWorkflowGroup" in ui_source
+    assert "保存分组" in ui_source
+    assert "copyWorkflow" in ui_source
+    assert "deleteWorkflow" in ui_source
+    assert "data-workflow-delete" in ui_source
+    assert "workflow.can_delete" in ui_source
+    assert " DELETE /workflows" not in ui_source
+    assert " COPY" in ui_source
+    assert "is_active: true" in ui_source
+    assert "workflow-panel" in ui_source
+    assert "workflow-select" in ui_source
+    assert "task-workflow-select" in ui_source
+    assert "task-execution-mode" in ui_source
+    assert "task-pipeline-workflow-a-select" in ui_source
+    assert "task-pipeline-workflow-b-select" in ui_source
+    assert "task-pipeline-workflow-c-select" in ui_source
+    assert "workflowExecutionMode" in ui_source
+    assert "taskWorkflowOptionsForMode('single')" in ui_source
+    assert "taskWorkflowOptionsForMode('pipeline')" in ui_source
+    assert "暂无单 Workflow" in ui_source
+    assert "暂无多 Workflow" in ui_source
+    assert "renderPipelineStages" in ui_source
+    assert "pipeline-stage-list" in ui_source
+    assert "workflow-draft-form" in ui_source
+    assert "workflow-draft-text" in ui_source
+    assert "workflow-draft-result" in ui_source
+    assert "workflow-title-input" in ui_source
+    assert "updateDraftWorkflowTitle" in ui_source
+    assert "readDraftYamlMetadataName" in ui_source
+    assert "writeDraftYamlMetadataName" in ui_source
+    assert "无法更新当前草稿的 metadata.name；请检查 Workflow YAML/JSON。" in ui_source
+    assert "workflow-node-select" in ui_source
+    assert "workflow-node-builtin-select" in ui_source
+    assert "workflow-node-config-form" in ui_source
+    assert "workflow-dag-editor" in ui_source
+    assert "workflow-permissions-editor" in ui_source
+    assert "workflow-phases-panel" in ui_source
+    assert "workflow-phases-list" in ui_source
+    assert "workflow-phases-status" in ui_source
+    assert "navigateWorkflowEdit(button.dataset.workflowPhases, 'phases')" not in ui_source
+    assert "renderWorkflowPhasesEditor" in ui_source
+    assert "syncWorkflowPhasesFromForm" in ui_source
+    assert "setWorkflowNodePhase" in ui_source
+    assert "workflow-permissions-form" in ui_source
+    assert "workflow-permissions-status" in ui_source
+    assert "workflow-permission-hints" in ui_source
+    assert "Permissions" in ui_source
+    assert "workflow-node-library" in ui_source
+    assert "workflow-dag-canvas" in ui_source
+    assert "workflow-dag-edges" in ui_source
+    assert "workflow-dag-nodes" in ui_source
+    assert "renderWorkflowDagEditor" in ui_source
+    assert "createWorkflowNodeFromBuiltin" in ui_source
+    assert "addGraphEdge" in ui_source
+    assert "removeGraphEdge" in ui_source
+    assert "deleteWorkflowNode" in ui_source
+    assert "data-delete-dag-node" in ui_source
+    assert "background-color: #f8fbff" in ui_source
+    assert "node.needs" in ui_source
+    assert "renderWorkflowNodeConfigEditor" in ui_source
+    assert "syncWorkflowNodeConfigFromForm" in ui_source
+    assert "replaceSelectedWorkflowNodeBuiltin" in ui_source
+    assert "workflow-permissions-llm-allow" in ui_source
+    assert "workflow-permissions-filesystem-read" in ui_source
+    assert "workflow-permissions-filesystem-write" in ui_source
+    assert "workflow-permissions-commands-allow" in ui_source
+    assert "workflow-permissions-apply-selected-node" in ui_source
+    assert "renderWorkflowPermissionsEditor" in ui_source
+    assert "syncWorkflowPermissionsFromForm" in ui_source
+    assert "readWorkflowPermissionsFromForm" in ui_source
+    assert "writeWorkflowPermissionsToDraft" in ui_source
+    assert "spec.permissions" in ui_source
+    assert "permissions.llm.allow" in ui_source
+    assert "permissions.filesystem.read" in ui_source
+    assert "permissions.filesystem.write" in ui_source
+    assert "permissions.commands.allow" in ui_source
+    assert "PERMISSION_HINTS_BY_CAPABILITY" in ui_source
+    assert "permissionHintsForNode" in ui_source
+    assert "agentCliCommandHint" in ui_source
+    assert "process.exec" in ui_source
+    assert "commands.allow" in ui_source
+    assert "filesystem.read" in ui_source
+    assert "filesystem.write" in ui_source
+    assert "llm.allow" in ui_source
+    assert "当前需要允许命令：claude" in ui_source
+    assert "builtin.config_schema" in ui_source
+    assert "saveWorkflowDraft" in ui_source
+    assert "validateWorkflowDraft" in ui_source
+    assert "publishWorkflowDraft" in ui_source
+    assert "execution-graph" in ui_source
+    assert "loadWorkflows" in ui_source
+    assert "renderExecutionGraph" in ui_source
+    assert "workflow_definition_id" in ui_source
+    assert "workflow_definition_version" in ui_source
+    assert "/workflows/${encodeURIComponent(workflowId)}/validate" in ui_source
+    assert "/workflows/${encodeURIComponent(workflowId)}/draft" in ui_source
+    assert "/workflows/${encodeURIComponent(workflowId)}/publish" in ui_source
+    assert "stdout" in ui_source
+    assert "stderr" in ui_source
+    assert "Patch 提案" in ui_source
+    assert "patch proposal only" in ui_source
+    assert "DIFF_REVIEW_PACKAGE" in ui_source
+    assert "renderDiffReviewPackage" in ui_source
+    assert "HUMAN_GATE：确认代码变更" in ui_source
+    assert "/tasks/${taskId}/human-gates" in ui_source
+    assert "/human-gates/${approvalRequestId}/${action}" in ui_source
+    assert "确认并创建 PR" in ui_source
+    assert "要求修改" in ui_source
+    assert "拒绝" in ui_source
+    assert "Raw artifact JSON" in ui_source
+    assert "task-delivery-report" in ui_source
+    assert "renderDeliveryReportLink" in ui_source
+    assert "/tasks/${encodeURIComponent(taskId)}/delivery-report" in ui_source
+    assert "include_delivery_report_payload=false" in ui_source
+    assert "renderTaskWorkItems" in ui_source
+    assert "work_items" in ui_source
+    assert "所属 WorkItem" in ui_source
+    assert "workItemRouteHash(workItem.id, 'tasks')" in ui_source
+    assert "查看 WorkItem" in ui_source
+    assert "app-shell" in ui_source
+    assert "sidebar" in ui_source
+    assert "main-content" in ui_source
+    assert "page-overview" in ui_source
+    assert "page-projects" in ui_source
+    assert "page-project-agent" in ui_source
+    assert "ProjectAgentWorkflow" in ui_source
+    assert "project-agent-create-button" in ui_source
+    assert "loadProjectAgent" in ui_source
+    assert "/projects/${state.selectedProjectId}/agent/start" in ui_source
+    assert "assisted mode proposals" in ui_source
+    assert "page-workflows" in ui_source
+    assert "page-builtins" in ui_source
+    assert "builtins-list" in ui_source
+    assert "page-builtin-detail" in ui_source
+    assert 'data-page="builtin-detail"' in ui_source
+    assert "selectedBuiltinKey" in ui_source
+    assert "builtinRouteHash" in ui_source
+    assert "navigateBuiltinDetail" in ui_source
+    assert "renderBuiltinDetail" in ui_source
+    assert "data-builtin-key" in ui_source
+    assert "data-builtin-view" in ui_source
+    assert "<th class=\"workflow-table-main\">Builtin</th>" in ui_source
+    assert "<th class=\"workflow-table-compact\">Stage</th>" in ui_source
+    assert "<th class=\"workflow-table-list\">Artifact</th>" in ui_source
+    assert "loadBuiltins" in ui_source
+    assert "renderBuiltins" in ui_source
+    assert "/builtins" in ui_source
+    assert "page-backends" in ui_source
+    assert "backends-list" in ui_source
+    assert "loadBackends" in ui_source
+    assert "renderBackends" in ui_source
+    assert "/backends" in ui_source
+    assert "page-backend-profiles" in ui_source
+    assert "backend-profiles-text" in ui_source
+    assert "page-human-gate-policy" in ui_source
+    assert 'data-page="human-gate-policy"' in ui_source
+    assert "WorkItem Human Gate 策略" in ui_source
+    assert "Human Gate 策略" in ui_source
+    assert "runtime-limit-agent-backend-timeout" in ui_source
+    assert "runtime-limit-task-graph-timeout" in ui_source
+    assert "runtime-limit-max-running-tasks-per-project" in ui_source
+    assert "runtime-limit-max-running-tasks-per-work-item" in ui_source
+    assert "runtime-limit-max-code-tasks-per-project" in ui_source
+    assert "runtime-limit-max-doc-test-tasks-per-project" in ui_source
+    assert "task_execution" in ui_source
+    assert "max_running_tasks_per_project" in ui_source
+    assert "max_running_tasks_per_work_item" in ui_source
+    assert "max_code_tasks_per_project" in ui_source
+    assert "max_doc_test_tasks_per_project" in ui_source
+    assert "loadRuntimeLimits" in ui_source
+    assert "saveRuntimeLimits" in ui_source
+    assert "/runtime-limits" in ui_source
+    assert "WorkItem Human Gate Policy" in ui_source
+    assert "planning-human-gate-mode" in ui_source
+    assert "loadHumanGatePolicy" in ui_source
+    assert "saveHumanGatePolicy" in ui_source
+    assert "/human-gate-policy" in ui_source
+    assert "always_skip" in ui_source
+    assert "policy_based" in ui_source
+    assert "always_require" in ui_source
+    assert "WorkItem planning gates only" in ui_source
+    assert "loadBackendProfiles" in ui_source
+    assert "validateBackendProfiles" in ui_source
+    assert "saveBackendProfiles" in ui_source
+    assert "/backend-profiles" in ui_source
+    assert "profile: claude_code" in ui_source
+    assert "page-tasks" in ui_source
+    assert "page-task-detail" in ui_source
+    assert 'data-route="overview"' in ui_source
+    assert 'data-route="projects"' in ui_source
+    assert 'data-route="workflows"' in ui_source
+    assert 'data-route="builtins"' in ui_source
+    assert 'data-route="backends"' in ui_source
+    assert 'data-route="backend-profiles"' in ui_source
+    assert 'data-route="human-gate-policy"' in ui_source
+    assert 'data-route="tasks"' in ui_source
+    assert 'data-route="human-participation"' in ui_source
+    assert 'data-route="logs"' in ui_source
+    assert 'data-page="human-participation"' in ui_source
+    assert 'data-page="logs"' in ui_source
+    assert "page-human-participation" in ui_source
+    assert "human-participation-list" in ui_source
+    assert "loadHumanParticipation" in ui_source
+    assert "renderHumanParticipation" in ui_source
+    assert "/projects/${state.selectedProjectId}/human-participation" in ui_source
+    assert "work-item-create-form" in ui_source
+    assert "work-item-title" in ui_source
+    assert "work-item-list-view" in ui_source
+    assert "work-item-detail-view" in ui_source
+    assert "返回 WorkItems 列表" in ui_source
+    assert "/work-items/summaries?limit=200" in ui_source
+    assert "progress_percent" in ui_source
+    assert "completed_steps" in ui_source
+    assert "blocked_steps" in ui_source
+    assert "failed_steps" in ui_source
+    assert "state.selectedWorkItemId = null;" in ui_source
+    assert "work-item-detail-header" in ui_source
+    assert "work-item-subnav" in ui_source
+    assert "work-item-view-overview" in ui_source
+    assert "work-item-view-pipeline" in ui_source
+    assert "work-item-view-plan" in ui_source
+    assert "work-item-view-packages" in ui_source
+    assert "work-item-view-tasks" in ui_source
+    assert "work-item-view-diagnostics" in ui_source
+    assert "WORK_ITEM_SUBVIEWS" in ui_source
+    assert "selectedWorkItemSubview" in ui_source
+    assert "workItemRouteHash" in ui_source
+    assert "navigateWorkItemSubview" in ui_source
+    assert "work-item-actions" in ui_source
+    assert "work-item-plan-detail" in ui_source
+    assert "data-open-question-answer-index" in ui_source
+    assert "data-work-item-plan-clarify-submit" in ui_source
+    assert "/clarifications" in ui_source
+    assert "submitWorkItemPlanClarifications" in ui_source
+    assert "work-item-plan-approvals" in ui_source
+    assert "work-item-materialization-preview" in ui_source
+    assert "work-item-materialized-tasks" in ui_source
+    assert "selectedWorkItemMaterializationPreviewError" in ui_source
+    assert "workItemMaterializationMode" in ui_source
+    assert "document.querySelector('#work-item-materialization-mode')?.value || state.selectedWorkItemMaterializationMode || 'multi_task'" in ui_source
+    assert "MATERIALIZATION_MODES.map((mode)" in ui_source
+    assert "mode === state.selectedWorkItemMaterializationMode ? 'selected' : ''" in ui_source
+    assert "'multi_task', 'single_pipeline_task', 'execution_plan'" in ui_source
+    assert "renderWorkItemMaterializationPreview" in ui_source
+    assert "renderMaterializationPreviewParallelBoard" in ui_source
+    assert "renderMaterializedTaskParallelBoard" in ui_source
+    assert "work-item-parallel-lane" in ui_source
+    assert "parallel candidate" in ui_source
+    assert "Can run in parallel" in ui_source
+    assert "workPackageId" in ui_source
+    assert "executionWaveId" in ui_source
+    assert "parallelGroup" in ui_source
+    assert "integrationRequired" in ui_source
+    assert "renderWorkItemPackages" in ui_source
+    assert "renderExecutionPlanWaveBoard" in ui_source
+    assert "work-item-execution-plan-visual" in ui_source
+    assert "work-item-package-board" in ui_source
+    assert "data-execution-plan-package" in ui_source
+    assert "/execution-plan?plan_id=" in ui_source
+    assert "sourcePlanStepIds" in ui_source
+    assert "Affected Paths" in ui_source
+    assert "Required Capabilities" in ui_source
+    assert "Verification Strategy" in ui_source
+    assert "Dependencies" in ui_source
+    assert "物化预览失败" in ui_source
+    assert "event.stopPropagation()" in ui_source
+    assert "创建 WorkItem" in ui_source
+    assert "生成拆分 Plan" in ui_source
+    assert "${base}/plans/generate" in ui_source
+    assert "/preview-materialization" in ui_source
+    assert "/materialize" in ui_source
+    assert "/human-gates/${encodeURIComponent(gateStage)}/approve" in ui_source
+    assert "createWorkItem" in ui_source
+    assert "runWorkItemAction" in ui_source
+    assert "approveSelectedWorkItemGate" in ui_source
+    assert "renderWorkItemMaterializedTasks" in ui_source
+    assert "分拆任务详情" in ui_source
+    assert "Ready 任务启动" in ui_source
+    assert "预检可启动任务" in ui_source
+    assert "启动 Ready 任务" in ui_source
+    assert "data-work-item-plan-start-ready-dry-run" in ui_source
+    assert "data-work-item-plan-start-ready" in ui_source
+    assert "startSelectedWorkItemPlanReadyTasks" in ui_source
+    assert "/execution/start-ready" in ui_source
+    assert "data-work-item-task-retry" in ui_source
+    assert "retrySelectedWorkItemMaterializedTask" in ui_source
+    assert "/tasks/${encodeURIComponent(taskId)}/retry" in ui_source
+    assert "重试失败任务" in ui_source
+    assert "由“启动 Ready 任务”按依赖调度" in ui_source
+    assert "依赖关系概览" in ui_source
+    assert "Ready 可启动" in ui_source
+    assert "依赖阻塞" in ui_source
+    assert "renderMaterializedTaskDependencies" in ui_source
+    assert "dependencySummary" in ui_source
+    assert "upstreamDependencies" in ui_source
+    assert "downstreamDependencies" in ui_source
+    assert "/execution-map?plan_id=" in ui_source
+    assert "data-work-item-task-start" not in ui_source
+    assert "启动 Task</button>" not in ui_source
+    assert "data-work-item-task-view" in ui_source
+    assert "parallelStatus" in ui_source
+    assert "renderTaskParallelStatus" in ui_source
+    assert "task-parallel-meta" in ui_source
+    assert "selectedWorkItemExecutionRun" in ui_source
+    assert "/execution/status" in ui_source
+    assert "includedInExecution" in ui_source
+    assert "blockedReason" in ui_source
+    assert "已纳入执行" in ui_source
+    assert "等待依赖" in ui_source
+    assert "等待资源锁" in ui_source
+    assert "等待并发槽位" in ui_source
+    assert "taskBoardView" in ui_source
+    assert "renderTaskBoardViewToggle" in ui_source
+    assert "renderWorkItemGroupedBoard" in ui_source
+    assert "groupTasksByWorkItem" in ui_source
+    assert "taskWorkItemId" in ui_source
+    assert "独立任务 / 未关联 WorkItem" in ui_source
+    assert "按 WorkItem" in ui_source
+    assert "workItemRouteHash(group.id, 'tasks')" in ui_source
+    assert "/work-items/summaries?limit=200" in ui_source
+    assert "limit=200" in ui_source
+    assert "loadLogs" in ui_source
+    assert "/diagnostics/logs" in ui_source
+    assert '<a class="nav-link" data-route="task-detail" href="#/task-detail">' not in ui_source
+    assert "'task-detail'" in ui_source
+    assert "navigateTaskDetail" in ui_source
+    assert "renderDeliveryReport" in ui_source
+    assert "交付总结" in ui_source
+    assert "人工审批记录" in ui_source
+    assert "后续建议" in ui_source
+    assert "hashchange" in ui_source
+    assert "renderRoute" in ui_source
+    assert "getRouteFromHash" in ui_source
+    assert "sidebar-toggle" in ui_source
+    assert "sidebar-collapsed" in ui_source
+    assert "toggleSidebar" in ui_source
+    assert "applySidebarState" in ui_source
+    assert "sidebarCollapsed" in ui_source
+    assert "requiredElement" in ui_source
+    assert "bindRequired" in ui_source
+    assert "initUi" in ui_source
+    assert "UI initialization failed" in ui_source
+    assert ".sidebar-nav" in ui_source
+    assert "navigate(link.dataset.route)" in ui_source
+    assert "正在加载 Agent Backend" in ui_source
+    assert "currentValue.join('\\n')" in ui_source
+    assert "control.value.split('\\n')" in ui_source
+    assert ".split('\\n')" in ui_source
+    assert ".join('\\n')" in ui_source
 
 
 def test_ui_work_item_text_uses_readable_rich_text_renderer(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/ui")
+    styles_response = client.get("/static/ui/styles.css")
+    script_response = client.get("/static/ui/app.js")
 
     assert response.status_code == 200
-    assert "function renderRichText(value)" in response.text
-    assert "function renderDisplayText(value)" in response.text
-    assert "function renderRichListItems(items)" in response.text
-    assert "function sanitizeUrl(url)" in response.text
-    assert ".work-item-rich-text" in response.text
-    assert "overflow-wrap: anywhere;" in response.text
-    assert "word-break: break-word;" in response.text
-    assert "white-space: normal;" in response.text
-    assert "<div class=\"workflow-table-description workflow-table-clamp work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in response.text
-    assert "<div class=\"work-item-rich-text\">${renderDisplayText(step.description)}</div>" in response.text
+    assert styles_response.status_code == 200
+    assert script_response.status_code == 200
+    ui_source = response.text + styles_response.text + script_response.text
+    assert "function renderRichText(value)" in ui_source
+    assert "function renderDisplayText(value)" in ui_source
+    assert "function renderRichListItems(items)" in ui_source
+    assert "function sanitizeUrl(url)" in ui_source
+    assert ".work-item-rich-text" in ui_source
+    assert "overflow-wrap: anywhere;" in ui_source
+    assert "word-break: break-word;" in ui_source
+    assert "white-space: normal;" in ui_source
+    assert "<div class=\"workflow-table-description workflow-table-clamp work-item-rich-text\">${renderDisplayText(item.description || '无描述')}</div>" in ui_source
+    assert "<div class=\"work-item-rich-text\">${renderDisplayText(step.description)}</div>" in ui_source
 
 
 def test_ui_embedded_script_prefers_specific_failure_reason(sqlite_path, tmp_path):
@@ -3736,13 +3749,13 @@ def test_ui_embedded_script_prefers_specific_failure_reason(sqlite_path, tmp_pat
     client = build_client(sqlite_path)
 
     response = client.get("/ui")
+    script_response = client.get("/static/ui/app.js")
 
     assert response.status_code == 200
-    script_match = re.search(r"<script>(?P<script>.*?)</script>", response.text, flags=re.S)
-    assert script_match is not None
+    assert script_response.status_code == 200
     helper_match = re.search(
         r"(?P<script>function errorReason\(error\).*?)\n    function eventSummary\(event\)",
-        script_match.group("script"),
+        script_response.text,
         flags=re.S,
     )
     assert helper_match is not None
@@ -3797,15 +3810,7 @@ def test_ui_embedded_script_is_valid_javascript(sqlite_path, tmp_path):
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is required to syntax-check the embedded UI script")
-    client = build_client(sqlite_path)
-
-    response = client.get("/ui")
-
-    assert response.status_code == 200
-    script_match = re.search(r"<script>(?P<script>.*?)</script>", response.text, flags=re.S)
-    assert script_match is not None
-    script_path = tmp_path / "ui.js"
-    script_path.write_text(script_match.group("script"), encoding="utf-8")
+    script_path = Path("app/static/ui/app.js")
     result = subprocess.run(
         [node, "--check", str(script_path)],
         capture_output=True,
@@ -3819,11 +3824,13 @@ def test_ui_routes_keep_nav_pages_and_allowed_routes_in_sync(sqlite_path):
     client = build_client(sqlite_path)
 
     response = client.get("/ui")
+    script_response = client.get("/static/ui/app.js")
 
     assert response.status_code == 200
+    assert script_response.status_code == 200
     allowed_routes_match = re.search(
         r"const allowedRoutes = \[(?P<routes>.*?)\];",
-        response.text,
+        script_response.text,
         flags=re.S,
     )
     assert allowed_routes_match is not None

@@ -28,8 +28,6 @@ from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import (
     materialized_hints_to_isolation_plan,
     normalize_materialized_execution_hints,
-    parse_path_resource_key,
-    path_resource_keys_overlap,
     resource_lock_specs_conflict,
     resource_locks_for_isolation_plan,
     task_execution_bucket_for_materialized_hints,
@@ -2762,6 +2760,9 @@ class TaskRepository:
     ) -> None:
         self.settings = settings or get_settings()
         self.sqlite_path = resolve_app_path(sqlite_path or self.settings.sqlite_path)
+        from app.db.repositories.resource_locks import ResourceLockRepository
+
+        self._resource_locks = ResourceLockRepository(self.sqlite_path)
         self._planning_human_gate_mode_override = planning_human_gate_mode
 
     def _planning_human_gate_mode(self) -> PlanningHumanGateMode:
@@ -8955,165 +8956,17 @@ class TaskRepository:
         ttl_seconds: int | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> ResourceLockRecord:
-        now = current_timestamp()
-        mode = _normalize_resource_lock_mode(mode)
-        expires_at = _timestamp_after_seconds(now, ttl_seconds)
-        with open_connection(self.sqlite_path) as connection:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-                active_rows = connection.execute(
-                    """
-                    SELECT * FROM resource_locks
-                    WHERE project_id = ? AND resource_key = ? AND status = ?
-                    ORDER BY acquired_at ASC
-                    """,
-                    (project_id, resource_key, RESOURCE_LOCK_ACTIVE),
-                ).fetchall()
-                for active_row in active_rows:
-                    active_lock = _resource_lock_from_row(active_row)
-                    if active_lock.holder_type == holder_type and active_lock.holder_id == holder_id:
-                        if active_lock.mode == mode or active_lock.mode == RESOURCE_LOCK_EXCLUSIVE:
-                            existing_metadata = active_lock.metadata or {}
-                            if metadata:
-                                existing_metadata.update(metadata)
-                            connection.execute(
-                                """
-                                UPDATE resource_locks
-                                SET heartbeat_at = ?, expires_at = ?, metadata_json = ?
-                                WHERE id = ? AND status = ?
-                                """,
-                                (
-                                    now,
-                                    expires_at,
-                                    _bounded_json_dumps(existing_metadata) if existing_metadata else None,
-                                    active_lock.id,
-                                    RESOURCE_LOCK_ACTIVE,
-                                ),
-                            )
-                            row = connection.execute(
-                                "SELECT * FROM resource_locks WHERE id = ?",
-                                (active_lock.id,),
-                            ).fetchone()
-                            return _resource_lock_from_row(row)
-                        raise ResourceLockConflictError(
-                            resource_key,
-                            active_lock,
-                            requested_mode=mode,
-                            conflict_reason=_resource_lock_conflict_reason(
-                                mode,
-                                active_lock.mode,
-                                path_overlap=False,
-                            ),
-                        )
-                    if _resource_lock_modes_conflict(mode, active_lock.mode):
-                        raise ResourceLockConflictError(
-                            resource_key,
-                            active_lock,
-                            requested_mode=mode,
-                            conflict_reason=_resource_lock_conflict_reason(
-                                mode,
-                                active_lock.mode,
-                                path_overlap=False,
-                            ),
-                        )
-
-                path_key = parse_path_resource_key(resource_key)
-                if path_key is not None:
-                    rows = connection.execute(
-                        """
-                        SELECT * FROM resource_locks
-                        WHERE project_id = ? AND status = ? AND resource_key LIKE ?
-                        ORDER BY acquired_at ASC
-                        """,
-                        (project_id, RESOURCE_LOCK_ACTIVE, f"path:{project_id}:%"),
-                    ).fetchall()
-                    for row in rows:
-                        active_lock = _resource_lock_from_row(row)
-                        if active_lock.resource_key == resource_key:
-                            continue
-                        if active_lock.holder_type == holder_type and active_lock.holder_id == holder_id:
-                            continue
-                        if path_resource_keys_overlap(resource_key, active_lock.resource_key) and _resource_lock_modes_conflict(
-                            mode,
-                            active_lock.mode,
-                        ):
-                            raise ResourceLockConflictError(
-                                resource_key,
-                                active_lock,
-                                requested_resource_key=resource_key,
-                                blocking_resource_key=active_lock.resource_key,
-                                requested_mode=mode,
-                                conflict_reason=_resource_lock_conflict_reason(
-                                    mode,
-                                    active_lock.mode,
-                                    path_overlap=True,
-                                ),
-                            )
-
-                lock_id = str(uuid4())
-                connection.execute(
-                    """
-                    INSERT INTO resource_locks (
-                      id,
-                      project_id,
-                      resource_key,
-                      mode,
-                      holder_type,
-                      holder_id,
-                      task_id,
-                      workflow_run_id,
-                      acquired_at,
-                      expires_at,
-                      heartbeat_at,
-                      status,
-                      metadata_json
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        lock_id,
-                        project_id,
-                        resource_key,
-                        mode,
-                        holder_type,
-                        holder_id,
-                        task_id,
-                        workflow_run_id,
-                        now,
-                        expires_at,
-                        now,
-                        RESOURCE_LOCK_ACTIVE,
-                        _bounded_json_dumps(metadata),
-                    ),
-                )
-                row = connection.execute(
-                    "SELECT * FROM resource_locks WHERE id = ?",
-                    (lock_id,),
-                ).fetchone()
-            except sqlite3.IntegrityError:
-                active_rows = connection.execute(
-                    """
-                    SELECT * FROM resource_locks
-                    WHERE project_id = ? AND resource_key = ? AND status = ?
-                    ORDER BY acquired_at ASC
-                    """,
-                    (project_id, resource_key, RESOURCE_LOCK_ACTIVE),
-                ).fetchall()
-                for active_row in active_rows:
-                    active_lock = _resource_lock_from_row(active_row)
-                    if _resource_lock_modes_conflict(mode, active_lock.mode):
-                        raise ResourceLockConflictError(
-                            resource_key,
-                            active_lock,
-                            requested_mode=mode,
-                            conflict_reason=_resource_lock_conflict_reason(
-                                mode,
-                                active_lock.mode,
-                                path_overlap=False,
-                            ),
-                        ) from None
-                raise
-        return _resource_lock_from_row(row)
+        return self._resource_locks.acquire_resource_lock(
+            project_id=project_id,
+            resource_key=resource_key,
+            holder_type=holder_type,
+            holder_id=holder_id,
+            task_id=task_id,
+            workflow_run_id=workflow_run_id,
+            mode=mode,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+        )
 
     def release_resource_locks_for_holder(
         self,
@@ -9123,36 +8976,12 @@ class TaskRepository:
         status: str = RESOURCE_LOCK_RELEASED,
         metadata: dict[str, Any] | None = None,
     ) -> int:
-        now = current_timestamp()
-        with open_connection(self.sqlite_path) as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM resource_locks
-                WHERE holder_type = ? AND holder_id = ? AND status = ?
-                """,
-                (holder_type, holder_id, RESOURCE_LOCK_ACTIVE),
-            ).fetchall()
-            released_count = 0
-            for row in rows:
-                existing_metadata = _decode_json(row["metadata_json"]) or {}
-                if metadata:
-                    existing_metadata.update(metadata)
-                cursor = connection.execute(
-                    """
-                    UPDATE resource_locks
-                    SET status = ?, released_at = ?, metadata_json = ?
-                    WHERE id = ? AND status = ?
-                    """,
-                    (
-                        status,
-                        now,
-                        _bounded_json_dumps(existing_metadata) if existing_metadata else None,
-                        row["id"],
-                        RESOURCE_LOCK_ACTIVE,
-                    ),
-                )
-                released_count += max(0, cursor.rowcount)
-        return released_count
+        return self._resource_locks.release_resource_locks_for_holder(
+            holder_type=holder_type,
+            holder_id=holder_id,
+            status=status,
+            metadata=metadata,
+        )
 
     def heartbeat_resource_locks_for_holder(
         self,
@@ -9162,46 +8991,12 @@ class TaskRepository:
         ttl_seconds: int | None,
         metadata: dict[str, Any] | None = None,
     ) -> list[ResourceLockRecord]:
-        now = current_timestamp()
-        expires_at = _timestamp_after_seconds(now, ttl_seconds)
-        renewed_ids: list[str] = []
-        with open_connection(self.sqlite_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
-                """
-                SELECT * FROM resource_locks
-                WHERE holder_type = ? AND holder_id = ? AND status = ?
-                ORDER BY acquired_at ASC
-                """,
-                (holder_type, holder_id, RESOURCE_LOCK_ACTIVE),
-            ).fetchall()
-            for row in rows:
-                existing_metadata = _decode_json(row["metadata_json"]) or {}
-                if metadata:
-                    existing_metadata.update(metadata)
-                connection.execute(
-                    """
-                    UPDATE resource_locks
-                    SET heartbeat_at = ?, expires_at = ?, metadata_json = ?
-                    WHERE id = ? AND status = ?
-                    """,
-                    (
-                        now,
-                        expires_at,
-                        _bounded_json_dumps(existing_metadata) if existing_metadata else None,
-                        row["id"],
-                        RESOURCE_LOCK_ACTIVE,
-                    ),
-                )
-                renewed_ids.append(row["id"])
-            if not renewed_ids:
-                return []
-            placeholders = ",".join("?" for _ in renewed_ids)
-            renewed_rows = connection.execute(
-                f"SELECT * FROM resource_locks WHERE id IN ({placeholders}) ORDER BY acquired_at ASC",
-                tuple(renewed_ids),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in renewed_rows]
+        return self._resource_locks.heartbeat_resource_locks_for_holder(
+            holder_type=holder_type,
+            holder_id=holder_id,
+            ttl_seconds=ttl_seconds,
+            metadata=metadata,
+        )
 
     def expire_stale_resource_locks(
         self,
@@ -9210,53 +9005,11 @@ class TaskRepository:
         now: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> list[ResourceLockRecord]:
-        limit = max(1, min(limit, 500))
-        expired_at = now or current_timestamp()
-        expired_ids: list[str] = []
-        with open_connection(self.sqlite_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
-                """
-                SELECT * FROM resource_locks
-                WHERE status = ? AND expires_at IS NOT NULL AND expires_at <= ?
-                ORDER BY expires_at ASC, acquired_at ASC
-                LIMIT ?
-                """,
-                (RESOURCE_LOCK_ACTIVE, expired_at, limit),
-            ).fetchall()
-            for row in rows:
-                existing_metadata = _decode_json(row["metadata_json"]) or {}
-                existing_metadata.update(
-                    {
-                        "expire_reason": "ttl_elapsed",
-                        "expired_by": "reconciler",
-                    }
-                )
-                if metadata:
-                    existing_metadata.update(metadata)
-                connection.execute(
-                    """
-                    UPDATE resource_locks
-                    SET status = ?, released_at = ?, metadata_json = ?
-                    WHERE id = ? AND status = ?
-                    """,
-                    (
-                        RESOURCE_LOCK_EXPIRED,
-                        expired_at,
-                        _bounded_json_dumps(existing_metadata),
-                        row["id"],
-                        RESOURCE_LOCK_ACTIVE,
-                    ),
-                )
-                expired_ids.append(row["id"])
-            if not expired_ids:
-                return []
-            placeholders = ",".join("?" for _ in expired_ids)
-            expired_rows = connection.execute(
-                f"SELECT * FROM resource_locks WHERE id IN ({placeholders}) ORDER BY released_at ASC",
-                tuple(expired_ids),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in expired_rows]
+        return self._resource_locks.expire_stale_resource_locks(
+            limit=limit,
+            now=now,
+            metadata=metadata,
+        )
 
     def release_resource_locks_for_terminal_task_holders(
         self,
@@ -9265,77 +9018,14 @@ class TaskRepository:
         now: str | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> list[ResourceLockRecord]:
-        limit = max(1, min(limit, 500))
-        released_at = now or current_timestamp()
-        released_ids: list[str] = []
-        with open_connection(self.sqlite_path) as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            rows = connection.execute(
-                """
-                SELECT resource_locks.*, tasks.status AS holder_task_status
-                FROM resource_locks
-                JOIN tasks ON tasks.id = resource_locks.task_id
-                WHERE resource_locks.status = ?
-                  AND resource_locks.task_id IS NOT NULL
-                  AND tasks.status IN (?, ?, ?, ?)
-                ORDER BY resource_locks.acquired_at ASC
-                LIMIT ?
-                """,
-                (
-                    RESOURCE_LOCK_ACTIVE,
-                    TASK_STATUS_SUCCEEDED,
-                    TASK_STATUS_FAILED,
-                    TASK_STATUS_DEAD_LETTER,
-                    TASK_STATUS_CANCELLED,
-                    limit,
-                ),
-            ).fetchall()
-            for row in rows:
-                existing_metadata = _decode_json(row["metadata_json"]) or {}
-                existing_metadata.update(
-                    {
-                        "release_reason": "holder_terminal",
-                        "released_by": "reconciler",
-                        "holder_task_status": row["holder_task_status"],
-                    }
-                )
-                if metadata:
-                    existing_metadata.update(metadata)
-                connection.execute(
-                    """
-                    UPDATE resource_locks
-                    SET status = ?, released_at = ?, metadata_json = ?
-                    WHERE id = ? AND status = ?
-                    """,
-                    (
-                        RESOURCE_LOCK_RELEASED,
-                        released_at,
-                        _bounded_json_dumps(existing_metadata),
-                        row["id"],
-                        RESOURCE_LOCK_ACTIVE,
-                    ),
-                )
-                released_ids.append(row["id"])
-            if not released_ids:
-                return []
-            placeholders = ",".join("?" for _ in released_ids)
-            released_rows = connection.execute(
-                f"SELECT * FROM resource_locks WHERE id IN ({placeholders}) ORDER BY released_at ASC",
-                tuple(released_ids),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in released_rows]
+        return self._resource_locks.release_resource_locks_for_terminal_task_holders(
+            limit=limit,
+            now=now,
+            metadata=metadata,
+        )
 
     def list_active_resource_locks_for_task(self, task_id: str) -> list[ResourceLockRecord]:
-        with open_connection(self.sqlite_path) as connection:
-            rows = connection.execute(
-                """
-                SELECT * FROM resource_locks
-                WHERE task_id = ? AND status = ?
-                ORDER BY acquired_at ASC
-                """,
-                (task_id, RESOURCE_LOCK_ACTIVE),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in rows]
+        return self._resource_locks.list_active_resource_locks_for_task(task_id)
 
     def list_resource_locks(
         self,
@@ -9348,37 +9038,15 @@ class TaskRepository:
         limit: int = 200,
         newest_first: bool = False,
     ) -> list[ResourceLockRecord]:
-        limit = max(1, min(limit, 500))
-        clauses: list[str] = []
-        parameters: list[Any] = []
-        if project_id is not None:
-            clauses.append("project_id = ?")
-            parameters.append(project_id)
-        if status is not None:
-            clauses.append("status = ?")
-            parameters.append(status)
-        if resource_key_prefix is not None:
-            clauses.append("resource_key LIKE ?")
-            parameters.append(f"{resource_key_prefix}%")
-        if holder_type is not None:
-            clauses.append("holder_type = ?")
-            parameters.append(holder_type)
-        if task_id is not None:
-            clauses.append("task_id = ?")
-            parameters.append(task_id)
-        where_clause = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        order_direction = "DESC" if newest_first else "ASC"
-        with open_connection(self.sqlite_path) as connection:
-            rows = connection.execute(
-                f"""
-                SELECT * FROM resource_locks
-                {where_clause}
-                ORDER BY acquired_at {order_direction}, id {order_direction}
-                LIMIT ?
-                """,
-                (*parameters, limit),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in rows]
+        return self._resource_locks.list_resource_locks(
+            project_id=project_id,
+            status=status,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+            newest_first=newest_first,
+        )
 
     def list_active_resource_locks(
         self,
@@ -9389,9 +9057,8 @@ class TaskRepository:
         task_id: str | None = None,
         limit: int = 200,
     ) -> list[ResourceLockRecord]:
-        return self.list_resource_locks(
+        return self._resource_locks.list_active_resource_locks(
             project_id=project_id,
-            status=RESOURCE_LOCK_ACTIVE,
             resource_key_prefix=resource_key_prefix,
             holder_type=holder_type,
             task_id=task_id,
@@ -9408,33 +9075,14 @@ class TaskRepository:
         limit: int = 200,
         now: str | None = None,
     ) -> list[ResourceLockRecord]:
-        limit = max(1, min(limit, 500))
-        cutoff = now or current_timestamp()
-        clauses = ["status = ?", "expires_at IS NOT NULL", "expires_at <= ?"]
-        parameters: list[Any] = [RESOURCE_LOCK_ACTIVE, cutoff]
-        if project_id is not None:
-            clauses.append("project_id = ?")
-            parameters.append(project_id)
-        if resource_key_prefix is not None:
-            clauses.append("resource_key LIKE ?")
-            parameters.append(f"{resource_key_prefix}%")
-        if holder_type is not None:
-            clauses.append("holder_type = ?")
-            parameters.append(holder_type)
-        if task_id is not None:
-            clauses.append("task_id = ?")
-            parameters.append(task_id)
-        with open_connection(self.sqlite_path) as connection:
-            rows = connection.execute(
-                f"""
-                SELECT * FROM resource_locks
-                WHERE {' AND '.join(clauses)}
-                ORDER BY expires_at ASC, acquired_at ASC, id ASC
-                LIMIT ?
-                """,
-                (*parameters, limit),
-            ).fetchall()
-        return [_resource_lock_from_row(row) for row in rows]
+        return self._resource_locks.list_stale_resource_locks(
+            project_id=project_id,
+            resource_key_prefix=resource_key_prefix,
+            holder_type=holder_type,
+            task_id=task_id,
+            limit=limit,
+            now=now,
+        )
 
     def _active_resource_conflict_exists(
         self,
@@ -9444,30 +9092,12 @@ class TaskRepository:
         requested_resource_key: str,
         requested_mode: str = RESOURCE_LOCK_EXCLUSIVE,
     ) -> bool:
-        requested_mode = _normalize_resource_lock_mode(requested_mode)
-        if requested_resource_key.startswith("path:"):
-            rows = connection.execute(
-                """
-                SELECT * FROM resource_locks
-                WHERE project_id = ? AND status = ? AND resource_key LIKE ?
-                ORDER BY acquired_at ASC
-                """,
-                (project_id, RESOURCE_LOCK_ACTIVE, f"path:{project_id}:%"),
-            ).fetchall()
-            return any(
-                path_resource_keys_overlap(requested_resource_key, row["resource_key"])
-                and _resource_lock_modes_conflict(requested_mode, str(row["mode"]))
-                for row in rows
-            )
-        rows = connection.execute(
-            """
-            SELECT * FROM resource_locks
-            WHERE project_id = ? AND resource_key = ? AND status = ?
-            ORDER BY acquired_at ASC
-            """,
-            (project_id, requested_resource_key, RESOURCE_LOCK_ACTIVE),
-        ).fetchall()
-        return any(_resource_lock_modes_conflict(requested_mode, str(row["mode"])) for row in rows)
+        return self._resource_locks._active_resource_conflict_exists(
+            connection,
+            project_id=project_id,
+            requested_resource_key=requested_resource_key,
+            requested_mode=requested_mode,
+        )
 
     def requeue_unblocked_resource_lock_backlog_items(
         self,
@@ -9495,7 +9125,7 @@ class TaskRepository:
                 if not requested:
                     requested = str(error.get("blocking_resource_key") or "").strip()
                 requested_mode = str(error.get("requested_mode") or RESOURCE_LOCK_EXCLUSIVE).strip().lower()
-                if requested and self._active_resource_conflict_exists(
+                if requested and self._resource_locks._active_resource_conflict_exists(
                     connection,
                     project_id=project_id,
                     requested_resource_key=requested,

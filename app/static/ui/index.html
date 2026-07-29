@@ -1,0 +1,1067 @@
+
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Task Manager</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/static/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand">
+        <button id="sidebar-toggle" class="sidebar-toggle" type="button"
+          aria-label="收起左侧菜单" aria-expanded="true">☰</button>
+        <h1>Task Manager</h1>
+        <p>可视化任务管理：按功能分区观察 readiness、workflow、任务和产物。</p>
+      </div>
+      <nav class="sidebar-nav">
+        <a class="nav-link" data-route="overview" href="#/overview">
+          <span class="nav-icon">⌂</span><span class="nav-label">概览</span>
+        </a>
+
+        <div class="nav-section-label">工作台</div>
+        <a class="nav-link" data-route="work-items" href="#/work-items">
+          <span class="nav-icon">▧</span><span class="nav-label">WorkItems</span>
+        </a>
+        <a class="nav-link" data-route="tasks" href="#/tasks">
+          <span class="nav-icon">☷</span><span class="nav-label">任务</span>
+        </a>
+        <a class="nav-link" data-route="human-participation" href="#/human-participation">
+          <span class="nav-icon">人</span><span class="nav-label">人工待办</span>
+        </a>
+
+        <div class="nav-section-label">自动化</div>
+        <a class="nav-link" data-route="project-agent" href="#/project-agent">
+          <span class="nav-icon">◉</span><span class="nav-label">Project Agent</span>
+        </a>
+        <a class="nav-link" data-route="workflows" href="#/workflows">
+          <span class="nav-icon">◇</span><span class="nav-label">流程定义</span>
+        </a>
+        <a class="nav-link" data-route="builtins" href="#/builtins">
+          <span class="nav-icon">✦</span><span class="nav-label">内置节点</span>
+        </a>
+        <a class="nav-link" data-route="task-templates" href="#/task-templates">
+          <span class="nav-icon">▤</span><span class="nav-label">任务模板</span>
+        </a>
+
+        <div class="nav-section-label">配置</div>
+        <a class="nav-link" data-route="projects" href="#/projects">
+          <span class="nav-icon">▣</span><span class="nav-label">项目</span>
+        </a>
+        <a class="nav-link" data-route="backends" href="#/backends">
+          <span class="nav-icon">⚙</span><span class="nav-label">Agent Backend</span>
+        </a>
+        <a class="nav-link" data-route="backend-profiles" href="#/backend-profiles">
+          <span class="nav-icon">⌘</span><span class="nav-label">后端配置</span>
+        </a>
+        <a class="nav-link" data-route="human-gate-policy" href="#/human-gate-policy">
+          <span class="nav-icon">✓</span><span class="nav-label">Human Gate 策略</span>
+        </a>
+
+        <div class="nav-section-label">诊断</div>
+        <a class="nav-link" data-route="logs" href="#/logs">
+          <span class="nav-icon">☰</span><span class="nav-label">日志</span>
+        </a>
+      </nav>
+      <div class="toolbar">
+        <label class="auto-refresh">
+          <input id="auto-refresh" type="checkbox">
+          自动刷新 5s
+        </label>
+        <button id="refresh-button" type="button">刷新当前页</button>
+      </div>
+    </aside>
+    <main class="main-content">
+      <div id="message-area" class="message hidden" aria-live="polite"></div>
+
+      <section id="page-overview" class="page" data-page="overview">
+        <div class="page-header">
+          <div>
+            <h2>概览</h2>
+            <p class="muted">查看系统 readiness、worker heartbeat 和当前项目任务摘要。</p>
+          </div>
+        </div>
+        <section id="readiness-panel" class="status-grid"></section>
+        <section id="summary-panel" class="summary-grid"></section>
+      </section>
+
+      <section id="page-logs" class="page" data-page="logs" hidden>
+        <div class="page-header">
+          <div>
+            <h2>日志</h2>
+            <p class="muted">查看本机 diagnostics 日志尾部内容；只读且限制返回大小。</p>
+          </div>
+          <div class="row">
+            <label>Tail chars
+              <input id="logs-tail-chars" type="number" min="1" max="200000" step="1000" value="4000">
+            </label>
+            <button id="logs-refresh-button" type="button">刷新日志</button>
+          </div>
+        </div>
+        <section class="log-viewer-layout">
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3>日志文件</h3>
+                <p class="muted">仅显示 .log 和轮转 .log.N 文件。</p>
+              </div>
+              <span id="logs-count" class="badge primary-soft">0 files</span>
+            </div>
+            <div id="logs-list" class="log-file-list"></div>
+          </div>
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3 id="logs-selected-title">未选择日志</h3>
+                <p id="logs-selected-meta" class="muted">选择左侧日志文件查看尾部内容。</p>
+              </div>
+              <span id="logs-truncated" class="badge">-</span>
+            </div>
+            <pre id="logs-content" class="log-content">暂无日志内容。</pre>
+          </div>
+        </section>
+      </section>
+
+      <section id="page-projects" class="page" data-page="projects" hidden>
+        <div class="page-header">
+          <div>
+            <h2>项目</h2>
+            <p class="muted">选择任务所属项目；worker 会使用项目 repo path 作为执行目录。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>项目配置</h3>
+              <p class="muted">管理当前项目和执行目录。</p>
+            </div>
+            <label>当前项目
+              <select id="project-select"></select>
+            </label>
+          </div>
+          <div id="project-config" class="config-grid"></div>
+          <div id="project-resource-locks" class="stack"></div>
+          <form id="project-form" class="stack">
+            <label>项目名称
+              <input id="project-name" maxlength="200" required
+                placeholder="例如：prj_task_manager">
+            </label>
+            <label>Repo Path
+              <input id="project-repo-path" required placeholder="例如：D:/work/prj_task_manager">
+            </label>
+            <label>描述
+              <input id="project-description" placeholder="项目说明（可选）">
+            </label>
+            <label>默认分支
+              <input id="project-default-branch" maxlength="100" value="main" required>
+            </label>
+            <button type="submit">创建项目</button>
+          </form>
+        </section>
+      </section>
+
+      <section id="page-project-agent" class="page" data-page="project-agent" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Project Agent</h2>
+            <p class="muted">长期运行的项目监督者；默认 assisted mode，只创建 backlog proposal，不自动执行高风险任务。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <button id="project-agent-create-button" type="button">创建/获取 Agent</button>
+            <button id="project-agent-start-button" type="button" class="secondary">确保 Supervisor 运行</button>
+            <button id="project-agent-wake-button" type="button" class="secondary">Wake Now</button>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Assisted ProjectAgentWorkflow</h3>
+              <p class="muted">proposal-first；只有明确允许的低风险 backlog 才会调度有限 TaskWorkflow。</p>
+            </div>
+            <span id="project-agent-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div id="project-agent-config" class="config-grid"></div>
+          <form id="project-agent-wakeup-form" class="row">
+            <label>Supervisor wake interval
+              <input id="project-agent-wakeup-seconds" type="number" min="60" max="86400" step="60" placeholder="900">
+            </label>
+            <button type="submit" class="secondary">保存间隔</button>
+          </form>
+          <div class="row">
+            <button id="project-agent-enable-button" type="button" class="secondary">Enable</button>
+            <button id="project-agent-disable-button" type="button" class="secondary">Disable</button>
+          </div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>最近运行</h3>
+            <span class="badge primary-soft">project_agent_runs</span>
+          </div>
+          <div id="project-agent-runs" class="artifact-list"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>项目状态 / Memory</h3>
+            <span class="badge primary-soft">project_state</span>
+          </div>
+          <div id="project-agent-state" class="artifact-list"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <h3>Backlog Proposals</h3>
+            <span class="badge primary-soft">assisted mode proposals</span>
+          </div>
+          <div id="project-agent-backlog" class="artifact-list"></div>
+        </section>
+      </section>
+
+      <section id="page-workflows" class="page" data-page="workflows" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 列表</h2>
+            <p class="muted">浏览 Workflow definitions；从列表进入查看、编辑或复制。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Workflow Definitions</h3>
+              <p class="muted">列表页只负责选择入口和复制，不再混合详情与编辑器。</p>
+            </div>
+            <span id="workflow-count" class="badge primary-soft">0 workflows</span>
+          </div>
+          <div class="row workflow-filter-bar">
+            <label>Search
+              <input id="workflow-search" placeholder="搜索名称、ID、描述或分类">
+            </label>
+            <label>Category
+              <select id="workflow-category-filter">
+                <option value="">全部分类</option>
+              </select>
+            </label>
+            <label>Pinned
+              <select id="workflow-pinned-filter">
+                <option value="all">全部</option>
+                <option value="pinned">仅置顶</option>
+                <option value="unpinned">未置顶</option>
+              </select>
+            </label>
+          </div>
+          <div id="workflow-list" class="workflow-definition-list">
+            <p class="muted">正在加载 workflow definitions...</p>
+          </div>
+        </section>
+      </section>
+
+      <dialog id="workflow-group-dialog" class="modal">
+        <form id="workflow-group-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>管理工作流分组</h3>
+              <p id="workflow-group-title" class="muted">选择 Workflow 后设置分组。</p>
+            </div>
+            <button id="close-workflow-group-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>分组名称
+            <input id="workflow-group-category" list="workflow-group-category-options"
+              maxlength="100" placeholder="例如：engineering、release、automation">
+          </label>
+          <datalist id="workflow-group-category-options"></datalist>
+          <p class="muted">分组用于 Workflow 列表筛选和整理；留空会保存为 default。</p>
+          <div id="workflow-group-result" class="muted"></div>
+          <div class="row">
+            <button id="cancel-workflow-group-dialog" class="secondary" type="button">取消</button>
+            <button id="save-workflow-group-button" type="submit">保存分组</button>
+          </div>
+        </form>
+      </dialog>
+
+      <section id="page-workflow-view" class="page" data-page="workflow-view" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 查看</h2>
+            <p class="muted">只读查看选中 workflow 的版本、节点和 YAML。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <a class="nav-link" data-route="workflows" href="#/workflows">返回列表</a>
+            <button id="workflow-view-edit-button" type="button" class="secondary">编辑</button>
+          </div>
+        </div>
+        <section id="workflow-detail" class="panel stack">
+          <p class="muted">请先从 Workflow 列表选择一项查看。</p>
+        </section>
+      </section>
+
+      <section id="page-workflow-edit" class="page" data-page="workflow-edit" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Workflow 编辑</h2>
+            <p class="muted">编辑草稿、可视化 DAG、校验并发布。</p>
+          </div>
+          <div class="workflow-definition-actions">
+            <a class="nav-link" data-route="workflows" href="#/workflows">返回列表</a>
+            <button id="workflow-edit-view-button" type="button" class="secondary">查看</button>
+          </div>
+        </div>
+        <section id="workflow-panel" class="panel stack">
+          <div class="row">
+            <div id="workflow-edit-summary">
+              <h3>Workflow Draft</h3>
+              <p class="muted">选择 workflow 后加载当前草稿或 active/version JSON。</p>
+            </div>
+            <label>当前 Workflow
+              <select id="workflow-select"></select>
+            </label>
+          </div>
+          <form id="workflow-draft-form" class="stack workflow-editor">
+            <section id="workflow-phases-panel" class="node-config-editor stack" aria-label="Workflow 阶段配置">
+              <div class="row">
+                <div>
+                  <h3>Workflow 阶段配置</h3>
+                  <p class="muted">
+                    编辑 spec.phases，并在节点配置面板中把节点分配到阶段。阶段用于配置与展示，不改变 needs 执行顺序。
+                  </p>
+                </div>
+                <span id="workflow-phases-status" class="badge primary-soft">phases</span>
+              </div>
+              <div id="workflow-phases-errors" class="node-config-error"></div>
+              <div id="workflow-phases-list" class="workflow-phase-list"></div>
+              <button id="workflow-add-phase-button" type="button" class="secondary">添加阶段</button>
+            </section>
+            <section class="workflow-dag-editor" aria-label="Workflow DAG 编辑器">
+              <aside class="workflow-dag-library stack" aria-label="Builtin 节点库">
+                <div>
+                  <h3>Builtin 节点库</h3>
+                  <p class="muted">拖拽节点到画布，或点击 Add 创建 workflow 节点。</p>
+                </div>
+                <label>过滤 builtin
+                  <input id="workflow-node-library-filter" placeholder="按 key、title、stage 过滤">
+                </label>
+                <div id="workflow-node-library" class="workflow-node-library"></div>
+              </aside>
+              <section class="workflow-dag-canvas-panel stack" aria-label="DAG 画布">
+                <div class="row">
+                  <div>
+                    <h3>Visual DAG</h3>
+                    <p class="muted">
+                      连线会保存为目标节点的 needs 数组；Validate/Publish 仍由后端校验。
+                    </p>
+                  </div>
+                  <span id="workflow-dag-status" class="badge primary-soft">DAG</span>
+                </div>
+                <div id="workflow-dag-message" class="muted"></div>
+                <div id="workflow-dag-canvas" class="workflow-dag-canvas">
+                  <svg id="workflow-dag-edges" aria-hidden="true"></svg>
+                  <div id="workflow-dag-nodes" class="workflow-dag-nodes"></div>
+                </div>
+              </section>
+              <aside class="workflow-dag-inspector node-config-editor stack"
+                aria-label="节点配置表单">
+                <div class="row">
+                  <div>
+                    <h3>节点配置面板</h3>
+                    <p class="muted">
+                      选择节点、替换 builtin，并根据 config_schema 编辑 node.with。
+                    </p>
+                  </div>
+                  <span id="workflow-node-form-status" class="badge primary-soft">schema form</span>
+                </div>
+                <div id="workflow-node-dag-inspector" class="config-grid"></div>
+                <div class="detail-grid">
+                  <label>Workflow 节点
+                    <select id="workflow-node-select"></select>
+                  </label>
+                  <label>Builtin
+                    <select id="workflow-node-builtin-select"></select>
+                  </label>
+                </div>
+                <div id="workflow-node-config-form" class="node-config-form"></div>
+              </aside>
+            </section>
+            <section id="workflow-permissions-editor" class="node-config-editor stack"
+              aria-label="Workflow 权限设置">
+              <div class="row">
+                <div>
+                  <h3>Workflow 权限设置</h3>
+                  <p class="muted">
+                    编辑 spec.permissions，用于 Validate/Publish 和运行时权限检查。
+                  </p>
+                </div>
+                <span id="workflow-permissions-status" class="badge primary-soft">permissions</span>
+              </div>
+              <div id="workflow-permissions-form" class="node-config-form"></div>
+              <div id="workflow-permissions-errors" class="node-config-error"></div>
+            </section>
+            <details class="workflow-json-details" open>
+              <summary>Workflow Draft YAML/JSON</summary>
+              <label>Workflow Draft YAML/JSON
+                <textarea id="workflow-draft-text"
+                  placeholder="选择 workflow 后会加载当前草稿或 active 版本 YAML"></textarea>
+              </label>
+            </details>
+            <div class="row">
+              <button id="save-draft-button" type="submit">保存 Draft</button>
+              <button id="validate-draft-button" type="button" class="secondary">Validate</button>
+              <button id="publish-draft-button" type="button" class="secondary">Publish</button>
+            </div>
+            <div id="workflow-draft-result" class="validation-result"></div>
+          </form>
+        </section>
+      </section>
+
+      <section id="page-builtins" class="page" data-page="builtins" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Builtins</h2>
+            <p class="muted">查看平台内置节点、能力权限、产物类型和配置 schema。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Builtin Nodes</h3>
+              <p class="muted">此页面只读取节点目录元数据，不执行任务或访问项目仓库。</p>
+            </div>
+            <span id="builtins-count" class="badge primary-soft">0 nodes</span>
+          </div>
+          <div id="builtins-list" class="workflow-definition-list"></div>
+        </section>
+      </section>
+
+      <section id="page-builtin-detail" class="page" data-page="builtin-detail" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Builtin 详情</h2>
+            <p class="muted">查看选中 builtin 节点的完整元数据、能力权限和配置 schema。</p>
+          </div>
+          <a class="nav-link" data-route="builtins" href="#/builtins">返回 Builtins 列表</a>
+        </div>
+        <section id="builtin-detail" class="panel stack">
+          <p class="muted">请先从 Builtins 列表选择一项查看。</p>
+        </section>
+      </section>
+
+      <section id="page-backends" class="page" data-page="backends" hidden>
+        <div class="page-header">
+          <div>
+            <h2>BACKEND</h2>
+            <p class="muted">
+              查看可用 Agent Backend、权限能力、配置 schema 和 Workflow YAML 示例。
+            </p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Agent Backends</h3>
+              <p class="muted">
+                此页面是只读 backend 目录；实际 backend 仍由 workflow 节点配置选择。
+              </p>
+            </div>
+            <span id="backends-count" class="badge primary-soft">0 backends</span>
+          </div>
+          <div id="backends-list" class="workflow-node-list"></div>
+        </section>
+      </section>
+
+      <section id="page-backend-profiles" class="page" data-page="backend-profiles" hidden>
+        <div class="page-header">
+          <div>
+            <h2>Backend 配置</h2>
+            <p class="muted">编辑本机 Agent CLI profiles，让 workflow 只引用 profile 名称而不是完整路径。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Runtime Limits</h3>
+              <p class="muted">
+                配置 Claude / Agent backend 默认执行时长、Temporal task graph activity 超时，以及 Task execution 并发限制。
+              </p>
+            </div>
+            <span id="runtime-limits-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="runtime-limits-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">覆盖优先级</small>
+              <code>node &gt; workflow defaults &gt; profile &gt; global</code>
+            </div>
+          </div>
+          <div class="form-grid two-columns">
+            <label>默认 Claude 执行超时（秒）
+              <input id="runtime-limit-agent-backend-timeout" type="number" min="1" max="3600" step="1">
+            </label>
+            <label>任务图执行超时（秒）
+              <input id="runtime-limit-task-graph-timeout" type="number" min="1" max="3600" step="1">
+            </label>
+            <label>每项目运行中 Task 数
+              <input id="runtime-limit-max-running-tasks-per-project" type="number" min="1" max="100" step="1">
+            </label>
+            <label>每 WorkItem 运行中 Task 数
+              <input id="runtime-limit-max-running-tasks-per-work-item" type="number" min="1" max="100" step="1">
+            </label>
+            <label>每项目代码 Task 执行并发数
+              <input id="runtime-limit-max-code-tasks-per-project" type="number" min="1" max="20" step="1">
+            </label>
+            <label>每项目文档/测试 Task 执行并发数
+              <input id="runtime-limit-max-doc-test-tasks-per-project" type="number" min="1" max="50" step="1">
+            </label>
+          </div>
+          <div class="section-divider"></div>
+          <div class="stack">
+            <div>
+              <h4>任务自动执行</h4>
+              <p class="muted">
+                由后台 reconciler / worker 自动启动符合条件的已物化 WorkItem 任务；普通 CREATED 任务不会被全局自动启动。
+              </p>
+            </div>
+            <div class="form-grid two-columns">
+              <label class="checkbox-label">
+                <input id="runtime-limit-auto-execution-enabled" type="checkbox">
+                <span>启用后台任务自动执行</span>
+              </label>
+              <label>自动执行 scope
+                <select id="runtime-limit-auto-execution-scope">
+                  <option value="materialized_work_items">materialized_work_items</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <p class="muted">
+            节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
+            timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
+            通常应大于最长 Claude 执行超时加 graph overhead。Task execution 并发限制只控制已物化 Task 的启动/运行容量，
+            不限制 WorkItem 创建、规划或物化；请求里的 maxParallel 仅临时收紧本次 ready Task 启动批次。
+          </p>
+          <div class="row">
+            <button id="save-runtime-limits-button" type="button">保存 Runtime Limits</button>
+            <button id="reload-runtime-limits-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="runtime-limits-result" class="validation-result"></div>
+        </section>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Local CLI Backend Profiles</h3>
+              <p class="muted">
+                此配置文件属于本机信任边界；修改 profile 会影响所有通过该 profile 授权的 workflow 实际执行命令。
+              </p>
+            </div>
+            <span id="backend-profiles-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="backend-profiles-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">Workflow 示例</small>
+              <code>backend: { type: local_cli, profile: claude_code }</code>
+            </div>
+          </div>
+          <label class="workflow-editor">Profiles YAML
+            <textarea id="backend-profiles-text" placeholder="正在加载 backend profiles..."></textarea>
+          </label>
+          <div class="row">
+            <button id="save-backend-profiles-button" type="button">保存配置</button>
+            <button id="validate-backend-profiles-button" type="button" class="secondary">Validate</button>
+            <button id="reload-backend-profiles-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="backend-profiles-result" class="validation-result"></div>
+        </section>
+      </section>
+
+      <section id="page-human-gate-policy" class="page" data-page="human-gate-policy" hidden>
+        <div class="page-header">
+          <div>
+            <h2>WorkItem Human Gate 策略</h2>
+            <p class="muted">WorkItem Human Gate Policy：统一控制 WorkItem planning 与运行时 Task workflow Human Gate。</p>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>Unified Human Gate Policy</h3>
+              <p class="muted">
+                配置 WorkItem planning 与 Task workflow Human Gates 的全局模式。配置会写入当前项目的 human_gate_policy.yaml。
+              </p>
+            </div>
+            <span id="human-gate-policy-status" class="badge primary-soft">未加载</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item">
+              <small class="muted">配置文件路径</small>
+              <div id="human-gate-policy-path">-</div>
+            </div>
+            <div class="detail-item">
+              <small class="muted">作用范围</small>
+              <code>WorkItem planning + Task workflow gates</code>
+              <p class="muted">WorkItem planning gates only 可通过策略模式控制。</p>
+            </div>
+          </div>
+          <label>Planning Human Gate 模式
+            <select id="planning-human-gate-mode">
+              <option value="policy_based">policy_based — 按风险策略判断</option>
+              <option value="always_skip">always_skip — 全局跳过 planning Human Gates</option>
+              <option value="always_require">always_require — 所有 Plan 都需要 planning Human Gates</option>
+            </select>
+          </label>
+          <label>Task Workflow Human Gate 默认模式
+            <select id="task-workflow-human-gate-mode">
+              <option value="policy_based">policy_based — 按 gate type / 风险策略判断</option>
+              <option value="always_skip">always_skip — 自动通过 Task workflow Human Gates</option>
+              <option value="always_require">always_require — 所有 Task workflow Human Gates 都需要人工审批</option>
+            </select>
+          </label>
+          <label>自动决策人
+            <input id="task-workflow-auto-decided-by" type="text" placeholder="human_gate_policy" />
+          </label>
+          <label>自动决策原因
+            <input id="task-workflow-auto-decision-reason" type="text" placeholder="Skipped by Human Gate policy." />
+          </label>
+          <label>Gate type overrides（JSON）
+            <textarea id="task-workflow-gate-types" rows="5" placeholder='{"diff_review":"always_require"}'></textarea>
+          </label>
+          <div class="row">
+            <button id="save-human-gate-policy-button" type="button">保存 Human Gate 策略</button>
+            <button id="reload-human-gate-policy-button" type="button" class="secondary">Reload</button>
+          </div>
+          <div id="human-gate-policy-result" class="validation-result"></div>
+        </section>
+      </section>
+
+      <section id="page-tasks" class="page" data-page="tasks" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务</h2>
+            <p class="muted">按状态分组展示任务；点击卡片进入独立详情页。</p>
+          </div>
+          <div class="stack">
+            <label>当前项目
+              <select id="task-project-select"></select>
+            </label>
+            <span id="last-refresh" class="muted">尚未刷新</span>
+            <span id="task-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <div class="task-page-layout">
+          <section class="panel">
+            <div class="row">
+              <div>
+                <h3>任务看板</h3>
+                <p class="muted">按项目和状态筛选任务。</p>
+              </div>
+              <div class="row">
+                <a class="nav-link" data-route="task-templates" href="#/task-templates">管理模板</a>
+                <button id="open-task-template-quick-dialog" type="button" class="secondary">按模板快速创建</button>
+                <button id="open-task-create-dialog" type="button">创建任务</button>
+              </div>
+            </div>
+            <div id="task-view-toggle" class="task-view-toggle"></div>
+            <div class="task-filter-row">
+              <div id="status-filter" class="status-filter"></div>
+              <label>WorkItem
+                <select id="task-work-item-filter"></select>
+              </label>
+            </div>
+            <div id="task-batch-bar" class="task-batch-bar">
+              <span id="task-batch-selection-label" class="muted">已选择 0 个 CREATED 任务</span>
+              <div class="task-batch-actions">
+                <button id="select-visible-created-tasks" type="button" class="secondary">选择当前可见 CREATED</button>
+                <button id="select-current-work-item-dag-tasks" type="button" class="secondary" disabled>选择当前 WorkItem DAG CREATED</button>
+                <button id="batch-start-selected-tasks" type="button" disabled>启动所选</button>
+                <button id="batch-start-selected-tasks-as-dag" type="button" class="secondary" disabled>按 DAG 启动所选</button>
+                <button id="batch-delete-selected-tasks" type="button" class="secondary danger" disabled>删除所选</button>
+                <button id="clear-selected-tasks" type="button" class="secondary" disabled>清空选择</button>
+              </div>
+            </div>
+            <div id="task-board" class="task-board"></div>
+          </section>
+        </div>
+      </section>
+
+      <section id="page-work-items" class="page" data-page="work-items" hidden>
+        <div class="page-header">
+          <div>
+            <h2>WorkItems</h2>
+            <p class="muted">默认查看需求级工作单元列表，点进 WorkItem 后处理详情。</p>
+          </div>
+          <div class="work-item-page-actions">
+            <label>当前项目
+              <select id="work-item-project-select"></select>
+            </label>
+            <span id="work-item-project-scope" class="badge primary-soft">未选择项目</span>
+            <button id="refresh-work-items-button" type="button" class="secondary">刷新</button>
+            <button id="open-work-item-create-dialog" type="button">创建 WorkItem</button>
+          </div>
+        </div>
+        <div id="work-item-list-view" class="work-item-page-view work-item-list-view">
+          <section class="panel stack">
+            <div>
+              <span class="work-item-module-kicker">Project health</span>
+              <h3>工作总览</h3>
+              <p class="muted">查看当前项目的 WorkItem 完成、执行和阻塞分布。</p>
+            </div>
+            <div id="work-item-summary" class="summary-grid"></div>
+          </section>
+          <section class="panel stack work-item-list-panel">
+            <div>
+              <span class="work-item-module-kicker">WorkItem list</span>
+              <h3>WorkItems 列表</h3>
+              <p class="muted">用搜索、状态和 Plan 筛选定位需求级工作单元；点击行进入详情页。</p>
+            </div>
+            <div class="work-item-toolbar">
+              <label>搜索
+                <input id="work-item-search" placeholder="搜索标题、描述、ID 或状态">
+              </label>
+              <label>WorkItem 状态
+                <select id="work-item-status-filter"></select>
+              </label>
+              <label>Plan
+                <select id="work-item-plan-filter">
+                  <option value="ALL">全部</option>
+                  <option value="WITH_PLAN">已生成 Plan</option>
+                  <option value="NO_PLAN">未生成 Plan</option>
+                </select>
+              </label>
+              <button id="clear-work-item-filters" class="secondary" type="button">清空筛选</button>
+            </div>
+            <div id="work-item-filter-summary" class="work-item-filter-summary"></div>
+            <div id="work-item-list" class="workflow-definition-list"></div>
+          </section>
+        </div>
+        <div id="work-item-detail-view" class="work-item-page-view work-item-detail-view" hidden>
+          <div class="work-item-detail-toolbar">
+            <a class="secondary-link" href="#/work-items">← 返回 WorkItems 列表</a>
+            <span class="muted">详情页会按子视图加载 Overview、Pipeline、Plan、执行包、物化任务和诊断信息。</span>
+          </div>
+          <div class="panel stack work-item-detail-shell work-item-detail-panel">
+            <div id="work-item-detail-header" class="work-item-module">
+              <div class="work-item-module-header">
+                <div>
+                  <span class="work-item-module-kicker">Workspace</span>
+                  <h3>选中项工作区</h3>
+                  <p class="muted">请选择 WorkItem 后进入 Overview、Pipeline、Plan、执行包、物化任务或诊断视图。</p>
+                </div>
+              </div>
+            </div>
+            <nav id="work-item-subnav" class="work-item-subnav" aria-label="WorkItem subviews"></nav>
+            <div id="work-item-view-overview" class="work-item-subview">
+              <div id="work-item-overview" class="work-item-module">
+                <div class="work-item-module-header">
+                  <div>
+                    <span class="work-item-module-kicker">Overview</span>
+                    <h3>Overview / 当前状态</h3>
+                    <p class="muted">请从左侧选择 WorkItem。</p>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div id="work-item-view-pipeline" class="work-item-subview" hidden>
+              <div id="work-item-actions"></div>
+              <div id="work-item-plan-approvals"></div>
+            </div>
+            <div id="work-item-view-plan" class="work-item-subview" hidden>
+              <div id="work-item-plan-detail"></div>
+            </div>
+            <div id="work-item-view-packages" class="work-item-subview" hidden>
+              <div id="work-item-packages"></div>
+            </div>
+            <div id="work-item-view-tasks" class="work-item-subview" hidden>
+              <div id="work-item-materialization-preview"></div>
+              <div id="work-item-materialized-tasks"></div>
+            </div>
+            <div id="work-item-view-integration" class="work-item-subview" hidden>
+              <div id="work-item-integration"></div>
+            </div>
+            <div id="work-item-view-diagnostics" class="work-item-subview" hidden>
+              <section class="work-item-module work-item-module--soft">
+                <div class="work-item-module-header">
+                  <div>
+                    <span class="work-item-module-kicker">Diagnostics</span>
+                    <h3>诊断信息</h3>
+                    <p class="muted">按需展开查看 Plan 结构、执行映射和交付报告原始信息。</p>
+                  </div>
+                </div>
+                <details open>
+                  <summary>Plan Structure</summary>
+                  <div id="work-item-plan-structure" class="artifact-list"></div>
+                </details>
+                <details>
+                  <summary>Execution Map</summary>
+                  <div id="work-item-execution-map" class="artifact-list"></div>
+                </details>
+                <details>
+                  <summary>Delivery Report</summary>
+                  <div id="work-item-delivery-report"></div>
+                </details>
+              </section>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <dialog id="work-item-create-dialog" class="modal">
+        <form id="work-item-create-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>创建 WorkItem</h3>
+              <p class="muted">为当前项目登记新的需求级工作单元。</p>
+            </div>
+            <button id="close-work-item-create-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>需求标题
+            <input id="work-item-title" maxlength="200" required placeholder="例如：实现需求拆分计划入口">
+          </label>
+          <label>需求描述
+            <textarea id="work-item-description" placeholder="补充背景、验收标准或约束（可选）"></textarea>
+          </label>
+          <div class="row">
+            <button id="cancel-work-item-create-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">创建 WorkItem</button>
+          </div>
+        </form>
+      </dialog>
+
+      <section id="page-task-templates" class="page" data-page="task-templates" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务模板</h2>
+            <p class="muted">配置任务所属项目和 Workflow，供用户或外部系统只传任务说明创建任务。</p>
+          </div>
+          <div class="stack">
+            <label>当前项目
+              <select id="task-template-project-select"></select>
+            </label>
+            <span id="task-template-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <section class="grid">
+          <div class="panel stack">
+            <div class="row">
+              <div>
+                <h3>模板列表</h3>
+                <p class="muted">禁用模板不会被快速创建使用。</p>
+              </div>
+              <button id="refresh-task-templates-button" type="button" class="secondary">刷新模板</button>
+            </div>
+            <div id="task-template-list" class="artifact-list"></div>
+          </div>
+          <form id="task-template-form" class="panel stack">
+            <div class="row">
+              <div>
+                <h3 id="task-template-form-title">创建模板</h3>
+                <p class="muted">模板保存时会校验引用的 Workflow。</p>
+              </div>
+              <button id="reset-task-template-form" type="button" class="secondary">新建</button>
+            </div>
+            <label>模板名称
+              <input id="task-template-name" maxlength="200" required placeholder="例如：需求交付流程">
+            </label>
+            <label>模板描述
+              <input id="task-template-description" placeholder="模板用途（可选）">
+            </label>
+            <label>标题模板
+              <input id="task-template-title-template" maxlength="500" value="{description_first_line}">
+            </label>
+            <label class="auto-refresh">
+              <input id="task-template-enabled" type="checkbox" checked>
+              启用模板
+            </label>
+            <label>执行模式
+              <select id="task-template-execution-mode">
+                <option value="single">单 Workflow</option>
+                <option value="pipeline">Human Gate Pipeline</option>
+              </select>
+            </label>
+            <div id="task-template-single-workflow-fields">
+              <label>Workflow
+                <select id="task-template-workflow-select"></select>
+              </label>
+            </div>
+            <div id="task-template-pipeline-workflow-fields" class="stack" hidden>
+              <p class="muted">三段式模板会按 Stage 1 → Stage 2 → Stage 3 顺序串联执行。</p>
+              <label>Stage 1 Workflow
+                <select id="task-template-pipeline-workflow-a-select" data-task-template-pipeline-stage="1"></select>
+              </label>
+              <label>Stage 2 Workflow
+                <select id="task-template-pipeline-workflow-b-select" data-task-template-pipeline-stage="2"></select>
+              </label>
+              <label>Stage 3 Workflow
+                <select id="task-template-pipeline-workflow-c-select" data-task-template-pipeline-stage="3"></select>
+              </label>
+            </div>
+            <div class="row">
+              <button id="delete-task-template-button" type="button" class="secondary" disabled>删除模板</button>
+              <button type="submit">保存模板</button>
+            </div>
+          </form>
+        </section>
+      </section>
+
+      <section id="page-human-participation" class="page" data-page="human-participation" hidden>
+        <div class="page-header">
+          <div>
+            <h2>人工参与</h2>
+            <p class="muted">集中查看当前项目需要人工处理的任务，以及已经处理过的 human gate 历史。</p>
+          </div>
+          <div class="stack">
+            <span id="human-participation-last-refresh" class="muted">尚未刷新</span>
+            <span id="human-participation-project-scope" class="badge primary-soft">未选择项目</span>
+          </div>
+        </div>
+        <section class="panel stack">
+          <div class="row">
+            <div>
+              <h3>人工参与任务</h3>
+              <p class="muted">待处理项排在前面；已确认、要求修改、拒绝和过期记录也会保留在这里。</p>
+            </div>
+            <button id="human-participation-refresh-button" type="button" class="secondary">刷新人工参与</button>
+          </div>
+          <div id="human-participation-summary" class="summary-grid"></div>
+          <div class="row workflow-filter-bar">
+            <label>处理状态
+              <select id="human-participation-filter">
+                <option value="ALL">全部</option>
+                <option value="PENDING">待处理</option>
+                <option value="HANDLED">已处理</option>
+              </select>
+            </label>
+            <label>审批结果
+              <select id="human-participation-status-filter">
+                <option value="ALL">全部</option>
+                <option value="PENDING">PENDING</option>
+                <option value="APPROVED">APPROVED</option>
+                <option value="CHANGES_REQUESTED">CHANGES_REQUESTED</option>
+                <option value="REJECTED">REJECTED</option>
+                <option value="EXPIRED">EXPIRED</option>
+              </select>
+            </label>
+            <label>Search
+              <input id="human-participation-search" placeholder="搜索任务标题、ID、gate type 或原因">
+            </label>
+          </div>
+          <div id="human-participation-list" class="artifact-list human-gate-list"></div>
+        </section>
+      </section>
+
+      <dialog id="task-template-quick-dialog" class="modal">
+        <form id="task-template-quick-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>模板快速创建</h3>
+              <p class="muted">选择任务模板，只填写任务说明即可创建并启动流程。</p>
+            </div>
+            <button id="close-task-template-quick-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>任务模板
+            <select id="task-template-quick-select"></select>
+          </label>
+          <label>任务说明
+            <textarea id="task-template-quick-description" required
+              placeholder="描述这次任务需要完成什么；系统会从说明生成任务标题"></textarea>
+          </label>
+          <div class="row">
+            <span id="task-template-quick-hint" class="muted">未加载模板</span>
+            <button id="cancel-task-template-quick-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">按模板创建并启动</button>
+          </div>
+        </form>
+      </dialog>
+
+      <dialog id="task-create-dialog" class="modal">
+        <form id="task-form" class="stack">
+          <div class="row">
+            <div>
+              <h3>创建任务</h3>
+              <p class="muted">为当前项目创建一个任务。</p>
+            </div>
+            <button id="close-task-create-dialog" class="secondary" type="button">关闭</button>
+          </div>
+          <label>标题
+            <input id="task-title" maxlength="200" required placeholder="例如：整理需求">
+          </label>
+          <label>描述
+            <textarea id="task-description" required
+              placeholder="描述这次长任务需要完成什么"></textarea>
+          </label>
+          <label>执行模式
+            <select id="task-execution-mode">
+              <option value="single">单 Workflow</option>
+              <option value="pipeline">Human Gate Pipeline</option>
+            </select>
+          </label>
+          <div id="task-single-workflow-fields">
+            <label>Workflow
+              <select id="task-workflow-select"></select>
+            </label>
+          </div>
+          <div id="task-pipeline-workflow-fields" class="stack" hidden>
+            <p class="muted">三段式配置会按 Stage 1 → Stage 2 → Stage 3 顺序串联执行三个独立 Workflow。</p>
+            <label>Stage 1 Workflow
+              <select id="task-pipeline-workflow-a-select" data-task-pipeline-stage="1"></select>
+            </label>
+            <label>Stage 2 Workflow
+              <select id="task-pipeline-workflow-b-select" data-task-pipeline-stage="2"></select>
+            </label>
+            <label>Stage 3 Workflow
+              <select id="task-pipeline-workflow-c-select" data-task-pipeline-stage="3"></select>
+            </label>
+          </div>
+          <label class="checkbox-label">
+            <input id="task-auto-start" type="checkbox">
+            <span>创建后自动启动</span>
+          </label>
+          <p class="muted">自动启动会在创建成功后立即进入执行流程；并行数仅适用于 WorkItem 物化后的批量执行。</p>
+          <div class="row">
+            <button id="cancel-task-create-dialog" class="secondary" type="button">取消</button>
+            <button type="submit">创建任务</button>
+          </div>
+        </form>
+      </dialog>
+
+      <section id="page-task-detail" class="page" data-page="task-detail" hidden>
+        <div class="page-header">
+          <div>
+            <h2>任务详情</h2>
+            <p class="muted">独立查看执行图、事件时间线、步骤产物和启动状态。</p>
+          </div>
+          <a class="nav-link" data-route="tasks" href="#/tasks">返回任务看板</a>
+        </div>
+        <section id="task-detail" class="panel">
+          <h2>任务详情</h2>
+          <p class="muted">请先在任务页选择或创建一个任务。</p>
+        </section>
+      </section>
+
+      <section id="page-task-delivery-report" class="page" data-page="task-delivery-report" hidden>
+        <div class="page-header">
+          <div>
+            <h2>交付报告</h2>
+            <p class="muted">单独加载 DELIVERY_REPORT，避免在任务详情页渲染大型内容。</p>
+          </div>
+          <a id="delivery-report-back-link" class="nav-link" href="#/tasks">返回任务详情</a>
+        </div>
+        <section class="panel stack">
+          <div id="delivery-report-summary">
+            <h2>交付报告</h2>
+            <p class="muted">请先从任务详情页打开交付报告。</p>
+          </div>
+          <details>
+            <summary>Raw delivery report JSON</summary>
+            <pre id="delivery-report-raw" class="log-content"></pre>
+          </details>
+        </section>
+      </section>
+    </main>
+  </div>
+  <script src="/static/ui/app.js"></script>
+</body>
+</html>

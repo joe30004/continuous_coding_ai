@@ -35,8 +35,9 @@ from app.db.repository import (
     WORK_ITEM_PLAN_EXECUTION_STATUS_PARTIAL_FAILED,
     TaskRepository,
 )
-from app.services.execution_run_continuation import refresh_service_scheduler_execution_run_terminal_state
-
+from app.services.execution_run_continuation import (
+    refresh_service_scheduler_execution_run_terminal_state,
+)
 
 _FAILED_TASK_STATUSES = {
     TASK_STATUS_FAILED,

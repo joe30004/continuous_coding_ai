@@ -1,0 +1,19 @@
+# Re-export focused Phase 05 tests from the legacy broad API suite.
+from test_api_tasks import (
+    test_project_work_item_plan_execution_detail_and_continue as test_project_work_item_plan_execution_detail_and_continue,
+)
+from test_api_tasks import (
+    test_project_work_item_plan_execution_run_bulk_start_records_selected_intent as test_project_work_item_plan_execution_run_bulk_start_records_selected_intent,
+)
+from test_api_tasks import (
+    test_project_work_item_plan_start_ready_human_gate_pending_blocks as test_project_work_item_plan_start_ready_human_gate_pending_blocks,
+)
+from test_api_tasks import (
+    test_project_work_item_plan_start_ready_requires_materialized_plan as test_project_work_item_plan_start_ready_requires_materialized_plan,
+)
+from test_api_tasks import (
+    test_project_work_item_task_retry_resets_and_starts_failed_materialized_task as test_project_work_item_task_retry_resets_and_starts_failed_materialized_task,
+)
+from test_api_tasks import (
+    test_service_scheduler_execution_cancel_stops_future_auto_start_without_temporal_cancel as test_service_scheduler_execution_cancel_stops_future_auto_start_without_temporal_cancel,
+)

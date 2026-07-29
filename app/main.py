@@ -1,5 +1,8 @@
+from pathlib import Path
+
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes import router
 from app.config import get_settings
@@ -22,6 +25,8 @@ def create_app() -> FastAPI:
         raise
     app = FastAPI(title="Long-running Task Manager", version="0.1.0")
     log_event(logger, "api.app.created", title="Long-running Task Manager", version="0.1.0")
+    static_dir = Path(__file__).resolve().parent / "static"
+    app.mount("/static", StaticFiles(directory=static_dir), name="static")
 
     @app.get("/", response_class=HTMLResponse)
     async def hello_world() -> str:
