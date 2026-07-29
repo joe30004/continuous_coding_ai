@@ -79,6 +79,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:agent_implement" in registry.keys()
     assert "builtin:agent_implement_cli" in registry.keys()
     assert "builtin:requirement_breakdown" in registry.keys()
+    assert "builtin:agent_explore" in registry.keys()
     assert "builtin:agent_implement_in_worktree" in registry.keys()
     assert "builtin:diff_summary" in registry.keys()
     assert "builtin:diff_review_package" in registry.keys()
@@ -400,6 +401,24 @@ def test_agent_implement_preview_workflow_validates_against_builtin_registry():
             "integration_merge",
             [
                 ("arbiter", "builtin:integration_arbiter", []),
+            ],
+        ),
+        (
+            "real_agent_execution_v1.yaml",
+            "real_agent_execution",
+            [
+                ("explore", "builtin:agent_explore", []),
+                ("plan", "builtin:agent_plan", ["explore"]),
+                ("create_worktree", "builtin:git_worktree_create", ["plan"]),
+                (
+                    "implement_in_worktree",
+                    "builtin:agent_implement_in_worktree",
+                    ["create_worktree"],
+                ),
+                ("repair_or_gate", "builtin:verification_autofix", ["implement_in_worktree"]),
+                ("review", "builtin:agent_review", ["repair_or_gate"]),
+                ("produce_patch_set", "builtin:patch_set", ["review"]),
+                ("deliver", "builtin:delivery_report", ["produce_patch_set"]),
             ],
         ),
         (

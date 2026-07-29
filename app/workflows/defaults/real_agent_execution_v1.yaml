@@ -1,0 +1,195 @@
+apiVersion: task-manager/v1
+kind: Workflow
+
+metadata:
+  id: real_agent_execution
+  version: 1
+  name: 真实 Agent 执行闭环
+  description: 面向低风险代码任务的真实探索、计划、隔离实现、验证、修复计划、PatchSet 与交付总结闭环。
+  category: engineering
+  pinned: true
+
+spec:
+  entrypoint: explore
+
+  isolation:
+    task_type: code
+    code_modification: true
+    capability_locks: []
+    human_gate_required: false
+
+  defaults:
+    agent_backend:
+      type: local_cli
+      command:
+        - claude
+        - -p
+      timeout_seconds: 600
+
+  phases:
+    - id: explore
+      name: 探索
+      description: 只读分析仓库上下文、影响面和验证建议。
+      order: 1
+    - id: plan
+      name: 计划
+      description: 生成可审查实现计划。
+      order: 2
+    - id: implement
+      name: 实现
+      description: 创建隔离 worktree 并应用 agent patch。
+      order: 3
+    - id: verify
+      name: 验证与修复计划
+      description: 运行验证，失败时生成修复计划并升级人工介入。
+      order: 4
+    - id: deliver
+      name: 交付
+      description: 输出 PatchSet 和交付总结。
+      order: 5
+
+  permissions:
+    llm:
+      allow: true
+    filesystem:
+      read:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+        - "README*"
+        - "pyproject.toml"
+      write:
+        - "app/**"
+        - "src/**"
+        - "tests/**"
+        - "DOCS/**"
+    commands:
+      allow:
+        - argv: ["claude"]
+        - profile: claude_patch
+        - argv: ["git"]
+        - argv: ["python"]
+
+  nodes:
+    - id: explore
+      uses: builtin:agent_explore
+      phase: explore
+      with:
+        instruction: |
+          Explore the repository for this low-risk code task. Identify relevant files, symbols, impact surface, risks, and suggested verification commands.
+          Do not modify files and do not produce a patch.
+        context_artifact_limit: 3
+        model: claude-opus-4-8
+        effort: high
+
+    - id: plan
+      uses: builtin:agent_plan
+      phase: plan
+      needs: [explore]
+      with:
+        instruction: |
+          Create a concise implementation plan using the exploration report and task description.
+          Include files likely touched, execution order, risk level, and verification strategy.
+          Do not produce a patch.
+        context_artifact_limit: 5
+        model: claude-opus-4-8
+        effort: high
+
+    - id: create_worktree
+      uses: builtin:git_worktree_create
+      phase: implement
+      needs: [plan]
+      with:
+        branch_prefix: "agent/{{ project.id }}"
+        base_branch: "{{ project.base_ref }}"
+        worktree_dir: ".task-manager/worktrees"
+        timeout_seconds: 300
+
+    - id: implement_in_worktree
+      uses: builtin:agent_implement_in_worktree
+      phase: implement
+      needs: [create_worktree]
+      with:
+        backend:
+          type: local_cli
+          profile: claude_patch
+          command: null
+          timeout_seconds: 600
+        worktree_path: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Implement this low-risk code task in the isolated worktree using the exploration and implementation plan artifacts:
+
+          {{ task.description }}
+
+          Add or update tests where appropriate. Keep changes within allowed paths and preserve existing behavior outside the task scope.
+        allowed_paths:
+          - "app/**"
+          - "src/**"
+          - "tests/**"
+          - "DOCS/**"
+        model: claude-opus-4-8
+        effort: high
+
+    - id: repair_or_gate
+      uses: builtin:verification_autofix
+      phase: verify
+      needs: [implement_in_worktree]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        timeout_seconds: 600
+        max_fix_attempts: 0
+        display_node: repair_or_gate
+
+    - id: review
+      uses: builtin:agent_review
+      phase: verify
+      needs: [repair_or_gate]
+      with:
+        cwd: "{{ artifacts.create_worktree.worktree_path }}"
+        instruction: |
+          Review the implementation against the task, exploration report, and implementation plan.
+          Check correctness, test coverage, regression risk, and whether the output is safe to package as a PatchSet.
+        model: claude-opus-4-8
+        effort: high
+        include_paths:
+          - "app"
+          - "src"
+          - "tests"
+          - "DOCS"
+
+    - id: produce_patch_set
+      uses: builtin:patch_set
+      phase: deliver
+      needs: [review]
+      with:
+        source_node: implement_in_worktree
+        verify_node: repair_or_gate
+        review_node: review
+        work_package_id: "{{ project.work_package_id }}"
+        plan_id: "{{ project.plan_id }}"
+        spec_freeze_id: "{{ project.spec_freeze_id }}"
+        base_commit: "{{ artifacts.create_worktree.base_commit }}"
+        status: pending
+        risk_level: medium
+        integration_notes: "PatchSet produced by real agent execution workflow; apply only through Integration Arbiter."
+
+    - id: deliver
+      uses: builtin:delivery_report
+      phase: deliver
+      needs: [produce_patch_set]
+      with:
+        input_artifacts:
+          - EXPLORE_REPORT
+          - IMPLEMENTATION_PLAN
+          - DIFF_SUMMARY
+          - DIFF_PREVIEW
+          - VERIFY_RESULT
+          - AGENT_REVIEW_RESULT
+          - PATCH_SET
+          - WORKTREE_CREATED
+          - REPAIR_PLAN
+          - GIT_COMMIT_CREATED
+          - PR_RESULT
+          - MERGE_RESULT
+          - DEPLOYMENT_RESULT

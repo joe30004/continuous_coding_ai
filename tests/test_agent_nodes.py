@@ -108,6 +108,28 @@ def stub_text(monkeypatch, text: str) -> None:
     )
 
 
+def test_agent_explore_emits_report_without_writing(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("print('old')\n", encoding="utf-8")
+    stub_text(monkeypatch, "Relevant file: src/hello.py")
+
+    result = agent.agent_explore(
+        make_state(tmp_path),
+        agent.AgentExploreConfig(backend={"type": "anthropic_sdk"}),
+        {"permissions": {"filesystem": {"read": ["src/**"]}}},
+    )
+
+    assert source.read_text(encoding="utf-8") == "print('old')\n"
+    assert result["status"] == "SUCCEEDED"
+    assert [artifact["type"] for artifact in result["artifacts"]] == ["EXPLORE_REPORT"]
+    payload = result["artifacts"][0]["payload"]
+    assert payload["report"] == "Relevant file: src/hello.py"
+    assert payload["backend_type"] == "anthropic_sdk"
+    assert payload["request_id"] == "req_review"
+
+
+
 def test_agent_review_emits_review_artifact_without_writing(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()

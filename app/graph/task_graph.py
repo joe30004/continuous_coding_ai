@@ -5,6 +5,7 @@ from typing import Any, TypedDict
 from langgraph.graph import END, StateGraph
 
 from app.graph.schemas import (
+    ARTIFACT_STAGE_BY_TYPE,
     GRAPH_SCHEMA_VERSION,
     STAGE_STATUS_COMPLETED,
     STAGE_STATUS_FAILED,
@@ -88,6 +89,28 @@ def _artifact_payload(
     }
 
 
+def _artifact_validation_errors(
+    *,
+    artifact_type: str,
+    stage: GraphStage,
+    stage_status: GraphStageStatus,
+    payload: dict[str, Any],
+) -> list[str]:
+    errors: list[str] = []
+    expected_stage = ARTIFACT_STAGE_BY_TYPE.get(artifact_type)
+    if expected_stage is not None and expected_stage != stage:
+        errors.append(f"Artifact type {artifact_type} is expected in stage {expected_stage}.")
+    if payload.get("schema_version") != GRAPH_SCHEMA_VERSION:
+        errors.append("Artifact payload schema_version did not match the current graph schema version.")
+    if payload.get("stage") != stage:
+        errors.append("Artifact payload stage did not match the artifact stage.")
+    if payload.get("stage_status") != stage_status:
+        errors.append("Artifact payload stage_status did not match the artifact stage_status.")
+    if not str(payload.get("summary") or "").strip():
+        errors.append("Artifact payload summary is missing.")
+    return errors
+
+
 def _append_artifact(
     state: TaskGraphState,
     *,
@@ -104,6 +127,15 @@ def _append_artifact(
         "stage_status": stage_status,
         **payload,
     }
+    validation_errors = _artifact_validation_errors(
+        artifact_type=artifact_type,
+        stage=stage,
+        stage_status=stage_status,
+        payload=normalized_payload,
+    )
+    normalized_payload.setdefault("artifact_type", artifact_type)
+    normalized_payload.setdefault("task_id", state["task_id"])
+    normalized_payload.setdefault("validation_errors", validation_errors)
     return {
         **state,
         "current_stage": stage,

@@ -818,7 +818,13 @@ class GraphProgressRecorder:
         )
 
     def record_artifact_completed(self, artifact: GraphArtifact) -> None:
-        node_id = artifact.payload.get("node_id")
+        payload = dict(artifact.payload)
+        payload.setdefault("task_id", self.task_id)
+        if self.workflow_run_id is not None:
+            payload.setdefault("workflow_run_id", self.workflow_run_id)
+        payload.setdefault("artifact_type", artifact.type)
+        payload.setdefault("validation_errors", [])
+        node_id = payload.get("node_id")
         node_run_id = self.node_runs.get(node_id) if isinstance(node_id, str) else None
         artifact_key = (
             f"artifact:{self.workflow_run_id}:{node_id}:{artifact.sequence}:{artifact.type}"
@@ -829,7 +835,7 @@ class GraphProgressRecorder:
             self.task_id,
             artifact.type,
             artifact.name,
-            artifact.payload,
+            payload,
             workflow_run_id=self.workflow_run_id,
             node_run_id=node_run_id,
             idempotency_key=artifact_key,
@@ -841,7 +847,7 @@ class GraphProgressRecorder:
             task_id=self.task_id,
             workflow_run_id=self.workflow_run_id,
             node_id=node_id,
-            node_type=artifact.payload.get("node_type"),
+            node_type=payload.get("node_type"),
             node_run_id=node_run_id,
             artifact_id=persisted_artifact.id,
             artifact_type=artifact.type,
@@ -855,7 +861,7 @@ class GraphProgressRecorder:
             workflow_run_id=self.workflow_run_id,
             artifact_type=artifact.type,
             artifact_sequence=artifact.sequence,
-            payload=artifact.payload,
+            payload=payload,
         )
         completed_payload = {
             "schema_version": GRAPH_SCHEMA_VERSION,
@@ -870,7 +876,7 @@ class GraphProgressRecorder:
             completed_payload.update(
                 {
                     "node_id": node_id,
-                    "node_type": artifact.payload.get("node_type"),
+                    "node_type": payload.get("node_type"),
                     "workflow_run_id": self.workflow_run_id,
                     "node_run_id": node_run_id,
                 }
@@ -894,7 +900,7 @@ class GraphProgressRecorder:
             task_id=self.task_id,
             workflow_run_id=self.workflow_run_id,
             node_id=node_id,
-            node_type=artifact.payload.get("node_type"),
+            node_type=payload.get("node_type"),
             node_run_id=node_run_id,
             artifact_id=persisted_artifact.id,
             artifact_type=artifact.type,
@@ -902,13 +908,13 @@ class GraphProgressRecorder:
             idempotency_key=event_idempotency_key,
         )
         if artifact.type in {"VERIFY_RESULT", "TEST_RESULT", "LINT_RESULT", "TYPECHECK_RESULT"}:
-            passed = bool(artifact.payload.get("passed"))
-            accepted = bool(artifact.payload.get("accepted", passed))
-            allowed_exit_code = bool(artifact.payload.get("allowed_exit_code", False))
+            passed = bool(payload.get("passed"))
+            accepted = bool(payload.get("accepted", passed))
+            allowed_exit_code = bool(payload.get("allowed_exit_code", False))
             if passed:
                 stage_status = STAGE_STATUS_COMPLETED
             elif accepted:
-                stage_status = artifact.payload.get("stage_status") or artifact.stage_status
+                stage_status = payload.get("stage_status") or artifact.stage_status
                 if stage_status == STAGE_STATUS_FAILED:
                     stage_status = STAGE_STATUS_SKIPPED
             else:
@@ -922,9 +928,9 @@ class GraphProgressRecorder:
                 "passed": passed,
                 "accepted": accepted,
                 "allowed_exit_code": allowed_exit_code,
-                "exit_code": artifact.payload.get("exit_code"),
-                "command": artifact.payload.get("command"),
-                "summary": artifact.payload.get("summary"),
+                "exit_code": payload.get("exit_code"),
+                "command": payload.get("command"),
+                "summary": payload.get("summary"),
             }
             if isinstance(node_id, str):
                 verify_payload.update(

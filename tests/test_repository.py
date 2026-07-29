@@ -3288,6 +3288,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "pr_delivery",
         "pr_review",
         "release",
+        "real_agent_execution",
         "requirement_analysis_delivery",
         "requirement_analysis_with_human_gate",
         "requirement_breakdown",
@@ -3322,6 +3323,7 @@ def test_repository_seeds_builtin_workflow_definitions(sqlite_path):
         "diff_review_with_human_gate",
         "pr_delivery",
         "delivery_report",
+        "real_agent_execution",
         "verification_autofix",
     }
     assert all(

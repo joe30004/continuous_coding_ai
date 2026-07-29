@@ -1737,6 +1737,10 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "stderr": "",
         "exit_code": 0,
         "passed": True,
+        "artifact_type": "VERIFY_RESULT",
+        "task_id": task.id,
+        "workflow_run_id": detail.workflow_runs[0].id,
+        "validation_errors": [],
     }
     started_event = detail.events[1]
     assert started_event.type == "GRAPH_STEP_STARTED"
@@ -1809,6 +1813,10 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
         "stderr": "failed",
         "exit_code": 1,
         "passed": False,
+        "artifact_type": "VERIFY_RESULT",
+        "task_id": task.id,
+        "workflow_run_id": detail.workflow_runs[0].id,
+        "validation_errors": [],
     }
     completed_event = next(event for event in detail.events if event.type == "GRAPH_STEP_COMPLETED")
     assert completed_event.payload["stage"] == "VERIFY"

@@ -312,6 +312,10 @@ class DeliveryReportConfig(BaseModel):
             "VERIFY_RESULT",
             "DIFF_REVIEW_PACKAGE",
             "WORKTREE_CREATED",
+            "EXPLORE_REPORT",
+            "REPAIR_PLAN",
+            "PATCH_SET",
+            "AGENT_REVIEW_RESULT",
             "GIT_COMMIT_CREATED",
             "PR_RESULT",
             "MERGE_RESULT",
@@ -1716,7 +1720,11 @@ def verification_autofix(
         return verified_state
 
     analysis_state = _append_failure_analysis(verified_state)
-    fix_log_state = _append_fix_attempt_log(analysis_state, max_fix_attempts=config.max_fix_attempts)
+    repair_plan_state = _append_repair_plan(
+        analysis_state,
+        max_fix_attempts=config.max_fix_attempts,
+    )
+    fix_log_state = _append_fix_attempt_log(repair_plan_state, max_fix_attempts=config.max_fix_attempts)
     gate_config = HumanGateConfig(
         gate_type=config.gate_type,
         title=config.gate_title,
@@ -1728,6 +1736,7 @@ def verification_autofix(
         display_artifacts=[
             HumanGateDisplayArtifact(node=config.display_node, artifact_type="VERIFY_RESULT"),
             HumanGateDisplayArtifact(node=config.display_node, artifact_type="FAILURE_ANALYSIS"),
+            HumanGateDisplayArtifact(node=config.display_node, artifact_type="REPAIR_PLAN"),
             HumanGateDisplayArtifact(node=config.display_node, artifact_type="FIX_ATTEMPT_LOG"),
         ],
     )
@@ -1778,6 +1787,70 @@ def _append_failure_analysis(state: TaskGraphState) -> TaskGraphState:
                 preview_field("Command", command),
                 preview_field("Exit code", exit_code),
                 preview_field("Timed out", timed_out),
+            ],
+        ),
+    )
+
+
+def _append_repair_plan(state: TaskGraphState, *, max_fix_attempts: int) -> TaskGraphState:
+    verify_artifact = _latest_artifact_of_type(state, "VERIFY_RESULT")
+    analysis_artifact = _latest_artifact_of_type(state, "FAILURE_ANALYSIS")
+    verify_payload = verify_artifact.get("payload", {}) if verify_artifact else {}
+    analysis_payload = analysis_artifact.get("payload", {}) if analysis_artifact else {}
+    command = verify_payload.get("command") or analysis_payload.get("command") or "unknown"
+    stdout = str(verify_payload.get("stdout") or "")
+    stderr = str(verify_payload.get("stderr") or "")
+    output_excerpt = (stdout + "\n" + stderr).strip()[-4000:]
+    escalation_required = max_fix_attempts <= 0
+    status = "needs_human" if escalation_required else "planned"
+    summary = (
+        "Verification failed; repair plan requires human intervention."
+        if escalation_required
+        else "Verification failed; generated bounded repair plan."
+    )
+    values = {
+        "status": status,
+        "source_artifact_type": verify_artifact.get("type") if verify_artifact else None,
+        "source_artifact_sequence": verify_artifact.get("sequence") if verify_artifact else None,
+        "failure_analysis_sequence": analysis_artifact.get("sequence") if analysis_artifact else None,
+        "command": command,
+        "argv": verify_payload.get("argv") or analysis_payload.get("argv"),
+        "cwd": verify_payload.get("cwd") or analysis_payload.get("cwd"),
+        "exit_code": verify_payload.get("exit_code") or analysis_payload.get("exit_code"),
+        "timed_out": bool(verify_payload.get("timed_out") or analysis_payload.get("timed_out")),
+        "current_attempt": 0,
+        "max_attempts": max_fix_attempts,
+        "output_excerpt": output_excerpt,
+        "repair_steps": [
+            "Inspect the failing verification output and identify the smallest safe code or test change.",
+            "Apply any repair only in the isolated worktree or permitted paths.",
+            "Run the failing verification command again after repair.",
+            "Escalate to a human if the bounded repair budget is exhausted or the failure suggests drift.",
+        ],
+        "drift_detection": {
+            "required": True,
+            "status": "not_run_in_verification_autofix_mvp",
+            "recommendation": "Check PatchSet base commit and changed paths before integration.",
+        },
+        "escalation_required": escalation_required,
+        "escalation_reason": "automatic repair attempts are disabled" if escalation_required else None,
+    }
+    return _append_artifact(
+        state,
+        stage="VERIFY",
+        stage_status=STAGE_STATUS_FAILED,
+        artifact_type="REPAIR_PLAN",
+        name="Repair plan",
+        payload=_artifact_payload(
+            stage="VERIFY",
+            stage_status=STAGE_STATUS_FAILED,
+            summary=summary,
+            ui_title="Repair plan",
+            values=values,
+            preview_fields=[
+                preview_field("Status", status),
+                preview_field("Max attempts", max_fix_attempts),
+                preview_field("Exit code", values["exit_code"]),
             ],
         ),
     )

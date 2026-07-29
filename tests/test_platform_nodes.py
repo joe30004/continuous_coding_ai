@@ -650,16 +650,22 @@ def test_verification_autofix_failure_requests_manual_intervention(tmp_path, mon
     assert [artifact["type"] for artifact in result["artifacts"]] == [
         "VERIFY_RESULT",
         "FAILURE_ANALYSIS",
+        "REPAIR_PLAN",
         "FIX_ATTEMPT_LOG",
         "HUMAN_GATE_REQUEST",
     ]
     verify_payload = result["artifacts"][0]["payload"]
     analysis_payload = result["artifacts"][1]["payload"]
-    fix_payload = result["artifacts"][2]["payload"]
-    gate_payload = result["artifacts"][3]["payload"]
+    repair_payload = result["artifacts"][2]["payload"]
+    fix_payload = result["artifacts"][3]["payload"]
+    gate_payload = result["artifacts"][4]["payload"]
     assert verify_payload["exit_code"] == 1
     assert analysis_payload["source_artifact_type"] == "VERIFY_RESULT"
     assert analysis_payload["exit_code"] == 1
+    assert repair_payload["source_artifact_type"] == "VERIFY_RESULT"
+    assert repair_payload["exit_code"] == 1
+    assert repair_payload["status"] == "needs_human"
+    assert repair_payload["max_attempts"] == 0
     assert fix_payload["status"] == "not_attempted"
     assert fix_payload["attempts"] == 0
     assert gate_payload["gate_type"] == "manual_intervention"
@@ -669,6 +675,7 @@ def test_verification_autofix_failure_requests_manual_intervention(tmp_path, mon
     assert gate_payload["display_artifacts"] == [
         {"node": "verification_autofix", "artifact_type": "VERIFY_RESULT"},
         {"node": "verification_autofix", "artifact_type": "FAILURE_ANALYSIS"},
+        {"node": "verification_autofix", "artifact_type": "REPAIR_PLAN"},
         {"node": "verification_autofix", "artifact_type": "FIX_ATTEMPT_LOG"},
     ]
 
@@ -687,9 +694,12 @@ def test_verification_autofix_timeout_analysis_records_timeout(tmp_path, monkeyp
 
     assert result["status"] == "WAITING_FOR_APPROVAL"
     analysis_payload = result["artifacts"][1]["payload"]
+    repair_payload = result["artifacts"][2]["payload"]
     assert analysis_payload["timed_out"] is True
     assert analysis_payload["exit_code"] is None
     assert analysis_payload["summary"] == "Verification command timed out."
+    assert repair_payload["timed_out"] is True
+    assert repair_payload["status"] == "needs_human"
 
 
 def test_run_tests_uses_shell_false_and_command_permissions(tmp_path, monkeypatch):

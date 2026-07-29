@@ -447,6 +447,7 @@ spec:
     assert [artifact.type for artifact in result.artifacts] == [
         "VERIFY_RESULT",
         "FAILURE_ANALYSIS",
+        "REPAIR_PLAN",
         "FIX_ATTEMPT_LOG",
         "HUMAN_GATE_REQUEST",
     ]

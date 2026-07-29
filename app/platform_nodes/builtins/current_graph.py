@@ -140,6 +140,19 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         category="Agent",
     )
     registry.register(
+        key="builtin:agent_explore",
+        stage="EXPLORE",
+        artifact_type="EXPLORE_REPORT",
+        node_fn=agent.agent_explore,
+        config_schema=agent.AgentExploreConfig,
+        capabilities=("llm.call",),
+        side_effect_level="external",
+        output_artifacts=("EXPLORE_REPORT",),
+        title="Agent explore",
+        description="Ask the configured agent backend for a read-only repository exploration report.",
+        category="Agent",
+    )
+    registry.register(
         key="builtin:agent_plan",
         stage="PLAN",
         artifact_type="IMPLEMENTATION_PLAN",
@@ -475,6 +488,7 @@ def register_current_graph_nodes(registry: NodeRegistry) -> None:
         output_artifacts=(
             "VERIFY_RESULT",
             "FAILURE_ANALYSIS",
+            "REPAIR_PLAN",
             "FIX_ATTEMPT_LOG",
             "HUMAN_GATE_REQUEST",
         ),

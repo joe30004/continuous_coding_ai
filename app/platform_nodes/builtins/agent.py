@@ -58,6 +58,17 @@ class RequirementBreakdownConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class AgentExploreConfig(BaseModel):
+    instruction: str | None = None
+    model: str = "claude-opus-4-8"
+    effort: EffortLevel = "high"
+    max_tokens: int = Field(default=16000, gt=0, le=128000)
+    context_artifact_limit: int = Field(default=5, ge=0, le=20)
+    backend: AgentBackendConfig = Field(default_factory=LocalCliBackendConfig)
+
+    model_config = ConfigDict(extra="forbid")
+
+
 class AgentPlanConfig(BaseModel):
     instruction: str | None = None
     model: str = "claude-opus-4-8"
@@ -188,6 +199,12 @@ REQUIREMENT_BREAKDOWN_SYSTEM_PROMPT = (
     "Do not write code or modify files."
 )
 
+AGENT_EXPLORE_SYSTEM_PROMPT = (
+    "You are a read-only repository exploration agent for a YAML-configured task workflow platform.\n"
+    "Locate relevant files and symbols, summarize impact, evidence, risks, and verification ideas.\n"
+    "Do not produce a patch. Do not write code or modify files."
+)
+
 AGENT_PLAN_SYSTEM_PROMPT = (
     "You are a technical implementation planner for a YAML-configured task workflow platform.\n"
     "Create a clear, reviewable implementation plan from confirmed requirements and project context.\n"
@@ -239,6 +256,56 @@ def requirement_breakdown(
                 preview_field("Model", config.model),
                 preview_field("Effort", config.effort),
                 preview_field("Package chars", len(response.text)),
+            ],
+        ),
+    )
+    return {**next_state, "status": "SUCCEEDED"}
+
+
+def agent_explore(
+    state: TaskGraphState,
+    config: AgentExploreConfig,
+    runtime: dict[str, Any],
+) -> TaskGraphState:
+    permissions = runtime.get("permissions", {})
+    instruction = (
+        generic._render_template(config.instruction, state)
+        if config.instruction is not None
+        else "Explore the repository context for this task without modifying files."
+    )
+    prompt = _build_agent_explore_prompt(state, config, instruction)
+    _ensure_project_budget_available(state)
+    response = _generate_backend_response(
+        prompt,
+        config,
+        generic._project_root(state),
+        permissions,
+        system_prompt=AGENT_EXPLORE_SYSTEM_PROMPT,
+        output_label="explore report",
+    )
+    next_state = _append_artifact(
+        state,
+        stage="EXPLORE",
+        artifact_type="EXPLORE_REPORT",
+        name="Explore report",
+        payload=_artifact_payload(
+            stage="EXPLORE",
+            stage_status=STAGE_STATUS_COMPLETED,
+            summary="Generated read-only repository exploration report.",
+            ui_title="Explore report",
+            values={
+                "report": response.text,
+                "backend_type": config.backend.type,
+                "model": config.model,
+                "effort": config.effort,
+                "request_id": response.request_id,
+                "usage": _response_usage_metadata(response),
+            },
+            preview_fields=[
+                preview_field("Backend", config.backend.type),
+                preview_field("Model", config.model),
+                preview_field("Effort", config.effort),
+                preview_field("Report chars", len(response.text)),
             ],
         ),
     )
@@ -831,6 +898,55 @@ def _build_requirement_prompt(
     )
 
 
+def _build_agent_explore_prompt(
+    state: TaskGraphState,
+    config: AgentExploreConfig,
+    instruction: str,
+) -> str:
+    artifacts = state["artifacts"][-config.context_artifact_limit :]
+    artifact_summaries = []
+    for artifact in artifacts:
+        payload = artifact.get("payload", {})
+        artifact_summaries.append(
+            {
+                "type": artifact.get("type"),
+                "name": artifact.get("name"),
+                "summary": payload.get("summary") if isinstance(payload, dict) else None,
+            }
+        )
+    return "\n".join(
+        [
+            "Task title:",
+            state["title"],
+            "",
+            "Task description:",
+            state["description"],
+            "",
+            "Exploration instruction:",
+            instruction,
+            "",
+            "Project:",
+            f"- id: {state['project'].get('id', '')}",
+            f"- name: {state['project'].get('name', '')}",
+            f"- repo_path: {state['project'].get('repo_path', '')}",
+            f"- default_branch: {state['project'].get('default_branch', '')}",
+            "",
+            "Recent workflow artifacts:",
+            repr(artifact_summaries),
+            "",
+            "Return a concise read-only explore report with these sections:",
+            "1. summary",
+            "2. relevant_files_and_symbols",
+            "3. impact_surface",
+            "4. evidence_and_search_paths",
+            "5. risks_and_assumptions",
+            "6. suggested_verification_commands",
+            "",
+            "Do not produce code, patches, or file modifications.",
+        ]
+    )
+
+
 def _build_agent_plan_prompt(
     state: TaskGraphState,
     config: AgentPlanConfig,
@@ -1305,7 +1421,7 @@ def _generate_patch_response(
 
 def _generate_backend_response(
     prompt: str,
-    config: RequirementBreakdownConfig | AgentPlanConfig | AgentReviewConfig,
+    config: RequirementBreakdownConfig | AgentExploreConfig | AgentPlanConfig | AgentReviewConfig,
     repo_root: Path,
     permissions: dict[str, Any],
     *,
