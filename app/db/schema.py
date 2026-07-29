@@ -2153,8 +2153,7 @@ def _migrate_work_item_execution_tables(connection) -> None:
           updated_at TEXT NOT NULL,
           FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
           FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
-          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
-          FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
         )
         """
     )
@@ -2176,8 +2175,7 @@ def _migrate_work_item_execution_tables(connection) -> None:
           completed_at TEXT,
           FOREIGN KEY(integration_run_id) REFERENCES work_item_integration_runs(id) ON DELETE CASCADE,
           FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
-          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
-          FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
         )
         """
     )
@@ -2249,10 +2247,16 @@ def _migrate_work_item_execution_tables(connection) -> None:
             ("started_at", "TEXT"),
             ("completed_at", "TEXT"),
         ),
+        "work_item_integration_verifications": (
+            ("final_commit", "TEXT"),
+            ("error_json", "TEXT"),
+            ("completed_at", "TEXT"),
+        ),
     }.items():
         for column_name, column_type in columns:
             if not _table_has_column(connection, table_name, column_name):
                 connection.execute(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {column_type}")
+    _migrate_integration_task_id_foreign_keys(connection)
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_execution_packages_plan_package "
         "ON work_item_execution_packages(plan_id, package_id)"
@@ -2325,6 +2329,190 @@ def _migrate_work_item_execution_tables(connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_work_item_repair_packages_plan_status "
         "ON work_item_repair_packages(work_item_id, plan_id, status, updated_at)"
     )
+
+
+def _table_has_foreign_key(connection, table_name: str, column_name: str, foreign_table: str) -> bool:
+    foreign_keys = connection.execute(f"PRAGMA foreign_key_list({table_name})").fetchall()
+    return any(
+        foreign_key["from"] == column_name and foreign_key["table"] == foreign_table
+        for foreign_key in foreign_keys
+    )
+
+
+def _rebuild_table_without_integration_task_foreign_key(
+    connection,
+    *,
+    table_name: str,
+    create_sql: str,
+    columns: tuple[str, ...],
+) -> None:
+    temporary_table_name = f"{table_name}_new"
+    quoted_columns = ", ".join(columns)
+    connection.execute(f"DROP TABLE IF EXISTS {temporary_table_name}")
+    connection.execute(create_sql.replace("{table_name}", temporary_table_name))
+    connection.execute(
+        f"INSERT INTO {temporary_table_name} ({quoted_columns}) "
+        f"SELECT {quoted_columns} FROM {table_name}"
+    )
+    connection.execute(f"DROP TABLE {table_name}")
+    connection.execute(f"ALTER TABLE {temporary_table_name} RENAME TO {table_name}")
+
+
+def _migrate_integration_task_id_foreign_keys(connection) -> None:
+    tables_to_rebuild: list[tuple[str, str, tuple[str, ...]]] = []
+    if _table_has_foreign_key(connection, "work_item_patch_apply_attempts", "integration_task_id", "tasks"):
+        tables_to_rebuild.append(
+            (
+                "work_item_patch_apply_attempts",
+                """
+                CREATE TABLE {table_name} (
+                  id TEXT PRIMARY KEY,
+                  patch_set_id TEXT NOT NULL,
+                  integration_task_id TEXT NOT NULL,
+                  target_commit_before TEXT NOT NULL,
+                  target_commit_after TEXT,
+                  status TEXT NOT NULL,
+                  conflict_files_json TEXT NOT NULL,
+                  test_commands_json TEXT NOT NULL,
+                  test_result_json TEXT NOT NULL,
+                  error_json TEXT,
+                  created_at TEXT NOT NULL,
+                  FOREIGN KEY(patch_set_id) REFERENCES work_item_patch_sets(id) ON DELETE CASCADE
+                )
+                """,
+                (
+                    "id",
+                    "patch_set_id",
+                    "integration_task_id",
+                    "target_commit_before",
+                    "target_commit_after",
+                    "status",
+                    "conflict_files_json",
+                    "test_commands_json",
+                    "test_result_json",
+                    "error_json",
+                    "created_at",
+                ),
+            )
+        )
+    if _table_has_foreign_key(connection, "work_item_integration_runs", "integration_task_id", "tasks"):
+        tables_to_rebuild.append(
+            (
+                "work_item_integration_runs",
+                """
+                CREATE TABLE {table_name} (
+                  id TEXT PRIMARY KEY,
+                  project_id TEXT NOT NULL,
+                  work_item_id TEXT NOT NULL,
+                  plan_id TEXT NOT NULL,
+                  workflow_id TEXT,
+                  workflow_run_id TEXT,
+                  attempt INTEGER NOT NULL DEFAULT 1,
+                  status TEXT NOT NULL,
+                  integration_task_id TEXT NOT NULL,
+                  resource_lock_id TEXT,
+                  current_patch_set_id TEXT,
+                  applied_patch_set_ids_json TEXT NOT NULL DEFAULT '[]',
+                  blocked_patch_set_ids_json TEXT NOT NULL DEFAULT '[]',
+                  repair_package_ids_json TEXT NOT NULL DEFAULT '[]',
+                  target_base_commit TEXT,
+                  target_head_commit TEXT,
+                  full_verification_id TEXT,
+                  delivery_allowed INTEGER NOT NULL DEFAULT 0,
+                  error_json TEXT,
+                  started_at TEXT,
+                  completed_at TEXT,
+                  created_at TEXT NOT NULL,
+                  updated_at TEXT NOT NULL,
+                  FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+                  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+                  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+                )
+                """,
+                (
+                    "id",
+                    "project_id",
+                    "work_item_id",
+                    "plan_id",
+                    "workflow_id",
+                    "workflow_run_id",
+                    "attempt",
+                    "status",
+                    "integration_task_id",
+                    "resource_lock_id",
+                    "current_patch_set_id",
+                    "applied_patch_set_ids_json",
+                    "blocked_patch_set_ids_json",
+                    "repair_package_ids_json",
+                    "target_base_commit",
+                    "target_head_commit",
+                    "full_verification_id",
+                    "delivery_allowed",
+                    "error_json",
+                    "started_at",
+                    "completed_at",
+                    "created_at",
+                    "updated_at",
+                ),
+            )
+        )
+    if _table_has_foreign_key(connection, "work_item_integration_verifications", "integration_task_id", "tasks"):
+        tables_to_rebuild.append(
+            (
+                "work_item_integration_verifications",
+                """
+                CREATE TABLE {table_name} (
+                  id TEXT PRIMARY KEY,
+                  integration_run_id TEXT NOT NULL,
+                  work_item_id TEXT NOT NULL,
+                  plan_id TEXT NOT NULL,
+                  integration_task_id TEXT NOT NULL,
+                  status TEXT NOT NULL,
+                  commands_json TEXT NOT NULL DEFAULT '[]',
+                  result_json TEXT NOT NULL DEFAULT '{}',
+                  final_commit TEXT,
+                  delivery_allowed INTEGER NOT NULL DEFAULT 0,
+                  error_json TEXT,
+                  created_at TEXT NOT NULL,
+                  completed_at TEXT,
+                  FOREIGN KEY(integration_run_id) REFERENCES work_item_integration_runs(id) ON DELETE CASCADE,
+                  FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+                  FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE
+                )
+                """,
+                (
+                    "id",
+                    "integration_run_id",
+                    "work_item_id",
+                    "plan_id",
+                    "integration_task_id",
+                    "status",
+                    "commands_json",
+                    "result_json",
+                    "final_commit",
+                    "delivery_allowed",
+                    "error_json",
+                    "created_at",
+                    "completed_at",
+                ),
+            )
+        )
+    if not tables_to_rebuild:
+        return
+
+    connection.commit()
+    connection.execute("PRAGMA foreign_keys=OFF")
+    try:
+        for table_name, create_sql, columns in tables_to_rebuild:
+            _rebuild_table_without_integration_task_foreign_key(
+                connection,
+                table_name=table_name,
+                create_sql=create_sql,
+                columns=columns,
+            )
+        connection.commit()
+    finally:
+        connection.execute("PRAGMA foreign_keys=ON")
 
 
 def _workflow_runs_has_definition_foreign_key(connection) -> bool:

@@ -2885,6 +2885,258 @@ def test_init_db_removes_workflow_run_definition_foreign_key(tmp_path):
 
 
 
+def test_init_db_removes_integration_task_foreign_keys(tmp_path):
+    path = tmp_path / "legacy_integration_task_foreign_keys.db"
+    timestamp = "2026-07-09T18:00:00+08:00"
+    with open_connection(str(path)) as connection:
+        connection.execute(
+            """
+            CREATE TABLE projects (
+              id TEXT PRIMARY KEY,
+              name TEXT NOT NULL,
+              repo_path TEXT NOT NULL,
+              description TEXT,
+              default_branch TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE tasks (
+              id TEXT PRIMARY KEY,
+              project_id TEXT,
+              title TEXT NOT NULL,
+              description TEXT NOT NULL,
+              status TEXT NOT NULL,
+              workflow_id TEXT,
+              workflow_run_id TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_items (
+              id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL,
+              title TEXT NOT NULL,
+              status TEXT NOT NULL,
+              current_plan_id TEXT,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_item_plans (
+              id TEXT PRIMARY KEY,
+              work_item_id TEXT NOT NULL,
+              version INTEGER NOT NULL,
+              status TEXT NOT NULL,
+              requirement_summary TEXT NOT NULL,
+              complexity_size TEXT NOT NULL,
+              complexity_score INTEGER NOT NULL,
+              complexity_json TEXT NOT NULL,
+              decomposition_strategy TEXT NOT NULL,
+              open_questions_json TEXT NOT NULL,
+              risks_json TEXT NOT NULL,
+              human_gates_json TEXT NOT NULL,
+              raw_plan_json TEXT NOT NULL,
+              validation_status TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_item_patch_sets (
+              id TEXT PRIMARY KEY,
+              work_item_id TEXT NOT NULL,
+              plan_id TEXT NOT NULL,
+              work_package_id TEXT NOT NULL,
+              producing_task_id TEXT NOT NULL,
+              base_commit TEXT NOT NULL,
+              status TEXT NOT NULL,
+              affected_paths_json TEXT NOT NULL,
+              added_tests_json TEXT NOT NULL,
+              verification_commands_json TEXT NOT NULL,
+              verification_result_json TEXT NOT NULL,
+              assumptions_json TEXT NOT NULL,
+              integration_notes TEXT NOT NULL,
+              risk_level TEXT NOT NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+              FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+              FOREIGN KEY(producing_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_item_patch_apply_attempts (
+              id TEXT PRIMARY KEY,
+              patch_set_id TEXT NOT NULL,
+              integration_task_id TEXT NOT NULL,
+              target_commit_before TEXT NOT NULL,
+              target_commit_after TEXT,
+              status TEXT NOT NULL,
+              conflict_files_json TEXT NOT NULL,
+              test_commands_json TEXT NOT NULL,
+              test_result_json TEXT NOT NULL,
+              error_json TEXT,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(patch_set_id) REFERENCES work_item_patch_sets(id) ON DELETE CASCADE,
+              FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE CASCADE
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_item_integration_runs (
+              id TEXT PRIMARY KEY,
+              project_id TEXT NOT NULL,
+              work_item_id TEXT NOT NULL,
+              plan_id TEXT NOT NULL,
+              workflow_id TEXT,
+              workflow_run_id TEXT,
+              attempt INTEGER NOT NULL DEFAULT 1,
+              status TEXT NOT NULL,
+              integration_task_id TEXT NOT NULL,
+              applied_patch_set_ids_json TEXT NOT NULL DEFAULT '[]',
+              blocked_patch_set_ids_json TEXT NOT NULL DEFAULT '[]',
+              repair_package_ids_json TEXT NOT NULL DEFAULT '[]',
+              delivery_allowed INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL,
+              FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+              FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+              FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+              FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            )
+            """
+        )
+        connection.execute(
+            """
+            CREATE TABLE work_item_integration_verifications (
+              id TEXT PRIMARY KEY,
+              integration_run_id TEXT NOT NULL,
+              work_item_id TEXT NOT NULL,
+              plan_id TEXT NOT NULL,
+              integration_task_id TEXT NOT NULL,
+              status TEXT NOT NULL,
+              commands_json TEXT NOT NULL DEFAULT '[]',
+              result_json TEXT NOT NULL DEFAULT '{}',
+              delivery_allowed INTEGER NOT NULL DEFAULT 0,
+              created_at TEXT NOT NULL,
+              FOREIGN KEY(integration_run_id) REFERENCES work_item_integration_runs(id) ON DELETE CASCADE,
+              FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+              FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE CASCADE,
+              FOREIGN KEY(integration_task_id) REFERENCES tasks(id) ON DELETE SET NULL
+            )
+            """
+        )
+        connection.execute(
+            "INSERT INTO projects (id, name, repo_path, default_branch, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            ("project-1", "Project", "/repo", "main", timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO tasks (id, project_id, title, description, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("task-1", "project-1", "Task", "Task", "SUCCEEDED", timestamp, timestamp),
+        )
+        connection.execute(
+            "INSERT INTO work_items (id, project_id, title, status, current_plan_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            ("work-1", "project-1", "Work", "running", "plan-1", timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_plans (
+              id, work_item_id, version, status, requirement_summary, complexity_size,
+              complexity_score, complexity_json, decomposition_strategy, open_questions_json,
+              risks_json, human_gates_json, raw_plan_json, validation_status, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("plan-1", "work-1", 1, "approved", "summary", "S", 1, "{}", "linear", "[]", "[]", "[]", "{}", "valid", timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_patch_sets (
+              id, work_item_id, plan_id, work_package_id, producing_task_id, base_commit,
+              status, affected_paths_json, added_tests_json, verification_commands_json,
+              verification_result_json, assumptions_json, integration_notes, risk_level, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("patch-1", "work-1", "plan-1", "pkg-1", "task-1", "base", "pending", "[]", "[]", "[]", "{}", "[]", "notes", "medium", timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_integration_runs (
+              id, project_id, work_item_id, plan_id, attempt, status, integration_task_id,
+              created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("run-1", "project-1", "work-1", "plan-1", 1, "running", "task-1", timestamp, timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_patch_apply_attempts (
+              id, patch_set_id, integration_task_id, target_commit_before, status,
+              conflict_files_json, test_commands_json, test_result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("attempt-1", "patch-1", "task-1", "base", "applied", "[]", "[]", "{}", timestamp),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_integration_verifications (
+              id, integration_run_id, work_item_id, plan_id, integration_task_id, status,
+              commands_json, result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("verification-1", "run-1", "work-1", "plan-1", "task-1", "passed", "[]", "{}", timestamp),
+        )
+
+    init_db(str(path))
+    init_db(str(path))
+
+    with open_connection(str(path)) as connection:
+        for table_name in (
+            "work_item_patch_apply_attempts",
+            "work_item_integration_runs",
+            "work_item_integration_verifications",
+        ):
+            foreign_keys = connection.execute(f"PRAGMA foreign_key_list({table_name})").fetchall()
+            assert not any(
+                foreign_key["from"] == "integration_task_id" and foreign_key["table"] == "tasks"
+                for foreign_key in foreign_keys
+            )
+        connection.execute(
+            "UPDATE work_item_integration_runs SET integration_task_id = ? WHERE id = ?",
+            ("integration-work-1-plan-1-1", "run-1"),
+        )
+        connection.execute(
+            "UPDATE work_item_integration_verifications SET integration_task_id = ? WHERE id = ?",
+            ("integration-work-1-plan-1-1", "verification-1"),
+        )
+        connection.execute(
+            """
+            INSERT INTO work_item_patch_apply_attempts (
+              id, patch_set_id, integration_task_id, target_commit_before, status,
+              conflict_files_json, test_commands_json, test_result_json, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ("attempt-2", "patch-1", "integration-work-1-plan-1-1", "base", "applied", "[]", "[]", "{}", timestamp),
+        )
+
+
+
 def test_repository_formats_stored_timestamps_for_display(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Legacy", "Normalize timestamps")
