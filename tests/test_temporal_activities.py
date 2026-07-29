@@ -1270,6 +1270,42 @@ async def test_patch_set_diff_persists_and_scoped_context_filters(sqlite_path, m
     assert blocked["missing_producing_task_ids"] == [second_task.id]
 
 
+async def test_acquire_integration_lock_stores_temporal_run_id_as_metadata(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Integration Lock", "D:/repo/integration-lock")
+    work_item = repository.create_work_item(project_id=project.id, title="Acquire integration lock")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    run = repository.start_integration_run(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        workflow_id="integration-workflow",
+        workflow_run_id="temporal-run-not-a-local-workflow-run",
+        status="running",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.acquire_integration_lock(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "workflow_run_id": "temporal-run-not-a-local-workflow-run",
+            "options": {},
+        }
+    )
+    lock = repository.list_active_resource_locks(project_id=project.id)[0]
+
+    assert result["acquired"] is True
+    assert lock.workflow_run_id is None
+    assert lock.metadata["integration_run_id"] == run.id
+    assert lock.metadata["plan_id"] == approved.plan.id
+    assert lock.metadata["temporal_workflow_run_id"] == "temporal-run-not-a-local-workflow-run"
+    assert repository.get_integration_run(run.id).resource_lock_id == lock.id
+
+
 async def test_complete_integration_persists_state_without_completing_work_item(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
     project = repository.create_project("Integration", "D:/repo/integration")

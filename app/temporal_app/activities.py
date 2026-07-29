@@ -1960,10 +1960,14 @@ async def acquire_integration_lock(payload: dict) -> dict:
             resource_key=resource_key,
             holder_type=_INTEGRATION_LOCK_HOLDER_TYPE,
             holder_id=payload["integration_run_id"],
-            workflow_run_id=payload.get("workflow_run_id"),
+            workflow_run_id=None,
             mode=RESOURCE_LOCK_EXCLUSIVE,
             ttl_seconds=int((payload.get("options") or {}).get("resource_lock_ttl_seconds") or 1800),
-            metadata={"integration_run_id": payload["integration_run_id"], "plan_id": payload["plan_id"]},
+            metadata={
+                "integration_run_id": payload["integration_run_id"],
+                "plan_id": payload["plan_id"],
+                "temporal_workflow_run_id": payload.get("workflow_run_id"),
+            },
         )
     except ResourceLockConflictError as exc:
         return {
