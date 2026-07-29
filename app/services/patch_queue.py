@@ -5,6 +5,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from app.platform_nodes.builtins import generic
+
 PATCH_SET_ARTIFACT_TYPE = "PATCH_SET"
 INTEGRATION_ARBITER_REPORT_ARTIFACT_TYPE = "INTEGRATION_ARBITER_REPORT"
 PATCH_SET_SCHEMA_VERSION = 1
@@ -103,6 +105,20 @@ def validate_patch_set_artifact(
         return None, issues
 
     issues: list[dict[str, Any]] = []
+    if model.patchSet.diff:
+        try:
+            generic._validate_unified_patch_syntax(model.patchSet.diff)
+        except ValueError as exc:
+            issues.append(
+                PatchSetValidationIssue(
+                    code="invalid_diff",
+                    message=str(exc),
+                    patchSetId=model.patchSet.id,
+                    artifactId=artifact_id,
+                    workPackageId=model.patchSet.workPackageId,
+                ).model_dump(exclude_none=True)
+            )
+            return None, issues
     if model.patchSet.declaredSpecDrift and not model.patchSet.declaredSpecDriftReason:
         issues.append(
             PatchSetValidationIssue(

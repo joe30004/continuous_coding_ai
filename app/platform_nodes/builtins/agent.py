@@ -1469,7 +1469,9 @@ def _extract_unified_diff(text: str) -> str:
     for index, line in enumerate(lines):
         has_next_header = index + 1 < len(lines) and lines[index + 1].startswith("+++ ")
         if line.startswith("--- ") and has_next_header:
-            return "\n".join(lines[index:]).rstrip() + "\n"
+            patch_text = "\n".join(lines[index:]).rstrip() + "\n"
+            generic._validate_unified_patch_syntax(patch_text)
+            return patch_text
     raise ValueError("Agent response did not contain a unified diff")
 
 

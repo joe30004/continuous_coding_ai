@@ -396,11 +396,7 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
                 index += 1
                 continue
             hunk_header = lines[index].strip()
-            match = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", lines[index])
-            if match is None:
-                raise ValueError(f"Invalid unified diff hunk header: {hunk_header}")
-            old_start = int(match.group(1))
-            old_count = int(match.group(2) or "1")
+            old_start, old_count, _new_start, _new_count = _parse_hunk_header(lines[index])
             if old_start == 0 and old_count == 0 and original_lines:
                 raise ValueError(f"Patch creates existing file: {relative_path}")
             hunk_start = max(old_start - 1, 0)
@@ -413,6 +409,7 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
             ):
                 hunk_lines.append(lines[index])
                 index += 1
+            _validate_hunk_line_counts(relative_path, hunk_header, old_count, _new_count, hunk_lines)
 
             matched_start = _find_hunk_start(
                 original_lines,
@@ -438,6 +435,88 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
     if not patched:
         raise ValueError("Patch did not contain any file changes")
     return patched
+
+
+_HUNK_HEADER_PATTERN = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+def _validate_unified_patch_syntax(patch_text: str) -> None:
+    lines = patch_text.splitlines(keepends=True)
+    index = 0
+    file_count = 0
+    while index < len(lines):
+        if not _is_patch_file_header(lines, index):
+            index += 1
+            continue
+        file_count += 1
+        old_path = _patch_path(lines[index][4:].strip())
+        relative_path = _patch_path(lines[index + 1][4:].strip())
+        if relative_path == "/dev/null":
+            relative_path = old_path
+        index += 2
+        hunk_count = 0
+        while index < len(lines) and not _is_patch_file_header(lines, index):
+            if not lines[index].startswith("@@"):
+                index += 1
+                continue
+            hunk_header = lines[index].strip()
+            _old_start, old_count, _new_start, new_count = _parse_hunk_header(lines[index])
+            index += 1
+            hunk_lines: list[str] = []
+            while (
+                index < len(lines)
+                and not lines[index].startswith("@@")
+                and not _is_patch_file_header(lines, index)
+            ):
+                hunk_lines.append(lines[index])
+                index += 1
+            _validate_hunk_line_counts(relative_path, hunk_header, old_count, new_count, hunk_lines)
+            hunk_count += 1
+        if hunk_count == 0:
+            raise ValueError(f"Patch file section has no hunks: {relative_path}")
+    if file_count == 0:
+        raise ValueError("Patch did not contain any file changes")
+
+
+def _parse_hunk_header(line: str) -> tuple[int, int, int, int]:
+    hunk_header = line.strip()
+    match = _HUNK_HEADER_PATTERN.match(line)
+    if match is None:
+        raise ValueError(f"Invalid unified diff hunk header: {hunk_header}")
+    old_start = int(match.group(1))
+    old_count = int(match.group(2) or "1")
+    new_start = int(match.group(3))
+    new_count = int(match.group(4) or "1")
+    return old_start, old_count, new_start, new_count
+
+
+def _validate_hunk_line_counts(
+    relative_path: str,
+    hunk_header: str,
+    old_count: int,
+    new_count: int,
+    hunk_lines: list[str],
+) -> None:
+    actual_old_count = 0
+    actual_new_count = 0
+    for line in hunk_lines:
+        if line.startswith(" "):
+            actual_old_count += 1
+            actual_new_count += 1
+        elif line.startswith("-"):
+            actual_old_count += 1
+        elif line.startswith("+"):
+            actual_new_count += 1
+        elif line.startswith("\\ No newline at end of file"):
+            continue
+        else:
+            raise ValueError(f"Unsupported patch line for {relative_path} at {hunk_header}: {line!r}")
+    if actual_old_count != old_count or actual_new_count != new_count:
+        raise ValueError(
+            f"Patch hunk line count mismatch for {relative_path} at {hunk_header}: "
+            f"header declares -{old_count} +{new_count}, "
+            f"body has -{actual_old_count} +{actual_new_count}"
+        )
 
 
 def _is_patch_file_header(lines: list[str], index: int) -> bool:

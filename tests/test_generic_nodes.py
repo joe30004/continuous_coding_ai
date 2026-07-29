@@ -159,6 +159,33 @@ def test_apply_patch_rejects_conflicting_context(tmp_path):
         )
 
 
+def test_apply_patch_rejects_old_hunk_count_mismatch(tmp_path):
+    (tmp_path / "hello.txt").write_text("old\nkeep\n", encoding="utf-8")
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1 @@\n-old\n+new\n"
+
+    with pytest.raises(ValueError, match=r"header declares -2 \+1, body has -1 \+1"):
+        generic.apply_patch(
+            make_state(tmp_path),
+            generic.ApplyPatchConfig(patch=patch),
+            {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+        )
+
+    assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "old\nkeep\n"
+
+
+def test_apply_patch_rejects_new_hunk_count_mismatch(tmp_path):
+    patch = "--- /dev/null\n+++ b/hello.txt\n@@ -0,0 +1,2 @@\n+new\n"
+
+    with pytest.raises(ValueError, match=r"header declares -0 \+2, body has -0 \+1"):
+        generic.apply_patch(
+            make_state(tmp_path),
+            generic.ApplyPatchConfig(patch=patch),
+            {"permissions": {"filesystem": {"write": ["hello.txt"]}}},
+        )
+
+    assert not (tmp_path / "hello.txt").exists()
+
+
 def test_apply_patch_matches_lf_patch_against_crlf_file(tmp_path):
     (tmp_path / "hello.txt").write_text("old\r\nkeep\r\n", encoding="utf-8", newline="")
     patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1,2 +1,2 @@\n-old\n+new\n keep\n"

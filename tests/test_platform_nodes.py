@@ -234,7 +234,7 @@ def test_patch_set_node_emits_patch_set_artifact(tmp_path):
             "name": "Implementation",
             "payload": {
                 "node_id": "implement",
-                "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+                "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1 @@\n+route\n",
                 "files_touched": ["app/api/routes.py", "tests/test_api_tasks.py"],
             },
         },
@@ -272,11 +272,37 @@ def test_patch_set_node_rejects_missing_base_commit(tmp_path):
             "sequence": 1,
             "type": "IMPLEMENT_RESULT",
             "name": "Implementation",
-            "payload": {"diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n", "files_touched": ["app/api/routes.py"]},
+            "payload": {"diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1 @@\n+route\n", "files_touched": ["app/api/routes.py"]},
         }
     ]
 
     with pytest.raises(ValueError, match="Invalid PatchSet"):
+        platform.patch_set(state, platform.PatchSetConfig(), {})
+
+
+def test_patch_set_node_rejects_malformed_inline_diff(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update(
+        {
+            "work_item_id": "wi-1",
+            "plan_id": "plan-1",
+            "work_package_id": "pkg-api",
+            "base_commit": "abc123",
+        }
+    )
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "IMPLEMENT_RESULT",
+            "name": "Implementation",
+            "payload": {
+                "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1,2 @@\n+route\n",
+                "files_touched": ["app/api/routes.py"],
+            },
+        }
+    ]
+
+    with pytest.raises(ValueError, match="invalid_diff"):
         platform.patch_set(state, platform.PatchSetConfig(), {})
 
 
@@ -299,7 +325,7 @@ def test_integration_arbiter_node_emits_report(tmp_path):
                     "producingTaskId": "task-api",
                     "baseCommit": "abc123",
                     "status": "pending",
-                    "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+                    "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1 @@\n+route\n",
                     "diffArtifactPath": None,
                     "affectedPaths": ["app/api/routes.py"],
                     "addedTests": ["tests/test_api_tasks.py"],

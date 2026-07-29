@@ -339,6 +339,60 @@ def test_agent_implement_retries_non_diff_response_once(tmp_path, monkeypatch):
     assert result_payload["retry_request_id"] == "req_2"
 
 
+def test_agent_implement_retries_malformed_diff_once(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1,2 @@\n-old\n+new\n"
+    valid = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    prompts = stub_patch_sequence(monkeypatch, [malformed, valid])
+
+    result = agent.agent_implement(
+        make_state(tmp_path),
+        agent.AgentImplementConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    assert len(prompts) == 2
+    assert "Patch hunk line count mismatch" in prompts[1]
+    assert result["status"] == "SUCCEEDED"
+    assert result["artifacts"][0]["payload"]["diff"] == valid
+    result_payload = result["artifacts"][1]["payload"]
+    assert result_payload["diff_extraction_retry_attempted"] is True
+    assert result_payload["diff_extraction_retry_succeeded"] is True
+
+
+def test_agent_implement_fails_after_malformed_diff_retry(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("old\n", encoding="utf-8")
+    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1,2 @@\n-old\n+new\n"
+    prompts = stub_patch_sequence(monkeypatch, [malformed, malformed])
+
+    with pytest.raises(agent.NodeFailedWithState) as exc_info:
+        agent.agent_implement(
+            make_state(tmp_path),
+            agent.AgentImplementConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
+            {"permissions": {"filesystem": {"write": ["src/**"]}}},
+        )
+
+    assert len(prompts) == 2
+    failed_state = exc_info.value.state
+    assert [artifact["type"] for artifact in failed_state["artifacts"]] == ["IMPLEMENT_RESULT"]
+    artifact = failed_state["artifacts"][0]
+    assert artifact["stage_status"] == "FAILED"
+    payload = artifact["payload"]
+    assert payload["status"] == "diff_extraction_failed"
+    assert "Patch hunk line count mismatch" in payload["initial_extraction_error"]
+    assert "Patch hunk line count mismatch" in payload["retry_extraction_error"]
+
+
 def test_agent_implement_logs_patch_generation_without_response_body(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
