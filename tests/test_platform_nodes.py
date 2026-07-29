@@ -610,6 +610,32 @@ def test_run_verify_uses_project_verify_command_by_default(tmp_path, monkeypatch
     assert calls[0][1]["shell"] is False
 
 
+def test_run_verify_accepts_pytest_no_tests_by_default(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        platform.subprocess,
+        "run",
+        lambda argv, **kwargs: subprocess.CompletedProcess(
+            argv,
+            5,
+            stdout="collected 0 items\n",
+            stderr="no tests ran\n",
+        ),
+    )
+
+    result = platform.run_verify(
+        make_state(tmp_path),
+        platform.RunVerifyConfig(),
+        {"permissions": {"commands": {"allow": [{"argv": ["python"]}]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    artifact = result["artifacts"][0]
+    assert artifact["type"] == "VERIFY_RESULT"
+    assert artifact["stage_status"] == "SKIPPED"
+    assert artifact["payload"]["accepted"] is True
+    assert artifact["payload"]["exit_code"] == 5
+
+
 def test_verification_autofix_passes_without_gate(tmp_path, monkeypatch):
     monkeypatch.setattr(
         platform.subprocess,
@@ -906,6 +932,75 @@ def test_git_worktree_create_allows_dirty_primary_repository(tmp_path, monkeypat
     assert result["status"] == "SUCCEEDED"
     assert any(call[0][:4] == ["git", "worktree", "add", "-b"] for call in calls)
     assert not any(call[0][:3] == ["git", "status", "--porcelain"] for call in calls)
+
+
+def test_git_worktree_create_falls_back_to_local_branch_when_origin_ref_is_missing(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(argv, 128, stdout="", stderr="unknown revision")
+        if argv[:3] == ["git", "rev-parse", "main"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="agent/project-1/task-1-demo\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["default_branch"] = "main"
+    state["project"]["base_ref"] = "origin/main"
+
+    result = platform.git_worktree_create(
+        state,
+        platform.GitWorktreeCreateConfig(base_branch="{{ project.base_ref }}"),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert result["status"] == "SUCCEEDED"
+    assert payload["base_branch"] == "main"
+    assert payload["base_ref"] == "main"
+    assert payload["base_commit"] == "base123"
+    assert any(call[0][:3] == ["git", "rev-parse", "origin/main"] for call in calls)
+    assert any(call[0][:3] == ["git", "rev-parse", "main"] for call in calls)
+    assert any(call[0][-1] == "main" for call in calls if call[0][:4] == ["git", "worktree", "add", "-b"])
+
+
+def test_git_worktree_create_removes_stale_generated_worktree_and_branch(tmp_path, monkeypatch):
+    calls = []
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[:3] == ["git", "rev-parse", "origin/main"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "--verify"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "rev-parse", "HEAD"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="base123\n", stderr="")
+        if argv[:3] == ["git", "branch", "--show-current"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="agent/project-1/task-1-demo\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok", stderr="")
+
+    monkeypatch.setattr(platform.subprocess, "run", fake_run)
+    state = make_state(tmp_path)
+    state["project"]["default_branch"] = "main"
+    worktree_path = tmp_path / ".task-manager" / "worktrees" / "task-1-demo"
+    worktree_path.mkdir(parents=True)
+
+    result = platform.git_worktree_create(
+        state,
+        platform.GitWorktreeCreateConfig(),
+        {"permissions": {"commands": {"allow": [{"argv": ["git"]}]}}},
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert any(call[0][:4] == ["git", "worktree", "remove", "--force"] for call in calls)
+    assert any(call[0][:3] == ["git", "branch", "-D"] for call in calls)
+    assert any(call[0][:4] == ["git", "worktree", "add", "-b"] for call in calls)
 
 
 def test_git_merge_worktree_branch_merges_source_branch(tmp_path, monkeypatch):

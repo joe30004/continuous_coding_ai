@@ -2579,6 +2579,45 @@ def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_pat
     assert [run.id for run in repository.list_workflow_runs_for_task(task.id)] == [first.id, second.id]
 
 
+def test_repository_scopes_pipeline_workflow_runs_to_temporal_attempt(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task(
+        "Pipeline retry",
+        "Run workflow again",
+        pipeline_steps=[
+            {"step_key": "workflow_a", "step_name": "Workflow A", "workflow_id": "default_builtin"},
+        ],
+    )
+
+    first_attempt = repository.create_workflow_run_for_task_step(
+        task_id=task.id,
+        step_order=1,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="run-1",
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    same_attempt = repository.create_workflow_run_for_task_step(
+        task_id=task.id,
+        step_order=1,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="run-1",
+        status=WORKFLOW_RUN_RUNNING,
+    )
+    repository.fail_workflow_run(first_attempt.id, {"reason": "failed"})
+
+    second_attempt = repository.create_workflow_run_for_task_step(
+        task_id=task.id,
+        step_order=1,
+        temporal_workflow_id=f"task-{task.id}",
+        temporal_run_id="run-2",
+        status=WORKFLOW_RUN_RUNNING,
+    )
+
+    assert same_attempt.id == first_attempt.id
+    assert second_attempt.id != first_attempt.id
+    assert second_attempt.temporal_run_id == "run-2"
+
+
 def test_task_detail_includes_workflow_node_runs(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Node output", "Show node output")

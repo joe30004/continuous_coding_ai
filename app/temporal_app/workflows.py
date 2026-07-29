@@ -113,11 +113,15 @@ class TaskWorkflow:
             if lock_acquired:
                 await self._heartbeat_locks(task_id, plan, "before_task_graph")
             if plan.get("mode") == "pipeline":
+                workflow_attempt = {
+                    "workflow_id": workflow.info().workflow_id,
+                    "run_id": workflow.info().run_id,
+                }
                 results = []
                 for step in plan.get("steps", []):
                     started = await workflow.execute_activity(
                         "start_pipeline_step",
-                        args=[task_id, step["step_order"], results],
+                        args=[task_id, step["step_order"], results, workflow_attempt],
                         start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                         retry_policy=SHORT_RETRY,
                     )

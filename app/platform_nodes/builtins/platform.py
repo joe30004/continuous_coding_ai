@@ -675,9 +675,41 @@ def git_worktree_create(
         ["git", "rev-parse", base_ref], cwd=repo_root, timeout_seconds=config.timeout_seconds
     )
     if base_commit_result["exit_code"] != 0 or base_commit_result["timed_out"]:
-        raise RuntimeError(base_commit_result["stderr"] or f"git rev-parse failed for {base_ref}")
+        fallback_ref = ""
+        if base_ref.startswith("origin/"):
+            fallback_ref = base_ref.removeprefix("origin/")
+        if fallback_ref and fallback_ref != base_ref:
+            fallback_result = _run_subprocess(
+                ["git", "rev-parse", fallback_ref], cwd=repo_root, timeout_seconds=config.timeout_seconds
+            )
+            if fallback_result["exit_code"] == 0 and not fallback_result["timed_out"]:
+                base_ref = fallback_ref
+                base_commit_result = fallback_result
+        if base_commit_result["exit_code"] != 0 or base_commit_result["timed_out"]:
+            raise RuntimeError(base_commit_result["stderr"] or f"git rev-parse failed for {base_ref}")
     base_commit = base_commit_result["stdout"].strip()
     worktree_root.mkdir(parents=True, exist_ok=True)
+    if worktree_path.exists():
+        remove_result = _run_subprocess(
+            ["git", "worktree", "remove", "--force", str(worktree_path)],
+            cwd=repo_root,
+            timeout_seconds=config.timeout_seconds,
+        )
+        if remove_result["exit_code"] != 0 or remove_result["timed_out"]:
+            raise RuntimeError(remove_result["stderr"] or remove_result["stdout"] or "git worktree remove failed")
+    branch_exists_result = _run_subprocess(
+        ["git", "rev-parse", "--verify", f"refs/heads/{branch_name}"],
+        cwd=repo_root,
+        timeout_seconds=config.timeout_seconds,
+    )
+    if branch_exists_result["exit_code"] == 0 and not branch_exists_result["timed_out"]:
+        delete_result = _run_subprocess(
+            ["git", "branch", "-D", branch_name],
+            cwd=repo_root,
+            timeout_seconds=config.timeout_seconds,
+        )
+        if delete_result["exit_code"] != 0 or delete_result["timed_out"]:
+            raise RuntimeError(delete_result["stderr"] or delete_result["stdout"] or "git branch delete failed")
 
     argv = ["git", "worktree", "add", "-b", branch_name, str(worktree_path), base_ref]
     result = _run_subprocess(argv, cwd=repo_root, timeout_seconds=config.timeout_seconds)
@@ -1116,14 +1148,19 @@ def run_verify(
     state: TaskGraphState, config: RunVerifyConfig, runtime: dict[str, Any]
 ) -> TaskGraphState:
     default_command = state["project"].get("verify_command") or "python -m pytest"
+    default_argv = shlex.split(default_command)
+    allow_no_tests = default_argv[:3] == ["python", "-m", "pytest"]
     return _run_quality_command(
         state,
         config,
         runtime,
-        default_argv=shlex.split(default_command),
+        default_argv=default_argv,
         artifact_type="VERIFY_RESULT",
         name="Verification result",
         ui_title="Verification result",
+        allow_exit_codes=(5,) if allow_no_tests else (),
+        allowed_exit_markers=("collected 0 items", "no tests ran") if allow_no_tests else (),
+        allowed_exit_summary="Verification command collected no tests.",
     )
 
 

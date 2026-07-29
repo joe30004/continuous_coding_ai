@@ -2422,7 +2422,12 @@ async def cancel_integration_arbiter_run(payload: dict) -> dict:
 
 
 @activity.defn
-async def start_pipeline_step(task_id: str, step_order: int, previous_results: list[dict] | None = None) -> dict:
+async def start_pipeline_step(
+    task_id: str,
+    step_order: int,
+    previous_results: list[dict] | None = None,
+    workflow_attempt: dict | None = None,
+) -> dict:
     started_at = time.monotonic()
     previous_result_count = len(previous_results or [])
     log_event(
@@ -2437,15 +2442,21 @@ async def start_pipeline_step(task_id: str, step_order: int, previous_results: l
         task = repository.get_task(task_id)
         if task is None:
             raise ValueError(f"Task not found: {task_id}")
+        workflow_attempt = workflow_attempt or {}
+        temporal_workflow_id = workflow_attempt.get("workflow_id")
+        temporal_run_id = workflow_attempt.get("run_id")
         workflow_run = repository.create_workflow_run_for_task_step(
             task_id=task_id,
             step_order=step_order,
+            temporal_workflow_id=temporal_workflow_id if isinstance(temporal_workflow_id, str) else None,
+            temporal_run_id=temporal_run_id if isinstance(temporal_run_id, str) else None,
             input={
                 "title": task.title,
                 "description": task.description,
                 "project_id": task.project_id,
                 "pipeline_step_order": step_order,
                 "previous_results": previous_results or [],
+                "workflow_attempt": workflow_attempt,
             },
             status=WORKFLOW_RUN_RUNNING,
         )

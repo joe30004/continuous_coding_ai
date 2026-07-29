@@ -13989,16 +13989,27 @@ class TaskRepository:
         self,
         task_id: str,
         step_order: int,
+        *,
+        temporal_workflow_id: str | None = None,
+        temporal_run_id: str | None = None,
     ) -> WorkflowRunRecord | None:
+        clauses = ["task_id = ?", "pipeline_step_order = ?"]
+        params: list[Any] = [task_id, step_order]
+        if temporal_workflow_id is not None:
+            clauses.append("temporal_workflow_id = ?")
+            params.append(temporal_workflow_id)
+        if temporal_run_id is not None:
+            clauses.append("temporal_run_id = ?")
+            params.append(temporal_run_id)
         with open_connection(self.sqlite_path) as connection:
             row = connection.execute(
-                """
+                f"""
                 SELECT * FROM workflow_runs
-                WHERE task_id = ? AND pipeline_step_order = ?
-                ORDER BY created_at DESC
+                WHERE {' AND '.join(clauses)}
+                ORDER BY created_at DESC, id DESC
                 LIMIT 1
                 """,
-                (task_id, step_order),
+                params,
             ).fetchone()
         return _workflow_run_from_row(row) if row else None
 
@@ -14015,8 +14026,17 @@ class TaskRepository:
         step = self.get_task_pipeline_step(task_id, step_order)
         if step is None:
             raise ValueError(f"Pipeline step not found: {task_id}#{step_order}")
-        existing = self.get_workflow_run_for_task_step(task_id, step_order)
-        if existing and existing.status != WORKFLOW_RUN_FAILED:
+        existing = None
+        if temporal_workflow_id or temporal_run_id:
+            existing = self.get_workflow_run_for_task_step(
+                task_id,
+                step_order,
+                temporal_workflow_id=temporal_workflow_id,
+                temporal_run_id=temporal_run_id,
+            )
+        else:
+            existing = self.get_workflow_run_for_task_step(task_id, step_order)
+        if existing and existing.status not in WORKFLOW_RUN_TERMINAL_STATUSES:
             if temporal_workflow_id or temporal_run_id:
                 return self.set_workflow_run_temporal_metadata(
                     existing.id,
