@@ -682,12 +682,29 @@ class IntegrationArbiterWorkflow:
                 retry_policy=SHORT_RETRY,
             )
             if recorded.get("status") == "passed" and recorded.get("delivery_allowed"):
-                return await workflow.execute_activity(
-                    "complete_integration_arbiter_run",
+                delivery = await workflow.execute_activity(
+                    "deliver_integration_result_to_project_worktree",
                     args=[{**base_payload, "integration_run_id": run_id, "verification": recorded, "target": target, "applied_patch_set_ids": applied_patch_set_ids}],
+                    start_to_close_timeout=INTEGRATION_ACTIVITY_TIMEOUT,
+                    retry_policy=SHORT_RETRY,
+                )
+                if delivery.get("status") == "delivered":
+                    return await workflow.execute_activity(
+                        "complete_integration_arbiter_run",
+                        args=[{**base_payload, "integration_run_id": run_id, "verification": recorded, "target": target, "applied_patch_set_ids": applied_patch_set_ids, "delivery": delivery}],
+                        start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
+                        retry_policy=SHORT_RETRY,
+                    )
+                release_reason = "delivery_blocked" if delivery.get("status") == "blocked" else "delivery_failed"
+                failed = await workflow.execute_activity(
+                    "fail_integration_arbiter_run",
+                    args=[{**base_payload, "integration_run_id": run_id, "error": {"delivery": delivery, "blocked": delivery.get("status") == "blocked"}}],
                     start_to_close_timeout=SHORT_ACTIVITY_TIMEOUT,
                     retry_policy=SHORT_RETRY,
                 )
+                if delivery.get("status") == "blocked":
+                    return {**failed, "normalized_status": "blocked", "reason": delivery.get("reason"), "delivery": delivery}
+                return failed
             release_reason = "full_verification_failed"
             return await workflow.execute_activity(
                 "fail_integration_arbiter_run",

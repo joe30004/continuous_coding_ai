@@ -1389,17 +1389,31 @@ async def test_run_task_graph_injects_materialized_integration_base(sqlite_path,
     assert captured_project["original_default_branch"] == "master"
 
 
+def init_git_repo(path):
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "checkout", "-b", "main"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=path, check=True, capture_output=True, text=True)
+
+
+def git_head(path):
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def git_commit_all(path, message):
+    subprocess.run(["git", "add", "--all"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-m", message], cwd=path, check=True, capture_output=True, text=True)
+    return git_head(path)
+
+
 async def test_real_git_integration_target_applies_inline_diff(sqlite_path, tmp_path, monkeypatch):
-    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    subprocess.run(["git", "checkout", "-b", "main"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    subprocess.run(["git", "config", "user.name", "Tester"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    (tmp_path / "a.txt").write_text("old\n", encoding="utf-8")
-    subprocess.run(["git", "add", "a.txt"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    subprocess.run(["git", "commit", "-m", "initial"], cwd=tmp_path, check=True, capture_output=True, text=True)
-    base_commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    init_git_repo(repo_path)
+    (repo_path / "a.txt").write_text("old\n", encoding="utf-8")
+    base_commit = git_commit_all(repo_path, "initial")
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
-    project = repository.create_project("Git", str(tmp_path), default_branch="main")
+    project = repository.create_project("Git", str(repo_path), default_branch="main")
     task = repository.create_task("Patch producer", "Produce patch", project_id=project.id)
     work_item = repository.create_work_item(project_id=project.id, title="Apply patch")
     detail = repository.generate_rule_only_work_item_plan(work_item.id)
@@ -1460,8 +1474,164 @@ async def test_real_git_integration_target_applies_inline_diff(sqlite_path, tmp_
     assert apply_result["status"] == "applied"
     assert apply_result["targetCommitBefore"] == base_commit
     assert apply_result["targetCommitAfter"] != base_commit
-    assert (tmp_path / ".task-manager" / "integration").exists()
+    assert (repo_path / ".task-manager" / "integration").exists()
     assert repository.get_integration_run(run.id).target_head_commit == apply_result["targetCommitAfter"]
+
+    verification = await activities.run_full_integration_verification(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "target": updated_target,
+            "options": {},
+        }
+    )
+    assert verification["finalCommit"] == apply_result["targetCommitAfter"]
+    recorded = await activities.record_integration_full_verification(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "verification": verification,
+        }
+    )
+    delivery = await activities.deliver_integration_result_to_project_worktree(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "verification": recorded,
+            "target": updated_target,
+            "options": {},
+        }
+    )
+    completed = await activities.complete_integration_arbiter_run(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "verification": recorded,
+            "target": updated_target,
+            "applied_patch_set_ids": [patch.id],
+            "delivery": delivery,
+            "options": {"mark_work_item_completed": False, "persist_integration_state": True},
+        }
+    )
+    state = repository.get_project_state(project.id, f"work_item_plan_integration:{work_item.id}:{approved.plan.id}")
+
+    assert delivery["status"] == "delivered"
+    assert delivery["targetCommitBefore"] == base_commit
+    assert delivery["targetCommitAfter"] == apply_result["targetCommitAfter"]
+    assert (repo_path / "a.txt").read_text(encoding="utf-8") == "new\n"
+    assert git_head(repo_path) == apply_result["targetCommitAfter"]
+    assert subprocess.run(["git", "status", "--porcelain"], cwd=repo_path, check=True, capture_output=True, text=True).stdout == ""
+    assert completed["status"] == "passed"
+    assert state.value["delivery"]["status"] == "delivered"
+    assert state.value["delivery"]["targetCommitAfter"] == apply_result["targetCommitAfter"]
+
+
+async def test_delivery_blocks_dirty_target_repository(sqlite_path, tmp_path, monkeypatch):
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    init_git_repo(repo_path)
+    (repo_path / "a.txt").write_text("old\n", encoding="utf-8")
+    base_commit = git_commit_all(repo_path, "initial")
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Git Dirty", str(repo_path), default_branch="main")
+    task = repository.create_task("Patch producer", "Produce patch", project_id=project.id)
+    work_item = repository.create_work_item(project_id=project.id, title="Apply patch")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    patch = repository.create_patch_set(
+        {
+            "id": "patch-git-dirty",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-git",
+            "producingTaskId": task.id,
+            "baseCommit": base_commit,
+            "diff": "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+            "affectedPaths": ["a.txt"],
+        }
+    )
+    run = repository.start_integration_run(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        status="running",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    target = await activities.prepare_integration_target(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "options": {},
+        }
+    )
+    apply_result = await activities.apply_patch_set_to_integration_target(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "patch_set": activities._patch_set_payload(patch),
+            "target": target,
+            "options": {},
+        }
+    )
+    updated_target = {**target, "headCommit": apply_result["targetCommitAfter"]}
+    (repo_path / "local.txt").write_text("local change\n", encoding="utf-8")
+
+    delivery = await activities.deliver_integration_result_to_project_worktree(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "verification": {"status": "passed", "delivery_allowed": True, "final_commit": apply_result["targetCommitAfter"]},
+            "target": updated_target,
+            "options": {},
+        }
+    )
+
+    assert delivery["status"] == "blocked"
+    assert delivery["reason"] == "target_repository_dirty"
+    assert (repo_path / "a.txt").read_text(encoding="utf-8") == "old\n"
+    assert (repo_path / "local.txt").read_text(encoding="utf-8") == "local change\n"
+    assert git_head(repo_path) == base_commit
+
+
+async def test_delivery_rejects_when_verification_does_not_allow_delivery(sqlite_path, tmp_path, monkeypatch):
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    init_git_repo(repo_path)
+    (repo_path / "a.txt").write_text("old\n", encoding="utf-8")
+    base_commit = git_commit_all(repo_path, "initial")
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Git Rejected", str(repo_path), default_branch="main")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    delivery = await activities.deliver_integration_result_to_project_worktree(
+        {
+            "project_id": project.id,
+            "work_item_id": "work-item",
+            "plan_id": "plan",
+            "integration_run_id": "integration-run",
+            "verification": {"status": "failed", "delivery_allowed": False, "final_commit": base_commit},
+            "target": {"mode": "git_worktree", "repoPath": str(repo_path), "worktreePath": str(repo_path), "headCommit": base_commit},
+            "options": {},
+        }
+    )
+
+    assert delivery["status"] == "rejected"
+    assert delivery["reason"] == "delivery_not_allowed"
+    assert git_head(repo_path) == base_commit
 
 
 async def test_run_task_graph_passes_selected_workflow_definition(sqlite_path, monkeypatch):

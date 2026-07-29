@@ -156,6 +156,36 @@ def _git_stdout(result: dict[str, Any]) -> str:
     return str(result.get("stdout") or "").strip()
 
 
+def _ensure_internal_task_manager_excluded(repo_path: Path, *, timeout_seconds: float) -> None:
+    exclude_result = _run_git(["rev-parse", "--git-path", "info/exclude"], cwd=repo_path, timeout_seconds=timeout_seconds)
+    if not exclude_result.get("passed"):
+        return
+    raw_path = _git_stdout(exclude_result)
+    exclude_path = Path(raw_path)
+    if not exclude_path.is_absolute():
+        exclude_path = (repo_path / exclude_path).resolve()
+    existing = exclude_path.read_text(encoding="utf-8") if exclude_path.exists() else ""
+    lines = {line.strip() for line in existing.splitlines()}
+    if ".task-manager/" in lines or ".task-manager" in lines:
+        return
+    exclude_path.parent.mkdir(parents=True, exist_ok=True)
+    separator = "" if not existing or existing.endswith("\n") else "\n"
+    exclude_path.write_text(f"{existing}{separator}.task-manager/\n", encoding="utf-8")
+
+
+def _visible_git_status_lines(status_text: str) -> list[str]:
+    visible: list[str] = []
+    for line in status_text.splitlines():
+        path = line[3:] if len(line) > 3 else line
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        normalized = path.strip().replace("\\", "/")
+        if normalized == ".task-manager" or normalized.startswith(".task-manager/"):
+            continue
+        visible.append(line)
+    return visible
+
+
 def _resolve_existing_diff_path(raw_path: str, *, repo_path: Path, worktree_path: Path) -> Path:
     candidate = Path(raw_path).expanduser()
     candidates = [candidate] if candidate.is_absolute() else [repo_path / candidate, worktree_path / candidate]
@@ -2333,14 +2363,24 @@ async def create_repair_work_package_for_patch(payload: dict) -> dict:
 @activity.defn
 async def run_full_integration_verification(payload: dict) -> dict:
     options = payload.get("options") or {}
+    target = payload.get("target") or {}
     commands = options.get("full_verification_commands") or ["pytest"]
     result = dict(options.get("full_verification_result") or {"passed": True, "simulated": True})
     passed = bool(result.get("passed", True))
+    final_commit = target.get("headCommit")
+    if target.get("mode") == "git_worktree" and target.get("worktreePath"):
+        worktree_path = Path(str(target.get("worktreePath"))).expanduser().resolve()
+        if worktree_path.exists():
+            head = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout_seconds=_git_timeout_seconds(payload))
+            if head.get("passed"):
+                final_commit = _git_stdout(head)
+    if not final_commit:
+        final_commit = f"{payload['integration_run_id']}-final"
     return {
         "status": FULL_VERIFICATION_STATUS_PASSED if passed else FULL_VERIFICATION_STATUS_FAILED,
         "commands": commands,
         "result": result,
-        "finalCommit": f"{payload['integration_run_id']}-final",
+        "finalCommit": final_commit,
         "deliveryAllowed": passed,
     }
 
@@ -2367,12 +2407,142 @@ async def record_integration_full_verification(payload: dict) -> dict:
 
 
 @activity.defn
+async def deliver_integration_result_to_project_worktree(payload: dict) -> dict:
+    verification = payload.get("verification") or {}
+    target = payload.get("target") or {}
+    verification_status = verification.get("status")
+    delivery_allowed = bool(verification.get("delivery_allowed") or verification.get("deliveryAllowed"))
+    final_commit = target.get("headCommit") or verification.get("final_commit") or verification.get("finalCommit")
+    if verification_status != FULL_VERIFICATION_STATUS_PASSED or not delivery_allowed:
+        return {
+            "status": "rejected",
+            "reason": "delivery_not_allowed",
+            "verificationStatus": verification_status,
+            "deliveryAllowed": delivery_allowed,
+        }
+    if target.get("mode") == "simulated_worktree":
+        return {
+            "status": "delivered",
+            "mode": "simulated_worktree",
+            "targetCommitBefore": target.get("baseCommit"),
+            "targetCommitAfter": final_commit,
+            "finalCommit": final_commit,
+        }
+    if target.get("mode") != "git_worktree":
+        return {"status": "rejected", "reason": "integration_target_is_not_git_worktree", "targetMode": target.get("mode")}
+    if not final_commit:
+        return {"status": "rejected", "reason": "missing_final_commit"}
+
+    repository = TaskRepository()
+    project = repository.get_project(payload["project_id"])
+    if project is None:
+        return {"status": "rejected", "reason": f"project_not_found:{payload['project_id']}"}
+    repo_path = Path(project.repo_path).expanduser().resolve()
+    worktree_path = Path(str(target.get("worktreePath") or "")).expanduser().resolve()
+    if not repo_path.exists():
+        return {"status": "rejected", "reason": f"project_repo_path_missing:{repo_path}"}
+    if not worktree_path.exists():
+        return {"status": "rejected", "reason": f"integration_worktree_missing:{worktree_path}"}
+
+    timeout = _git_timeout_seconds(payload)
+    _ensure_internal_task_manager_excluded(repo_path, timeout_seconds=timeout)
+    verify_commit = _run_git(["rev-parse", "--verify", f"{final_commit}^{{commit}}"], cwd=repo_path, timeout_seconds=timeout)
+    if not verify_commit.get("passed"):
+        return {"status": "rejected", "reason": verify_commit.get("stderr") or verify_commit.get("stdout") or "final commit is not valid"}
+    final_commit = _git_stdout(verify_commit)
+    worktree_head = _run_git(["rev-parse", "HEAD"], cwd=worktree_path, timeout_seconds=timeout)
+    if not worktree_head.get("passed"):
+        return {"status": "rejected", "reason": worktree_head.get("stderr") or worktree_head.get("stdout") or "unable to read integration worktree HEAD"}
+    if _git_stdout(worktree_head) != final_commit:
+        return {
+            "status": "rejected",
+            "reason": "integration_worktree_head_mismatch",
+            "worktreeHead": _git_stdout(worktree_head),
+            "finalCommit": final_commit,
+        }
+
+    status_result = _run_git(["status", "--porcelain", "--untracked-files=all"], cwd=repo_path, timeout_seconds=timeout)
+    if not status_result.get("passed"):
+        return {"status": "rejected", "reason": status_result.get("stderr") or status_result.get("stdout") or "unable to inspect target repository status"}
+    dirty_lines = _visible_git_status_lines(_git_stdout(status_result))
+    if dirty_lines:
+        return {
+            "status": "blocked",
+            "reason": "target_repository_dirty",
+            "targetPath": str(repo_path),
+            "dirtyStatus": "\n".join(dirty_lines),
+        }
+
+    before_result = _run_git(["rev-parse", "HEAD"], cwd=repo_path, timeout_seconds=timeout)
+    if not before_result.get("passed"):
+        return {"status": "rejected", "reason": before_result.get("stderr") or before_result.get("stdout") or "unable to read target repository HEAD"}
+    before = _git_stdout(before_result)
+    if before == final_commit:
+        return {
+            "status": "delivered",
+            "mode": "git_ff_only_merge",
+            "noop": True,
+            "targetPath": str(repo_path),
+            "targetCommitBefore": before,
+            "targetCommitAfter": before,
+            "finalCommit": final_commit,
+        }
+
+    ancestor = _run_git(["merge-base", "--is-ancestor", before, final_commit], cwd=repo_path, timeout_seconds=timeout)
+    if not ancestor.get("passed"):
+        return {
+            "status": "blocked",
+            "reason": "target_not_fast_forward",
+            "targetPath": str(repo_path),
+            "targetCommitBefore": before,
+            "finalCommit": final_commit,
+        }
+    merge = _run_git(["merge", "--ff-only", final_commit], cwd=repo_path, timeout_seconds=timeout)
+    if not merge.get("passed"):
+        return {
+            "status": "blocked",
+            "reason": "target_fast_forward_failed",
+            "targetPath": str(repo_path),
+            "targetCommitBefore": before,
+            "finalCommit": final_commit,
+            "error": {"reason": merge.get("stderr") or merge.get("stdout") or "git merge --ff-only failed"},
+        }
+    after_result = _run_git(["rev-parse", "HEAD"], cwd=repo_path, timeout_seconds=timeout)
+    if not after_result.get("passed"):
+        return {"status": "rejected", "reason": after_result.get("stderr") or after_result.get("stdout") or "unable to read delivered target HEAD"}
+    after = _git_stdout(after_result)
+    post_status = _run_git(["status", "--porcelain", "--untracked-files=all"], cwd=repo_path, timeout_seconds=timeout)
+    if not post_status.get("passed"):
+        return {"status": "rejected", "reason": post_status.get("stderr") or post_status.get("stdout") or "unable to inspect delivered target status"}
+    dirty_after = _visible_git_status_lines(_git_stdout(post_status))
+    if dirty_after:
+        return {
+            "status": "blocked",
+            "reason": "target_repository_dirty_after_delivery",
+            "targetPath": str(repo_path),
+            "targetCommitBefore": before,
+            "targetCommitAfter": after,
+            "finalCommit": final_commit,
+            "dirtyStatus": "\n".join(dirty_after),
+        }
+    return {
+        "status": "delivered",
+        "mode": "git_ff_only_merge",
+        "targetPath": str(repo_path),
+        "targetCommitBefore": before,
+        "targetCommitAfter": after,
+        "finalCommit": final_commit,
+    }
+
+
+@activity.defn
 async def complete_integration_arbiter_run(payload: dict) -> dict:
     repository = TaskRepository()
     verification = payload.get("verification") or {}
     options = payload.get("options") or {}
     target = payload.get("target") or {}
-    final_head = target.get("headCommit") or verification.get("finalCommit")
+    delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else None
+    final_head = target.get("headCommit") or verification.get("final_commit") or verification.get("finalCommit")
     run = repository.update_integration_run(
         payload["integration_run_id"],
         status=INTEGRATION_RUN_STATUS_PASSED,
@@ -2384,19 +2554,29 @@ async def complete_integration_arbiter_run(payload: dict) -> dict:
     if options.get("mark_work_item_completed") is not False:
         repository.update_work_item_status(payload["work_item_id"], "completed")
     if options.get("persist_integration_state"):
+        state_value = {
+            "headRef": target.get("headRef") or target.get("branchName"),
+            "headCommit": final_head,
+            "baseRef": target.get("baseRef"),
+            "baseCommit": target.get("baseCommit"),
+            "lastIntegrationRunId": payload["integration_run_id"],
+            "appliedPatchSetIds": payload.get("applied_patch_set_ids") or run.applied_patch_set_ids,
+            "batchIndex": options.get("batch_index"),
+            "parentWorkflowId": options.get("parent_workflow_id"),
+        }
+        if delivery is not None:
+            state_value["delivery"] = {
+                "status": delivery.get("status"),
+                "mode": delivery.get("mode"),
+                "targetPath": delivery.get("targetPath"),
+                "targetCommitBefore": delivery.get("targetCommitBefore"),
+                "targetCommitAfter": delivery.get("targetCommitAfter"),
+                "finalCommit": delivery.get("finalCommit"),
+            }
         repository.upsert_project_state(
             project_id=payload["project_id"],
             key=_integration_state_key(payload["work_item_id"], payload["plan_id"]),
-            value={
-                "headRef": target.get("headRef") or target.get("branchName"),
-                "headCommit": final_head,
-                "baseRef": target.get("baseRef"),
-                "baseCommit": target.get("baseCommit"),
-                "lastIntegrationRunId": payload["integration_run_id"],
-                "appliedPatchSetIds": payload.get("applied_patch_set_ids") or run.applied_patch_set_ids,
-                "batchIndex": options.get("batch_index"),
-                "parentWorkflowId": options.get("parent_workflow_id"),
-            },
+            value=state_value,
         )
     return _integration_run_payload(run)
 
