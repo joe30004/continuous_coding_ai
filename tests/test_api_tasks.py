@@ -1229,8 +1229,11 @@ def test_project_work_item_plan_materialize_auto_start_starts_parent_execution_w
     assert options["mode"] == "temporal_parent_workflow"
     assert options["max_parallel"] == 2
     assert options["workflow_id"] == kwargs["id"]
+    repository = TaskRepository(sqlite_path)
+    assert all(call_args[0] is not TaskWorkflow.run for call_args, _call_kwargs in temporal.calls)
     for task_id in body["task_ids"]:
-        assert TaskRepository(sqlite_path).get_task(task_id).status == TASK_STATUS_CREATED
+        assert repository.get_task(task_id).status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(task_id) is None
 
 
 def test_project_work_item_plan_materialize_rejects_max_parallel_without_auto_start(sqlite_path):
@@ -1348,7 +1351,9 @@ def test_project_work_item_plan_execution_start_starts_parent_workflow(sqlite_pa
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
         json={"decided_by": "api-test"},
     ).status_code == 200
-    client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize")
+    materialized = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
+    ).json()
 
     response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start",
@@ -1363,10 +1368,16 @@ def test_project_work_item_plan_execution_start_starts_parent_workflow(sqlite_pa
     assert len(temporal.calls) == 1
     args, kwargs = temporal.calls[0]
     assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[0] is not TaskWorkflow.run
+    assert all(call_args[0] is not TaskWorkflow.run for call_args, _call_kwargs in temporal.calls)
     assert kwargs["id"] == body["workflowId"]
     assert kwargs["args"][0:3] == [project["id"], work_item["id"], plan_id]
     assert kwargs["args"][3]["mode"] == "temporal_parent_workflow"
     assert kwargs["args"][3]["max_parallel"] == 1
+    repository = TaskRepository(sqlite_path)
+    for task_id in materialized["task_ids"]:
+        assert repository.get_task(task_id).status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(task_id) is None
 
 
 def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent(sqlite_path):

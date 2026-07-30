@@ -246,6 +246,10 @@ from app.services.task_template_runner import (
 )
 from app.services.work_item_observability import WorkItemObservabilityService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
+from app.services.work_item_plan_execution_starter import (
+    WorkItemPlanExecutionStartTemporalError,
+    start_work_item_plan_execution_workflow,
+)
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import (
@@ -805,54 +809,25 @@ async def _start_work_item_plan_execution_workflow(
     max_parallel: int | None = None,
     force_restart: bool = False,
 ):
-    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}"
     try:
-        execution = repository.start_work_item_plan_execution_run(
+        return await start_work_item_plan_execution_workflow(
+            project_id=project_id,
             work_item_id=work_item_id,
             plan_id=plan_id,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
             mode=mode,
-            workflow_id=workflow_id,
             failure_policy=failure_policy,
             max_parallel=max_parallel,
-            force_new_attempt=force_restart,
+            force_restart=force_restart,
         )
-        options = {
-            "workflow_id": workflow_id,
-            "mode": mode,
-            "failure_policy": failure_policy,
-            "max_parallel": max_parallel,
-            "force_new_attempt": force_restart,
-        }
-        try:
-            handle = await temporal_client.start_workflow(
-                WorkItemPlanExecutionWorkflow.run,
-                args=[project_id, work_item_id, plan_id, options],
-                id=workflow_id,
-                task_queue=settings.temporal_task_queue,
-            )
-        except Exception as exc:  # noqa: BLE001 - support fake clients and Temporal already-started variants.
-            if exc.__class__.__name__ != "WorkflowAlreadyStartedError":
-                repository.fail_work_item_plan_execution_run(
-                    work_item_id,
-                    plan_id,
-                    error={"reason": str(exc)},
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Failed to start plan execution workflow: {exc}",
-                ) from exc
-        else:
-            execution = repository.mark_work_item_plan_execution_running(
-                work_item_id,
-                plan_id,
-                workflow_id=workflow_id,
-                workflow_run_id=_workflow_run_id_from_handle(handle),
-            ) or execution
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    return execution
+    except WorkItemPlanExecutionStartTemporalError as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
 
 
 def _start_ready_parallelization_diagnostics(result) -> dict[str, Any] | None:

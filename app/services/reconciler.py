@@ -27,6 +27,7 @@ from app.platform_nodes.runtime_limits import (
 )
 from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.services.materialized_dag_scheduler import start_ready_materialized_work_item_tasks
+from app.services.work_item_plan_execution_starter import start_work_item_plan_execution_workflow
 from app.temporal_app.workflows import TaskWorkflow
 
 
@@ -412,17 +413,27 @@ async def reconcile_once(
                     continue
                 if repository.is_work_item_plan_service_scheduler_execution_run_present(candidate.work_item_id, candidate.plan_id):
                     continue
-                result = await start_ready_materialized_work_item_tasks(
+                preflight = await start_ready_materialized_work_item_tasks(
                     project_id=candidate.project_id,
                     work_item_id=candidate.work_item_id,
                     plan_id=candidate.plan_id,
-                    requested_by="reconciler",
+                    requested_by="reconciler_preflight",
                     repository=repository,
                     settings=settings,
                     temporal_client=temporal_client,
-                    start_mode="enqueue",
+                    dry_run=True,
                 )
-                continuations_enqueued += len(result.started)
+                if not preflight.selected_task_ids:
+                    continue
+                await start_work_item_plan_execution_workflow(
+                    project_id=candidate.project_id,
+                    work_item_id=candidate.work_item_id,
+                    plan_id=candidate.plan_id,
+                    repository=repository,
+                    settings=settings,
+                    temporal_client=temporal_client,
+                )
+                continuations_enqueued += 1
             except Exception as exc:  # noqa: BLE001 - missed-trigger recovery must isolate per-plan failures.
                 errors.append(
                     f"Continuation reconciliation failed for {candidate.work_item_id}:{candidate.plan_id}: {exc}"

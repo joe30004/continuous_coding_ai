@@ -18,10 +18,12 @@ from app.db.repository import (
     WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_START_OUTBOX_ACKED,
     WORKFLOW_START_OUTBOX_PENDING,
+    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     TaskRepository,
 )
 from app.services import reconciler as reconciler_module
 from app.services.reconciler import reconcile_once
+from app.temporal_app.workflows import TaskWorkflow, WorkItemPlanExecutionWorkflow
 from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 
 
@@ -379,6 +381,45 @@ async def test_reconciler_marks_succeeded_when_temporal_workflow_completed(sqlit
 
 
 @pytest.mark.asyncio
+async def test_reconciler_starts_parent_execution_for_ready_materialized_plan(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Recover missed parent execution",
+        description="The reconciler should start the WorkItem parent workflow.",
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.continuation_plans_scanned == 1
+    assert result.continuations_enqueued == 1
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[0] is not TaskWorkflow.run
+    assert kwargs["id"] == f"work-item-plan-exec-{work_item.id}-{detail.plan.id}"
+    assert kwargs["args"][0:3] == [project.id, work_item.id, detail.plan.id]
+    execution = repository.get_work_item_plan_execution_run(work_item.id, detail.plan.id)
+    assert execution is not None
+    assert execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT
+    assert execution.workflow_id == kwargs["id"]
+    for link in materialized.links:
+        task = repository.get_task(link.task_id)
+        assert task is not None
+        assert task.status == TASK_STATUS_CREATED
+        assert repository.get_workflow_start_outbox(link.task_id) is None
+
+
+@pytest.mark.asyncio
 async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
     project = repository.create_project("Planning", "/repo/planning")
@@ -656,7 +697,7 @@ async def test_reconciler_isolates_continuation_parent_status_failure(sqlite_pat
         repository.materialize_work_item_plan(work_item.id, detail.plan.id)
 
     async def fake_start_ready_materialized_work_item_tasks(**kwargs):
-        return type("StartResult", (), {"started": [kwargs["plan_id"]]})()
+        return type("StartResult", (), {"selected_task_ids": [kwargs["plan_id"]]})()
 
     monkeypatch.setattr(
         reconciler_module,
