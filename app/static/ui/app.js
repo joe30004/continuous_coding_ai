@@ -4105,6 +4105,7 @@
       const text = String(reason || '').toLowerCase();
       if (!text) return 'scheduled';
       if (text === 'unsatisfied_dependency') return 'dependencies';
+      if (text === 'upstream_integration_pending' || text === 'batch_integration_required') return 'dependencies';
       if (text.includes('human_gate') || text.includes('approval')) return 'human';
       if (text.includes('resource_lock') || text.includes('resource_conflict')) return 'resource';
       if (text.includes('capacity') || text === 'parallelism_limit_reached') return 'capacity';
@@ -4112,6 +4113,9 @@
     }
 
     function executionWaitingLabel(reason) {
+      const text = String(reason || '').toLowerCase();
+      if (text === 'upstream_integration_pending') return '等待集成基线';
+      if (text === 'batch_integration_required') return '等待批次集成';
       const category = executionWaitingCategory(reason);
       if (category === 'dependencies') return '等待依赖';
       if (category === 'human') return '等待 human gate';
@@ -7554,6 +7558,8 @@
     function materializedStartReasonLabel(reason) {
       const labels = {
         unsatisfied_dependency: '依赖未完成',
+        upstream_integration_pending: '等待集成基线',
+        batch_integration_required: '等待批次集成',
         human_gate_pending: '等待人工审批',
         human_gate_required: '需要人工介入',
         resource_lock_conflict: '资源锁冲突',

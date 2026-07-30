@@ -80,6 +80,7 @@ from app.work_item_human_gate_config import (
     resolve_human_gate_policy_config,
     resolve_task_workflow_human_gate_mode,
 )
+from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 from app.workflows.compiler import next_node_after
 from app.workflows.isolation import (
     extract_path_tokens,
@@ -107,11 +108,10 @@ _DEFAULT_EXCLUSIVE_CAPABILITIES = {
     "release",
     "deployment",
 }
-_INTEGRATION_STATE_KEY_PREFIX = "work_item_plan_integration"
 
 
 def _integration_state_key(work_item_id: str, plan_id: str) -> str:
-    return f"{_INTEGRATION_STATE_KEY_PREFIX}:{work_item_id}:{plan_id}"
+    return work_item_plan_integration_state_key(work_item_id, plan_id)
 
 
 def _git_timeout_seconds(payload: dict) -> float:

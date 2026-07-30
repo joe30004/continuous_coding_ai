@@ -19,9 +19,11 @@ from app.services.materialized_dag_scheduler import (
     REASON_PARALLELISM_LIMIT_REACHED,
     REASON_PREDICTED_RESOURCE_CONFLICT,
     REASON_UNSATISFIED_DEPENDENCY,
+    REASON_UPSTREAM_INTEGRATION_PENDING,
     select_ready_materialized_work_item_tasks,
     start_ready_materialized_work_item_tasks,
 )
+from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 from requirement_planning.core import AUTOMATION_IMPACT_HINTS_KEY
 
 
@@ -177,12 +179,80 @@ async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(
     )
 
     started_ids = [task.task_id for task in scheduled.started]
-    if downstream_link.task_id not in started_ids:
-        blocked = next(item for item in scheduled.blocked if item.task_id == downstream_link.task_id)
-        assert blocked.reason in {REASON_CODE_CAPACITY_FULL, REASON_PARALLELISM_LIMIT_REACHED}
-    else:
-        assert downstream_link.task_id in started_ids
+    blocked = next(item for item in scheduled.blocked if item.task_id == downstream_link.task_id)
+    assert downstream_link.task_id not in started_ids
+    assert blocked.reason == REASON_UPSTREAM_INTEGRATION_PENDING
+    assert blocked.upstream_task_ids == [upstream_link.task_id]
+    assert blocked.parallelization_hint
+    assert "Integration Arbiter" in blocked.parallelization_hint
     assert len(temporal.calls) == len(scheduled.started)
+
+
+def test_materialized_scheduler_starts_downstream_after_upstream_patchset_integrated(sqlite_path):
+    repository, project, work_item, approved, result = _materialized_plan(sqlite_path, with_dependency=True)
+    upstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[0].id)
+    downstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[1].id)
+    repository.update_task_status(upstream_link.task_id, TASK_STATUS_SUCCEEDED)
+    patch_set = repository.create_patch_set(
+        {
+            "id": f"patch-{upstream_link.task_id}",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": upstream_link.task_id,
+            "baseCommit": "base",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
+    repository.update_patch_set_status(patch_set.id, "applied")
+
+    selection = select_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        max_parallel=10,
+        task_ids=[downstream_link.task_id],
+    )
+    blocked = next(item for item in selection.blocked if item.task_id == downstream_link.task_id)
+    assert blocked.reason == REASON_UPSTREAM_INTEGRATION_PENDING
+
+    assert repository.list_unsatisfied_task_dependencies(downstream_link.task_id)
+    assert repository.prepare_work_item_plan_child_task_start(
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        task_id=downstream_link.task_id,
+        workflow_id=f"task-{downstream_link.task_id}",
+    ) is None
+
+    repository.upsert_project_state(
+        project_id=project.id,
+        key=work_item_plan_integration_state_key(work_item.id, approved.plan.id),
+        value={"headCommit": "integrated", "appliedPatchSetIds": [patch_set.id]},
+    )
+    selection = select_ready_materialized_work_item_tasks(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        max_parallel=10,
+        task_ids=[downstream_link.task_id],
+    )
+
+    assert downstream_link.task_id in selection.selected_task_ids
+    assert repository.list_unsatisfied_task_dependencies(downstream_link.task_id) == []
+    prepared = repository.prepare_work_item_plan_child_task_start(
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        task_id=downstream_link.task_id,
+        workflow_id=f"task-{downstream_link.task_id}",
+    )
+    assert prepared is not None
+    assert prepared.id == downstream_link.task_id
 
 
 @pytest.mark.asyncio

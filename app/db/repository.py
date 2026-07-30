@@ -6,7 +6,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,10 @@ from app.db.schema import (
 from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.work_item_plan_integration_state import (
+    legacy_work_item_plan_integration_state_key,
+    work_item_plan_integration_state_key,
+)
 from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import (
     materialized_hints_to_isolation_plan,
@@ -604,6 +608,7 @@ class MaterializedPlanTaskReadinessRecord:
     link: WorkItemTaskLinkRecord
     task: TaskRecord
     unsatisfied_dependencies: list[TaskDependencyRecord]
+    unintegrated_dependencies: list[TaskDependencyRecord] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -4176,6 +4181,77 @@ class TaskRepository:
             ).fetchall()
         return [_work_item_patch_set_from_row(row) for row in rows]
 
+    def list_required_patch_sets_for_tasks(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        task_ids: list[str],
+    ) -> list[WorkItemPatchSetRecord]:
+        task_ids = list(dict.fromkeys(task_ids))
+        if not task_ids:
+            return []
+        placeholders = ", ".join("?" for _ in task_ids)
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                f"""
+                SELECT * FROM work_item_patch_sets
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND producing_task_id IN ({placeholders})
+                  AND status != ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (work_item_id, plan_id, *task_ids, PATCH_SET_STATUS_SUPERSEDED),
+            ).fetchall()
+        return [_work_item_patch_set_from_row(row) for row in rows]
+
+    def _materialized_task_requires_patch_set(self, work_item_id: str, plan_id: str, task_id: str) -> bool:
+        links = self.list_materialized_task_links_for_task(task_id)
+        for link in links:
+            if link.work_item_id != work_item_id or link.plan_id != plan_id:
+                continue
+            if link.link_type != "work_package_task":
+                return False
+            metadata = link.metadata if isinstance(link.metadata, dict) else {}
+            execution_plan = metadata.get("executionPlan") if isinstance(metadata.get("executionPlan"), dict) else None
+            if execution_plan is None:
+                return False
+            role = str(metadata.get("workPackageRole") or execution_plan.get("role") or "").lower()
+            if role in {"contract", "implementation"}:
+                return True
+        return False
+
+    def are_task_patch_sets_integrated(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        task_ids: list[str],
+    ) -> bool:
+        task_ids = list(dict.fromkeys(task_ids))
+        patch_sets = self.list_required_patch_sets_for_tasks(work_item_id, plan_id, task_ids)
+        if not patch_sets:
+            return not any(self._materialized_task_requires_patch_set(work_item_id, plan_id, task_id) for task_id in task_ids)
+        work_item = self.get_work_item(work_item_id)
+        if work_item is None:
+            return False
+        state = self.get_project_state(
+            work_item.project_id,
+            work_item_plan_integration_state_key(work_item_id, plan_id),
+        )
+        if state is None:
+            state = self.get_project_state(
+                work_item.project_id,
+                legacy_work_item_plan_integration_state_key(work_item_id, plan_id),
+            )
+        value = state.value if state is not None and isinstance(state.value, dict) else {}
+        if not str(value.get("headCommit") or "").strip():
+            return False
+        applied = value.get("appliedPatchSetIds") or value.get("applied_patch_set_ids") or []
+        if not isinstance(applied, list):
+            return False
+        applied_ids = {str(item) for item in applied}
+        return all(patch_set.id in applied_ids for patch_set in patch_sets)
+
     def update_patch_set_status(self, patch_set_id: str, status: str) -> WorkItemPatchSetRecord:
         if status == "ready_to_apply":
             status = PATCH_SET_STATUS_PENDING
@@ -6180,15 +6256,25 @@ class TaskRepository:
             return []
         tasks_by_id = {task.id: task for task in context.tasks}
         dependencies_by_downstream: dict[str, list[TaskDependencyRecord]] = {}
+        unintegrated_by_downstream: dict[str, list[TaskDependencyRecord]] = {}
         upstream_status_by_dependency = {
             dependency.id: tasks_by_id.get(dependency.upstream_task_id).status
             for dependency in context.task_dependencies
             if tasks_by_id.get(dependency.upstream_task_id) is not None
         }
+        integrated_by_task: dict[str, bool] = {}
         for dependency in context.task_dependencies:
-            if upstream_status_by_dependency.get(dependency.id) == TASK_STATUS_SUCCEEDED:
+            if upstream_status_by_dependency.get(dependency.id) != TASK_STATUS_SUCCEEDED:
+                dependencies_by_downstream.setdefault(dependency.downstream_task_id, []).append(dependency)
                 continue
-            dependencies_by_downstream.setdefault(dependency.downstream_task_id, []).append(dependency)
+            if dependency.upstream_task_id not in integrated_by_task:
+                integrated_by_task[dependency.upstream_task_id] = self.are_task_patch_sets_integrated(
+                    work_item_id,
+                    plan_id,
+                    [dependency.upstream_task_id],
+                )
+            if not integrated_by_task[dependency.upstream_task_id]:
+                unintegrated_by_downstream.setdefault(dependency.downstream_task_id, []).append(dependency)
 
         records: list[MaterializedPlanTaskReadinessRecord] = []
         seen_task_ids: set[str] = set()
@@ -6206,6 +6292,7 @@ class TaskRepository:
                     link=link,
                     task=task,
                     unsatisfied_dependencies=dependencies_by_downstream.get(link.task_id, []),
+                    unintegrated_dependencies=unintegrated_by_downstream.get(link.task_id, []),
                 )
             )
         return records
@@ -8735,12 +8822,45 @@ class TaskRepository:
             FROM task_dependencies AS dependency
             JOIN tasks AS upstream ON upstream.id = dependency.upstream_task_id
             WHERE dependency.downstream_task_id = ?
-              AND upstream.status != ?
             ORDER BY dependency.created_at ASC, dependency.id ASC
             """,
-            (task_id, TASK_STATUS_SUCCEEDED),
+            (task_id,),
         ).fetchall()
-        return [_task_dependency_from_row(row) for row in rows]
+        dependencies = [_task_dependency_from_row(row) for row in rows]
+        unsatisfied: list[TaskDependencyRecord] = []
+        for dependency in dependencies:
+            upstream = connection.execute(
+                "SELECT status FROM tasks WHERE id = ?",
+                (dependency.upstream_task_id,),
+            ).fetchone()
+            if upstream is None or upstream["status"] != TASK_STATUS_SUCCEEDED:
+                unsatisfied.append(dependency)
+                continue
+            downstream_link = connection.execute(
+                """
+                SELECT 1 FROM work_item_task_links
+                WHERE work_item_id = ? AND plan_id = ? AND task_id = ?
+                LIMIT 1
+                """,
+                (dependency.work_item_id, dependency.plan_id, dependency.downstream_task_id),
+            ).fetchone()
+            upstream_link = connection.execute(
+                """
+                SELECT 1 FROM work_item_task_links
+                WHERE work_item_id = ? AND plan_id = ? AND task_id = ?
+                LIMIT 1
+                """,
+                (dependency.work_item_id, dependency.plan_id, dependency.upstream_task_id),
+            ).fetchone()
+            if upstream_link is None or downstream_link is None:
+                continue
+            if not self.are_task_patch_sets_integrated(
+                dependency.work_item_id,
+                dependency.plan_id,
+                [dependency.upstream_task_id],
+            ):
+                unsatisfied.append(dependency)
+        return unsatisfied
 
     def _recalculate_work_item_status_for_plan_in_connection(
         self,

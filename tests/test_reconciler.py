@@ -22,6 +22,7 @@ from app.db.repository import (
 )
 from app.services import reconciler as reconciler_module
 from app.services.reconciler import reconcile_once
+from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 
 
 class FakeWorkflowHandle:
@@ -409,6 +410,24 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
         start_mode="enqueue",
     )
     repository.update_task_status(upstream.task_id, TASK_STATUS_SUCCEEDED)
+    patch_set = repository.create_patch_set(
+        {
+            "id": f"patch-{upstream.task_id}",
+            "workItemId": work_item.id,
+            "planId": detail.plan.id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": upstream.task_id,
+            "baseCommit": "base",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
+    repository.upsert_project_state(
+        project_id=project.id,
+        key=work_item_plan_integration_state_key(work_item.id, detail.plan.id),
+        value={"headCommit": "integrated", "appliedPatchSetIds": [patch_set.id]},
+    )
     temporal = RecordingTemporalClient()
 
     result = await reconcile_once(

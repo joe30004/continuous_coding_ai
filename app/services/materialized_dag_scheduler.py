@@ -39,6 +39,7 @@ from app.workflows.isolation import (
 )
 
 REASON_UNSATISFIED_DEPENDENCY = "unsatisfied_dependency"
+REASON_UPSTREAM_INTEGRATION_PENDING = "upstream_integration_pending"
 REASON_HUMAN_GATE_PENDING = "human_gate_pending"
 REASON_NOT_STARTABLE_STATUS = "not_startable_status"
 REASON_PARALLELISM_LIMIT_REACHED = "parallelism_limit_reached"
@@ -171,6 +172,12 @@ def _parallelization_hint_for_blocked_task(
             "regenerate the plan with parallelizationMode=maximize_safe so a contract package can unlock parallel work."
             f"{upstream}"
         )
+    if reason == REASON_UPSTREAM_INTEGRATION_PENDING:
+        upstream = f" Upstream tasks: {', '.join(upstream_task_ids)}." if upstream_task_ids else ""
+        return (
+            "This task is waiting for upstream PatchSets to pass Integration Arbiter and advance the integration base."
+            f"{upstream}"
+        )
     if reason == REASON_HUMAN_GATE_PENDING:
         stages = f" Pending gates: {', '.join(gate_stages)}." if gate_stages else ""
         return f"Resolve the pending approval/spec-freeze gate before this task can start.{stages}"
@@ -231,10 +238,12 @@ def _blocked_task(
 def _blocked_by_dependencies(
     task_id: str,
     dependencies: list[TaskDependencyRecord],
+    *,
+    reason: str = REASON_UNSATISFIED_DEPENDENCY,
 ) -> BlockedMaterializedTask:
     return _blocked_task(
         task_id=task_id,
-        reason=REASON_UNSATISFIED_DEPENDENCY,
+        reason=reason,
         upstream_task_ids=list(dict.fromkeys(dependency.upstream_task_id for dependency in dependencies)),
     )
 
@@ -489,6 +498,15 @@ def select_ready_materialized_work_item_tasks(
             continue
         if record.unsatisfied_dependencies:
             blocked.append(_blocked_by_dependencies(task.id, record.unsatisfied_dependencies))
+            continue
+        if record.unintegrated_dependencies:
+            blocked.append(
+                _blocked_by_dependencies(
+                    task.id,
+                    record.unintegrated_dependencies,
+                    reason=REASON_UPSTREAM_INTEGRATION_PENDING,
+                )
+            )
             continue
         if (
             hints

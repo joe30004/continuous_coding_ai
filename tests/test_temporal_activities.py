@@ -38,6 +38,7 @@ from app.platform_nodes.builtins import platform
 from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.temporal_app import activities
 from app.work_item_human_gate_config import HumanGatePolicyConfig
+from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 
 
 def graph_artifact(
@@ -466,6 +467,29 @@ async def test_finalize_task_enqueues_materialized_downstream_continuation(sqlit
         selected_task_ids=selected_task_ids,
         start_mode="enqueue",
     )
+    repository.update_work_item_plan_execution_snapshot(
+        work_item.id,
+        detail.plan.id,
+        last_batch_task_ids=[upstream.task_id],
+    )
+    patch_set = repository.create_patch_set(
+        {
+            "id": f"patch-{upstream.task_id}",
+            "workItemId": work_item.id,
+            "planId": detail.plan.id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": upstream.task_id,
+            "baseCommit": "base",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
+    repository.upsert_project_state(
+        project_id=project.id,
+        key=work_item_plan_integration_state_key(work_item.id, detail.plan.id),
+        value={"headCommit": "integrated", "appliedPatchSetIds": [patch_set.id]},
+    )
     patch_activity_repository(monkeypatch, sqlite_path)
 
     result = await activities.finalize_task(
@@ -521,6 +545,178 @@ def _create_dependent_materialized_execution_run(sqlite_path: str):
         start_mode="enqueue",
     )
     return repository, work_item, detail.plan.id, upstream.task_id, downstream_task_ids[0], selected_task_ids, unselected_task_ids, execution
+
+
+def _create_pending_patch_set(repository: TaskRepository, work_item, plan_id: str, producing_task_id: str):
+    return repository.create_patch_set(
+        {
+            "id": f"patch-{producing_task_id}",
+            "workItemId": work_item.id,
+            "planId": plan_id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": producing_task_id,
+            "baseCommit": "base",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
+
+
+def _persist_integrated_patch_set(repository: TaskRepository, work_item, plan_id: str, patch_set_id: str) -> None:
+    repository.upsert_project_state(
+        project_id=work_item.project_id,
+        key=work_item_plan_integration_state_key(work_item.id, plan_id),
+        value={"headCommit": "integrated", "appliedPatchSetIds": [patch_set_id]},
+    )
+
+
+class IntegrationResultHandle:
+    def __init__(self, result: dict, on_result=None) -> None:
+        self._result = result
+        self._on_result = on_result
+
+    async def result(self):
+        if self._on_result is not None:
+            self._on_result()
+        return self._result
+
+
+class IntegrationResultTemporalClient:
+    def __init__(self, result: dict, on_result=None) -> None:
+        self.result = result
+        self.on_result = on_result
+        self.calls = []
+
+    async def start_workflow(self, *args, **kwargs):
+        self.calls.append((args, kwargs))
+        return IntegrationResultHandle(self.result, self.on_result)
+
+
+async def test_execution_run_requires_batch_integration_without_temporal_client(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    _create_pending_patch_set(repository, work_item, plan_id, upstream_task_id)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    repository.update_work_item_plan_execution_snapshot(work_item.id, plan_id, last_batch_task_ids=[upstream_task_id])
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_upstream_succeeded",
+    )
+
+    assert result.reason == "batch_integration_required"
+    assert result.started_task_ids == []
+    assert result.execution is not None
+    assert result.execution.status == "running"
+    assert result.execution.last_error["reason"] == "batch_integration_required"
+    assert repository.get_task(downstream_task_id).status == TASK_STATUS_CREATED
+    assert repository.get_workflow_start_outbox(downstream_task_id) is None
+
+
+async def test_execution_run_starts_downstream_after_batch_integration_passes(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    patch_set = _create_pending_patch_set(repository, work_item, plan_id, upstream_task_id)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    repository.update_work_item_plan_execution_snapshot(work_item.id, plan_id, last_batch_task_ids=[upstream_task_id])
+    temporal = IntegrationResultTemporalClient(
+        {"status": "passed"},
+        on_result=lambda: _persist_integrated_patch_set(repository, work_item, plan_id, patch_set.id),
+    )
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        trigger="test_upstream_succeeded",
+    )
+
+    assert len(temporal.calls) == 1
+    assert result.started_task_ids == [downstream_task_id]
+    assert repository.get_task(downstream_task_id).status == TASK_STATUS_QUEUED
+    assert repository.get_workflow_start_outbox(downstream_task_id) is not None
+
+
+async def test_execution_run_blocks_when_batch_integration_blocks(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    _create_pending_patch_set(repository, work_item, plan_id, upstream_task_id)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    repository.update_work_item_plan_execution_snapshot(work_item.id, plan_id, last_batch_task_ids=[upstream_task_id])
+    temporal = IntegrationResultTemporalClient({"status": "blocked", "reason": "missing_patch_sets"})
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        trigger="test_upstream_succeeded",
+    )
+
+    assert result.reason == "batch_integration_blocked"
+    assert result.execution is not None
+    assert result.execution.status == "blocked"
+    assert repository.get_task(downstream_task_id).status == TASK_STATUS_CREATED
+    assert repository.get_workflow_start_outbox(downstream_task_id) is None
+
+
+async def test_execution_run_fails_when_batch_integration_does_not_pass(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    _create_pending_patch_set(repository, work_item, plan_id, upstream_task_id)
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+    repository.update_work_item_plan_execution_snapshot(work_item.id, plan_id, last_batch_task_ids=[upstream_task_id])
+    temporal = IntegrationResultTemporalClient({"status": "failed"})
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=temporal,
+        trigger="test_upstream_succeeded",
+    )
+
+    assert result.reason == "batch_integration_failed"
+    assert result.execution is not None
+    assert result.execution.status == "failed"
+    assert repository.get_task(downstream_task_id).status == TASK_STATUS_CREATED
+    assert repository.get_workflow_start_outbox(downstream_task_id) is None
+
+
+async def test_execution_run_does_not_complete_final_batch_until_integrated(sqlite_path):
+    repository, work_item, plan_id, upstream_task_id, _downstream_task_id, _selected_task_ids, _unselected_task_ids, _execution = _create_dependent_materialized_execution_run(sqlite_path)
+    _create_pending_patch_set(repository, work_item, plan_id, upstream_task_id)
+    repository.update_work_item_plan_execution_snapshot(
+        work_item.id,
+        plan_id,
+        selected_task_ids=[upstream_task_id],
+        last_batch_task_ids=[upstream_task_id],
+    )
+    repository.update_task_status(upstream_task_id, TASK_STATUS_SUCCEEDED)
+
+    result = await continue_work_item_plan_execution_run(
+        project_id=work_item.project_id,
+        work_item_id=work_item.id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=Settings(sqlite_path=sqlite_path),
+        temporal_client=None,
+        trigger="test_upstream_succeeded",
+    )
+
+    assert result.reason == "batch_integration_required"
+    assert result.execution is not None
+    assert result.execution.status == "running"
+    assert result.execution.completed_at is None
 
 
 async def test_execution_run_completes_from_selected_task_ids_only(sqlite_path):
@@ -1312,6 +1508,21 @@ async def test_complete_integration_persists_state_without_completing_work_item(
     work_item = repository.create_work_item(project_id=project.id, title="Integrate batches")
     detail = repository.generate_rule_only_work_item_plan(work_item.id)
     approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, approved.plan.id)
+    upstream_link = materialized.links[0]
+    patch_set = repository.create_patch_set(
+        {
+            "id": f"patch-{upstream_link.task_id}",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": upstream_link.task_id,
+            "baseCommit": "base",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
     run = repository.start_integration_run(
         project_id=project.id,
         work_item_id=work_item.id,
@@ -1333,7 +1544,7 @@ async def test_complete_integration_persists_state_without_completing_work_item(
                 "baseRef": "origin/main",
                 "baseCommit": "base123",
             },
-            "applied_patch_set_ids": ["patch-1"],
+            "applied_patch_set_ids": [patch_set.id],
             "options": {
                 "mark_work_item_completed": False,
                 "persist_integration_state": True,
@@ -1342,15 +1553,16 @@ async def test_complete_integration_persists_state_without_completing_work_item(
             },
         }
     )
-    state = repository.get_project_state(project.id, f"work_item_plan_integration:{work_item.id}:{approved.plan.id}")
+    state = repository.get_project_state(project.id, work_item_plan_integration_state_key(work_item.id, approved.plan.id))
 
     assert result["status"] == "passed"
     assert repository.get_work_item(work_item.id).status != "completed"
     assert repository.get_integration_run(run.id).target_head_commit == "head123"
     assert state.value["headRef"] == "task-manager/integration/wi/plan"
     assert state.value["headCommit"] == "head123"
-    assert state.value["appliedPatchSetIds"] == ["patch-1"]
+    assert state.value["appliedPatchSetIds"] == [patch_set.id]
     assert state.value["batchIndex"] == 3
+    assert repository.are_task_patch_sets_integrated(work_item.id, approved.plan.id, [upstream_link.task_id])
 
 
 async def test_run_task_graph_injects_materialized_integration_base(sqlite_path, monkeypatch):
@@ -1363,7 +1575,7 @@ async def test_run_task_graph_injects_materialized_integration_base(sqlite_path,
     linked = materialized.links[0]
     repository.upsert_project_state(
         project_id=project.id,
-        key=f"work_item_plan_integration:{work_item.id}:{approved.plan.id}",
+        key=work_item_plan_integration_state_key(work_item.id, approved.plan.id),
         value={
             "headRef": "task-manager/integration/wi/plan",
             "headCommit": "head123",
@@ -1521,7 +1733,7 @@ async def test_real_git_integration_target_applies_inline_diff(sqlite_path, tmp_
             "options": {"mark_work_item_completed": False, "persist_integration_state": True},
         }
     )
-    state = repository.get_project_state(project.id, f"work_item_plan_integration:{work_item.id}:{approved.plan.id}")
+    state = repository.get_project_state(project.id, work_item_plan_integration_state_key(work_item.id, approved.plan.id))
 
     assert delivery["status"] == "delivered"
     assert delivery["targetCommitBefore"] == base_commit

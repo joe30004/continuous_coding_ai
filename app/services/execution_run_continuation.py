@@ -28,6 +28,7 @@ from app.services.materialized_dag_scheduler import (
     StartMaterializedPlanResult,
     start_ready_materialized_work_item_tasks,
 )
+from app.temporal_app.workflows import IntegrationArbiterWorkflow
 
 
 @dataclass(frozen=True)
@@ -144,6 +145,82 @@ def _selected_terminal_result(
     return None, None, None
 
 
+def _last_batch_integration_pending(
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+    execution: WorkItemPlanExecutionRunRecord,
+) -> list[str]:
+    batch_task_ids = list(dict.fromkeys(execution.last_batch_task_ids))
+    if not batch_task_ids:
+        return []
+    tasks = _selected_task_records(repository, batch_task_ids)
+    tasks_by_id = {task.id: task for task in tasks}
+    if any(tasks_by_id.get(task_id) is None or tasks_by_id[task_id].status != TASK_STATUS_SUCCEEDED for task_id in batch_task_ids):
+        return []
+    if repository.are_task_patch_sets_integrated(work_item_id, plan_id, batch_task_ids):
+        return []
+    return batch_task_ids
+
+
+def _integration_result_is_blocked(result: dict[str, Any]) -> bool:
+    status = result.get("normalized_status") or result.get("status")
+    error = result.get("error")
+    return (
+        status in {"blocked", "needs_repair", "paused_for_drift"}
+        or (isinstance(error, dict) and bool(error.get("blocked")))
+        or result.get("reason") == "missing_patch_sets"
+    )
+
+
+async def _wait_for_workflow_result(handle: object) -> dict[str, Any]:
+    result_fn = getattr(handle, "result", None)
+    if result_fn is not None:
+        result = result_fn()
+        if hasattr(result, "__await__"):
+            result = await result
+        return result if isinstance(result, dict) else {"status": "malformed", "result": result}
+    if hasattr(handle, "__await__"):
+        result = await handle
+        return result if isinstance(result, dict) else {"status": "malformed", "result": result}
+    return {"status": "running", "handle": str(handle)}
+
+
+async def _run_batch_integration(
+    *,
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    execution: WorkItemPlanExecutionRunRecord,
+    repository: TaskRepository,
+    settings: Settings,
+    temporal_client: object,
+    batch_task_ids: list[str],
+) -> dict[str, Any]:
+    latest = repository.get_latest_integration_run(work_item_id, plan_id)
+    next_attempt = (latest.attempt + 1) if latest is not None else 1
+    workflow_prefix = execution.workflow_id or f"service-scheduler-{work_item_id}-{plan_id}"
+    workflow_id = f"{workflow_prefix}-integration-attempt-{next_attempt}"
+    options = {
+        "scope": "work_item_plan_batch",
+        "producing_task_ids": batch_task_ids,
+        "require_patch_sets_for_task_ids": True,
+        "mark_work_item_completed": False,
+        "persist_integration_state": True,
+        "batch_index": execution.attempt,
+        "parent_workflow_id": execution.workflow_id,
+        "workflow_id": workflow_id,
+        "force_new_attempt": True,
+    }
+    handle = await temporal_client.start_workflow(
+        IntegrationArbiterWorkflow.run,
+        args=[project_id, work_item_id, plan_id, options],
+        id=workflow_id,
+        task_queue=settings.temporal_task_queue,
+    )
+    return await _wait_for_workflow_result(handle)
+
+
 def _finalize_execution_run(
     repository: TaskRepository,
     work_item_id: str,
@@ -175,6 +252,15 @@ def _refresh_and_finalize_selected_execution_run(
     if snapshot_overrides:
         snapshot.update(snapshot_overrides)
     terminal_status, error, reason = _selected_terminal_result(selected_tasks, selected_task_ids, execution)
+    if terminal_status == WORK_ITEM_PLAN_EXECUTION_STATUS_COMPLETED:
+        pending_integration = _last_batch_integration_pending(repository, work_item_id, plan_id, execution)
+        if pending_integration:
+            terminal_status = None
+            reason = None
+            error = {
+                "reason": "batch_integration_required",
+                "task_ids": pending_integration,
+            }
     if error is not None:
         error = {**error, "trigger": trigger}
     refreshed = repository.update_work_item_plan_execution_snapshot(
@@ -280,6 +366,98 @@ async def continue_work_item_plan_execution_run(
             execution=refreshed or execution,
         )
     execution = refreshed or execution
+
+    pending_integration = _last_batch_integration_pending(repository, work_item_id, plan_id, execution)
+    if pending_integration:
+        if temporal_client is None:
+            refreshed = repository.update_work_item_plan_execution_snapshot(
+                work_item_id,
+                plan_id,
+                last_error={
+                    "reason": "batch_integration_required",
+                    "task_ids": pending_integration,
+                    "trigger": trigger,
+                },
+            )
+            return ExecutionRunContinuationResult(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                triggered=True,
+                reason="batch_integration_required",
+                started_task_ids=[],
+                execution=refreshed or execution,
+            )
+        integration_result = await _run_batch_integration(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            execution=execution,
+            repository=repository,
+            settings=settings,
+            temporal_client=temporal_client,
+            batch_task_ids=pending_integration,
+        )
+        if _integration_result_is_blocked(integration_result):
+            refreshed = repository.block_work_item_plan_execution_run(
+                work_item_id,
+                plan_id,
+                error={
+                    "reason": "batch integration blocked",
+                    "task_ids": pending_integration,
+                    "integration_result": integration_result,
+                    "trigger": trigger,
+                },
+            )
+            return ExecutionRunContinuationResult(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                triggered=True,
+                reason="batch_integration_blocked",
+                started_task_ids=[],
+                execution=refreshed or execution,
+            )
+        integration_status = integration_result.get("normalized_status") or integration_result.get("status")
+        if integration_status != "passed":
+            refreshed = repository.fail_work_item_plan_execution_run(
+                work_item_id,
+                plan_id,
+                error={
+                    "reason": "batch integration did not pass",
+                    "task_ids": pending_integration,
+                    "integration_result": integration_result,
+                    "trigger": trigger,
+                },
+            )
+            return ExecutionRunContinuationResult(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                triggered=True,
+                reason="batch_integration_failed",
+                started_task_ids=[],
+                execution=refreshed or execution,
+            )
+        refreshed, terminal_reason = _refresh_and_finalize_selected_execution_run(
+            repository=repository,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+            selected_task_ids=selected_task_ids,
+            execution=execution,
+            trigger=trigger,
+        )
+        if terminal_reason is not None:
+            return ExecutionRunContinuationResult(
+                project_id=project_id,
+                work_item_id=work_item_id,
+                plan_id=plan_id,
+                triggered=True,
+                reason=terminal_reason,
+                started_task_ids=[],
+                execution=refreshed or execution,
+            )
+        execution = refreshed or execution
 
     result = await start_ready_materialized_work_item_tasks(
         project_id=project_id,
