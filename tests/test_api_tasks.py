@@ -66,11 +66,13 @@ class ApiTestRepository(TaskRepository):
         created_by: str | None = "claude_cli",
         runtime=None,
         progress_callback=None,
+        generation_job_id: str | None = None,
     ):
         return self.generate_rule_only_work_item_plan(
             work_item_id,
             created_by=created_by,
             progress_callback=progress_callback,
+            generation_job_id=generation_job_id,
         )
 
 
@@ -113,11 +115,12 @@ def build_client(
     plan_generation_service=None,
     task_event_stream_service=None,
     planning_human_gate_mode=None,
+    repository_cls=ApiTestRepository,
 ) -> TestClient:
     app = create_app()
     settings_dependency = settings_override or (lambda: Settings(sqlite_path=sqlite_path))
     app.dependency_overrides[get_settings] = settings_dependency
-    app.dependency_overrides[get_repository] = lambda: ApiTestRepository(
+    app.dependency_overrides[get_repository] = lambda: repository_cls(
         sqlite_path,
         settings=settings_dependency(),
         planning_human_gate_mode=planning_human_gate_mode,
@@ -603,6 +606,80 @@ def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
         assert status_response.status_code == 200
         assert status_response.json()["status"] == "succeeded"
         assert status_response.json()["result"]["plan"]["id"] == completed["data"]["plan_id"]
+
+        attempt_response = client.get(
+            f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generation-attempts/latest"
+        )
+        assert attempt_response.status_code == 200
+        attempt = attempt_response.json()
+        assert attempt["status"] == "succeeded"
+        assert attempt["job_id"] == job["job_id"]
+        assert attempt["plan_id"] == completed["data"]["plan_id"]
+        assert attempt["error"] is None
+
+
+class FailingApiTestRepository(ApiTestRepository):
+    def generate_work_item_plan(
+        self,
+        work_item_id: str,
+        *,
+        created_by: str | None = "claude_cli",
+        runtime=None,
+        progress_callback=None,
+        generation_job_id: str | None = None,
+    ):
+        work_item = self.get_work_item(work_item_id)
+        assert work_item is not None
+        preparation = self._prepare_work_item_plan_generation(
+            work_item_id,
+            created_by=created_by,
+            generation_job_id=generation_job_id,
+            emit_progress=lambda event_type, **data: progress_callback(event_type, data) if progress_callback else None,
+        )
+        exc = RuntimeError("forced async plan failure")
+        self._record_work_item_plan_generation_failure(preparation, exc, stage="planning")
+        raise exc
+
+
+def test_project_work_item_plan_generation_job_persists_failure_attempt(sqlite_path):
+    service = WorkItemPlanGenerationService(heartbeat_seconds=0.01)
+    with build_client(
+        sqlite_path,
+        repository_cls=FailingApiTestRepository,
+        plan_generation_service=service,
+    ) as client:
+        project, work_item = create_project_work_item(client)
+
+        start_response = client.post(
+            f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate-jobs"
+        )
+        assert start_response.status_code == 202
+        job = start_response.json()
+
+        job_record = service.get_job(job["job_id"])
+        deadline = time.monotonic() + 5
+        while job_record is not None and not job_record.is_terminal and time.monotonic() < deadline:
+            time.sleep(0.01)
+            job_record = service.get_job(job["job_id"])
+        assert job_record is not None
+        assert job_record.status == "failed"
+
+        stream_response = client.get(job["stream_url"])
+        assert stream_response.status_code == 200
+        events = _decode_sse_events(stream_response.text)
+        assert events[-1]["event"] == "job_failed"
+        assert events[-1]["data"]["error"] == "forced async plan failure"
+
+        attempt_response = client.get(
+            f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generation-attempts/latest"
+        )
+        assert attempt_response.status_code == 200
+        attempt = attempt_response.json()
+        assert attempt["status"] == "failed"
+        assert attempt["job_id"] == job["job_id"]
+        assert attempt["plan_id"] is None
+        assert attempt["error"]["message"] == "forced async plan failure"
+        assert attempt["error"]["stage"] == "planning"
 
 
 def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_path):

@@ -18,8 +18,17 @@ PLAN_GENERATION_TERMINAL_STATUSES = {
 }
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
-PlanGenerationRunner = Callable[[ProgressCallback], dict[str, Any]]
 StreamUrlFactory = Callable[[str], str]
+
+
+@dataclass(frozen=True)
+class PlanGenerationJobContext:
+    job_id: str
+    project_id: str
+    work_item_id: str
+
+
+PlanGenerationRunner = Callable[[ProgressCallback, PlanGenerationJobContext], dict[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -172,8 +181,13 @@ class WorkItemPlanGenerationService:
             message = str(data.get("message") or self._default_message(event_type))
             loop.call_soon_threadsafe(self._emit_by_id, job_id, event_type, message, data)
 
+        context = PlanGenerationJobContext(
+            job_id=job.id,
+            project_id=job.project_id,
+            work_item_id=job.work_item_id,
+        )
         try:
-            result = await asyncio.to_thread(runner, progress_callback)
+            result = await asyncio.to_thread(runner, progress_callback, context)
         except Exception as exc:
             job.error = str(exc)
             self._emit(

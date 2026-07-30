@@ -140,6 +140,7 @@
       selectedWorkItemPatchQueue: null,
       selectedWorkItemIntegrationStatus: null,
       selectedWorkItemDeliveryReport: null,
+      selectedWorkItemLatestPlanGenerationAttempt: null,
       selectedWorkItemMaterializationMode: 'multi_task',
       selectedWorkItemParallelizationMode: localStorage.getItem('workItemParallelizationMode') || 'balanced',
       workItemActionPending: false,
@@ -4777,6 +4778,7 @@
       state.selectedWorkItemPatchQueue = null;
       state.selectedWorkItemIntegrationStatus = null;
       state.selectedWorkItemDeliveryReport = null;
+      state.selectedWorkItemLatestPlanGenerationAttempt = null;
       state.workItemActionPending = false;
       resetWorkItemPlanGenerationStream();
     }
@@ -4812,6 +4814,41 @@
       if (Number.isFinite(elapsed)) return `已等待 ${elapsed} 秒`;
       if (event?.created_at) return formatDateTime(event.created_at);
       return '-';
+    }
+
+    async function refreshSelectedWorkItemPlanGenerationAttempt() {
+      const base = workItemBasePath();
+      if (!base) return;
+      state.selectedWorkItemLatestPlanGenerationAttempt = await optionalApi(`${base}/plans/generation-attempts/latest`);
+      renderWorkItemPlanGenerationStream();
+    }
+
+    function renderLatestWorkItemPlanGenerationFailure() {
+      if (state.planningJob) return '';
+      const attempt = state.selectedWorkItemLatestPlanGenerationAttempt;
+      if (!attempt || attempt.status !== 'failed') return '';
+      const error = attempt.error || {};
+      const message = error.message || '未知错误';
+      const stage = error.stage || '-';
+      const retryable = error.retryable ? '可重试' : '不可自动判断';
+      const completedAt = attempt.completed_at || attempt.completedAt || attempt.updated_at || attempt.updatedAt;
+      return `
+        <section class="callout bad stack work-item-plan-generation-last-failure">
+          <div class="row">
+            <div>
+              <h4>上次 Plan 生成失败</h4>
+              <p class="muted">${escapeHtml(message)}</p>
+            </div>
+            <span class="badge bad">failed</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">阶段</small><div>${escapeHtml(stage)}</div></div>
+            <div class="detail-item"><small class="muted">类型</small><div>${escapeHtml(error.exception_type || '-')}</div></div>
+            <div class="detail-item"><small class="muted">重试提示</small><div>${escapeHtml(retryable)}</div></div>
+            <div class="detail-item"><small class="muted">完成时间</small><div>${escapeHtml(completedAt ? formatDateTime(completedAt) : '-')}</div></div>
+          </div>
+        </section>
+      `;
     }
 
     function workItemMutationMessageKind(error) {
@@ -5279,6 +5316,7 @@
           </ul>
         </section>
       ` : '';
+      const latestFailurePanel = renderLatestWorkItemPlanGenerationFailure();
       target.innerHTML = `
         <section class="work-item-module work-item-module--soft">
           <div class="work-item-module-header">
@@ -5347,7 +5385,7 @@
               </div>
             </div>
           </div>
-          ${planningPanel}
+          ${planningPanel || latestFailurePanel}
           ${planId ? '' : '<p class="muted">请先生成 Plan，再进行审批或物化。</p>'}
         </section>
       `;
@@ -6995,7 +7033,12 @@
       renderWorkItemList();
       renderEmptyWorkItemDetail('正在加载 WorkItem 详情...');
       const base = `/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`;
-      state.selectedWorkItemOverview = await api(`${base}/overview`);
+      const [overview, latestPlanGenerationAttempt] = await Promise.all([
+        api(`${base}/overview`),
+        optionalApi(`${base}/plans/generation-attempts/latest`),
+      ]);
+      state.selectedWorkItemOverview = overview;
+      state.selectedWorkItemLatestPlanGenerationAttempt = latestPlanGenerationAttempt;
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
@@ -7216,6 +7259,8 @@
         closePlanningEventSource();
         state.planningJob = { ...state.planningJob, status: 'failed' };
         setWorkItemActionPending(false);
+        await refreshSelectedWorkItemAfterMutation();
+        await refreshSelectedWorkItemPlanGenerationAttempt();
         renderWorkItemPlanGenerationStream();
         showMessage(`Plan 生成失败：${event.data?.error || event.message || '未知错误'}`, 'bad');
       }

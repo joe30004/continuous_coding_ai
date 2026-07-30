@@ -1,11 +1,12 @@
 import json
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from app.config import Settings, resolve_app_path
-from app.db.connection import open_connection
+from app.db.connection import open_connection, retry_sqlite_busy
 from app.db.repository import (
     AUTOMATION_DECISION_WOULD_RUN,
     AUTOMATION_EXECUTION_STARTED,
@@ -58,6 +59,8 @@ from app.db.repository import (
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
     WorkItemPlanConflictError,
+    WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
+    WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
@@ -320,6 +323,89 @@ def test_repository_generate_work_item_plan_persists_claude_plan_metadata(sqlite
     assert metadata["plan_source"] == "claude_cli"
     assert metadata["agent_complexity_size"] == "L"
     assert metadata["final_complexity_size"] == "L"
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED
+    assert attempt.plan_id == detail.plan.id
+    assert attempt.job_id is None
+    assert attempt.error is None
+
+
+def test_repository_generate_work_item_plan_records_generation_job_attempt(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Async job plan")
+    runtime = MockAgentRuntime(complexity=_complexity("S"), plan=_concrete_work_item_plan(_complexity("S")))
+
+    detail = repository.generate_work_item_plan(
+        work_item.id,
+        runtime=runtime,
+        generation_job_id="job-test-123",
+    )
+
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED
+    assert attempt.job_id == "job-test-123"
+    assert attempt.plan_id == detail.plan.id
+
+
+def test_repository_generate_work_item_plan_records_failure_and_restores_status(sqlite_path, monkeypatch):
+    import app.db.repository as repository_module
+
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Broken generated plan")
+    runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_work_item_plan(_complexity("L")))
+
+    def fail_validation(final_plan):
+        raise ValueError("deterministic validation failure")
+
+    monkeypatch.setattr(repository_module, "validate_plan", fail_validation)
+
+    with pytest.raises(ValueError, match="deterministic validation failure"):
+        repository.generate_work_item_plan(work_item.id, runtime=runtime, generation_job_id="job-failed-123")
+
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_DRAFT
+    assert refreshed.current_plan_id is None
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED
+    assert attempt.job_id == "job-failed-123"
+    assert attempt.plan_id is None
+    assert attempt.error is not None
+    assert attempt.error["message"] == "deterministic validation failure"
+    assert attempt.error["exception_type"] == "ValueError"
+    assert attempt.error["stage"] == "validation"
+
+
+def test_retry_sqlite_busy_retries_then_succeeds():
+    calls = 0
+
+    def operation():
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return "ok"
+
+    assert retry_sqlite_busy(operation, attempts=4, base_delay_seconds=0) == "ok"
+    assert calls == 3
+
+
+def test_retry_sqlite_busy_is_bounded():
+    calls = 0
+
+    def operation():
+        nonlocal calls
+        calls += 1
+        raise sqlite3.OperationalError("database is busy")
+
+    with pytest.raises(sqlite3.OperationalError, match="database is busy"):
+        retry_sqlite_busy(operation, attempts=3, base_delay_seconds=0)
+    assert calls == 3
 
 
 def test_repository_generate_work_item_plan_falls_back_to_rule_complexity(sqlite_path):

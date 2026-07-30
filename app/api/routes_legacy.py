@@ -139,6 +139,7 @@ from app.api.schemas import (
     WorkItemPlanExecutionRetryRequest,
     WorkItemPlanExecutionRunResponse,
     WorkItemPlanExecutionStartRequest,
+    WorkItemPlanGenerationAttemptResponse,
     WorkItemPlanGenerationJobResponse,
     WorkItemPlanGenerationJobStatusResponse,
     WorkItemPlanStepGroupResponse,
@@ -333,6 +334,10 @@ def to_work_item_plan_summary_response(plan) -> WorkItemPlanSummaryResponse:
 
 def to_work_item_plan_step_response(step) -> WorkItemPlanStepResponse:
     return WorkItemPlanStepResponse(**step.__dict__)
+
+
+def to_work_item_plan_generation_attempt_response(attempt) -> WorkItemPlanGenerationAttemptResponse:
+    return WorkItemPlanGenerationAttemptResponse(**attempt.__dict__)
 
 
 def to_planning_approval_record_response(record) -> PlanningApprovalRecordResponse:
@@ -2423,6 +2428,22 @@ def generate_project_work_item_plan(
     return to_work_item_plan_detail_response(detail)
 
 
+@router.get(
+    "/projects/{project_id}/work-items/{work_item_id}/plans/generation-attempts/latest",
+    response_model=WorkItemPlanGenerationAttemptResponse | None,
+)
+def get_latest_project_work_item_plan_generation_attempt(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> WorkItemPlanGenerationAttemptResponse | None:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item_id)
+    if attempt is None:
+        return None
+    return to_work_item_plan_generation_attempt_response(attempt)
+
+
 @router.post(
     "/projects/{project_id}/work-items/{work_item_id}/plans/generate-jobs",
     response_model=WorkItemPlanGenerationJobResponse,
@@ -2449,7 +2470,7 @@ async def start_project_work_item_plan_generation_job(
             )
         )
 
-    def runner(progress_callback):
+    def runner(progress_callback, job_context):
         worker_repository = repository.__class__(
             repository.sqlite_path,
             settings=repository.settings,
@@ -2459,6 +2480,7 @@ async def start_project_work_item_plan_generation_job(
             work_item_id,
             created_by=current_user.audit_display if current_user.authenticated else "claude_cli",
             progress_callback=progress_callback,
+            generation_job_id=job_context.job_id,
         )
         return to_work_item_plan_detail_response(detail).model_dump(mode="json")
 

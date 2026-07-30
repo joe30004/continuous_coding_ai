@@ -385,6 +385,22 @@ class IntegrationStatusResponse(BaseModel):
     active_locks: list[ResourceLockResponse] = Field(default_factory=list, alias="activeLocks")
 
 
+class WorkItemPlanGenerationAttemptResponse(BaseModel):
+    id: str
+    project_id: str
+    work_item_id: str
+    job_id: str | None
+    status: str
+    created_by: str | None
+    started_at: str
+    completed_at: str | None
+    plan_id: str | None
+    error: dict[str, Any] | None = None
+    metadata: dict[str, Any] | None = None
+    created_at: str
+    updated_at: str
+
+
 class WorkItemPlanGenerationJobResponse(BaseModel):
     job_id: str
     status: str

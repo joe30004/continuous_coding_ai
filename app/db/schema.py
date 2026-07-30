@@ -1780,6 +1780,28 @@ def _migrate_work_item_tables(connection) -> None:
     )
     connection.execute(
         """
+        CREATE TABLE IF NOT EXISTS work_item_plan_generation_attempts (
+          id TEXT PRIMARY KEY,
+          project_id TEXT NOT NULL,
+          work_item_id TEXT NOT NULL,
+          job_id TEXT,
+          status TEXT NOT NULL,
+          created_by TEXT,
+          started_at TEXT NOT NULL,
+          completed_at TEXT,
+          plan_id TEXT,
+          error_json TEXT,
+          metadata_json TEXT,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          FOREIGN KEY(project_id) REFERENCES projects(id) ON DELETE CASCADE,
+          FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE CASCADE,
+          FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE SET NULL
+        )
+        """
+    )
+    connection.execute(
+        """
         CREATE TABLE IF NOT EXISTS work_item_task_links (
           id TEXT PRIMARY KEY,
           work_item_id TEXT NOT NULL,
@@ -1815,6 +1837,14 @@ def _migrate_work_item_tables(connection) -> None:
     connection.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_work_item_plans_one_approved "
         "ON work_item_plans(work_item_id) WHERE status = 'approved'"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_plan_generation_attempts_work_item "
+        "ON work_item_plan_generation_attempts(work_item_id, created_at DESC)"
+    )
+    connection.execute(
+        "CREATE INDEX IF NOT EXISTS idx_work_item_plan_generation_attempts_job "
+        "ON work_item_plan_generation_attempts(job_id)"
     )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_item_plan_steps_plan_order "
