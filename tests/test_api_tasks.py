@@ -42,8 +42,10 @@ from app.services.task_event_stream import TaskEventStreamService
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app import client as temporal_client_module
 from app.temporal_app.workflows import (
+    IntegrationArbiterWorkflow,
     ProjectAgentWorkflow,
     TaskWorkflow,
+    WorkItemPlanExecutionWorkflow,
 )
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
 
@@ -1182,7 +1184,7 @@ def test_task_detail_includes_materialized_work_item_memberships(sqlite_path):
     assert "role" in membership["link"]
 
 
-def test_project_work_item_plan_materialize_auto_start_starts_ready_tasks(sqlite_path):
+def test_project_work_item_plan_materialize_auto_start_starts_parent_execution_workflow(sqlite_path):
     temporal = RecordingTemporalClient()
     client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
     project = client.post(
@@ -1211,18 +1213,24 @@ def test_project_work_item_plan_materialize_auto_start_starts_ready_tasks(sqlite
     body = response.json()
     assert body["status"] == "materialized"
     assert body["task_ids"]
-    assert body["execution"] is None
+    assert body["autoStartResult"] is None
     assert body["autoStartError"] is None
-    auto_start = body["autoStartResult"]
-    assert auto_start["maxParallel"] == 2
-    assert auto_start["startedTaskIds"]
-    assert len(auto_start["startedTaskIds"]) == len(temporal.calls)
-    for task_id, call in zip(auto_start["startedTaskIds"], temporal.calls, strict=True):
-        args, kwargs = call
-        assert args[0] is TaskWorkflow.run
-        assert args[1] == task_id
-        assert kwargs["id"] == f"task-{task_id}"
-        assert TaskRepository(sqlite_path).get_task(task_id).status == TASK_STATUS_QUEUED
+    execution = body["execution"]
+    assert execution is not None
+    assert execution["mode"] == "temporal_parent_workflow"
+    assert execution["maxParallel"] == 2
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[0] is not TaskWorkflow.run
+    assert kwargs["id"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    assert kwargs["args"][0:3] == [project["id"], work_item["id"], plan_id]
+    options = kwargs["args"][3]
+    assert options["mode"] == "temporal_parent_workflow"
+    assert options["max_parallel"] == 2
+    assert options["workflow_id"] == kwargs["id"]
+    for task_id in body["task_ids"]:
+        assert TaskRepository(sqlite_path).get_task(task_id).status == TASK_STATUS_CREATED
 
 
 def test_project_work_item_plan_materialize_rejects_max_parallel_without_auto_start(sqlite_path):
@@ -1318,12 +1326,47 @@ def test_project_work_item_plan_start_ready_starts_roots_and_supports_dry_run(sq
         json={"maxParallel": 1},
     )
 
-    assert start.status_code == 200
-    body = start.json()
-    assert len(body["startedTaskIds"]) == 1
+    assert start.status_code == 409
+    assert "/execution/start" in start.json()["detail"]
+    assert len(temporal.calls) == 0
+
+
+def test_project_work_item_plan_execution_start_starts_parent_workflow(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post(
+        "/projects",
+        json={"name": "Execution Start Project", "repo_path": "/repo/execution-start"},
+    ).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Implement execution start", "description": "Start parent workflow."},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize")
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start",
+        json={"mode": "temporal_parent_workflow", "maxParallel": 1},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["mode"] == "temporal_parent_workflow"
+    assert body["maxParallel"] == 1
+    assert body["workflowId"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
     assert len(temporal.calls) == 1
-    assert body["remainingReadyCount"] == dry_body["remainingReadyCount"]
-    assert [item["reason"] for item in body["blocked"]].count("parallelism_limit_reached") == dry_body["remainingReadyCount"]
+    args, kwargs = temporal.calls[0]
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert kwargs["id"] == body["workflowId"]
+    assert kwargs["args"][0:3] == [project["id"], work_item["id"], plan_id]
+    assert kwargs["args"][3]["mode"] == "temporal_parent_workflow"
+    assert kwargs["args"][3]["max_parallel"] == 1
 
 
 def test_project_work_item_plan_execution_run_bulk_start_records_selected_intent(sqlite_path):
@@ -1498,11 +1541,19 @@ def test_project_work_item_plan_execution_detail_and_continue(sqlite_path):
     assert continue_response.status_code == 200
     continued = continue_response.json()
     assert continued["execution"]["selectedTaskIds"] == selected_ids
-    assert downstream_link.task_id in continued["execution"]["lastBatchTaskIds"]
+    assert continued["execution"]["lastBatchTaskIds"] == [upstream_link.task_id]
+    assert continued["execution"]["lastError"]["reason"] == "batch integration did not pass"
+    assert continued["nextAction"]["action"] == "failed_terminal"
     downstream = repository.get_task(downstream_link.task_id)
     assert downstream is not None
-    assert downstream.status == TASK_STATUS_QUEUED
-    assert repository.get_workflow_start_outbox(downstream_link.task_id) is not None
+    assert downstream.status == TASK_STATUS_CREATED
+    assert repository.get_workflow_start_outbox(downstream_link.task_id) is None
+    assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is IntegrationArbiterWorkflow.run
+    assert kwargs["args"][0:3] == [project["id"], work_item["id"], plan_id]
+    assert kwargs["args"][3]["producing_task_ids"] == [upstream_link.task_id]
+    assert kwargs["args"][3]["persist_integration_state"] is True
 
 
 def test_service_scheduler_execution_cancel_stops_future_auto_start_without_temporal_cancel(sqlite_path):
@@ -1632,7 +1683,8 @@ def test_project_work_item_plan_start_ready_requires_materialized_plan(sqlite_pa
     plan_id = detail["plan"]["id"]
 
     response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready"
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready",
+        json={"dryRun": True},
     )
 
     assert response.status_code == 409
@@ -1664,7 +1716,8 @@ def test_project_work_item_plan_start_ready_human_gate_pending_blocks(sqlite_pat
     )
 
     response = client.post(
-        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready"
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/start-ready",
+        json={"dryRun": True},
     )
 
     assert response.status_code == 200
@@ -2005,7 +2058,7 @@ def test_work_item_patch_queue_endpoint_returns_patch_sets_and_latest_report(sql
             "producingTaskId": task_id,
             "baseCommit": "abc123",
             "status": "pending",
-            "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n",
+            "diff": "--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1 @@\n+demo\n",
             "diffArtifactPath": None,
             "affectedPaths": ["app/api/routes.py"],
             "addedTests": ["tests/test_api_tasks.py"],
@@ -3380,14 +3433,13 @@ def test_ui_prototype_renders(sqlite_path):
     assert "batchDeleteFailurePreview" in ui_source
     assert "data-task-delete" in ui_source
     assert "data-task-delete-id" in ui_source
-    assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”" in ui_source
+    assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动执行工作流”" in ui_source
     assert "/projects/${state.selectedProjectId}/tasks/start" in ui_source
     assert "/projects/${state.selectedProjectId}/tasks/delete" in ui_source
     assert "taskIds" in ui_source
     assert "dryRun: true" in ui_source
     assert "暂不可启动任务" in ui_source
-    assert "物化后立即启动 ready 任务" in ui_source
-    assert "autoStartResult" in ui_source
+    assert "物化后立即启动 WorkItem 执行工作流" in ui_source
     assert "repeat(auto-fit, minmax(220px, 1fr))" in ui_source
     assert "grid-template-columns: minmax(0, 1fr)" in ui_source
     assert "min-width: 0" in ui_source
@@ -3752,9 +3804,11 @@ def test_ui_prototype_renders(sqlite_path):
     assert "approveSelectedWorkItemGate" in ui_source
     assert "renderWorkItemMaterializedTasks" in ui_source
     assert "分拆任务详情" in ui_source
-    assert "Ready 任务启动" in ui_source
-    assert "预检可启动任务" in ui_source
-    assert "启动 Ready 任务" in ui_source
+    assert "WorkItem 执行工作流" in ui_source
+    assert "预检可执行批次" in ui_source
+    assert "启动执行工作流" in ui_source
+    assert "/execution/start" in ui_source
+    assert "temporal_parent_workflow" in ui_source
     assert "data-work-item-plan-start-ready-dry-run" in ui_source
     assert "data-work-item-plan-start-ready" in ui_source
     assert "startSelectedWorkItemPlanReadyTasks" in ui_source
@@ -3763,7 +3817,7 @@ def test_ui_prototype_renders(sqlite_path):
     assert "retrySelectedWorkItemMaterializedTask" in ui_source
     assert "/tasks/${encodeURIComponent(taskId)}/retry" in ui_source
     assert "重试失败任务" in ui_source
-    assert "由“启动 Ready 任务”按依赖调度" in ui_source
+    assert "由执行工作流按依赖调度" in ui_source
     assert "依赖关系概览" in ui_source
     assert "Ready 可启动" in ui_source
     assert "依赖阻塞" in ui_source

@@ -368,6 +368,103 @@ def _plan_max_parallelism(context: object) -> int | None:
     return _positive_int(execution_plan.get("maxParallelism"))
 
 
+def _execution_plan_from_context(context: object) -> dict[str, Any]:
+    current_plan = getattr(context, "current_plan", None)
+    raw_plan = getattr(current_plan, "raw_plan", None) or {}
+    execution_plan = raw_plan.get("executionPlan") if isinstance(raw_plan, dict) else None
+    return execution_plan if isinstance(execution_plan, dict) else {}
+
+
+def _non_negative_int(value: object) -> int | None:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed >= 0 else None
+
+
+def _execution_plan_package_wave_indexes(context: object) -> dict[str, int]:
+    execution_plan = _execution_plan_from_context(context)
+    indexes: dict[str, int] = {}
+    for wave in execution_plan.get("waves") or []:
+        if not isinstance(wave, dict):
+            continue
+        wave_index = _non_negative_int(wave.get("index"))
+        if wave_index is None:
+            continue
+        for package_id in wave.get("packageIds") or wave.get("package_ids") or []:
+            package_text = str(package_id).strip()
+            if package_text:
+                indexes[package_text] = wave_index
+    return indexes
+
+
+def _link_execution_plan(link: object) -> dict[str, Any]:
+    metadata = getattr(link, "metadata", None)
+    if not isinstance(metadata, dict):
+        return {}
+    execution_plan = metadata.get("executionPlan")
+    return execution_plan if isinstance(execution_plan, dict) else {}
+
+
+def _record_work_package_id(record: object) -> str | None:
+    execution_plan = _link_execution_plan(getattr(record, "link", None))
+    for value in (
+        execution_plan.get("workPackageId"),
+        execution_plan.get("work_package_id"),
+        (getattr(getattr(record, "link", None), "metadata", None) or {}).get("workPackageId")
+        if isinstance(getattr(getattr(record, "link", None), "metadata", None), dict)
+        else None,
+    ):
+        text = str(value).strip() if value is not None else ""
+        if text:
+            return text
+    return None
+
+
+def _wave_index_from_id(value: object) -> int | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    suffix = text.rsplit("-", 1)[-1]
+    return _positive_int(suffix)
+
+
+def _record_wave_index(record: object, package_wave_indexes: dict[str, int]) -> int | None:
+    package_id = _record_work_package_id(record)
+    if package_id and package_id in package_wave_indexes:
+        return package_wave_indexes[package_id]
+    execution_plan = _link_execution_plan(getattr(record, "link", None))
+    return _wave_index_from_id(execution_plan.get("waveId") or execution_plan.get("wave_id"))
+
+
+def _prior_wave_succeeded_task_ids_with_pending_integration(
+    *,
+    candidate_record: object,
+    all_records: list[object],
+    package_wave_indexes: dict[str, int],
+    repository: TaskRepository,
+    work_item_id: str,
+    plan_id: str,
+) -> list[str]:
+    candidate_wave_index = _record_wave_index(candidate_record, package_wave_indexes)
+    if candidate_wave_index is None:
+        return []
+    prior_succeeded_task_ids = [
+        record.task.id
+        for record in all_records
+        if _record_wave_index(record, package_wave_indexes) is not None
+        and _record_wave_index(record, package_wave_indexes) < candidate_wave_index
+        and record.task.status == TASK_STATUS_SUCCEEDED
+    ]
+    prior_succeeded_task_ids = list(dict.fromkeys(prior_succeeded_task_ids))
+    if not prior_succeeded_task_ids:
+        return []
+    if repository.are_task_patch_sets_integrated(work_item_id, plan_id, prior_succeeded_task_ids):
+        return []
+    return prior_succeeded_task_ids
+
+
 def _remaining(limit: int | None, active: int) -> int | None:
     return None if limit is None else max(limit - active, 0)
 
@@ -400,6 +497,7 @@ def select_ready_materialized_work_item_tasks(
         raise StartMaterializedPlanConflictError("Work item plan is not materialized")
 
     readiness = repository.list_materialized_plan_task_readiness(work_item_id, plan_id)
+    all_readiness = list(readiness)
     if task_ids is not None:
         requested_task_ids = set(dict.fromkeys(task_ids))
         readiness = [record for record in readiness if record.task.id in requested_task_ids]
@@ -443,6 +541,7 @@ def select_ready_materialized_work_item_tasks(
     )
     parallelization_diagnostics = _plan_parallelization_diagnostics(context)
     task_workflow_human_gate_always_skipped = _task_workflow_human_gate_always_skipped(settings)
+    package_wave_indexes = _execution_plan_package_wave_indexes(context)
     pending_gate_stages = repository.list_pending_required_work_item_plan_human_gates(
         work_item_id,
         plan_id,
@@ -505,6 +604,23 @@ def select_ready_materialized_work_item_tasks(
                     task.id,
                     record.unintegrated_dependencies,
                     reason=REASON_UPSTREAM_INTEGRATION_PENDING,
+                )
+            )
+            continue
+        prior_wave_pending_task_ids = _prior_wave_succeeded_task_ids_with_pending_integration(
+            candidate_record=record,
+            all_records=all_readiness,
+            package_wave_indexes=package_wave_indexes,
+            repository=repository,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
+        )
+        if prior_wave_pending_task_ids:
+            blocked.append(
+                _blocked_task(
+                    task_id=task.id,
+                    reason=REASON_UPSTREAM_INTEGRATION_PENDING,
+                    upstream_task_ids=prior_wave_pending_task_ids,
                 )
             )
             continue

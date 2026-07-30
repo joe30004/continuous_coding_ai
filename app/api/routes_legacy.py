@@ -3014,32 +3014,32 @@ async def materialize_project_work_item_plan(
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    auto_start_result = None
+    execution = None
     auto_start_error = None
     if request.auto_start:
         try:
-            auto_start_result = await start_ready_materialized_work_item_tasks(
+            execution = await _start_work_item_plan_execution_workflow(
                 project_id=project_id,
                 work_item_id=work_item_id,
                 plan_id=plan_id,
-                requested_by="materialize_auto_start",
                 repository=repository,
                 settings=settings,
                 temporal_client=temporal_client,
+                mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
                 max_parallel=request.max_parallel,
-                dry_run=False,
+                force_restart=False,
             )
-        except StartMaterializedPlanNotFoundError as exc:
+        except WorkItemPlanNotFoundError as exc:
             auto_start_error = {"statusCode": status.HTTP_404_NOT_FOUND, "reason": str(exc)}
-        except StartMaterializedPlanConflictError as exc:
+        except WorkItemPlanConflictError as exc:
             auto_start_error = {"statusCode": status.HTTP_409_CONFLICT, "reason": str(exc)}
-        except TaskStartTemporalError as exc:
-            auto_start_error = {"statusCode": status.HTTP_503_SERVICE_UNAVAILABLE, "reason": str(exc)}
+        except HTTPException as exc:
+            auto_start_error = {"statusCode": exc.status_code, "reason": str(exc.detail)}
         except ValueError as exc:
             auto_start_error = {"statusCode": status.HTTP_400_BAD_REQUEST, "reason": str(exc)}
     return to_materialize_work_item_plan_response(
         result,
-        auto_start_result=auto_start_result,
+        execution=execution,
         auto_start_error=auto_start_error,
     )
 
@@ -3353,6 +3353,9 @@ async def bulk_start_project_work_item_plan_execution_run(
     if detail.plan.status != WORK_ITEM_PLAN_STATUS_MATERIALIZED:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Work item plan is not materialized")
 
+    # Selected-task execution runs are the legacy/service-scheduler path; normal
+    # WorkItem starts should use /execution/start so the parent workflow owns
+    # batch integration before downstream work is selected.
     readiness = repository.list_materialized_plan_task_readiness(work_item_id, plan_id)
     records_by_task_id = {record.task.id: record for record in readiness}
     invalid_task_ids = [task_id for task_id in requested_task_ids if task_id not in records_by_task_id]
@@ -3424,17 +3427,22 @@ async def start_ready_project_work_item_plan_execution(
 ) -> StartReadyMaterializedPlanResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     request = request or StartReadyMaterializedPlanRequest()
+    if not request.dry_run:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Use /execution/start to run WorkItem plan execution; /execution/start-ready only supports dryRun preflight.",
+        )
     try:
         result = await start_ready_materialized_work_item_tasks(
             project_id=project_id,
             work_item_id=work_item_id,
             plan_id=plan_id,
-            requested_by="api",
+            requested_by="api_dry_run",
             repository=repository,
             settings=settings,
             temporal_client=temporal_client,
             max_parallel=request.max_parallel,
-            dry_run=request.dry_run,
+            dry_run=True,
         )
     except StartMaterializedPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

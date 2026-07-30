@@ -5368,16 +5368,16 @@
                 <small class="muted">${escapeHtml(parallelizationModeDescription(state.selectedWorkItemParallelizationMode))}</small>
               </label>
               <details class="stack">
-                <summary>高级：物化后立即启动 ready 任务</summary>
+                <summary>高级：物化后立即启动执行工作流</summary>
                 <label class="checkbox-label">
                   <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
-                  <span>物化后立即启动当前 Plan 中已 ready 的任务</span>
+                  <span>物化后立即启动 WorkItem 执行工作流</span>
                 </label>
                 <label>并行数
                   <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="留空则使用默认限制，例如：2" ${planDisabled} disabled>
                 </label>
               </details>
-              <p class="muted">自动启动会按依赖、资源锁、Runtime Limits 和并发限制启动已物化且 ready 的任务；未 ready 的任务会等待后续 reconciler / worker 继续推进。</p>
+              <p class="muted">自动启动会创建 WorkItem 执行工作流：按依赖选择可执行批次，每批完成后先集成 PatchSet，再启动下游批次。</p>
               <div class="work-item-action-bar">
                 <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
                 <button type="button" class="secondary" data-work-item-action="reparallelize-plan" ${planDisabled}>重新并行化 Plan / Reparallelize Plan</button>
@@ -6091,7 +6091,7 @@
     function executionRunActionLabel(action) {
       const labels = {
         wait_running_tasks: '等待运行任务',
-        continue_ready_tasks: '继续 Ready 任务',
+        continue_ready_tasks: '继续执行批次',
         resolve_human_gate: '处理 human gate',
         release_or_wait_resource_lock: '等待/释放资源锁',
         retry_failed_tasks: '重试失败任务',
@@ -6243,12 +6243,12 @@
           ${renderWorkItemExecutionRunPanel()}
           <div class="callout stack">
             <div>
-              <strong>Ready 任务启动</strong>
-              <p class="muted">按依赖、human gate、资源锁和并发限制启动当前可运行的物化任务；下游任务会在依赖完成后继续保持待启动。</p>
+              <strong>WorkItem 执行工作流</strong>
+              <p class="muted">执行工作流会按依赖选择可执行批次，每批任务完成后先集成 PatchSet，再启动下游批次。预检只展示当前可执行批次，不会启动任务。</p>
             </div>
             <div class="work-item-action-bar">
-              <button type="button" class="secondary" data-work-item-plan-start-ready-dry-run ${state.workItemActionPending ? 'disabled' : ''}>预检可启动任务</button>
-              <button type="button" data-work-item-plan-start-ready ${state.workItemActionPending ? 'disabled' : ''}>启动 Ready 任务</button>
+              <button type="button" class="secondary" data-work-item-plan-start-ready-dry-run ${state.workItemActionPending ? 'disabled' : ''}>预检可执行批次</button>
+              <button type="button" data-work-item-plan-start-ready ${state.workItemActionPending ? 'disabled' : ''}>启动执行工作流</button>
             </div>
           </div>
           ${renderMaterializedDependencyOverview(materializedEntries)}
@@ -6430,7 +6430,7 @@
         <div class="callout stack">
           <div>
             <strong>依赖关系概览</strong>
-            <p class="muted">Ready 表示当前可由“启动 Ready 任务”调度；等待依赖的任务会显示还缺哪些上游任务。</p>
+            <p class="muted">Ready 表示当前可由执行工作流纳入下一批次；等待依赖的任务会显示还缺哪些上游任务。</p>
           </div>
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">Ready 可启动</small><div>${escapeHtml(counts.ready)}</div></div>
@@ -6602,7 +6602,7 @@
           <div class="row">
             ${task.id ? `<button type="button" class="secondary" data-work-item-task-view="${escapeHtml(task.id)}">查看完整 Task</button>` : ''}
             ${task.id && task.status === 'FAILED' ? `<button type="button" data-work-item-task-retry="${escapeHtml(task.id)}" ${state.workItemActionPending ? 'disabled' : ''}>重试失败任务</button>` : ''}
-            ${task.id && task.status === 'CREATED' ? '<span class="muted">由“启动 Ready 任务”按依赖调度</span>' : ''}
+            ${task.id && task.status === 'CREATED' ? '<span class="muted">由执行工作流按依赖调度</span>' : ''}
           </div>
         </article>
       `;
@@ -7432,15 +7432,13 @@
           });
           const taskLabel = (result.task_ids || []).join(', ') || 'none';
           const autoStartError = result.autoStartError || null;
-          const autoStartResult = result.autoStartResult || null;
+          const execution = result.execution || null;
           if (autoStartError) {
-            showMessage(`${result.message} Tasks: ${taskLabel}。Plan 已物化，但自动启动 ready 任务失败：${autoStartError.reason || '未知错误'}。请检查 Temporal / worker 状态后手动启动 ready 任务。`, 'bad');
-          } else if (autoStartResult) {
+            showMessage(`${result.message} Tasks: ${taskLabel}。Plan 已物化，但自动启动执行工作流失败：${autoStartError.reason || '未知错误'}。请检查 Temporal / worker 状态后手动启动执行工作流。`, 'bad');
+          } else if (execution) {
             state.selectedWorkItemAutoStartError = null;
-            const startedCount = (autoStartResult.startedTaskIds || []).length;
-            const blockedCount = (autoStartResult.blocked || []).length;
-            const skippedCount = (autoStartResult.skipped || []).length;
-            showMessage(`${result.message} Tasks: ${taskLabel}。已自动启动 ${startedCount} 个 ready 任务（阻塞 ${blockedCount}，跳过 ${skippedCount}，并行数 ${autoStartResult.maxParallel || '-'}）。`, 'ok');
+            const executionId = execution.executionRunId || execution.execution_run_id || execution.workflowId || execution.workflow_id || '-';
+            showMessage(`${result.message} Tasks: ${taskLabel}。已启动 WorkItem 执行工作流（${executionId}，状态 ${execution.status || '-'}，并行数 ${execution.maxParallel || execution.max_parallel || '-'}）。`, 'ok');
           } else {
             state.selectedWorkItemAutoStartError = null;
             showMessage(`${result.message} Tasks: ${taskLabel}`, 'ok');
@@ -7618,7 +7616,7 @@
         work_item_task_capacity_full: 'WorkItem 并发已满',
         code_capacity_full: '代码任务并发已满',
         doc_test_capacity_full: '文档/测试任务并发已满',
-        dry_run: '预检可启动',
+        dry_run: '预检可执行',
       };
       return labels[reason] || reason || '未知原因';
     }
@@ -7683,19 +7681,26 @@
       clearMessage();
       setWorkItemActionPending(true);
       try {
-        const body = { dryRun };
-        const result = await api(`${base}/plans/${encodeURIComponent(planId)}/execution/start-ready`, {
-          method: 'POST',
-          body: JSON.stringify(body),
-        });
         if (dryRun) {
+          const result = await api(`${base}/plans/${encodeURIComponent(planId)}/execution/start-ready`, {
+            method: 'POST',
+            body: JSON.stringify({ dryRun: true }),
+          });
           showMessage(summarizeStartReadyResult(result, { dryRun: true }), readyTaskIdsFromDryRun(result).length ? 'ok' : 'warn');
           return;
         }
-        showMessage(summarizeStartReadyResult(result), (result.startedTaskIds || []).length ? 'ok' : 'warn');
+        const maxParallel = workItemMaterializationMaxParallel();
+        const body = { mode: 'temporal_parent_workflow' };
+        if (maxParallel) body.maxParallel = maxParallel;
+        const result = await api(`${base}/plans/${encodeURIComponent(planId)}/execution/start`, {
+          method: 'POST',
+          body: JSON.stringify(body),
+        });
+        const executionId = result.executionRunId || result.execution_run_id || result.workflowId || result.workflow_id || '-';
+        showMessage(`已启动 WorkItem 执行工作流（${executionId}，状态 ${result.status || '-'}，并行数 ${result.maxParallel || result.max_parallel || '-'}）。`, 'ok');
         await refreshSelectedWorkItemAfterMutation();
       } catch (error) {
-        showMessage(`启动 Ready 任务失败：${error.message}`, workItemMutationMessageKind(error));
+        showMessage(`启动执行工作流失败：${error.message}`, workItemMutationMessageKind(error));
       } finally {
         setWorkItemActionPending(false);
       }
@@ -9813,7 +9818,7 @@
     function batchFailurePreview(failed) {
       const preview = failed.slice(0, 3).map((item) => `${item.taskId || item.task_id}: ${item.message}`).join('；');
       const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
-      const guidance = batchHasDependencyFailures(failed) ? '。依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动 Ready 任务”按依赖启动。' : '';
+      const guidance = batchHasDependencyFailures(failed) ? '。依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动执行工作流”按批次启动。' : '';
       return `${preview}${suffix}${guidance}`;
     }
 
