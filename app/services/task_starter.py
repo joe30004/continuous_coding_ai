@@ -9,6 +9,7 @@ from app.db.repository import (
     BACKLOG_STATUS_RETRY_LATER,
     STARTABLE_STATUSES,
     TASK_STATUS_QUEUED,
+    WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     TaskRepository,
 )
 from app.temporal_app.workflows import TaskWorkflow
@@ -69,10 +70,29 @@ async def enqueue_existing_task_workflow_start(
     task_id: str,
     repository: TaskRepository,
     settings: Settings,
+    materialized_work_item_id: str | None = None,
+    materialized_plan_id: str | None = None,
+    materialized_start_mode: str | None = None,
 ) -> StartExistingTaskResult:
     task = repository.get_task(task_id)
     if task is None:
         raise TaskStartNotFoundError("Task not found")
+    materialized_links = repository.list_materialized_task_links_for_task(task_id)
+    if materialized_links:
+        allowed = (
+            materialized_start_mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
+            and materialized_work_item_id is not None
+            and materialized_plan_id is not None
+            and repository.is_materialized_task_start_allowed_for_service_scheduler(
+                task_id,
+                work_item_id=materialized_work_item_id,
+                plan_id=materialized_plan_id,
+            )
+        )
+        if not allowed:
+            raise TaskStartConflictError(
+                "Materialized WorkItem task must be started by WorkItemPlanExecutionWorkflow"
+            )
     if task.status not in STARTABLE_STATUSES or task.workflow_id:
         raise TaskStartConflictError("Task is already started")
     if repository.list_unsatisfied_task_dependencies(task_id):
@@ -102,11 +122,17 @@ async def start_existing_task_workflow(
     repository: TaskRepository,
     settings: Settings,
     temporal_client: object,
+    materialized_work_item_id: str | None = None,
+    materialized_plan_id: str | None = None,
+    materialized_start_mode: str | None = None,
 ) -> StartExistingTaskResult:
     result = await enqueue_existing_task_workflow_start(
         task_id=task_id,
         repository=repository,
         settings=settings,
+        materialized_work_item_id=materialized_work_item_id,
+        materialized_plan_id=materialized_plan_id,
+        materialized_start_mode=materialized_start_mode,
     )
     workflow_id = result.workflow_id
 

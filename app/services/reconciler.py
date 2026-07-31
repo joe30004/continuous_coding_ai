@@ -174,6 +174,16 @@ async def _start_outbox_workflow(
     repository: TaskRepository,
     temporal_client: object,
 ) -> str | None:
+    materialized_links = repository.list_materialized_task_links_for_task(item.task_id)
+    if materialized_links and not any(
+        repository.is_materialized_task_start_allowed_for_service_scheduler(
+            item.task_id,
+            work_item_id=link.work_item_id,
+            plan_id=link.plan_id,
+        )
+        for link in materialized_links
+    ):
+        raise ValueError("Materialized WorkItem task start is controlled by WorkItemPlanExecutionWorkflow")
     try:
         handle = await temporal_client.start_workflow(
             TaskWorkflow.run,

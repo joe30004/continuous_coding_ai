@@ -45,6 +45,7 @@ async def start_work_item_plan_execution_workflow(
     failure_policy: str = "fail_fast",
     max_parallel: int | None = None,
     force_restart: bool = False,
+    selected_task_ids: list[str] | None = None,
 ) -> WorkItemPlanExecutionRunRecord:
     workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}"
     execution = repository.start_work_item_plan_execution_run(
@@ -55,6 +56,7 @@ async def start_work_item_plan_execution_workflow(
         failure_policy=failure_policy,
         max_parallel=max_parallel,
         force_new_attempt=force_restart,
+        selected_task_ids=selected_task_ids,
     )
     options = {
         "workflow_id": workflow_id,
@@ -62,6 +64,7 @@ async def start_work_item_plan_execution_workflow(
         "failure_policy": failure_policy,
         "max_parallel": max_parallel,
         "force_new_attempt": force_restart,
+        "selected_task_ids": selected_task_ids,
     }
     try:
         handle = await temporal_client.start_workflow(

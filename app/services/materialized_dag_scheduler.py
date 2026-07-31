@@ -12,6 +12,8 @@ from app.db.repository import (
     TASK_STATUS_QUEUED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES,
+    WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     WORK_ITEM_PLAN_STATUS_MATERIALIZED,
     TaskDependencyRecord,
     TaskRecord,
@@ -735,8 +737,18 @@ async def start_ready_materialized_work_item_tasks(
     del requested_by
     if start_mode not in {"direct", "enqueue"}:
         raise StartMaterializedPlanConflictError("start_mode must be 'direct' or 'enqueue'")
-    if not dry_run and repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
-        raise StartMaterializedPlanConflictError("Work item plan is controlled by a parent execution workflow")
+    if not dry_run:
+        if repository.is_work_item_plan_parent_execution_active(work_item_id, plan_id):
+            raise StartMaterializedPlanConflictError("Work item plan is controlled by a parent execution workflow")
+        execution = repository.get_work_item_plan_execution_run(work_item_id, plan_id)
+        if not (
+            execution
+            and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
+            and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+        ):
+            raise StartMaterializedPlanConflictError(
+                "Materialized WorkItem tasks must be started by WorkItemPlanExecutionWorkflow"
+            )
 
     selection = select_ready_materialized_work_item_tasks(
         project_id=project_id,
@@ -782,6 +794,9 @@ async def start_ready_materialized_work_item_tasks(
                     task_id=task_id,
                     repository=repository,
                     settings=settings,
+                    materialized_work_item_id=work_item_id,
+                    materialized_plan_id=plan_id,
+                    materialized_start_mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
                 )
             else:
                 result = await start_existing_task_workflow(
@@ -789,6 +804,9 @@ async def start_ready_materialized_work_item_tasks(
                     repository=repository,
                     settings=settings,
                     temporal_client=temporal_client,
+                    materialized_work_item_id=work_item_id,
+                    materialized_plan_id=plan_id,
+                    materialized_start_mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
                 )
         except TaskStartNotFoundError:
             skipped.append(SkippedMaterializedTask(task_id=task_id, reason=REASON_NOT_STARTABLE_STATUS))

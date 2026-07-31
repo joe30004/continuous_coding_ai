@@ -9,6 +9,7 @@ from app.db.repository import (
     RESOURCE_LOCK_EXCLUSIVE,
     TASK_STATUS_CREATED,
     TASK_STATUS_SUCCEEDED,
+    WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
     TaskRepository,
 )
 from app.services.materialized_dag_scheduler import (
@@ -21,6 +22,7 @@ from app.services.materialized_dag_scheduler import (
     REASON_UNSATISFIED_DEPENDENCY,
     REASON_UPSTREAM_INTEGRATION_PENDING,
     select_ready_materialized_work_item_tasks,
+    StartMaterializedPlanConflictError,
     start_ready_materialized_work_item_tasks,
 )
 from app.work_item_plan_integration_state import work_item_plan_integration_state_key
@@ -95,11 +97,39 @@ def _materialized_plan(
     return repository, project, work_item, approved, result
 
 
+def _start_service_scheduler_execution(repository, work_item_id: str, plan_id: str, task_ids: list[str]) -> None:
+    repository.start_work_item_plan_execution_run(
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
+        workflow_id=f"service-scheduler-{work_item_id}-{plan_id}",
+        selected_task_ids=task_ids,
+        start_mode="enqueue",
+    )
+
+
+@pytest.mark.asyncio
+async def test_materialized_scheduler_rejects_non_dry_run_without_service_scheduler_execution(sqlite_path):
+    repository, project, work_item, approved, _result = _materialized_plan(sqlite_path)
+
+    with pytest.raises(StartMaterializedPlanConflictError, match="WorkItemPlanExecutionWorkflow"):
+        await start_ready_materialized_work_item_tasks(
+            project_id=project.id,
+            work_item_id=work_item.id,
+            plan_id=approved.plan.id,
+            requested_by="test",
+            repository=repository,
+            settings=Settings(sqlite_path=sqlite_path),
+            temporal_client=RecordingTemporalClient(),
+        )
+
+
 @pytest.mark.asyncio
 async def test_materialized_scheduler_starts_roots_and_blocks_downstream(sqlite_path):
     repository, project, work_item, approved, result = _materialized_plan(sqlite_path, with_dependency=True)
     temporal = RecordingTemporalClient()
     downstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[1].id)
+    _start_service_scheduler_execution(repository, work_item.id, approved.plan.id, result.task_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,
@@ -130,6 +160,7 @@ async def test_materialized_scheduler_selected_task_ids_scope_start_and_blocked_
     selected_ids = [upstream_link.task_id, downstream_link.task_id]
     unselected_ids = [task_id for task_id in result.task_ids if task_id not in selected_ids]
     temporal = RecordingTemporalClient()
+    _start_service_scheduler_execution(repository, work_item.id, approved.plan.id, selected_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,
@@ -166,6 +197,7 @@ async def test_materialized_scheduler_starts_downstream_after_upstream_succeeds(
     downstream_link = next(link for link in result.links if link.plan_step_id == approved.steps[1].id)
     repository.update_task_status(upstream_link.task_id, TASK_STATUS_SUCCEEDED)
     temporal = RecordingTemporalClient()
+    _start_service_scheduler_execution(repository, work_item.id, approved.plan.id, result.task_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,
@@ -315,6 +347,7 @@ task_workflow:
         encoding="utf-8",
     )
     temporal = RecordingTemporalClient()
+    _start_service_scheduler_execution(repository, work_item.id, approved.plan.id, result.task_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,
@@ -358,6 +391,7 @@ task_workflow:
         encoding="utf-8",
     )
     temporal = RecordingTemporalClient()
+    _start_service_scheduler_execution(repository, work_item.id, approved.plan.id, result.task_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,
@@ -387,6 +421,7 @@ async def test_materialized_scheduler_human_gate_pending_blocks_all_starts(sqlit
 
     skip_repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
     result = skip_repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    _start_service_scheduler_execution(gated_repository, work_item.id, detail.plan.id, result.task_ids)
     assert any(record.approval_status == APPROVAL_STATUS_PENDING for record in gated_repository.list_planning_approval_records(work_item.id, detail.plan.id))
     temporal = RecordingTemporalClient()
 
@@ -441,6 +476,7 @@ async def test_materialized_scheduler_allows_spec_skeleton_but_blocks_implementa
             )
     result = repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
     temporal = RecordingTemporalClient()
+    _start_service_scheduler_execution(repository, work_item.id, detail.plan.id, result.task_ids)
 
     scheduled = await start_ready_materialized_work_item_tasks(
         project_id=project.id,

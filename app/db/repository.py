@@ -6009,6 +6009,24 @@ class TaskRepository:
             and execution.selected_task_ids
         )
 
+    def is_materialized_task_start_allowed_for_service_scheduler(
+        self,
+        task_id: str,
+        *,
+        work_item_id: str,
+        plan_id: str,
+    ) -> bool:
+        links = self.list_materialized_task_links_for_task(task_id)
+        if not any(link.work_item_id == work_item_id and link.plan_id == plan_id for link in links):
+            return False
+        execution = self.get_work_item_plan_execution_run(work_item_id, plan_id)
+        return bool(
+            execution
+            and execution.mode == WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER
+            and execution.status in WORK_ITEM_PLAN_EXECUTION_ACTIVE_STATUSES
+            and task_id in execution.selected_task_ids
+        )
+
     def start_work_item_plan_execution_run(
         self,
         *,

@@ -9,6 +9,7 @@ from app.config import Settings
 from app.db.repository import (
     STARTABLE_STATUSES,
     WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER,
+    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     WORK_ITEM_PLAN_EXECUTION_STATUS_BLOCKED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLED,
     WORK_ITEM_PLAN_EXECUTION_STATUS_CANCELLING,
@@ -23,6 +24,7 @@ from app.services.task_starter import (
     start_existing_task_workflow,
 )
 from app.services.work_item_observability import WorkItemObservabilityService
+from app.services.work_item_plan_execution_starter import start_work_item_plan_execution_workflow
 from app.temporal_app.workflows import TaskWorkflow
 
 
@@ -115,6 +117,23 @@ async def recover_task_start(
         raise TaskStartNotFoundError("Task not found")
 
     outbox = repository.get_workflow_start_outbox(task_id)
+    materialized_links = repository.list_materialized_task_links_for_task(task_id)
+    allowed_materialized_link = next(
+        (
+            link
+            for link in materialized_links
+            if repository.is_materialized_task_start_allowed_for_service_scheduler(
+                task_id,
+                work_item_id=link.work_item_id,
+                plan_id=link.plan_id,
+            )
+        ),
+        None,
+    )
+    if materialized_links and allowed_materialized_link is None:
+        raise TaskStartConflictError(
+            "Materialized WorkItem task start is controlled by WorkItemPlanExecutionWorkflow"
+        )
     if task.workflow_id and (outbox is None or outbox.status == WORKFLOW_START_OUTBOX_ACKED):
         return _noop(
             target_type="task",
@@ -189,6 +208,9 @@ async def recover_task_start(
             repository=repository,
             settings=settings,
             temporal_client=temporal_client,
+            materialized_work_item_id=allowed_materialized_link.work_item_id if allowed_materialized_link else None,
+            materialized_plan_id=allowed_materialized_link.plan_id if allowed_materialized_link else None,
+            materialized_start_mode=WORK_ITEM_PLAN_EXECUTION_MODE_SERVICE_SCHEDULER if allowed_materialized_link else None,
         )
     except TaskStartConflictError:
         task = repository.get_task(task_id)
@@ -392,22 +414,49 @@ async def recover_work_item(
                 reason="dry_run",
             )
         repository.reset_materialized_work_item_task_for_retry(work_item_id, task_id, actor="recovery_protocol")
-        result = await recover_task_start(
-            task_id=task_id,
+        links = [
+            link
+            for link in repository.list_materialized_task_links_for_task(task_id)
+            if link.work_item_id == work_item_id
+        ]
+        plan_ids = list(dict.fromkeys(link.plan_id for link in links))
+        if not plan_ids:
+            return _noop(
+                target_type="work_item",
+                target_id=work_item_id,
+                action="retry_failed_task",
+                reason="task_not_linked_to_work_item",
+                details={"taskId": task_id},
+            )
+        if len(plan_ids) > 1:
+            return _noop(
+                target_type="work_item",
+                target_id=work_item_id,
+                action="retry_failed_task",
+                reason="task_linked_to_multiple_plans",
+                details={"taskId": task_id, "planIds": plan_ids},
+            )
+        work_item = repository.get_work_item(work_item_id)
+        plan_id = work_item.current_plan_id if work_item and work_item.current_plan_id in plan_ids else plan_ids[0]
+        execution = await start_work_item_plan_execution_workflow(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
             repository=repository,
             settings=settings,
             temporal_client=temporal_client,
-            reason=reason or "work_item_recovery",
-            dry_run=False,
+            mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+            force_restart=True,
+            selected_task_ids=[task_id],
         )
         return RecoveryOperationResult(
             target_type="work_item",
             target_id=work_item_id,
             action="retry_failed_task",
-            status=result.status,
-            reason=result.reason,
-            affected_task_ids=result.affected_task_ids,
-            details={"taskId": task_id, **result.details},
+            status="performed",
+            reason=reason or "work_item_recovery",
+            affected_task_ids=[task_id],
+            details={"taskId": task_id, "executionRunId": execution.workflow_id, "planId": plan_id},
         )
     return _noop(
         target_type="work_item",

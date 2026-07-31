@@ -17,6 +17,7 @@ from app.db.repository import (
     WORKFLOW_RUN_QUEUED,
     WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_START_OUTBOX_ACKED,
+    WORKFLOW_START_OUTBOX_FAILED,
     WORKFLOW_START_OUTBOX_PENDING,
     WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     TaskRepository,
@@ -495,6 +496,43 @@ async def test_reconciler_enqueues_missed_materialized_continuation(sqlite_path)
         assert task is not None
         assert task.status == TASK_STATUS_CREATED
         assert repository.get_workflow_start_outbox(task_id) is None
+
+
+@pytest.mark.asyncio
+async def test_reconciler_rejects_orphan_materialized_task_outbox(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Reject orphan materialized outbox",
+        description="The reconciler should not start task-level materialized outbox rows.",
+    )
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    task_id = materialized.task_ids[0]
+    repository.prepare_task_start(
+        task_id,
+        workflow_id=f"task-{task_id}",
+        task_queue="task-manager",
+    )
+    temporal = RecordingTemporalClient()
+
+    result = await reconcile_once(
+        repository=repository,
+        temporal_client=temporal,
+        settings=Settings(sqlite_path=sqlite_path),
+    )
+
+    assert result.started == 0
+    assert result.acked == 0
+    assert result.failed == 1
+    assert any("WorkItemPlanExecutionWorkflow" in error for error in result.errors)
+    assert temporal.calls == []
+    outbox = repository.get_workflow_start_outbox(task_id)
+    assert outbox is not None
+    assert outbox.status == WORKFLOW_START_OUTBOX_FAILED
+    assert "WorkItemPlanExecutionWorkflow" in (outbox.last_error or {}).get("reason", "")
 
 
 @pytest.mark.asyncio

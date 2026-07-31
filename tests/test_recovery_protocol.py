@@ -1,6 +1,7 @@
 from test_api_tasks import RecordingTemporalClient, build_client
 
-from app.db.repository import TASK_STATUS_QUEUED, WORKFLOW_START_OUTBOX_ACKED, TaskRepository
+from app.db.repository import TASK_STATUS_CREATED, TASK_STATUS_QUEUED, WORKFLOW_START_OUTBOX_ACKED, TaskRepository
+from app.temporal_app.workflows import TaskWorkflow, WorkItemPlanExecutionWorkflow
 
 
 def test_task_recover_start_recovers_pending_outbox_and_is_idempotent(sqlite_path):
@@ -66,5 +67,15 @@ def test_work_item_recover_retries_first_failed_task(sqlite_path):
     assert body["status"] == "performed"
     assert body["action"] == "retry_failed_task"
     assert body["affectedTaskIds"] == [task_id]
-    assert repository.get_task(task_id).status == TASK_STATUS_QUEUED
+    assert body["details"]["executionRunId"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    task = repository.get_task(task_id)
+    assert task is not None
+    assert task.status == TASK_STATUS_CREATED
+    assert task.workflow_id is None
+    assert repository.get_workflow_start_outbox(task_id) is None
     assert len(temporal.calls) == 1
+    args, kwargs = temporal.calls[0]
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[0] is not TaskWorkflow.run
+    assert kwargs["id"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    assert kwargs["args"][3]["selected_task_ids"] == [task_id]

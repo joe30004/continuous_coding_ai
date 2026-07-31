@@ -7716,7 +7716,8 @@
       setWorkItemActionPending(true);
       try {
         const result = await api(`${base}/tasks/${encodeURIComponent(taskId)}/retry`, { method: 'POST' });
-        showMessage(`已重新启动失败任务：${result.task_id || taskId}`, 'ok');
+        const executionId = result.executionRunId || result.execution_run_id || result.workflowId || result.workflow_id || taskId;
+        showMessage(`已启动 WorkItem 执行工作流重试失败任务：${executionId}`, 'ok');
         await refreshSelectedWorkItemAfterMutation();
       } catch (error) {
         showMessage(`重试失败任务失败：${error.message}`, workItemMutationMessageKind(error));

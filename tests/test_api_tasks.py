@@ -1664,18 +1664,88 @@ def test_project_work_item_task_retry_resets_and_starts_failed_materialized_task
 
     assert response.status_code == 200
     body = response.json()
-    assert body["task_id"] == task_id
-    assert body["workflow_id"] == f"task-{task_id}"
-    assert body["status"] == TASK_STATUS_QUEUED
+    assert body["mode"] == "temporal_parent_workflow"
+    assert body["workflowId"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    assert body["selectedTaskIds"] == [task_id]
+    assert body["status"] == "running"
     assert len(temporal.calls) == 1
     args, kwargs = temporal.calls[0]
-    assert args[0] is TaskWorkflow.run
-    assert args[1] == task_id
-    assert kwargs["id"] == f"task-{task_id}"
+    assert args[0] is WorkItemPlanExecutionWorkflow.run
+    assert args[0] is not TaskWorkflow.run
+    assert kwargs["id"] == f"work-item-plan-exec-{work_item['id']}-{plan_id}"
+    assert kwargs["args"][3]["selected_task_ids"] == [task_id]
     updated = repository.get_task(task_id)
     assert updated is not None
-    assert updated.status == TASK_STATUS_QUEUED
-    assert updated.workflow_id == f"task-{task_id}"
+    assert updated.status == TASK_STATUS_CREATED
+    assert updated.workflow_id is None
+    assert repository.get_workflow_start_outbox(task_id) is None
+
+
+def test_generic_task_start_rejects_materialized_work_item_task(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Block Materialized Start", "repo_path": "/repo/block-start"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Block direct task start", "description": "Materialized tasks require parent workflow."},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize").json()
+    repository = TaskRepository(sqlite_path)
+    task_id = next(task_id for task_id in materialized["task_ids"] if not repository.list_unsatisfied_task_dependencies(task_id))
+
+    response = client.post(f"/tasks/{task_id}/start")
+
+    assert response.status_code == 409
+    assert "WorkItemPlanExecutionWorkflow" in response.json()["detail"]
+    assert temporal.calls == []
+    task = repository.get_task(task_id)
+    assert task is not None
+    assert task.status == TASK_STATUS_CREATED
+    assert task.workflow_id is None
+    assert repository.get_workflow_start_outbox(task_id) is None
+
+
+def test_project_tasks_batch_start_rejects_materialized_work_item_task(sqlite_path):
+    temporal = RecordingTemporalClient()
+    client = build_client(sqlite_path, temporal_dependency=lambda: temporal, planning_human_gate_mode="always_skip")
+    project = client.post("/projects", json={"name": "Block Batch Materialized", "repo_path": "/repo/block-batch"}).json()
+    work_item = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Block batch start", "description": "Materialized tasks require parent workflow."},
+    ).json()
+    detail = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate").json()
+    plan_id = detail["plan"]["id"]
+    assert client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approve",
+        json={"decided_by": "api-test"},
+    ).status_code == 200
+    materialized = client.post(f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize").json()
+    repository = TaskRepository(sqlite_path)
+    task_id = next(task_id for task_id in materialized["task_ids"] if not repository.list_unsatisfied_task_dependencies(task_id))
+
+    dry_run = client.post(f"/projects/{project['id']}/tasks/start", json={"taskIds": [task_id], "dryRun": True})
+    start = client.post(f"/projects/{project['id']}/tasks/start", json={"taskIds": [task_id]})
+
+    assert dry_run.status_code == 200
+    assert dry_run.json()["startedTaskIds"] == []
+    assert dry_run.json()["failed"][0]["statusCode"] == 409
+    assert "WorkItemPlanExecutionWorkflow" in dry_run.json()["failed"][0]["message"]
+    assert start.status_code == 200
+    assert start.json()["startedTaskIds"] == []
+    assert start.json()["failed"][0]["statusCode"] == 409
+    assert "WorkItemPlanExecutionWorkflow" in start.json()["failed"][0]["message"]
+    assert temporal.calls == []
+    task = repository.get_task(task_id)
+    assert task is not None
+    assert task.status == TASK_STATUS_CREATED
+    assert task.workflow_id is None
+    assert repository.get_workflow_start_outbox(task_id) is None
 
 
 def test_project_work_item_plan_start_ready_requires_materialized_plan(sqlite_path):

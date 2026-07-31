@@ -808,6 +808,7 @@ async def _start_work_item_plan_execution_workflow(
     failure_policy: str = "fail_fast",
     max_parallel: int | None = None,
     force_restart: bool = False,
+    selected_task_ids: list[str] | None = None,
 ):
     try:
         return await start_work_item_plan_execution_workflow(
@@ -821,6 +822,7 @@ async def _start_work_item_plan_execution_workflow(
             failure_policy=failure_policy,
             max_parallel=max_parallel,
             force_restart=force_restart,
+            selected_task_ids=selected_task_ids,
         )
     except WorkItemPlanNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -3432,7 +3434,7 @@ async def start_ready_project_work_item_plan_execution(
 
 @router.post(
     "/projects/{project_id}/work-items/{work_item_id}/tasks/{task_id}/retry",
-    response_model=StartTaskResponse,
+    response_model=WorkItemPlanExecutionRunResponse,
 )
 async def retry_project_work_item_task(
     project_id: str,
@@ -3441,31 +3443,38 @@ async def retry_project_work_item_task(
     repository: RepositoryDep,
     settings: SettingsDep,
     temporal_client: TemporalClientDep,
-) -> StartTaskResponse:
+) -> WorkItemPlanExecutionRunResponse:
     ensure_project_work_item(repository, project_id, work_item_id)
     try:
         repository.reset_materialized_work_item_task_for_retry(work_item_id, task_id, actor="api")
-        result = await start_existing_task_workflow(
-            task_id=task_id,
+        links = [
+            link
+            for link in repository.list_materialized_task_links_for_task(task_id)
+            if link.work_item_id == work_item_id
+        ]
+        plan_ids = list(dict.fromkeys(link.plan_id for link in links))
+        if not plan_ids:
+            raise WorkItemPlanConflictError("Task is not linked to this work item")
+        if len(plan_ids) > 1:
+            raise WorkItemPlanConflictError("Task is linked to multiple work item plans; retry the plan execution instead")
+        work_item = repository.get_work_item(work_item_id)
+        plan_id = work_item.current_plan_id if work_item and work_item.current_plan_id in plan_ids else plan_ids[0]
+        execution = await _start_work_item_plan_execution_workflow(
+            project_id=project_id,
+            work_item_id=work_item_id,
+            plan_id=plan_id,
             repository=repository,
             settings=settings,
             temporal_client=temporal_client,
+            mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+            force_restart=True,
+            selected_task_ids=[task_id],
         )
     except TaskNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except WorkItemPlanConflictError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except TaskStartNotFoundError as exc:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-    except TaskStartConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except TaskStartTemporalError as exc:
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
-    return StartTaskResponse(
-        task_id=result.task_id,
-        workflow_id=result.workflow_id,
-        status=result.status,
-    )
+    return to_work_item_plan_execution_response(execution)
 
 
 @router.post(
@@ -4843,7 +4852,16 @@ async def batch_start_project_tasks(
             )
             continue
         if request.dry_run:
-            if task.status not in STARTABLE_STATUSES or task.workflow_id:
+            if repository.list_materialized_task_links_for_task(task_id):
+                failed.append(
+                    BatchStartTaskFailureResponse(
+                        taskId=task_id,
+                        code="conflict",
+                        statusCode=status.HTTP_409_CONFLICT,
+                        message="Materialized WorkItem task must be started by WorkItemPlanExecutionWorkflow",
+                    )
+                )
+            elif task.status not in STARTABLE_STATUSES or task.workflow_id:
                 failed.append(
                     BatchStartTaskFailureResponse(
                         taskId=task_id,
