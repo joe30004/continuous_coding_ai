@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from time import perf_counter
 from typing import Any
@@ -364,7 +365,101 @@ def _diff_text(relative_path: str, old_content: str, new_content: str) -> str:
     )
 
 
+@dataclass(frozen=True)
+class CanonicalPatch:
+    diff: str
+    affected_paths: list[str]
+
+
+def canonicalize_unified_patch(patch_text: str, *, repo_root: Path | None = None) -> CanonicalPatch:
+    _validate_unified_patch_syntax(patch_text)
+    lines = patch_text.splitlines(keepends=True)
+    output: list[str] = []
+    affected_paths: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not _is_patch_file_header(lines, index):
+            output.append(lines[index])
+            index += 1
+            continue
+        old_header = lines[index]
+        new_header = lines[index + 1]
+        old_path = _patch_path(old_header[4:].strip())
+        new_path = _patch_path(new_header[4:].strip())
+        relative_path = new_path if new_path != "/dev/null" else old_path
+        if relative_path != "/dev/null":
+            safe_path = _validate_patch_relative_path(relative_path, repo_root)
+            if safe_path not in affected_paths:
+                affected_paths.append(safe_path)
+        else:
+            safe_path = relative_path
+        output.append(f"--- {_canonical_patch_header_path(old_path, 'a')}\n")
+        output.append(f"+++ {_canonical_patch_header_path(new_path, 'b')}\n")
+        index += 2
+    canonical = "".join(output).rstrip() + "\n"
+    _validate_unified_patch_syntax(canonical)
+    return CanonicalPatch(diff=canonical, affected_paths=affected_paths)
+
+
+def git_worktree_diff(repo_root: Path, *, base_ref: str | None = None, include_untracked: bool = True) -> CanonicalPatch:
+    root = repo_root.resolve()
+    top_level = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=str(root),
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if top_level.returncode != 0:
+        raise ValueError(top_level.stderr.strip() or top_level.stdout.strip() or "not a git worktree")
+    git_root = Path(top_level.stdout.strip()).resolve()
+    if git_root != root:
+        raise ValueError(f"worktree path is not the git root: {root}")
+    if include_untracked:
+        add_intent = subprocess.run(
+            ["git", "add", "--intent-to-add", "--all"],
+            cwd=str(root),
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        if add_intent.returncode != 0:
+            raise ValueError(add_intent.stderr.strip() or add_intent.stdout.strip() or "git add --intent-to-add failed")
+    argv = ["git", "diff", "--binary", "--src-prefix=a/", "--dst-prefix=b/"]
+    if base_ref:
+        argv.append(str(base_ref))
+    completed = subprocess.run(argv, cwd=str(root), text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        raise ValueError(completed.stderr.strip() or completed.stdout.strip() or "git diff failed")
+    diff = completed.stdout
+    if not diff.strip():
+        raise ValueError("Worktree did not produce a diff")
+    return canonicalize_unified_patch(diff, repo_root=root)
+
+
+def _canonical_patch_header_path(path: str, prefix: str) -> str:
+    if path == "/dev/null":
+        return "/dev/null"
+    normalized = _validate_patch_relative_path(path)
+    return f"{prefix}/{normalized}"
+
+
+def _validate_patch_relative_path(raw_path: str, repo_root: Path | None = None) -> str:
+    normalized = PurePosixPath(raw_path.replace("\\", "/"))
+    if not raw_path or Path(raw_path).is_absolute() or raw_path.startswith("/"):
+        raise ValueError(f"Patch path must be relative: {raw_path}")
+    if ".." in normalized.parts:
+        raise ValueError(f"Patch path cannot contain '..': {raw_path}")
+    if ".git" in normalized.parts:
+        raise ValueError(f"Patch path cannot modify .git: {raw_path}")
+    relative_path = normalized.as_posix()
+    if repo_root is not None:
+        _resolve_project_path(repo_root, relative_path)
+    return relative_path
+
+
 def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
+    patch_text = canonicalize_unified_patch(patch_text, repo_root=repo_root).diff
     lines = patch_text.splitlines(keepends=True)
     index = 0
     patched: dict[str, str] = {}
@@ -453,6 +548,8 @@ def _validate_unified_patch_syntax(patch_text: str) -> None:
         relative_path = _patch_path(lines[index + 1][4:].strip())
         if relative_path == "/dev/null":
             relative_path = old_path
+        if relative_path != "/dev/null":
+            _validate_patch_relative_path(relative_path)
         index += 2
         hunk_count = 0
         while index < len(lines) and not _is_patch_file_header(lines, index):

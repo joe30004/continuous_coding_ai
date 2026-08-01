@@ -67,6 +67,17 @@ def test_validate_patch_set_rejects_malformed_diff_counts():
     ]
 
 
+def test_validate_patch_set_rejects_unsafe_patch_path():
+    payload = patch_payload(diff="--- a/../secrets.txt\n+++ b/../secrets.txt\n@@ -0,0 +1 @@\n+secret\n")
+
+    model, issues = validate_patch_set_artifact(payload, artifact_id=42)
+
+    assert model is None
+    assert issues[0]["code"] == "unsafe_patch_path"
+    assert ".." in issues[0]["message"]
+
+
+
 def test_build_patch_queue_rejects_malformed_patch_set_artifact():
     payload = patch_payload(diff="--- a/app/api/routes.py\n+++ b/app/api/routes.py\n@@ -0,0 +1,2 @@\n+route\n")
 

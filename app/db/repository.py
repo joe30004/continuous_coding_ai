@@ -22,6 +22,7 @@ from app.db.schema import (
     DEFAULT_PROJECT_NAME,
 )
 from app.integrations.requirement_planning import ProjectContextProvider
+from app.platform_nodes.builtins import generic as patch_generic
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.work_item_plan_integration_state import (
@@ -4398,6 +4399,12 @@ class TaskRepository:
             status = PATCH_SET_STATUS_PENDING
         if status not in PATCH_SET_STATUSES:
             raise ValueError(f"Unsupported PatchSet status: {status}")
+        diff_text = patch_set.get("diff") if isinstance(patch_set.get("diff"), str) and patch_set.get("diff") else None
+        affected_paths = patch_set.get("affectedPaths") or []
+        if diff_text:
+            canonical_patch = patch_generic.canonicalize_unified_patch(diff_text)
+            diff_text = canonical_patch.diff
+            affected_paths = list(dict.fromkeys([*canonical_patch.affected_paths, *affected_paths]))
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -4442,8 +4449,8 @@ class TaskRepository:
                     base_commit,
                     status,
                     patch_set.get("diffArtifactPath"),
-                    patch_set.get("diff") if isinstance(patch_set.get("diff"), str) else None,
-                    _json_dumps_any(patch_set.get("affectedPaths") or []),
+                    diff_text,
+                    _json_dumps_any(affected_paths),
                     _json_dumps_any(patch_set.get("addedTests") or []),
                     _json_dumps_any(patch_set.get("verificationCommands") or []),
                     _json_dumps(patch_set.get("verificationResult") if isinstance(patch_set.get("verificationResult"), dict) else {}),
@@ -4491,6 +4498,20 @@ class TaskRepository:
                 (work_item_id, plan_id),
             ).fetchall()
         return [_work_item_patch_set_from_row(row) for row in rows]
+
+    def has_unresolved_patch_sets(self, work_item_id: str, plan_id: str) -> bool:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM work_item_patch_sets
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND status NOT IN (?, ?)
+                LIMIT 1
+                """,
+                (work_item_id, plan_id, PATCH_SET_STATUS_APPLIED, PATCH_SET_STATUS_SUPERSEDED),
+            ).fetchone()
+        return row is not None
 
     def list_required_patch_sets_for_tasks(
         self,
@@ -5159,6 +5180,250 @@ class TaskRepository:
             ).fetchall()
         return [_work_item_repair_package_from_row(row) for row in rows]
 
+    def has_active_repair_work_packages(self, work_item_id: str, plan_id: str) -> bool:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM work_item_repair_packages
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND status IN (?, ?, ?)
+                LIMIT 1
+                """,
+                (
+                    work_item_id,
+                    plan_id,
+                    REPAIR_PACKAGE_STATUS_PENDING,
+                    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+                    REPAIR_PACKAGE_STATUS_RUNNING,
+                ),
+            ).fetchone()
+        return row is not None
+
+    def _repair_task_description(
+        self,
+        package: WorkItemRepairPackageRecord,
+        source_patches: list[WorkItemPatchSetRecord],
+        *,
+        target: dict[str, Any] | None = None,
+        failure: dict[str, Any] | None = None,
+        attempt: int,
+    ) -> str:
+        repair_context = {
+            "type": "REPAIR_CONTEXT",
+            "repairPackageId": package.id,
+            "workItemId": package.work_item_id,
+            "planId": package.plan_id,
+            "sourcePatchSetIds": package.source_patch_set_ids,
+            "appliedPatchSetIds": package.applied_patch_set_ids,
+            "targetHeadCommit": (target or {}).get("headCommit"),
+            "targetBaseCommit": (target or {}).get("baseCommit"),
+            "conflictFiles": package.conflict_files,
+            "failedTests": package.failed_tests,
+            "failure": failure if isinstance(failure, dict) else package.error,
+            "repairGoal": package.repair_goal,
+            "attempt": attempt,
+            "maxRepairAttempts": package.max_repair_attempts,
+            "sourcePatchSets": [
+                {
+                    "id": patch.id,
+                    "workPackageId": patch.work_package_id,
+                    "producingTaskId": patch.producing_task_id,
+                    "baseCommit": patch.base_commit,
+                    "status": patch.status,
+                    "affectedPaths": patch.affected_paths,
+                    "verificationCommands": patch.verification_commands,
+                    "diff": patch.diff_text,
+                    "diffArtifactPath": patch.diff_artifact_path,
+                }
+                for patch in source_patches
+            ],
+            "instructions": [
+                "Repair the source PatchSet against the current integration target.",
+                "Produce a new PATCH_SET artifact with a canonical git diff.",
+                "The replacement PatchSet should supersede one of sourcePatchSetIds when possible.",
+            ],
+        }
+        return "\n\n".join(
+            part
+            for part in (
+                package.repair_goal,
+                "REPAIR_CONTEXT:\n" + json.dumps(repair_context, ensure_ascii=False, indent=2),
+            )
+            if part
+        )
+
+    def materialize_repair_work_package_task(
+        self,
+        package_id: str,
+        *,
+        target: dict[str, Any] | None = None,
+        failure: dict[str, Any] | None = None,
+        source: str = "integration_arbiter",
+        actor: str | None = None,
+        workflow_id: str | None = None,
+        workflow_version: str | int | None = None,
+    ) -> WorkItemRepairPackageRecord:
+        self.ensure_builtin_workflow_definitions()
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+            if row is None:
+                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            package = _work_item_repair_package_from_row(row)
+            if package.status in {REPAIR_PACKAGE_STATUS_RESOLVED, REPAIR_PACKAGE_STATUS_EXHAUSTED, REPAIR_PACKAGE_STATUS_CANCELLED}:
+                return package
+            if package.created_task_id:
+                task_row = connection.execute("SELECT * FROM tasks WHERE id = ?", (package.created_task_id,)).fetchone()
+                if task_row is not None:
+                    if package.status == REPAIR_PACKAGE_STATUS_PENDING:
+                        connection.execute(
+                            "UPDATE work_item_repair_packages SET status = ?, updated_at = ? WHERE id = ?",
+                            (REPAIR_PACKAGE_STATUS_MATERIALIZED, now, package.id),
+                        )
+                        row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package.id,)).fetchone()
+                        return _work_item_repair_package_from_row(row)
+                    return package
+            if package.attempt_count >= package.max_repair_attempts:
+                connection.execute(
+                    "UPDATE work_item_repair_packages SET status = ?, error_json = ?, updated_at = ? WHERE id = ?",
+                    (
+                        REPAIR_PACKAGE_STATUS_EXHAUSTED,
+                        _json_dumps({"reason": "max repair attempts exhausted", "source": source}),
+                        now,
+                        package.id,
+                    ),
+                )
+                row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package.id,)).fetchone()
+                return _work_item_repair_package_from_row(row)
+            detail = self._get_work_item_plan_detail_in_connection(connection, package.work_item_id, package.plan_id)
+            if detail is None:
+                raise WorkItemPlanNotFoundError(f"Work item plan not found: {package.plan_id}")
+            source_rows = []
+            if package.source_patch_set_ids:
+                placeholders = ", ".join("?" for _ in package.source_patch_set_ids)
+                source_rows = connection.execute(
+                    f"SELECT * FROM work_item_patch_sets WHERE id IN ({placeholders}) ORDER BY created_at ASC, id ASC",
+                    tuple(package.source_patch_set_ids),
+                ).fetchall()
+            source_patches = [_work_item_patch_set_from_row(source_row) for source_row in source_rows]
+            attempt = package.attempt_count + 1
+            task = self._create_task_in_connection(
+                connection,
+                title=f"Repair PatchSet for {detail.work_item.title}",
+                description=self._repair_task_description(package, source_patches, target=target, failure=failure, attempt=attempt),
+                project_id=detail.work_item.project_id,
+                workflow_id=workflow_id,
+                workflow_version=workflow_version,
+            )
+            self._insert_work_item_task_link_in_connection(
+                connection,
+                work_item_id=package.work_item_id,
+                plan_id=package.plan_id,
+                plan_step_id=None,
+                task_id=task.id,
+                pipeline_step_id=None,
+                link_type="repair_task",
+                now=now,
+                materialization_key=f"repair:{package.id}:attempt:{attempt}",
+                metadata={
+                    "repairPackageId": package.id,
+                    "repairGoal": package.repair_goal,
+                    "sourcePatchSetIds": package.source_patch_set_ids,
+                    "appliedPatchSetIds": package.applied_patch_set_ids,
+                    "source": source,
+                    "actor": actor,
+                    "attempt": attempt,
+                },
+            )
+            connection.execute(
+                """
+                UPDATE work_item_repair_packages
+                SET created_task_id = ?, status = ?, attempt_count = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (task.id, REPAIR_PACKAGE_STATUS_MATERIALIZED, attempt, now, package.id),
+            )
+            self._append_event_in_connection(
+                connection,
+                task.id,
+                "REPAIR_TASK_MATERIALIZED",
+                "Repair task materialized from repair package",
+                {"repair_package_id": package.id, "work_item_id": package.work_item_id, "plan_id": package.plan_id},
+            )
+            self._recalculate_work_item_status_for_plan_in_connection(
+                connection,
+                package.work_item_id,
+                package.plan_id,
+                now=now,
+            )
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package.id,)).fetchone()
+        return _work_item_repair_package_from_row(row)
+
+    def mark_repair_work_package_running(self, package_id: str) -> WorkItemRepairPackageRecord:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            cursor = connection.execute(
+                """
+                UPDATE work_item_repair_packages
+                SET status = ?, updated_at = ?
+                WHERE id = ? AND status IN (?, ?)
+                """,
+                (
+                    REPAIR_PACKAGE_STATUS_RUNNING,
+                    now,
+                    package_id,
+                    REPAIR_PACKAGE_STATUS_PENDING,
+                    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+                ),
+            )
+            if cursor.rowcount == 0:
+                row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+                if row is None:
+                    raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+        return _work_item_repair_package_from_row(row)
+
+    def find_patch_set_produced_by_task(
+        self,
+        work_item_id: str,
+        plan_id: str,
+        task_id: str,
+        *,
+        source_patch_set_ids: list[str] | None = None,
+    ) -> WorkItemPatchSetRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM work_item_patch_sets
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND producing_task_id = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (work_item_id, plan_id, task_id),
+            ).fetchall()
+            if not rows:
+                return None
+            candidates = [_work_item_patch_set_from_row(row) for row in rows]
+            source_ids = [str(item) for item in (source_patch_set_ids or []) if item]
+            if source_ids:
+                placeholders = ", ".join("?" for _ in source_ids)
+                source_rows = connection.execute(
+                    f"SELECT * FROM work_item_patch_sets WHERE id IN ({placeholders})",
+                    tuple(source_ids),
+                ).fetchall()
+                superseding_ids = {
+                    str(row["superseded_by_patch_set_id"])
+                    for row in source_rows
+                    if row["superseded_by_patch_set_id"]
+                }
+                for candidate in candidates:
+                    if candidate.id in superseding_ids:
+                        return candidate
+            return candidates[0]
+
     def retry_repair_work_package(self, package_id: str) -> WorkItemRepairPackageRecord:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
@@ -5191,7 +5456,33 @@ class TaskRepository:
     ) -> WorkItemRepairPackageRecord:
         now = current_timestamp()
         with open_connection(self.sqlite_path) as connection:
-            cursor = connection.execute(
+            connection.execute("BEGIN IMMEDIATE")
+            package_row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
+            if package_row is None:
+                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
+            package = _work_item_repair_package_from_row(package_row)
+            resolved_patch_set_id = produced_patch_set_id or package.produced_patch_set_id
+            if resolved_patch_set_id:
+                patch_row = connection.execute("SELECT * FROM work_item_patch_sets WHERE id = ?", (resolved_patch_set_id,)).fetchone()
+                if patch_row is None:
+                    raise WorkItemPlanNotFoundError(f"PatchSet not found: {resolved_patch_set_id}")
+                patch = _work_item_patch_set_from_row(patch_row)
+                if patch.work_item_id != package.work_item_id or patch.plan_id != package.plan_id:
+                    raise WorkItemPlanConflictError("Produced PatchSet must belong to the repair package work item plan")
+                if package.created_task_id and patch.producing_task_id != package.created_task_id:
+                    raise WorkItemPlanConflictError("Produced PatchSet must be produced by the repair task")
+                if package.source_patch_set_ids:
+                    placeholders = ", ".join("?" for _ in package.source_patch_set_ids)
+                    source_rows = connection.execute(
+                        f"SELECT * FROM work_item_patch_sets WHERE id IN ({placeholders})",
+                        tuple(package.source_patch_set_ids),
+                    ).fetchall()
+                    superseded_by_produced = any(
+                        row["superseded_by_patch_set_id"] == resolved_patch_set_id for row in source_rows
+                    )
+                    if not superseded_by_produced and patch.producing_task_id != package.created_task_id:
+                        raise WorkItemPlanConflictError("Produced PatchSet must supersede a source PatchSet or be produced by the repair task")
+            connection.execute(
                 """
                 UPDATE work_item_repair_packages
                 SET status = ?, produced_patch_set_id = COALESCE(?, produced_patch_set_id), updated_at = ?
@@ -5199,8 +5490,6 @@ class TaskRepository:
                 """,
                 (REPAIR_PACKAGE_STATUS_RESOLVED, produced_patch_set_id, now, package_id),
             )
-            if cursor.rowcount == 0:
-                raise WorkItemPlanNotFoundError(f"Repair WorkPackage not found: {package_id}")
             row = connection.execute("SELECT * FROM work_item_repair_packages WHERE id = ?", (package_id,)).fetchone()
         return _work_item_repair_package_from_row(row)
 
@@ -9215,7 +9504,33 @@ class TaskRepository:
         if status_set & {TASK_STATUS_NEEDS_HUMAN, TASK_STATUS_WAITING_FOR_APPROVAL}:
             next_status = WORK_ITEM_STATUS_AWAITING_APPROVAL
         elif status_set == {TASK_STATUS_SUCCEEDED}:
-            next_status = WORK_ITEM_STATUS_COMPLETED
+            unresolved_patch = connection.execute(
+                """
+                SELECT 1 FROM work_item_patch_sets
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND status NOT IN (?, ?)
+                LIMIT 1
+                """,
+                (work_item_id, plan_id, PATCH_SET_STATUS_APPLIED, PATCH_SET_STATUS_SUPERSEDED),
+            ).fetchone()
+            active_repair = connection.execute(
+                """
+                SELECT 1 FROM work_item_repair_packages
+                WHERE work_item_id = ?
+                  AND plan_id = ?
+                  AND status IN (?, ?, ?)
+                LIMIT 1
+                """,
+                (
+                    work_item_id,
+                    plan_id,
+                    REPAIR_PACKAGE_STATUS_PENDING,
+                    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+                    REPAIR_PACKAGE_STATUS_RUNNING,
+                ),
+            ).fetchone()
+            next_status = WORK_ITEM_STATUS_WAITING if unresolved_patch is not None or active_repair is not None else WORK_ITEM_STATUS_COMPLETED
         elif status_set == {TASK_STATUS_CANCELLED}:
             next_status = WORK_ITEM_STATUS_CANCELLED
         elif status_set & {TASK_STATUS_FAILED, TASK_STATUS_DEAD_LETTER}:

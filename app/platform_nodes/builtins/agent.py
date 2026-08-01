@@ -439,6 +439,15 @@ def agent_implement_in_worktree(
         target_path.parent.mkdir(parents=True, exist_ok=True)
         target_path.write_text(patched_content, encoding="utf-8")
 
+    try:
+        canonical_patch = generic.git_worktree_diff(worktree_root)
+        patch_text = canonical_patch.diff
+        touched_files = sorted(canonical_patch.affected_paths)
+    except ValueError:
+        canonical_patch = generic.canonicalize_unified_patch(patch_text, repo_root=worktree_root)
+        patch_text = canonical_patch.diff
+        touched_files = sorted(canonical_patch.affected_paths)
+
     backend_type = config.backend.type
     diff_state = _append_artifact(
         state,

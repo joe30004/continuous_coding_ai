@@ -259,9 +259,40 @@ def test_patch_set_node_emits_patch_set_artifact(tmp_path):
     assert patch["planId"] == "plan-1"
     assert patch["workPackageId"] == "pkg-api"
     assert patch["baseCommit"] == "abc123"
+    assert patch["diff"].startswith("--- a/app/api/routes.py\n+++ b/app/api/routes.py\n")
     assert patch["affectedPaths"] == ["app/api/routes.py", "tests/test_api_tasks.py"]
     assert patch["addedTests"] == ["tests/test_api_tasks.py"]
     assert patch["verificationResult"]["passed"] is True
+
+
+def test_patch_set_node_canonicalizes_bare_diff_paths(tmp_path):
+    state = make_state(tmp_path)
+    state["project"].update(
+        {
+            "work_item_id": "wi-1",
+            "plan_id": "plan-1",
+            "work_package_id": "pkg-api",
+            "base_commit": "abc123",
+        }
+    )
+    state["artifacts"] = [
+        {
+            "sequence": 1,
+            "type": "IMPLEMENT_RESULT",
+            "name": "Implementation",
+            "payload": {
+                "diff": "--- src/app.py\n+++ src/app.py\n@@ -0,0 +1 @@\n+print('ok')\n",
+                "files_touched": ["src/app.py"],
+            },
+        }
+    ]
+
+    result = platform.patch_set(state, platform.PatchSetConfig(), {})
+
+    patch = result["artifacts"][-1]["payload"]["patchSet"]
+    assert patch["diff"].startswith("--- a/src/app.py\n+++ b/src/app.py\n")
+    assert patch["affectedPaths"] == ["src/app.py"]
+
 
 
 def test_patch_set_node_rejects_missing_base_commit(tmp_path):

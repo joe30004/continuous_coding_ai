@@ -1388,8 +1388,16 @@ def patch_set(
     project = state.get("project", {})
 
     diff = implementation_payload.get("diff")
+    canonical_patch = None
+    if isinstance(diff, str) and diff:
+        try:
+            canonical_patch = generic.canonicalize_unified_patch(diff)
+        except ValueError as exc:
+            raise ValueError(f"Invalid PatchSet artifact: invalid_diff: {exc}") from exc
+        diff = canonical_patch.diff
     affected_paths = _dedupe_strings(
         [
+            *(canonical_patch.affected_paths if canonical_patch is not None else []),
             *_string_list(implementation_payload.get("files_touched")),
             *_string_list(implementation_payload.get("files")),
             *_string_list(implementation_payload.get("changed_files")),

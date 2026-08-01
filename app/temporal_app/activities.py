@@ -29,6 +29,8 @@ from app.db.repository import (
     PATCH_SET_STATUS_APPLIED,
     PATCH_SET_STATUS_APPLYING,
     PATCH_SET_STATUS_NEEDS_REPAIR,
+    REPAIR_PACKAGE_STATUS_EXHAUSTED,
+    REPAIR_PACKAGE_STATUS_RESOLVED,
     RESOURCE_LOCK_EXCLUSIVE,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CANCELLED,
@@ -69,6 +71,7 @@ from app.graph.task_graph import (
     run_task_graph as run_langgraph_task,
 )
 from app.observability.logging import get_logger, log_event, log_exception
+from app.platform_nodes.builtins import generic as patch_generic
 from app.platform_nodes.runtime_limits import (
     allows_materialized_work_item_auto_execution,
     resolve_runtime_limits,
@@ -457,7 +460,17 @@ async def record_work_item_plan_child_completed(payload: dict[str, Any]) -> dict
 @activity.defn
 async def complete_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, Any]:
     repository = TaskRepository(get_settings().sqlite_path)
-    record = repository.complete_work_item_plan_execution_run(str(payload["work_item_id"]), str(payload["plan_id"]))
+    work_item_id = str(payload["work_item_id"])
+    plan_id = str(payload["plan_id"])
+    if repository.has_unresolved_patch_sets(work_item_id, plan_id) or repository.has_active_repair_work_packages(work_item_id, plan_id):
+        record = repository.block_work_item_plan_execution_run(
+            work_item_id,
+            plan_id,
+            error={"reason": "integration repair is still active or patch sets are unresolved"},
+        )
+        repository.recalculate_work_item_status(work_item_id, plan_id)
+        return _plan_execution_payload(record) or {}
+    record = repository.complete_work_item_plan_execution_run(work_item_id, plan_id)
     return _plan_execution_payload(record) or {}
 
 
@@ -1952,6 +1965,25 @@ def _attempt_payload(record) -> dict[str, Any]:
     return record.__dict__
 
 
+def _repair_failure_context(payload: dict, failure: dict | None = None) -> dict[str, Any]:
+    failure_payload = dict(failure or payload.get("failure") or {})
+    target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+    if target:
+        failure_payload.setdefault("targetHeadCommit", target.get("headCommit"))
+        failure_payload.setdefault("targetBaseCommit", target.get("baseCommit"))
+        failure_payload.setdefault("targetMode", target.get("mode"))
+    apply_result = payload.get("apply_result") if isinstance(payload.get("apply_result"), dict) else None
+    if apply_result is not None:
+        failure_payload.setdefault("applyResult", apply_result)
+    verification = payload.get("verification") if isinstance(payload.get("verification"), dict) else None
+    if verification is not None:
+        failure_payload.setdefault("verification", verification)
+    delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else None
+    if delivery is not None:
+        failure_payload.setdefault("delivery", delivery)
+    return failure_payload
+
+
 @activity.defn
 async def start_integration_arbiter_run(payload: dict) -> dict:
     repository = TaskRepository()
@@ -2209,9 +2241,28 @@ async def apply_patch_set_to_integration_target(payload: dict) -> dict:
     if not before_result.get("passed"):
         return {"status": PATCH_APPLY_ATTEMPT_STATUS_REJECTED, "error": {"reason": before_result.get("stderr") or before_result.get("stdout")}}
     before = _git_stdout(before_result)
+    if diff_text:
+        try:
+            diff_text = patch_generic.canonicalize_unified_patch(diff_text, repo_root=worktree_path).diff
+        except ValueError as exc:
+            return {
+                "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+                "targetCommitBefore": before,
+                "conflictFiles": patch.get("affectedPaths") or [],
+                "error": {"reason": str(exc), "type": "malformed_diff"},
+            }
     if diff_artifact_path:
         diff_path = _resolve_existing_diff_path(str(diff_artifact_path), repo_path=repo_path, worktree_path=worktree_path)
-        check = _run_git(["apply", "--check", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
+        try:
+            patch_generic.canonicalize_unified_patch(diff_path.read_text(encoding="utf-8"), repo_root=worktree_path)
+        except ValueError as exc:
+            return {
+                "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
+                "targetCommitBefore": before,
+                "conflictFiles": patch.get("affectedPaths") or [],
+                "error": {"reason": str(exc), "type": "malformed_diff"},
+            }
+        check = _run_git(["apply", "-p1", "--check", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
         if not check.get("passed"):
             return {
                 "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
@@ -2219,9 +2270,9 @@ async def apply_patch_set_to_integration_target(payload: dict) -> dict:
                 "conflictFiles": patch.get("affectedPaths") or [],
                 "error": {"reason": check.get("stderr") or check.get("stdout") or "git apply --check failed"},
             }
-        apply = _run_git(["apply", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
+        apply = _run_git(["apply", "-p1", str(diff_path)], cwd=worktree_path, timeout_seconds=timeout)
     else:
-        check = _run_git(["apply", "--check"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
+        check = _run_git(["apply", "-p1", "--check"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
         if not check.get("passed"):
             return {
                 "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
@@ -2229,7 +2280,7 @@ async def apply_patch_set_to_integration_target(payload: dict) -> dict:
                 "conflictFiles": patch.get("affectedPaths") or [],
                 "error": {"reason": check.get("stderr") or check.get("stdout") or "git apply --check failed"},
             }
-        apply = _run_git(["apply"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
+        apply = _run_git(["apply", "-p1"], cwd=worktree_path, timeout_seconds=timeout, input_text=diff_text)
     if not apply.get("passed"):
         return {
             "status": PATCH_APPLY_ATTEMPT_STATUS_CONFLICT,
@@ -2328,7 +2379,7 @@ async def mark_patch_set_applied(payload: dict) -> dict:
 async def create_repair_work_package_for_patch(payload: dict) -> dict:
     repository = TaskRepository()
     patch = payload["patch_set"]
-    failure = payload.get("failure") or {}
+    failure = _repair_failure_context(payload)
     failure_status = failure.get("status")
     repository.update_patch_set_status(patch["id"], PATCH_SET_STATUS_NEEDS_REPAIR)
     repair = repository.create_repair_work_package(
@@ -2342,7 +2393,7 @@ async def create_repair_work_package_for_patch(payload: dict) -> dict:
             "specFreezeId": patch.get("specFreezeId"),
             "repairGoal": f"Repair PatchSet {patch['id']} after integration failure: {failure_status}",
             "maxRepairAttempts": int((payload.get("options") or {}).get("max_repair_attempts") or 2),
-            "error": failure.get("error") if isinstance(failure.get("error"), dict) else {"status": failure_status},
+            "error": failure,
         }
     )
     run = repository.get_integration_run(payload["integration_run_id"])
@@ -2358,6 +2409,122 @@ async def create_repair_work_package_for_patch(payload: dict) -> dict:
         completed_at=current_timestamp(),
     )
     return {"status": INTEGRATION_RUN_STATUS_NEEDS_REPAIR, "repair_package": _repair_package_payload(repair)}
+
+
+@activity.defn
+async def create_repair_work_package_for_integration_failure(payload: dict) -> dict:
+    repository = TaskRepository()
+    failure = _repair_failure_context(payload)
+    failure_status = failure.get("status") or payload.get("failure_status") or "integration_failed"
+    applied_patch_set_ids = [str(item) for item in (payload.get("applied_patch_set_ids") or []) if item]
+    repair = repository.create_repair_work_package(
+        {
+            "workItemId": payload["work_item_id"],
+            "planId": payload["plan_id"],
+            "sourcePatchSetIds": payload.get("source_patch_set_ids") or applied_patch_set_ids,
+            "appliedPatchSetIds": applied_patch_set_ids,
+            "conflictFiles": failure.get("conflict_files") or failure.get("conflictFiles") or [],
+            "failedTests": failure.get("failed_tests") or failure.get("failedTests") or [],
+            "repairGoal": payload.get("repair_goal") or f"Repair integrated PatchSets after integration failure: {failure_status}",
+            "maxRepairAttempts": int((payload.get("options") or {}).get("max_repair_attempts") or 2),
+            "error": failure,
+        }
+    )
+    run = repository.get_integration_run(payload["integration_run_id"])
+    repair_ids = list(run.repair_package_ids if run else [])
+    if repair.id not in repair_ids:
+        repair_ids.append(repair.id)
+    repository.update_integration_run(
+        payload["integration_run_id"],
+        status=INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
+        blocked_patch_set_ids=applied_patch_set_ids,
+        repair_package_ids=repair_ids,
+        error={"failure": failure},
+        completed_at=current_timestamp(),
+    )
+    return {"status": INTEGRATION_RUN_STATUS_NEEDS_REPAIR, "repair_package": _repair_package_payload(repair)}
+
+
+@activity.defn
+async def materialize_repair_work_package_task(payload: dict) -> dict:
+    repository = TaskRepository()
+    repair = repository.materialize_repair_work_package_task(
+        str(payload["repair_package_id"]),
+        target=payload.get("target") if isinstance(payload.get("target"), dict) else None,
+        failure=payload.get("failure") if isinstance(payload.get("failure"), dict) else None,
+        source=str(payload.get("source") or "integration_arbiter"),
+        actor=payload.get("actor") if isinstance(payload.get("actor"), str) else None,
+        workflow_id=payload.get("repair_workflow_id") if isinstance(payload.get("repair_workflow_id"), str) else None,
+        workflow_version=payload.get("repair_workflow_version"),
+    )
+    task_id = repair.created_task_id
+    return {
+        "status": repair.status,
+        "repair_package": _repair_package_payload(repair),
+        "task_id": task_id,
+        "workflow_id": f"task-{task_id}" if task_id else None,
+    }
+
+
+@activity.defn
+async def mark_repair_work_package_running(payload: dict) -> dict:
+    repository = TaskRepository()
+    repair = repository.mark_repair_work_package_running(str(payload["repair_package_id"]))
+    return {"status": repair.status, "repair_package": _repair_package_payload(repair)}
+
+
+@activity.defn
+async def resolve_repair_work_package_from_task(payload: dict) -> dict:
+    repository = TaskRepository()
+    package_id = str(payload["repair_package_id"])
+    repair = repository.get_repair_work_package(package_id)
+    if repair is None:
+        raise ValueError(f"Repair WorkPackage not found: {package_id}")
+    task_id = str(payload.get("task_id") or repair.created_task_id or "")
+    child_result = payload.get("child_result") if isinstance(payload.get("child_result"), dict) else {}
+    child_status = child_result.get("normalized_status") or child_result.get("status")
+    if child_status in {"failed", "blocked"}:
+        error = {"reason": "repair task did not succeed", "child_result": child_result}
+        if repair.attempt_count >= repair.max_repair_attempts:
+            exhausted = repository.mark_repair_work_package_exhausted(package_id, error)
+            return {"status": REPAIR_PACKAGE_STATUS_EXHAUSTED, "repair_package": _repair_package_payload(exhausted), "error": error}
+        return {"status": "needs_repair", "repair_package": _repair_package_payload(repair), "error": error}
+    produced = repository.find_patch_set_produced_by_task(
+        repair.work_item_id,
+        repair.plan_id,
+        task_id,
+        source_patch_set_ids=repair.source_patch_set_ids,
+    )
+    if produced is None:
+        error = {"reason": "repair task did not produce a PatchSet", "task_id": task_id}
+        if repair.attempt_count >= repair.max_repair_attempts:
+            exhausted = repository.mark_repair_work_package_exhausted(package_id, error)
+            return {"status": REPAIR_PACKAGE_STATUS_EXHAUSTED, "repair_package": _repair_package_payload(exhausted), "error": error}
+        return {"status": "needs_repair", "repair_package": _repair_package_payload(repair), "error": error}
+    for source_patch_set_id in repair.source_patch_set_ids:
+        source = repository.get_patch_set(source_patch_set_id)
+        if source is None or source.superseded_by_patch_set_id == produced.id:
+            continue
+        try:
+            repository.supersede_patch_set(source_patch_set_id, produced.id)
+        except Exception:
+            pass
+    resolved = repository.mark_repair_work_package_resolved(package_id, produced.id)
+    return {
+        "status": REPAIR_PACKAGE_STATUS_RESOLVED,
+        "repair_package": _repair_package_payload(resolved),
+        "patch_set": _patch_set_payload(produced),
+    }
+
+
+@activity.defn
+async def exhaust_repair_work_package(payload: dict) -> dict:
+    repository = TaskRepository()
+    repair = repository.mark_repair_work_package_exhausted(
+        str(payload["repair_package_id"]),
+        payload.get("error") if isinstance(payload.get("error"), dict) else {"reason": str(payload.get("error") or "repair exhausted")},
+    )
+    return {"status": repair.status, "repair_package": _repair_package_payload(repair)}
 
 
 @activity.defn
@@ -2543,6 +2710,18 @@ async def complete_integration_arbiter_run(payload: dict) -> dict:
     target = payload.get("target") or {}
     delivery = payload.get("delivery") if isinstance(payload.get("delivery"), dict) else None
     final_head = target.get("headCommit") or verification.get("final_commit") or verification.get("finalCommit")
+    if repository.has_unresolved_patch_sets(payload["work_item_id"], payload["plan_id"]) or repository.has_active_repair_work_packages(payload["work_item_id"], payload["plan_id"]):
+        run = repository.update_integration_run(
+            payload["integration_run_id"],
+            status=INTEGRATION_RUN_STATUS_NEEDS_REPAIR,
+            delivery_allowed=False,
+            error={"reason": "integration has unresolved patch sets or active repair packages"},
+            completed_at=current_timestamp(),
+            full_verification_id=verification.get("id"),
+            target_head_commit=final_head,
+        )
+        repository.recalculate_work_item_status(payload["work_item_id"], payload["plan_id"])
+        return _integration_run_payload(run)
     run = repository.update_integration_run(
         payload["integration_run_id"],
         status=INTEGRATION_RUN_STATUS_PASSED,
@@ -2552,7 +2731,10 @@ async def complete_integration_arbiter_run(payload: dict) -> dict:
         target_head_commit=final_head,
     )
     if options.get("mark_work_item_completed") is not False:
-        repository.update_work_item_status(payload["work_item_id"], "completed")
+        if repository.has_unresolved_patch_sets(payload["work_item_id"], payload["plan_id"]):
+            repository.recalculate_work_item_status(payload["work_item_id"], payload["plan_id"])
+        else:
+            repository.update_work_item_status(payload["work_item_id"], "completed")
     if options.get("persist_integration_state"):
         state_value = {
             "headRef": target.get("headRef") or target.get("branchName"),

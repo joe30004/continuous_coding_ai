@@ -107,11 +107,11 @@ def validate_patch_set_artifact(
     issues: list[dict[str, Any]] = []
     if model.patchSet.diff:
         try:
-            generic._validate_unified_patch_syntax(model.patchSet.diff)
+            generic.canonicalize_unified_patch(model.patchSet.diff)
         except ValueError as exc:
             issues.append(
                 PatchSetValidationIssue(
-                    code="invalid_diff",
+                    code=_diff_validation_issue_code(str(exc)),
                     message=str(exc),
                     patchSetId=model.patchSet.id,
                     artifactId=artifact_id,
@@ -243,6 +243,13 @@ def build_integration_arbiter_report(
             "Run targeted verification after each patch and full verification before final delivery.",
         ],
     }
+
+
+def _diff_validation_issue_code(message: str) -> str:
+    lowered = message.lower()
+    if "path" in lowered and ("relative" in lowered or ".." in lowered or ".git" in lowered):
+        return "unsafe_patch_path"
+    return "invalid_diff"
 
 
 def _validation_issue_code(error: dict[str, Any]) -> str:

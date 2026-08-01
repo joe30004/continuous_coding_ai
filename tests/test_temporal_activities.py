@@ -1,6 +1,7 @@
 import asyncio
 import subprocess
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -29,6 +30,8 @@ from app.db.repository import (
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_RUN_WAITING_FOR_APPROVAL,
+    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+    REPAIR_PACKAGE_STATUS_RESOLVED,
     TaskRepository,
 )
 from app.graph import task_graph
@@ -1518,7 +1521,7 @@ async def test_complete_integration_persists_state_without_completing_work_item(
             "workPackageId": "pkg-upstream",
             "producingTaskId": upstream_link.task_id,
             "baseCommit": "base",
-            "status": "pending",
+            "status": "applied",
             "affectedPaths": ["src/demo.py"],
             "diff": "--- src/demo.py\n+++ src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
         }
@@ -1563,6 +1566,175 @@ async def test_complete_integration_persists_state_without_completing_work_item(
     assert state.value["appliedPatchSetIds"] == [patch_set.id]
     assert state.value["batchIndex"] == 3
     assert repository.are_task_patch_sets_integrated(work_item.id, approved.plan.id, [upstream_link.task_id])
+
+
+async def test_complete_integration_does_not_complete_work_item_with_unresolved_patch_set(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Integration", "D:/repo/integration")
+    work_item = repository.create_work_item(project_id=project.id, title="Integrate batches")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    materialized = repository.materialize_work_item_plan(work_item.id, approved.plan.id)
+    upstream_link = materialized.links[0]
+    applied_patch = repository.create_patch_set(
+        {
+            "id": f"patch-{upstream_link.task_id}",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-upstream",
+            "producingTaskId": upstream_link.task_id,
+            "baseCommit": "base",
+            "status": "applied",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- a/src/demo.py\n+++ b/src/demo.py\n@@ -0,0 +1 @@\n+demo\n",
+        }
+    )
+    repository.create_patch_set(
+        {
+            "id": "patch-needs-repair",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-repair",
+            "producingTaskId": upstream_link.task_id,
+            "baseCommit": "base",
+            "status": "needs_repair",
+            "affectedPaths": ["src/page.py"],
+            "diff": "--- a/src/page.py\n+++ b/src/page.py\n@@ -0,0 +1 @@\n+page\n",
+        }
+    )
+    run = repository.start_integration_run(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        status="running",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.complete_integration_arbiter_run(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "verification": {"id": "verify-1", "finalCommit": "fallback"},
+            "target": {"headRef": "task-manager/integration/wi/plan", "headCommit": "head123"},
+            "applied_patch_set_ids": [applied_patch.id],
+            "options": {"mark_work_item_completed": True},
+        }
+    )
+
+    assert result["status"] == "needs_repair"
+    assert repository.get_work_item(work_item.id).status != "completed"
+
+
+async def test_repair_package_materializes_and_resolves_with_superseding_patch_set(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Repair", "D:/repo/repair")
+    work_item = repository.create_work_item(project_id=project.id, title="Repair patch")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    producer = repository.create_task("Producer", "Produce bad patch", project_id=project.id)
+    source_patch = repository.create_patch_set(
+        {
+            "id": "patch-source",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-source",
+            "producingTaskId": producer.id,
+            "baseCommit": "base",
+            "status": "needs_repair",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- a/src/demo.py\n+++ b/src/demo.py\n@@ -0,0 +1 @@\n+bad\n",
+        }
+    )
+    repair = repository.create_repair_work_package(
+        {
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "sourcePatchSetIds": [source_patch.id],
+            "appliedPatchSetIds": [],
+            "repairGoal": "Repair bad patch",
+            "error": {"status": "conflict"},
+        }
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    materialized = await activities.materialize_repair_work_package_task(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "repair_package_id": repair.id,
+            "target": {"headCommit": "head"},
+            "failure": {"status": "conflict"},
+        }
+    )
+    materialized_repair = repository.get_repair_work_package(repair.id)
+    links = repository.list_materialized_task_links_for_task(materialized["task_id"])
+    repair_task = repository.get_task(materialized["task_id"])
+
+    assert materialized_repair.status == REPAIR_PACKAGE_STATUS_MATERIALIZED
+    assert materialized_repair.created_task_id == materialized["task_id"]
+    assert materialized_repair.attempt_count == 1
+    assert any(link.link_type == "repair_task" for link in links)
+    assert "REPAIR_CONTEXT" in repair_task.description
+
+    replacement = repository.create_patch_set(
+        {
+            "id": "patch-replacement",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-source",
+            "producingTaskId": materialized["task_id"],
+            "baseCommit": "head",
+            "status": "pending",
+            "affectedPaths": ["src/demo.py"],
+            "diff": "--- a/src/demo.py\n+++ b/src/demo.py\n@@ -0,0 +1 @@\n+good\n",
+            "supersedesPatchSetId": source_patch.id,
+        }
+    )
+    resolved = await activities.resolve_repair_work_package_from_task(
+        {
+            "repair_package_id": repair.id,
+            "task_id": materialized["task_id"],
+            "child_result": {"normalized_status": "succeeded"},
+        }
+    )
+
+    assert resolved["status"] == REPAIR_PACKAGE_STATUS_RESOLVED
+    assert resolved["patch_set"]["id"] == replacement.id
+    assert repository.get_repair_work_package(repair.id).produced_patch_set_id == replacement.id
+    assert repository.get_patch_set(source_patch.id).status == "superseded"
+
+
+async def test_create_full_verification_repair_package_activity(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Repair", "D:/repo/repair")
+    work_item = repository.create_work_item(project_id=project.id, title="Repair full verification")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    run = repository.start_integration_run(project_id=project.id, work_item_id=work_item.id, plan_id=approved.plan.id, status="running")
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.create_repair_work_package_for_integration_failure(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "applied_patch_set_ids": ["patch-a"],
+            "verification": {"status": "failed", "commands": ["pytest"], "result": {"passed": False}},
+            "failure_status": "full_verification_failed",
+            "options": {"max_repair_attempts": 3},
+        }
+    )
+    repair = result["repair_package"]
+    persisted_run = repository.get_integration_run(run.id)
+
+    assert result["status"] == "needs_repair"
+    assert repair["source_patch_set_ids"] == ["patch-a"]
+    assert repair["max_repair_attempts"] == 3
+    assert persisted_run.repair_package_ids == [repair["id"]]
 
 
 async def test_run_task_graph_injects_materialized_integration_base(sqlite_path, monkeypatch):
@@ -1616,6 +1788,65 @@ def git_commit_all(path, message):
     subprocess.run(["git", "add", "--all"], cwd=path, check=True, capture_output=True, text=True)
     subprocess.run(["git", "commit", "-m", message], cwd=path, check=True, capture_output=True, text=True)
     return git_head(path)
+
+
+async def test_real_git_integration_target_keeps_src_prefix_from_bare_diff(sqlite_path, tmp_path, monkeypatch):
+    repo_path = tmp_path / "repo"
+    repo_path.mkdir()
+    init_git_repo(repo_path)
+    (repo_path / "src").mkdir()
+    (repo_path / "src" / "a.txt").write_text("old\n", encoding="utf-8")
+    base_commit = git_commit_all(repo_path, "initial")
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Git", str(repo_path), default_branch="main")
+    task = repository.create_task("Patch producer", "Produce patch", project_id=project.id)
+    work_item = repository.create_work_item(project_id=project.id, title="Apply patch")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    patch = repository.create_patch_set(
+        {
+            "id": "patch-git-src",
+            "workItemId": work_item.id,
+            "planId": approved.plan.id,
+            "workPackageId": "pkg-git",
+            "producingTaskId": task.id,
+            "baseCommit": base_commit,
+            "diff": "--- src/a.txt\n+++ src/a.txt\n@@ -1 +1 @@\n-old\n+new\n",
+            "affectedPaths": ["src/a.txt"],
+        }
+    )
+    run = repository.start_integration_run(
+        project_id=project.id,
+        work_item_id=work_item.id,
+        plan_id=approved.plan.id,
+        status="running",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    target = await activities.prepare_integration_target(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "options": {},
+        }
+    )
+    apply_result = await activities.apply_patch_set_to_integration_target(
+        {
+            "project_id": project.id,
+            "work_item_id": work_item.id,
+            "plan_id": approved.plan.id,
+            "integration_run_id": run.id,
+            "patch_set": activities._patch_set_payload(patch),
+            "target": target,
+            "options": {},
+        }
+    )
+
+    assert apply_result["status"] == "applied"
+    assert (Path(target["worktreePath"]) / "src" / "a.txt").read_text(encoding="utf-8") == "new\n"
+    assert not (Path(target["worktreePath"]) / "a.txt").exists()
 
 
 async def test_real_git_integration_target_applies_inline_diff(sqlite_path, tmp_path, monkeypatch):

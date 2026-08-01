@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -70,6 +71,19 @@ def stub_patch(monkeypatch, text: str) -> None:
         "build_agent_patch_backend",
         lambda _config, **_kwargs: StubBackend(),
     )
+
+
+def init_git_repo(path: Path) -> None:
+    subprocess.run(["git", "init"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "checkout", "-b", "main"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.email", "tester@example.com"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "config", "user.name", "Tester"], cwd=path, check=True, capture_output=True, text=True)
+
+
+def git_commit_all(path: Path, message: str) -> str:
+    subprocess.run(["git", "add", "--all"], cwd=path, check=True, capture_output=True, text=True)
+    subprocess.run(["git", "commit", "-m", message], cwd=path, check=True, capture_output=True, text=True)
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=path, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def stub_patch_sequence(monkeypatch, texts: list[str]) -> list[str]:
@@ -650,6 +664,35 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
     assert source.read_text(encoding="utf-8") == "new\n"
     assert result["artifacts"][0]["payload"]["applied"] is True
     assert result["artifacts"][0]["payload"]["worktree_path"] == str(worktree.resolve())
+
+
+def test_agent_implement_in_worktree_records_git_canonical_diff(tmp_path, monkeypatch):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    init_git_repo(worktree)
+    source = worktree / "src" / "hello.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("old\n", encoding="utf-8")
+    git_commit_all(worktree, "initial")
+    diff = "--- src/hello.py\n+++ src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+    stub_patch(monkeypatch, diff)
+
+    result = agent.agent_implement_in_worktree(
+        make_state(tmp_path),
+        agent.AgentImplementInWorktreeConfig(
+            worktree_path=str(worktree),
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    payload = result["artifacts"][0]["payload"]
+    assert source.read_text(encoding="utf-8") == "new\n"
+    assert payload["diff"].startswith("diff --git a/src/hello.py b/src/hello.py\n")
+    assert "--- a/src/hello.py\n+++ b/src/hello.py\n" in payload["diff"]
+    assert payload["files"] == ["src/hello.py"]
+    assert result["artifacts"][1]["payload"]["diff"] == payload["diff"]
 
 
 def test_diff_summary_emits_stage_three_contract_from_implement_result(tmp_path):
