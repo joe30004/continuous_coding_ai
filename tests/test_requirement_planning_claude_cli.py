@@ -72,6 +72,21 @@ def _propose_input() -> ProposePlanInput:
     return ProposePlanInput(requirement, context, policy, analysis, complexity, rule_predictions)
 
 
+def test_default_claude_cli_command_uses_print_json_without_plan_mode():
+    command = ClaudeCliAgentConfig().command
+
+    assert command == (
+        "claude",
+        "-p",
+        "--input-format",
+        "text",
+        "--output-format",
+        "json",
+    )
+    assert "--permission-mode" not in command
+    assert "plan" not in command
+
+
 def test_plan_generator_prompt_requests_concrete_work_item_tasks():
     prompt = build_propose_plan_prompt()
 
@@ -137,6 +152,42 @@ def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
     input_payload = json.loads((run_dirs[0] / "input.json").read_text(encoding="utf-8"))
     assert input_payload["rulePredictions"]["sources"] == ["rule", "context"]
     assert input_payload["rulePredictions"]["affected_areas"]
+    trace_text = (run_dirs[0] / "trace.log").read_text(encoding="utf-8")
+    assert "timeout_seconds=300" in trace_text
+    traces = runtime.drain_traces()
+    assert traces[0].permission_mode is None
+
+
+def test_runtime_traces_explicit_permission_mode(monkeypatch, tmp_path):
+    def fake_run(argv, **kwargs):
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
+
+    from requirement_planning.adapters.claude_cli import runner
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=(
+                "claude",
+                "-p",
+                "--input-format",
+                "text",
+                "--output-format",
+                "json",
+                "--permission-mode",
+                "plan",
+            ),
+            run_root=tmp_path,
+            timeout_seconds=77,
+        )
+    )
+
+    runtime.propose_plan(_propose_input())
+
+    assert runtime.drain_traces()[0].permission_mode == "plan"
+    run_dir = next(tmp_path.iterdir())
+    trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
+    assert "timeout_seconds=77" in trace_text
 
 
 def test_output_parser_supports_wrapper_and_raw_json():
@@ -160,10 +211,16 @@ def test_claude_missing_tries_claude_cmd(monkeypatch, tmp_path):
 
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
 
-    run_claude_cli(("claude", "-p"), "PROMPT", tmp_path, 12)
+    result = run_claude_cli(("claude", "-p"), "PROMPT", tmp_path, 12)
 
     assert calls[0][0] == "claude"
     assert calls[1][0] == "claude.cmd"
+    assert [attempt.requested_executable for attempt in result.attempts] == ["claude", "claude.cmd"]
+    assert [attempt.outcome for attempt in result.attempts] == ["start_failed", "success"]
+    assert [attempt.candidate_attempt_number for attempt in result.attempts] == [1, 2]
+    assert result.selected_attempt.argv == ("claude.cmd", "-p")
+    assert result.selected_attempt.pid is None
+    assert "pid_not_exposed_by_subprocess_run" in result.selected_attempt.observation_limitations
 
 
 def test_timeout_nonzero_empty_and_malformed_json_errors(monkeypatch, tmp_path):
@@ -173,8 +230,20 @@ def test_timeout_nonzero_empty_and_malformed_json_errors(monkeypatch, tmp_path):
         raise subprocess.TimeoutExpired(argv, timeout=1)
 
     monkeypatch.setattr(runner.subprocess, "run", timeout_run)
-    with pytest.raises(PlanningAgentTimeoutError):
+    with pytest.raises(PlanningAgentTimeoutError) as timeout_info:
         run_claude_cli(("claude",), "PROMPT", tmp_path, 1)
+    timeout_evidence = timeout_info.value.attempt_evidence[0]
+    assert timeout_evidence.outcome == "timed_out"
+    assert timeout_evidence.timeout_phase == "subprocess_run_wait"
+    assert timeout_evidence.timeout_fired_at is not None
+    assert timeout_evidence.termination_status == "delegated_to_subprocess_run_unobserved"
+    assert [event.name for event in timeout_evidence.lifecycle_events] == [
+        "cli_started",
+        "cli_timeout_fired",
+        "cli_completed",
+    ]
+    assert timeout_evidence.terminate_started_at is None
+    assert timeout_evidence.force_kill_started_at is None
 
     def nonzero_run(argv, **kwargs):
         return subprocess.CompletedProcess(argv, 2, stdout="", stderr="bad")
@@ -192,6 +261,26 @@ def test_timeout_nonzero_empty_and_malformed_json_errors(monkeypatch, tmp_path):
 
     with pytest.raises(PlanningAgentInvalidOutputError):
         parse_claude_cli_output("not json", PLAN_DRAFT_SCHEMA)
+
+
+def test_timeout_preserves_partial_output_and_bounds_summary(monkeypatch, tmp_path):
+    from requirement_planning.adapters.claude_cli import runner
+
+    partial = "prefix-" + ("x" * 5000)
+
+    def timeout_run(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, timeout=1, output=partial, stderr=b"token=secret")
+
+    monkeypatch.setattr(runner.subprocess, "run", timeout_run)
+
+    with pytest.raises(PlanningAgentTimeoutError) as error_info:
+        run_claude_cli(("other",), "PROMPT", tmp_path, 1)
+
+    evidence = error_info.value.attempt_evidence[0]
+    assert evidence.stdout_bytes == len(partial.encode("utf-8"))
+    assert evidence.stdout_summary.startswith("[truncated ")
+    assert len(evidence.stdout_summary) < 4100
+    assert evidence.stderr_summary == "token=[redacted]"
 
 
 def test_missing_non_claude_executable_does_not_try_cmd(monkeypatch, tmp_path):
@@ -229,6 +318,12 @@ def test_parse_schema_invalid_triggers_one_repair_retry(monkeypatch, tmp_path):
     assert len(calls) == 2
     assert "previous output could not be parsed" in calls[1]
     assert plan.requirement_summary
+    traces = runtime.drain_traces()
+    assert len(traces) == 2
+    assert [trace.attempt_evidence.role_attempt_number for trace in traces] == [1, 2]
+    assert [trace.attempt_evidence.physical_attempt_number for trace in traces] == [1, 2]
+    assert [trace.attempt_evidence.outcome for trace in traces] == ["schema_failed", "success"]
+    assert [trace.schema_validation_status for trace in traces] == ["failed", "success"]
 
 
 def test_adapter_does_not_check_anthropic_api_key(monkeypatch, tmp_path):

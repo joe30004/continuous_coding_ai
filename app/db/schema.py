@@ -832,6 +832,7 @@ CREATE TABLE IF NOT EXISTS planning_agent_run_traces (
   final_score_json TEXT,
   fallback_used TEXT,
   error_summary TEXT,
+  cli_attempt_json TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY(work_item_id) REFERENCES work_items(id) ON DELETE SET NULL,
   FOREIGN KEY(plan_id) REFERENCES work_item_plans(id) ON DELETE SET NULL
@@ -1953,6 +1954,8 @@ def _migrate_work_item_tables(connection) -> None:
         )
         """
     )
+    if not _table_has_column(connection, "planning_agent_run_traces", "cli_attempt_json"):
+        connection.execute("ALTER TABLE planning_agent_run_traces ADD COLUMN cli_attempt_json TEXT")
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS planning_approval_records (

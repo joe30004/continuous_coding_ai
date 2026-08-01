@@ -1,6 +1,7 @@
 
 from requirement_planning.agents import (
     MockAgentRuntime,
+    PlanningAgentTimeoutError,
     ReviewPlanOutput,
     plan_requirement_with_runtime,
     plan_requirement_with_runtime_complexity,
@@ -262,6 +263,25 @@ def test_work_item_path_falls_back_on_complexity_failure():
     assert result.final_plan.decomposition.steps[0].title == "分析需求"
 
 
+def test_work_item_path_preserves_timeout_fallback_code_for_complexity_failure():
+    class TimeoutComplexityRuntime(MockAgentRuntime):
+        def assess_complexity(self, input):
+            self.calls.append("complexity_judge")
+            raise PlanningAgentTimeoutError("Claude CLI timed out after 300 seconds")
+
+    runtime = TimeoutComplexityRuntime()
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_timeout"
+    metadata = result.final_plan.agent.metadata
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "complexity_judge"
+    assert metadata["fallback_reason_code"] == "agent_timeout"
+
+
 def test_work_item_path_falls_back_on_plan_generator_failure():
     runtime = MockAgentRuntime(complexity=_complexity("L"), fail_on={"plan_generator"})
 
@@ -277,6 +297,25 @@ def test_work_item_path_falls_back_on_plan_generator_failure():
     assert metadata["complexity_source"] == "claude_cli"
     assert metadata["plan_source"] == "rule_only"
     assert metadata["fallback_stage"] == "plan_generator"
+
+
+def test_work_item_path_preserves_timeout_fallback_code_for_plan_generator_failure():
+    class TimeoutPlanRuntime(MockAgentRuntime):
+        def propose_plan(self, input):
+            self.calls.append("plan_generator")
+            raise PlanningAgentTimeoutError("Claude CLI timed out after 300 seconds")
+
+    runtime = TimeoutPlanRuntime(complexity=_complexity("L"))
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_timeout"
+    metadata = result.final_plan.agent.metadata
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "plan_generator"
+    assert metadata["fallback_reason_code"] == "agent_timeout"
 
 
 def test_work_item_path_falls_back_on_invalid_agent_plan():

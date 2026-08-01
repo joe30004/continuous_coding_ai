@@ -6,7 +6,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -25,11 +25,11 @@ from app.integrations.requirement_planning import ProjectContextProvider
 from app.platform_nodes.builtins import generic as patch_generic
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.runtime_limits import resolve_runtime_limits
+from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.work_item_plan_integration_state import (
     legacy_work_item_plan_integration_state_key,
     work_item_plan_integration_state_key,
 )
-from app.work_item_human_gate_config import resolve_human_gate_policy_config
 from app.workflows.isolation import (
     materialized_hints_to_isolation_plan,
     normalize_materialized_execution_hints,
@@ -44,7 +44,7 @@ from app.workflows.loader import (
     workflow_sha256,
 )
 from app.workflows.validator import validate_workflow
-from requirement_planning.adapters.claude_cli import ClaudeCliAgentRuntime
+from requirement_planning.adapters.claude_cli import ClaudeCliAgentConfig, ClaudeCliAgentRuntime
 from requirement_planning.agents import (
     AgentRunTrace,
     PlanningAgentRuntime,
@@ -1189,6 +1189,7 @@ class PlanningAgentRunTraceRecord:
     final_score: dict[str, Any] | None
     fallback_used: str | None
     error_summary: str | None
+    cli_attempt: dict[str, Any] | None
     created_at: str
 
 
@@ -2460,6 +2461,11 @@ def _planning_agent_run_trace_from_row(row: Any) -> PlanningAgentRunTraceRecord:
         final_score=_decode_json(row["final_score_json"]),
         fallback_used=row["fallback_used"],
         error_summary=row["error_summary"],
+        cli_attempt=(
+            _decode_json(row["cli_attempt_json"])
+            if _row_has_column(row, "cli_attempt_json")
+            else None
+        ),
         created_at=_format_timestamp(row["created_at"]),
     )
 
@@ -2907,6 +2913,12 @@ class TaskRepository:
         if self._planning_human_gate_mode_override is not None:
             return self._planning_human_gate_mode_override
         return resolve_human_gate_policy_config(self.settings).work_item_planning.human_gate_mode
+
+    def _default_work_item_planning_runtime(self) -> PlanningAgentRuntime:
+        limits = resolve_runtime_limits(self.settings)
+        return ClaudeCliAgentRuntime(
+            ClaudeCliAgentConfig(timeout_seconds=limits.agent_backend_timeout_seconds)
+        )
 
     def ensure_default_project(self) -> ProjectRecord:
         now = current_timestamp()
@@ -3417,7 +3429,7 @@ class TaskRepository:
         return self._generate_work_item_plan(
             work_item_id,
             created_by=created_by,
-            runtime=runtime or ClaudeCliAgentRuntime(),
+            runtime=runtime or self._default_work_item_planning_runtime(),
             progress_callback=progress_callback,
             generation_job_id=generation_job_id,
         )
@@ -6184,9 +6196,9 @@ class TaskRepository:
               context_summary, output_hash, output_summary, command, working_directory,
               permission_mode, started_at, finished_at, duration_ms, exit_code,
               parse_status, schema_validation_status, rule_score_json, agent_score_json,
-              final_score_json, fallback_used, error_summary, created_at
+              final_score_json, fallback_used, error_summary, cli_attempt_json, created_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 trace_id,
@@ -6216,6 +6228,11 @@ class TaskRepository:
                 _json_dumps_any(to_json_safe(trace.final_score)) if trace.final_score is not None else None,
                 trace.fallback_used,
                 trace.error_summary,
+                (
+                    _json_dumps_any(asdict(trace.attempt_evidence))
+                    if trace.attempt_evidence is not None
+                    else None
+                ),
                 now,
             ),
         )

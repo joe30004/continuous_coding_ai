@@ -39,6 +39,8 @@ from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
+    WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
+    WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
@@ -63,13 +65,16 @@ from app.db.repository import (
     WorkItemDeleteConflictError,
     WorkItemNotFoundError,
     WorkItemPlanConflictError,
-    WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
-    WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
     current_timestamp,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
-from requirement_planning.agents import AgentRunTrace, MockAgentRuntime
+from requirement_planning.agents import (
+    AgentLifecycleEvent,
+    AgentRunAttemptEvidence,
+    AgentRunTrace,
+    MockAgentRuntime,
+)
 from requirement_planning.core import (
     ComplexityAssessment,
     DeliveryPhaseDraft,
@@ -335,6 +340,63 @@ def test_repository_generate_work_item_plan_persists_claude_plan_metadata(sqlite
     assert attempt.error is None
 
 
+def test_repository_generate_work_item_plan_default_runtime_uses_runtime_limits(
+    sqlite_path,
+    tmp_path,
+    monkeypatch,
+):
+    import app.db.repository as repository_module
+
+    runtime_limits_path = tmp_path / "runtime_limits.yaml"
+    runtime_limits_path.write_text(
+        "version: 1\nagent_backend_timeout_seconds: 777\n",
+        encoding="utf-8",
+    )
+    settings = Settings(sqlite_path=sqlite_path, runtime_limits_path=str(runtime_limits_path))
+    repository = TaskRepository(
+        sqlite_path,
+        settings=settings,
+        planning_human_gate_mode="policy_based",
+    )
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Default runtime plan")
+    captured_configs = []
+
+    class FakeClaudeCliAgentRuntime:
+        def __init__(self, config):
+            captured_configs.append(config)
+            self._delegate = MockAgentRuntime(
+                complexity=_complexity("S"),
+                plan=_concrete_work_item_plan(_complexity("S")),
+            )
+
+        def assess_complexity(self, input):
+            return self._delegate.assess_complexity(input)
+
+        def propose_plan(self, input):
+            return self._delegate.propose_plan(input)
+
+        def review_plan(self, input):
+            return self._delegate.review_plan(input)
+
+        def analyze_requirement(self, input):
+            return self._delegate.analyze_requirement(input)
+
+        def drain_traces(self):
+            return []
+
+    monkeypatch.setattr(repository_module, "ClaudeCliAgentRuntime", FakeClaudeCliAgentRuntime)
+
+    detail = repository.generate_work_item_plan(work_item.id)
+
+    assert detail.plan.id
+    assert len(captured_configs) == 1
+    config = captured_configs[0]
+    assert config.timeout_seconds == 777
+    assert "--permission-mode" not in config.command
+    assert "plan" not in config.command
+
+
 def test_repository_generate_work_item_plan_records_generation_job_attempt(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
@@ -491,6 +553,100 @@ def test_repository_generate_work_item_plan_persists_agent_run_traces(sqlite_pat
         assert trace.rule_score is not None
         assert trace.agent_score is not None
         assert trace.final_score is not None
+
+
+def test_repository_planning_trace_round_trips_cli_attempt_evidence(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    event = AgentLifecycleEvent(
+        sequence=1,
+        name="cli_started",
+        observed_at="2026-08-02T10:00:00+00:00",
+        elapsed_ms=0,
+        details={"argv": ["C:/Program Files/Claude/claude.cmd", "two words"]},
+    )
+    evidence = AgentRunAttemptEvidence(
+        schema_version=1,
+        attempt_id="attempt-1",
+        role_attempt_number=1,
+        candidate_attempt_number=1,
+        physical_attempt_number=1,
+        requested_executable="claude.cmd",
+        resolved_executable="C:/Program Files/Claude/claude.cmd",
+        argv=("C:/Program Files/Claude/claude.cmd", "two words", 'quote="yes"'),
+        pid=None,
+        process_group_id=None,
+        job_id=None,
+        configured_timeout_seconds=20.0,
+        attempt_deadline_at="2026-08-02T10:00:20+00:00",
+        whole_job_remaining_budget_seconds=None,
+        process_start_requested_at="2026-08-02T10:00:00+00:00",
+        process_started_at=None,
+        first_stdout_at=None,
+        first_stderr_at=None,
+        timeout_fired_at=None,
+        terminate_started_at=None,
+        terminate_finished_at=None,
+        force_kill_started_at=None,
+        force_kill_finished_at=None,
+        pipe_drain_started_at=None,
+        pipe_drain_finished_at="2026-08-02T10:00:01+00:00",
+        finished_at="2026-08-02T10:00:01+00:00",
+        duration_ms=1000,
+        exit_code=0,
+        outcome="success",
+        timeout_phase=None,
+        termination_status="not_required",
+        stdout_bytes=12,
+        stderr_bytes=0,
+        stdout_summary='{"ok": true}',
+        stderr_summary=None,
+        lifecycle_events=(event,),
+        observation_limitations=("pid_not_exposed_by_subprocess_run",),
+    )
+    trace = AgentRunTrace(
+        run_id="run-attempt-1",
+        agent_provider="claude_cli",
+        agent_role="complexity_judge",
+        prompt_template_version="test",
+        input_hash="input",
+        context_hash="context",
+        output_hash="output",
+        command='"C:/Program Files/Claude/claude.cmd" "two words"',
+        working_directory=None,
+        permission_mode=None,
+        started_at=evidence.process_start_requested_at,
+        finished_at=evidence.finished_at,
+        duration_ms=evidence.duration_ms,
+        exit_code=0,
+        parse_status="success",
+        schema_validation_status="success",
+        attempt_evidence=evidence,
+    )
+
+    record = repository.insert_planning_agent_run_trace(trace)
+    listed = repository.list_planning_agent_run_traces()
+
+    assert record.cli_attempt == listed[0].cli_attempt
+    assert record.cli_attempt["attempt_id"] == "attempt-1"
+    assert record.cli_attempt["argv"] == [
+        "C:/Program Files/Claude/claude.cmd",
+        "two words",
+        'quote="yes"',
+    ]
+    assert record.cli_attempt["lifecycle_events"][0]["name"] == "cli_started"
+
+
+def test_init_db_adds_cli_attempt_column_to_legacy_trace_table(tmp_path):
+    sqlite_path = tmp_path / "legacy-traces.db"
+    init_db(str(sqlite_path))
+    with sqlite3.connect(sqlite_path) as connection:
+        connection.execute("ALTER TABLE planning_agent_run_traces DROP COLUMN cli_attempt_json")
+
+    init_db(str(sqlite_path))
+
+    with sqlite3.connect(sqlite_path) as connection:
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(planning_agent_run_traces)")}
+    assert "cli_attempt_json" in columns
 
 
 def test_repository_work_item_plan_clarifications_drive_next_plan_version(sqlite_path):

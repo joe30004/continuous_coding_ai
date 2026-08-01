@@ -11,8 +11,6 @@ class ClaudeCliAgentConfig:
         "text",
         "--output-format",
         "json",
-        "--permission-mode",
-        "plan",
     )
     working_directory_mode: str = "temporary"
     timeout_seconds: int = 300

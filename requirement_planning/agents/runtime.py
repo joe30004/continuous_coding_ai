@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 from requirement_planning.core import (
     AutomationPredictionBundle,
@@ -60,6 +60,17 @@ class ReviewPlanOutput:
 class PlanningAgentError(Exception):
     """Base error raised by adapter-neutral planning agent runtimes."""
 
+    def __init__(self, *args: object):
+        super().__init__(*args)
+        self.attempt_evidence: tuple[AgentRunAttemptEvidence, ...] = ()
+
+    def attach_attempt_evidence(
+        self,
+        attempts: tuple["AgentRunAttemptEvidence", ...] | list["AgentRunAttemptEvidence"],
+    ) -> "PlanningAgentError":
+        self.attempt_evidence = tuple(attempts)
+        return self
+
 
 class PlanningAgentUnavailableError(PlanningAgentError):
     """Raised when an agent runtime cannot be started or found."""
@@ -79,6 +90,57 @@ class PlanningAgentParseError(PlanningAgentInvalidOutputError):
 
 class PlanningAgentSchemaValidationError(PlanningAgentInvalidOutputError):
     """Raised when an agent runtime output fails schema validation."""
+
+
+@dataclass(frozen=True)
+class AgentLifecycleEvent:
+    sequence: int
+    name: str
+    observed_at: str
+    elapsed_ms: int
+    observation: str = "observed"
+    details: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class AgentRunAttemptEvidence:
+    schema_version: int
+    attempt_id: str
+    role_attempt_number: int
+    candidate_attempt_number: int
+    physical_attempt_number: int
+    requested_executable: str | None
+    resolved_executable: str | None
+    argv: tuple[str, ...]
+    pid: int | None
+    process_group_id: str | None
+    job_id: str | None
+    configured_timeout_seconds: float
+    attempt_deadline_at: str | None
+    whole_job_remaining_budget_seconds: float | None
+    process_start_requested_at: str
+    process_started_at: str | None
+    first_stdout_at: str | None
+    first_stderr_at: str | None
+    timeout_fired_at: str | None
+    terminate_started_at: str | None
+    terminate_finished_at: str | None
+    force_kill_started_at: str | None
+    force_kill_finished_at: str | None
+    pipe_drain_started_at: str | None
+    pipe_drain_finished_at: str | None
+    finished_at: str
+    duration_ms: int
+    exit_code: int | None
+    outcome: str
+    timeout_phase: str | None
+    termination_status: str
+    stdout_bytes: int
+    stderr_bytes: int
+    stdout_summary: str | None
+    stderr_summary: str | None
+    lifecycle_events: tuple[AgentLifecycleEvent, ...]
+    observation_limitations: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -107,6 +169,7 @@ class AgentRunTrace:
     input_summary: str | None = None
     context_summary: str | None = None
     output_summary: str | None = None
+    attempt_evidence: AgentRunAttemptEvidence | None = None
 
 
 class TraceablePlanningAgentRuntime(Protocol):

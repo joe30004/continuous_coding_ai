@@ -10,6 +10,8 @@ from .planner import (
 from .routing import AgentRoute, AgentRoutingPolicy, default_agent_routing_policy, route_for_size
 from .rule_only import RuleOnlyAgentRuntime
 from .runtime import (
+    AgentLifecycleEvent,
+    AgentRunAttemptEvidence,
     AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
@@ -27,7 +29,9 @@ from .runtime import (
 )
 
 __all__ = [
+    "AgentLifecycleEvent",
     "AgentPlanningResult",
+    "AgentRunAttemptEvidence",
     "AgentRunTrace",
     "AgentRoute",
     "AgentRoutingPolicy",

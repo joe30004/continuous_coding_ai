@@ -1,13 +1,16 @@
 import time
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from typing import Any, TypeVar
 
 from requirement_planning.agents import (
+    AgentLifecycleEvent,
+    AgentRunAttemptEvidence,
     AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
+    PlanningAgentError,
     PlanningAgentInvalidOutputError,
     PlanningAgentParseError,
     PlanningAgentRuntime,
@@ -168,15 +171,27 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         input_payload: dict[str, Any],
         context_payload: dict[str, Any],
         output_text: str | None,
-        started_at: str,
-        finished_at: str,
-        duration_ms: int,
-        exit_code: int | None,
         parse_status: str,
         schema_validation_status: str,
         working_directory: str | None,
+        attempt_evidence: AgentRunAttemptEvidence | None = None,
+        started_at: str | None = None,
+        finished_at: str | None = None,
+        duration_ms: int | None = None,
+        exit_code: int | None = None,
         error: Exception | None = None,
     ) -> None:
+        if attempt_evidence is not None:
+            started_at = attempt_evidence.process_start_requested_at
+            finished_at = attempt_evidence.finished_at
+            duration_ms = attempt_evidence.duration_ms
+            exit_code = attempt_evidence.exit_code
+            command = " ".join(attempt_evidence.argv)
+        else:
+            command = " ".join(self.config.command)
+        assert started_at is not None
+        assert finished_at is not None
+        assert duration_ms is not None
         self._traces.append(
             AgentRunTrace(
                 run_id=run_id,
@@ -186,9 +201,11 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 input_hash=sha256_json(input_payload),
                 context_hash=sha256_json(context_payload),
                 output_hash=sha256_text(output_text) if output_text is not None else None,
-                command=" ".join(self.config.command),
+                command=command,
                 working_directory=working_directory,
-                permission_mode=_permission_mode(self.config.command),
+                permission_mode=_permission_mode(
+                    attempt_evidence.argv if attempt_evidence is not None else self.config.command
+                ),
                 started_at=started_at,
                 finished_at=finished_at,
                 duration_ms=duration_ms,
@@ -199,6 +216,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 input_summary=redacted_summary(canonical_json(input_payload)),
                 context_summary=redacted_summary(canonical_json(context_payload)),
                 output_summary=redacted_summary(output_text) if output_text is not None else None,
+                attempt_evidence=attempt_evidence,
             )
         )
 
@@ -221,9 +239,44 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         run_directory.write_text("prompt.md", prompt)
         run_directory.append_trace(f"run_id={run_directory.run_id} role={role} cwd={run_directory.path}")
         run_directory.append_trace("command=" + " ".join(self.config.command))
+        run_directory.append_trace(f"timeout_seconds={self.config.timeout_seconds}")
 
         current_prompt = prompt
         attempts = 0
+        physical_attempt = 1
+        role_evidence: list[AgentRunAttemptEvidence] = []
+
+        def record_event(attempt_id: str, event: AgentLifecycleEvent) -> None:
+            run_directory.append_trace(
+                canonical_json(
+                    {
+                        "attempt_id": attempt_id,
+                        "event": asdict(event),
+                    }
+                )
+            )
+
+        def append_attempt_trace(
+            evidence: AgentRunAttemptEvidence,
+            *,
+            output_text: str | None,
+            parse_status: str,
+            schema_status: str,
+            error: Exception | None = None,
+        ) -> None:
+            self._append_trace(
+                run_id=run_directory.run_id,
+                role=role,
+                input_payload=input_payload,
+                context_payload=context_payload,
+                output_text=output_text,
+                parse_status=parse_status,
+                schema_validation_status=schema_status,
+                working_directory=str(run_directory.path),
+                attempt_evidence=evidence,
+                error=error,
+            )
+
         while True:
             attempts += 1
             run_directory.append_trace(f"attempt={attempts} status=started")
@@ -235,25 +288,51 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     current_prompt,
                     run_directory.path,
                     self.config.timeout_seconds,
+                    event_sink=record_event,
+                    role_attempt_number=attempts,
+                    physical_attempt_start=physical_attempt,
                 )
             except Exception as exc:
-                finished_at = _utc_now()
-                self._append_trace(
-                    run_id=run_directory.run_id,
-                    role=role,
-                    input_payload=input_payload,
-                    context_payload=context_payload,
-                    output_text=None,
-                    started_at=started_at,
-                    finished_at=finished_at,
-                    duration_ms=int((time.monotonic() - started_monotonic) * 1000),
-                    exit_code=None,
-                    parse_status="failed",
-                    schema_validation_status="failed",
-                    working_directory=str(run_directory.path),
-                    error=exc,
-                )
+                evidence_items = tuple(getattr(exc, "attempt_evidence", ()))
+                if evidence_items:
+                    role_evidence.extend(evidence_items)
+                    for evidence in evidence_items:
+                        append_attempt_trace(
+                            evidence,
+                            output_text=evidence.stdout_summary,
+                            parse_status="not_attempted",
+                            schema_status="not_attempted",
+                            error=exc,
+                        )
+                else:
+                    finished_at = _utc_now()
+                    self._append_trace(
+                        run_id=run_directory.run_id,
+                        role=role,
+                        input_payload=input_payload,
+                        context_payload=context_payload,
+                        output_text=None,
+                        started_at=started_at,
+                        finished_at=finished_at,
+                        duration_ms=int((time.monotonic() - started_monotonic) * 1000),
+                        exit_code=None,
+                        parse_status="not_attempted",
+                        schema_validation_status="not_attempted",
+                        working_directory=str(run_directory.path),
+                        error=exc,
+                    )
                 raise
+
+            physical_attempt += len(result.attempts)
+            role_evidence.extend(result.attempts)
+            for evidence in result.attempts[:-1]:
+                append_attempt_trace(
+                    evidence,
+                    output_text=evidence.stdout_summary,
+                    parse_status="not_attempted",
+                    schema_status="not_attempted",
+                )
+
             run_directory.write_text("result.json", result.stdout)
             run_directory.append_trace(
                 f"attempt={attempts} exit_code={result.returncode} stdout_bytes={len(result.stdout.encode('utf-8'))} stderr_bytes={len(result.stderr.encode('utf-8'))}"
@@ -262,40 +341,31 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 parsed = parse_claude_cli_output(result.stdout, schema)
                 converted = converter(parsed)
                 run_directory.append_trace(f"attempt={attempts} status=success")
-                self._append_trace(
-                    run_id=run_directory.run_id,
-                    role=role,
-                    input_payload=input_payload,
-                    context_payload=context_payload,
+                append_attempt_trace(
+                    replace(result.selected_attempt, outcome="success"),
                     output_text=result.stdout,
-                    started_at=result.started_at,
-                    finished_at=result.finished_at,
-                    duration_ms=result.duration_ms,
-                    exit_code=result.returncode,
                     parse_status="success",
-                    schema_validation_status="success",
-                    working_directory=str(run_directory.path),
+                    schema_status="success",
                 )
                 return converted
             except (PlanningAgentInvalidOutputError, ValueError, TypeError, KeyError) as exc:
                 run_directory.append_trace(f"attempt={attempts} status=invalid_output error={exc}")
+                parse_status, schema_status = _status_for_exception(exc)
+                outcome = "parse_failed" if parse_status == "failed" else "schema_failed"
+                failed_evidence = replace(result.selected_attempt, outcome=outcome)
+                append_attempt_trace(
+                    failed_evidence,
+                    output_text=result.stdout,
+                    parse_status=parse_status,
+                    schema_status=schema_status,
+                    error=exc,
+                )
+                role_evidence[-1] = failed_evidence
                 if attempts > self.config.max_retries:
-                    parse_status, schema_status = _status_for_exception(exc)
-                    self._append_trace(
-                        run_id=run_directory.run_id,
-                        role=role,
-                        input_payload=input_payload,
-                        context_payload=context_payload,
-                        output_text=result.stdout,
-                        started_at=result.started_at,
-                        finished_at=result.finished_at,
-                        duration_ms=result.duration_ms,
-                        exit_code=result.returncode,
-                        parse_status=parse_status,
-                        schema_validation_status=schema_status,
-                        working_directory=str(run_directory.path),
-                        error=exc,
-                    )
-                    raise PlanningAgentInvalidOutputError(str(exc)) from exc
+                    if isinstance(exc, PlanningAgentError):
+                        error = type(exc)(str(exc))
+                    else:
+                        error = PlanningAgentInvalidOutputError(str(exc))
+                    raise error.attach_attempt_evidence(role_evidence) from exc
                 current_prompt = build_repair_prompt(prompt, exc, schema)
                 run_directory.write_text("prompt.md", current_prompt)
