@@ -123,6 +123,8 @@
       workItemSearch: '',
       workItemStatusFilter: 'ALL',
       workItemPlanFilter: 'ALL',
+      selectedWorkItemIds: new Set(),
+      workItemBatchDeleting: false,
       selectedWorkItemId: null,
       selectedWorkItemSubview: 'overview',
       selectedWorkItemOverview: null,
@@ -4651,6 +4653,32 @@
       return state.workItems.find((item) => item.id === state.selectedWorkItemId) || null;
     }
 
+    function isWorkItemDeletable(workItem) {
+      if (!workItem) return false;
+      return !['materializing', 'running', 'waiting'].includes(String(workItem.status || '').toLowerCase());
+    }
+
+    function pruneSelectedWorkItemIds() {
+      const selectableIds = new Set(state.workItems.filter(isWorkItemDeletable).map((item) => item.id));
+      Array.from(state.selectedWorkItemIds).forEach((workItemId) => {
+        if (!selectableIds.has(workItemId)) state.selectedWorkItemIds.delete(workItemId);
+      });
+    }
+
+    function renderWorkItemBatchBar() {
+      const selectedCount = state.selectedWorkItemIds.size;
+      if (!selectedCount) return '';
+      return `
+        <div class="task-batch-bar work-item-batch-bar">
+          <span class="muted">已选择 ${escapeHtml(selectedCount)} 个可删除 WorkItem</span>
+          <div class="task-batch-actions">
+            <button type="button" class="secondary danger" data-work-item-batch-delete ${state.workItemBatchDeleting ? 'disabled' : ''}>删除选中</button>
+            <button type="button" class="secondary" data-work-item-clear-selection ${state.workItemBatchDeleting ? 'disabled' : ''}>取消选择</button>
+          </div>
+        </div>
+      `;
+    }
+
     function selectedWorkItemPlanId() {
       return state.selectedWorkItemPlanDetail?.plan?.id
         || state.selectedWorkItemOverview?.current_plan?.id
@@ -4873,6 +4901,7 @@
 
     function renderWorkItemList() {
       renderWorkItemPageMode();
+      pruneSelectedWorkItemIds();
       const target = document.querySelector('#work-item-list');
       const summaryTarget = document.querySelector('#work-item-summary');
       const filterSummary = document.querySelector('#work-item-filter-summary');
@@ -4921,6 +4950,7 @@
         return;
       }
       target.innerHTML = `
+        ${renderWorkItemBatchBar()}
         <table class="workflow-definition-table workflow-definition-table--work-items">
           <thead>
             <tr>
@@ -4931,6 +4961,7 @@
               <th class="work-item-signal-cell">当前推进</th>
               <th class="work-item-time-cell">更新时间</th>
               <th class="work-item-id-cell">ID</th>
+              <th class="work-item-actions-cell">操作</th>
             </tr>
           </thead>
           <tbody>
@@ -4941,10 +4972,21 @@
               const progressLabel = summary.progress
                 ? `${progress.progress_percent || 0}% · ${progress.completed_steps || 0}/${progress.total_steps || 0}`
                 : '暂无执行进度';
+              const canDelete = isWorkItemDeletable(item);
+              const checked = state.selectedWorkItemIds.has(item.id) ? 'checked' : '';
+              const selectControl = canDelete
+                ? `<label class="task-select-control work-item-select-control" title="选择用于批量删除" data-work-item-select-wrapper>
+                     <input type="checkbox" data-work-item-select data-work-item-select-id="${escapeHtml(item.id)}" ${checked} />
+                     <span class="sr-only">选择 WorkItem</span>
+                   </label>`
+                : '';
               return `
                 <tr class="work-item-row ${item.id === state.selectedWorkItemId ? 'selected' : ''}" data-work-item-id="${escapeHtml(item.id)}">
                   <td class="work-item-title-cell">
-                    <strong class="workflow-table-title">${escapeHtml(item.title)}</strong>
+                    <div class="row">
+                      ${selectControl}
+                      <strong class="workflow-table-title">${escapeHtml(item.title)}</strong>
+                    </div>
                     <div class="workflow-table-description workflow-table-clamp work-item-rich-text">${renderDisplayText(item.description || '无描述')}</div>
                   </td>
                   <td class="work-item-status-cell">
@@ -4968,6 +5010,9 @@
                   </td>
                   <td class="work-item-time-cell workflow-table-time">${escapeHtml(formatDateTime(item.updated_at || item.created_at))}</td>
                   <td class="work-item-id-cell"><span class="badge neutral" title="${escapeHtml(item.id)}">${escapeHtml(shortId(item.id))}</span></td>
+                  <td class="work-item-actions-cell">
+                    ${canDelete ? `<button type="button" class="secondary danger" data-work-item-delete data-work-item-delete-id="${escapeHtml(item.id)}" title="删除 WorkItem">删除</button>` : '<span class="muted">不可删除</span>'}
+                  </td>
                 </tr>
               `;
             }).join('')}
@@ -4979,6 +5024,21 @@
           location.hash = workItemRouteHash(row.dataset.workItemId, 'overview');
         });
       });
+      target.querySelectorAll('[data-work-item-select]').forEach((input) => {
+        input.addEventListener('click', (event) => event.stopPropagation());
+        input.addEventListener('change', (event) => {
+          event.stopPropagation();
+          toggleWorkItemSelection(input.dataset.workItemSelectId, input.checked);
+        });
+      });
+      target.querySelectorAll('[data-work-item-delete]').forEach((button) => {
+        button.addEventListener('click', (event) => {
+          event.stopPropagation();
+          deleteWorkItemById(button.dataset.workItemDeleteId);
+        });
+      });
+      target.querySelector('[data-work-item-batch-delete]')?.addEventListener('click', deleteSelectedWorkItems);
+      target.querySelector('[data-work-item-clear-selection]')?.addEventListener('click', clearSelectedWorkItems);
     }
 
     function renderEmptyWorkItemDetail(message = '请选择 WorkItem。') {
@@ -5040,6 +5100,7 @@
       }
       const workItem = overview?.work_item || item || {};
       const currentPlanId = overview?.current_plan?.id || selectedWorkItemPlanId();
+      const canDelete = isWorkItemDeletable(workItem);
       target.innerHTML = `
         <div class="work-item-module-header">
           <div>
@@ -5050,9 +5111,16 @@
           <div class="row">
             <span class="badge ${badgeClass(workItem.status)}">${escapeHtml(workItem.status || '-')}</span>
             <span class="badge primary-soft">${escapeHtml(WORK_ITEM_SUBVIEW_LABELS[state.selectedWorkItemSubview] || state.selectedWorkItemSubview)}</span>
+            ${canDelete ? `<button type="button" class="secondary danger" data-work-item-delete-detail data-work-item-delete-id="${escapeHtml(workItem.id || state.selectedWorkItemId)}">删除 WorkItem</button>` : '<span class="muted">不可删除</span>'}
           </div>
         </div>
       `;
+      target.querySelector('[data-work-item-delete-detail]')?.addEventListener('click', (event) => {
+        event.stopPropagation();
+        deleteWorkItemById(event.currentTarget.dataset.workItemDeleteId, {
+          workItemLabel: workItem.title || workItem.id || state.selectedWorkItemId,
+        });
+      });
     }
 
     function renderWorkItemSubviewNav() {
@@ -7007,6 +7075,7 @@
       renderWorkItemProjectScope();
       if (!state.selectedProjectId) {
         state.workItems = [];
+        state.selectedWorkItemIds.clear();
         resetSelectedWorkItemPlanningState();
         renderWorkItemList();
         renderWorkItemPageMode();
@@ -7014,6 +7083,7 @@
         return;
       }
       state.workItems = await fetchWorkItemSummariesForSelectedProject();
+      pruneSelectedWorkItemIds();
       if (state.selectedWorkItemId && !state.workItems.some((item) => item.id === state.selectedWorkItemId)) {
         state.selectedWorkItemId = null;
         resetSelectedWorkItemPlanningState();
@@ -9806,6 +9876,21 @@
       renderBoard();
     }
 
+    function toggleWorkItemSelection(workItemId, selected) {
+      if (!workItemId) return;
+      if (selected) {
+        state.selectedWorkItemIds.add(workItemId);
+      } else {
+        state.selectedWorkItemIds.delete(workItemId);
+      }
+      renderWorkItemList();
+    }
+
+    function clearSelectedWorkItems() {
+      state.selectedWorkItemIds.clear();
+      renderWorkItemList();
+    }
+
     function batchStartedTaskIds(result) {
       return result.startedTaskIds
         || result.started_task_ids
@@ -9829,6 +9914,16 @@
 
     function batchDeleteFailurePreview(failed) {
       const preview = failed.slice(0, 3).map((item) => `${item.taskId || item.task_id}: ${item.message}`).join('；');
+      const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
+      return `${preview}${suffix}`;
+    }
+
+    function batchDeletedWorkItemIds(result) {
+      return result.deletedWorkItemIds || result.deleted_work_item_ids || [];
+    }
+
+    function batchDeleteWorkItemFailurePreview(failed) {
+      const preview = failed.slice(0, 3).map((item) => `${item.workItemId || item.work_item_id}: ${item.message}`).join('；');
       const suffix = failed.length > 3 ? `；另有 ${failed.length - 3} 个失败` : '';
       return `${preview}${suffix}`;
     }
@@ -10083,6 +10178,69 @@
       }
     }
 
+    async function deleteWorkItemById(workItemId, { workItemLabel = workItemId } = {}) {
+      if (!state.selectedProjectId || !workItemId) return;
+      if (!window.confirm(`删除 WorkItem「${workItemLabel}」？该操作不可恢复；已物化任务的 WorkItem 将由后端拒绝删除。`)) return;
+      clearMessage();
+      try {
+        await api(`/projects/${state.selectedProjectId}/work-items/${encodeURIComponent(workItemId)}`, { method: 'DELETE' });
+        state.selectedWorkItemIds.delete(workItemId);
+        const wasSelected = state.selectedWorkItemId === workItemId;
+        if (wasSelected) {
+          state.selectedWorkItemId = null;
+          resetSelectedWorkItemPlanningState();
+          location.hash = workItemRouteHash(null);
+        }
+        showMessage('WorkItem 已删除。', 'ok');
+        await loadWorkItems();
+      } catch (error) {
+        showMessage(`WorkItem 删除失败：${error.message}`, error.status === 409 ? 'warn' : 'bad');
+        await loadWorkItems();
+      }
+    }
+
+    async function deleteSelectedWorkItems() {
+      if (!state.selectedProjectId) {
+        showMessage('请先创建或选择项目。', 'warn');
+        return;
+      }
+      const workItemIds = Array.from(state.selectedWorkItemIds);
+      if (!workItemIds.length) {
+        showMessage('请先选择要删除的 WorkItem。', 'warn');
+        return;
+      }
+      if (!window.confirm(`将删除 ${workItemIds.length} 个所选 WorkItem；不能删除的 WorkItem 将保留。继续？`)) return;
+      clearMessage();
+      state.workItemBatchDeleting = true;
+      renderWorkItemList();
+      try {
+        const result = await api(`/projects/${state.selectedProjectId}/work-items/delete`, {
+          method: 'POST',
+          body: JSON.stringify({ workItemIds }),
+        });
+        const deletedIds = batchDeletedWorkItemIds(result);
+        const failed = result.failed || [];
+        deletedIds.forEach((workItemId) => state.selectedWorkItemIds.delete(workItemId));
+        if (deletedIds.includes(state.selectedWorkItemId)) {
+          state.selectedWorkItemId = null;
+          resetSelectedWorkItemPlanningState();
+          location.hash = workItemRouteHash(null);
+        }
+        if (failed.length) {
+          const preview = batchDeleteWorkItemFailurePreview(failed);
+          showMessage(`批量删除 WorkItem 完成：已删除 ${deletedIds.length} 个，失败 ${failed.length} 个。${preview}`, deletedIds.length ? 'warn' : 'bad');
+        } else {
+          showMessage(`已批量删除 ${deletedIds.length} 个 WorkItem。`, 'ok');
+        }
+        await loadWorkItems();
+      } catch (error) {
+        showMessage(`批量删除 WorkItem 失败：${error.message}`, error.status === 409 ? 'warn' : 'bad');
+      } finally {
+        state.workItemBatchDeleting = false;
+        renderWorkItemList();
+      }
+    }
+
     async function refreshCurrentPage({ keepMessage = false } = {}) {
       if (!keepMessage) clearMessage();
       try {
@@ -10171,6 +10329,7 @@
       state.selectedTaskBlockers = [];
       state.selectedTaskWorkItemId = 'ALL';
       state.selectedWorkItemId = null;
+      state.selectedWorkItemIds.clear();
       state.workItemSearch = '';
       state.workItemStatusFilter = 'ALL';
       state.workItemPlanFilter = 'ALL';

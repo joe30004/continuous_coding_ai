@@ -408,6 +408,80 @@ def create_project_work_item(client: TestClient):
     return project, response.json()
 
 
+def test_project_work_item_delete_removes_unmaterialized_item(sqlite_path):
+    client = build_client(sqlite_path)
+    project, work_item = create_project_work_item(client)
+
+    response = client.delete(f"/projects/{project['id']}/work-items/{work_item['id']}")
+
+    assert response.status_code == 204
+    assert client.get(f"/projects/{project['id']}/work-items/{work_item['id']}").status_code == 404
+    assert client.get(f"/projects/{project['id']}/work-items/summaries").json() == []
+
+
+
+def test_project_work_item_delete_returns_404_and_409(sqlite_path):
+    client = build_client(sqlite_path)
+    project, work_item = create_project_work_item(client)
+    other_project = client.post(
+        "/projects",
+        json={"name": "Other Project", "repo_path": "/repo/other"},
+    ).json()
+    TaskRepository(sqlite_path).update_work_item_status(work_item["id"], "running")
+
+    missing = client.delete(f"/projects/{project['id']}/work-items/missing")
+    wrong_project = client.delete(f"/projects/{other_project['id']}/work-items/{work_item['id']}")
+    conflict = client.delete(f"/projects/{project['id']}/work-items/{work_item['id']}")
+
+    assert missing.status_code == 404
+    assert wrong_project.status_code == 404
+    assert conflict.status_code == 409
+    assert conflict.json()["detail"] == "Active work items cannot be deleted"
+
+
+
+def test_project_work_item_batch_delete_allows_partial_success_and_aliases(sqlite_path):
+    client = build_client(sqlite_path)
+    project, first = create_project_work_item(client)
+    second = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Second WorkItem", "requester": "api-test"},
+    ).json()
+    blocked = client.post(
+        f"/projects/{project['id']}/work-items",
+        json={"title": "Blocked WorkItem", "requester": "api-test"},
+    ).json()
+    other_project = client.post(
+        "/projects",
+        json={"name": "Other Project", "repo_path": "/repo/other"},
+    ).json()
+    other_work_item = client.post(
+        f"/projects/{other_project['id']}/work-items",
+        json={"title": "Other WorkItem", "requester": "api-test"},
+    ).json()
+    TaskRepository(sqlite_path).update_work_item_status(blocked["id"], "running")
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/delete",
+        json={"workItemIds": [first["id"], first["id"], blocked["id"], other_work_item["id"], "missing", second["id"]]},
+    )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["requestedWorkItemIds"] == [first["id"], blocked["id"], other_work_item["id"], "missing", second["id"]]
+    assert body["deletedWorkItemIds"] == [first["id"], second["id"]]
+    assert body["counts"] == {"requested": 5, "deleted": 2, "failed": 3}
+    assert [(item["workItemId"], item["code"], item["statusCode"]) for item in body["failed"]] == [
+        (blocked["id"], "conflict", 409),
+        (other_work_item["id"], "not_in_project", 404),
+        ("missing", "not_found", 404),
+    ]
+    assert client.get(f"/projects/{project['id']}/work-items/{first['id']}").status_code == 404
+    assert client.get(f"/projects/{project['id']}/work-items/{second['id']}").status_code == 404
+    assert client.get(f"/projects/{project['id']}/work-items/{blocked['id']}").status_code == 200
+
+
+
 def test_project_work_item_summaries_include_progress_and_do_not_shadow_detail_route(sqlite_path):
     client = build_client(sqlite_path, planning_human_gate_mode="always_skip")
     project, work_item = create_project_work_item(client)
@@ -3514,9 +3588,21 @@ def test_ui_prototype_renders(sqlite_path):
     assert "batchDeleteFailurePreview" in ui_source
     assert "data-task-delete" in ui_source
     assert "data-task-delete-id" in ui_source
+    assert "selectedWorkItemIds" in ui_source
+    assert "isWorkItemDeletable" in ui_source
+    assert "deleteWorkItemById" in ui_source
+    assert "deleteSelectedWorkItems" in ui_source
+    assert "batchDeletedWorkItemIds" in ui_source
+    assert "batchDeleteWorkItemFailurePreview" in ui_source
+    assert "data-work-item-select" in ui_source
+    assert "data-work-item-delete" in ui_source
+    assert "data-work-item-batch-delete" in ui_source
+    assert "secondary danger" in ui_source
     assert "依赖未满足的 DAG 任务请到对应 WorkItem 使用“启动执行工作流”" in ui_source
     assert "/projects/${state.selectedProjectId}/tasks/start" in ui_source
     assert "/projects/${state.selectedProjectId}/tasks/delete" in ui_source
+    assert "/projects/${state.selectedProjectId}/work-items/delete" in ui_source
+    assert "workItemIds" in ui_source
     assert "taskIds" in ui_source
     assert "dryRun: true" in ui_source
     assert "暂不可启动任务" in ui_source

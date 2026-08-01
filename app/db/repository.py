@@ -1554,6 +1554,10 @@ class WorkItemNotFoundError(ValueError):
     pass
 
 
+class WorkItemDeleteConflictError(ValueError):
+    pass
+
+
 class WorkItemPlanNotFoundError(ValueError):
     pass
 
@@ -3323,6 +3327,35 @@ class TaskRepository:
                     (project_id, status, limit),
                 ).fetchall()
         return [_work_item_from_row(row) for row in rows]
+
+    def delete_work_item(self, work_item_id: str) -> None:
+        active_statuses = {
+            WORK_ITEM_STATUS_MATERIALIZING,
+            WORK_ITEM_STATUS_RUNNING,
+            WORK_ITEM_STATUS_WAITING,
+        }
+        with open_connection(self.sqlite_path) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM work_items WHERE id = ?",
+                (work_item_id,),
+            ).fetchone()
+            if row is None:
+                raise WorkItemNotFoundError("Work item not found")
+            work_item = _work_item_from_row(row)
+            if work_item.status in active_statuses:
+                raise WorkItemDeleteConflictError(
+                    "Active work items cannot be deleted"
+                )
+            linked_task = connection.execute(
+                "SELECT 1 FROM work_item_task_links WHERE work_item_id = ? LIMIT 1",
+                (work_item_id,),
+            ).fetchone()
+            if linked_task is not None:
+                raise WorkItemDeleteConflictError(
+                    "Work items with materialized tasks cannot be deleted"
+                )
+            connection.execute("DELETE FROM work_items WHERE id = ?", (work_item_id,))
 
     def update_work_item_status(self, work_item_id: str, status: str) -> WorkItemRecord:
         if status not in WORK_ITEM_STATUSES:

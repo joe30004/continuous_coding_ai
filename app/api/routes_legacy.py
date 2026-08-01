@@ -33,6 +33,10 @@ from app.api.schemas import (
     BatchDeleteTasksCountsResponse,
     BatchDeleteTasksRequest,
     BatchDeleteTasksResponse,
+    BatchDeleteWorkItemFailureResponse,
+    BatchDeleteWorkItemsCountsResponse,
+    BatchDeleteWorkItemsRequest,
+    BatchDeleteWorkItemsResponse,
     BatchStartTaskFailureResponse,
     BatchStartTasksCountsResponse,
     BatchStartTasksRequest,
@@ -185,6 +189,7 @@ from app.db.repository import (
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
     WorkflowDefinitionNotFoundError,
+    WorkItemDeleteConflictError,
     WorkItemMaterializationNotImplementedError,
     WorkItemNotFoundError,
     WorkItemPlanConflictError,
@@ -1739,6 +1744,78 @@ def list_project_work_item_summaries(
     return summaries
 
 
+@router.post("/projects/{project_id}/work-items/delete", response_model=BatchDeleteWorkItemsResponse)
+def batch_delete_project_work_items(
+    project_id: str,
+    request: BatchDeleteWorkItemsRequest,
+    repository: RepositoryDep,
+) -> BatchDeleteWorkItemsResponse:
+    project = repository.get_project(project_id)
+    if project is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found")
+
+    requested_work_item_ids = list(dict.fromkeys(request.work_item_ids))
+    deleted_work_item_ids: list[str] = []
+    failed: list[BatchDeleteWorkItemFailureResponse] = []
+
+    for work_item_id in requested_work_item_ids:
+        work_item = repository.get_work_item(work_item_id)
+        if work_item is None:
+            failed.append(
+                BatchDeleteWorkItemFailureResponse(
+                    workItemId=work_item_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Work item not found",
+                )
+            )
+            continue
+        if work_item.project_id != project_id:
+            failed.append(
+                BatchDeleteWorkItemFailureResponse(
+                    workItemId=work_item_id,
+                    code="not_in_project",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message="Work item not found in project",
+                )
+            )
+            continue
+        try:
+            repository.delete_work_item(work_item_id)
+        except WorkItemNotFoundError as exc:
+            failed.append(
+                BatchDeleteWorkItemFailureResponse(
+                    workItemId=work_item_id,
+                    code="not_found",
+                    statusCode=status.HTTP_404_NOT_FOUND,
+                    message=str(exc),
+                )
+            )
+        except WorkItemDeleteConflictError as exc:
+            failed.append(
+                BatchDeleteWorkItemFailureResponse(
+                    workItemId=work_item_id,
+                    code="conflict",
+                    statusCode=status.HTTP_409_CONFLICT,
+                    message=str(exc),
+                )
+            )
+        else:
+            deleted_work_item_ids.append(work_item_id)
+
+    return BatchDeleteWorkItemsResponse(
+        projectId=project_id,
+        requestedWorkItemIds=requested_work_item_ids,
+        deletedWorkItemIds=deleted_work_item_ids,
+        failed=failed,
+        counts=BatchDeleteWorkItemsCountsResponse(
+            requested=len(requested_work_item_ids),
+            deleted=len(deleted_work_item_ids),
+            failed=len(failed),
+        ),
+    )
+
+
 @router.get("/projects/{project_id}/work-items/{work_item_id}", response_model=WorkItemResponse)
 def get_project_work_item(
     project_id: str,
@@ -1746,6 +1823,22 @@ def get_project_work_item(
     repository: RepositoryDep,
 ) -> WorkItemResponse:
     return to_work_item_response(ensure_project_work_item(repository, project_id, work_item_id))
+
+
+@router.delete("/projects/{project_id}/work-items/{work_item_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_project_work_item(
+    project_id: str,
+    work_item_id: str,
+    repository: RepositoryDep,
+) -> Response:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    try:
+        repository.delete_work_item(work_item_id)
+    except WorkItemNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except WorkItemDeleteConflictError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get(

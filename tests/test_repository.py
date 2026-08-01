@@ -45,7 +45,9 @@ from app.db.repository import (
     WORK_ITEM_PLAN_STATUS_SUPERSEDED,
     WORK_ITEM_STATUS_APPROVED,
     WORK_ITEM_STATUS_AWAITING_APPROVAL,
+    WORK_ITEM_STATUS_COMPLETED,
     WORK_ITEM_STATUS_DRAFT,
+    WORK_ITEM_STATUS_MATERIALIZING,
     WORK_ITEM_STATUS_PARTIALLY_FAILED,
     WORK_ITEM_STATUS_RUNNING,
     WORK_ITEM_STATUS_WAITING,
@@ -58,6 +60,8 @@ from app.db.repository import (
     TaskRepository,
     WorkflowDefinitionConflictError,
     WorkflowDefinitionDeleteForbiddenError,
+    WorkItemDeleteConflictError,
+    WorkItemNotFoundError,
     WorkItemPlanConflictError,
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
@@ -2640,6 +2644,73 @@ def test_repository_delete_task_nulls_automation_decision_task_reference(sqlite_
     assert len(decisions) == 1
     assert decisions[0].id == decision.id
     assert decisions[0].task_id is None
+
+
+def test_repository_deletes_unmaterialized_work_item_and_owned_rows(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
+    project = repository.create_project("Delete WorkItem", "/repo/delete-work-item")
+    work_item = repository.create_work_item(project_id=project.id, title="Delete draft plan")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+
+    repository.delete_work_item(work_item.id)
+
+    assert repository.get_work_item(work_item.id) is None
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM work_item_plans WHERE work_item_id = ?",
+            (work_item.id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM work_item_plan_steps WHERE plan_id = ?",
+            (detail.plan.id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM planning_approval_records WHERE work_item_id = ?",
+            (work_item.id,),
+        ).fetchone()[0] == 0
+
+
+
+def test_repository_delete_work_item_rejects_active_status(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    project = repository.create_project("Delete active", "/repo/delete-active")
+    for active_status in (WORK_ITEM_STATUS_MATERIALIZING, WORK_ITEM_STATUS_RUNNING, WORK_ITEM_STATUS_WAITING):
+        work_item = repository.create_work_item(project_id=project.id, title=f"Active {active_status}")
+        repository.update_work_item_status(work_item.id, active_status)
+
+        with pytest.raises(WorkItemDeleteConflictError, match="Active work items cannot be deleted"):
+            repository.delete_work_item(work_item.id)
+
+        assert repository.get_work_item(work_item.id) is not None
+
+
+
+def test_repository_delete_work_item_rejects_materialized_task_links(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Delete linked", "/repo/delete-linked")
+    work_item = repository.create_work_item(project_id=project.id, title="Linked WorkItem")
+    detail = repository.generate_work_item_plan(
+        work_item.id,
+        runtime=MockAgentRuntime(complexity=_complexity("S"), plan=_concrete_work_item_plan(_complexity("S"))),
+    )
+    approved = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    result = repository.materialize_work_item_plan(work_item.id, approved.plan.id, mode="single_pipeline_task")
+    repository.update_work_item_status(work_item.id, WORK_ITEM_STATUS_COMPLETED)
+
+    with pytest.raises(WorkItemDeleteConflictError, match="materialized tasks"):
+        repository.delete_work_item(work_item.id)
+
+    assert repository.get_work_item(work_item.id) is not None
+    assert repository.get_task(result.task_id) is not None
+
+
+
+def test_repository_delete_work_item_missing_raises_not_found(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+
+    with pytest.raises(WorkItemNotFoundError):
+        repository.delete_work_item("missing-work-item")
+
 
 
 def test_repository_creates_distinct_workflow_runs_for_pipeline_steps(sqlite_path):
