@@ -3,6 +3,7 @@ from __future__ import annotations
 import ctypes
 import inspect
 import json
+import math
 import multiprocessing
 import os
 import queue
@@ -581,8 +582,12 @@ def classify_evidence(
         return {"status": "failed", "classification": "incomplete"}
 
     exception_type = str(failed.get("exception_type", ""))
-    if exception_type.endswith("PlanningAgentTimeoutError"):
+    if exception_type.endswith(
+        ("PlanningAgentTimeoutError", "PlanningAgentExecutionTimeoutError")
+    ):
         classification = "runner_timeout"
+    elif exception_type.endswith("PlanningAgentTerminationTimeoutError"):
+        classification = "post_timeout_cleanup_or_pipe_drain"
     elif exception_type.endswith("PlanningAgentUnavailableError"):
         classification = "cli_unavailable"
     elif exception_type.endswith("PlanningAgentInvalidOutputError") or failed.get("validation"):
@@ -611,6 +616,9 @@ def run_self_check(
 ) -> dict[str, Any]:
     if not command or not all(isinstance(part, str) and part for part in command):
         raise ValueError("command must contain non-empty strings")
+    durations = (float(timeout_seconds), float(grace_seconds), float(tolerance_seconds))
+    if not all(math.isfinite(value) for value in durations):
+        raise ValueError("timeout, grace, and tolerance must be finite")
     if timeout_seconds <= 0 or grace_seconds < 0 or tolerance_seconds < 0:
         raise ValueError("timeouts must be positive and grace/tolerance must be non-negative")
 

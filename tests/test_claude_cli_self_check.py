@@ -86,10 +86,14 @@ def test_blocking_fixture_is_bounded_and_cleans_owned_process_tree():
     )
 
     assert result["status"] == "failed"
-    assert result["classification"] == "post_timeout_pipe_drain_or_cleanup"
+    assert result["classification"] == "runner_timeout"
     assert result["elapsed_ms"] <= 5000
     assert result["residual_descendant_pids_after_cleanup"] == []
-    assert any(
+    evidence = result["evidence"]["checks"][1]["attempt_evidence"][0]
+    assert evidence["outcome"] == "timed_out"
+    assert evidence["termination_status"] in {"graceful_terminated", "force_killed"}
+    assert evidence["pipe_drain_finished_at"] is not None
+    assert not any(
         event["event"] == "supervisor_attempt_deadline_reached"
         for event in result["runner_events"]
     )

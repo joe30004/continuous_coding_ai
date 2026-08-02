@@ -1,39 +1,33 @@
 import re
 import shutil
-import subprocess
+import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from subprocess import CompletedProcess, TimeoutExpired
 from uuid import uuid4
 
 from requirement_planning.agents import (
     AgentLifecycleEvent,
     AgentRunAttemptEvidence,
     PlanningAgentError,
+    PlanningAgentExecutionTimeoutError,
     PlanningAgentInvalidOutputError,
-    PlanningAgentTimeoutError,
+    PlanningAgentTerminationTimeoutError,
     PlanningAgentUnavailableError,
 )
+
+from .config import ClaudeCliTimeoutPolicy
+from .process_control import OwnedProcess, spawn_owned_process
 
 _MAX_SUMMARY_CHARS = 4000
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _SECRET_RE = re.compile(
     r"(?i)(api[_-]?key|authorization|bearer|token|password|secret)(\s*[:=]\s*|\s+)([^\s,;]+)"
 )
-_BASE_LIMITATIONS = (
-    "pid_not_exposed_by_subprocess_run",
-    "process_group_not_owned",
-    "job_object_not_owned",
-    "process_start_confirmation_not_exposed",
-    "first_output_timing_not_exposed",
-    "terminate_timing_not_exposed",
-    "force_kill_timing_not_exposed",
-    "pipe_drain_start_not_exposed",
-    "whole_job_budget_not_available",
-)
+_BASE_LIMITATIONS = ("whole_job_budget_not_available",)
+_POLL_INTERVAL_SECONDS = 0.01
 
 LifecycleEventSink = Callable[[str, AgentLifecycleEvent], None]
 
@@ -51,6 +45,20 @@ class ClaudeCliRunResult:
     attempts: tuple[AgentRunAttemptEvidence, ...]
 
 
+@dataclass
+class _AttemptTimestamps:
+    process_started_at: str | None = None
+    first_stdout_at: str | None = None
+    first_stderr_at: str | None = None
+    timeout_fired_at: str | None = None
+    terminate_started_at: str | None = None
+    terminate_finished_at: str | None = None
+    force_kill_started_at: str | None = None
+    force_kill_finished_at: str | None = None
+    pipe_drain_started_at: str | None = None
+    pipe_drain_finished_at: str | None = None
+
+
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -59,14 +67,6 @@ def _candidate_commands(command: tuple[str, ...]) -> list[tuple[str, ...]]:
     if command and command[0] == "claude":
         return [command, ("claude.cmd", *command[1:])]
     return [command]
-
-
-def _normalize_output(value: str | bytes | None) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, bytes):
-        return value.decode("utf-8", errors="replace")
-    return value
 
 
 def _bounded_summary(value: str) -> str | None:
@@ -101,34 +101,126 @@ def _event_emitter(
     started_monotonic: float,
     event_sink: LifecycleEventSink | None,
 ) -> Callable[..., str]:
+    lock = threading.Lock()
+
     def emit(name: str, *, observation: str = "observed", details: dict | None = None) -> str:
         observed_at = _utc_now()
-        event = AgentLifecycleEvent(
-            sequence=len(events) + 1,
-            name=name,
-            observed_at=observed_at,
-            elapsed_ms=int((time.monotonic() - started_monotonic) * 1000),
-            observation=observation,
-            details=details,
-        )
-        events.append(event)
-        if event_sink is not None:
-            event_sink(attempt_id, event)
+        with lock:
+            event = AgentLifecycleEvent(
+                sequence=len(events) + 1,
+                name=name,
+                observed_at=observed_at,
+                elapsed_ms=int((time.monotonic() - started_monotonic) * 1000),
+                observation=observation,
+                details=details,
+            )
+            events.append(event)
+            if event_sink is not None:
+                event_sink(attempt_id, event)
         return observed_at
 
     return emit
+
+
+def _wait_for_tree_exit(owned: OwnedProcess, deadline: float) -> bool:
+    while True:
+        if owned.tree_has_exited():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return owned.tree_has_exited()
+        time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _close_pipe(pipe: object | None) -> None:
+    if pipe is None:
+        return
+    try:
+        pipe.close()  # type: ignore[attr-defined]
+    except (OSError, ValueError):
+        pass
+
+
+def _start_pipe_workers(
+    owned: OwnedProcess,
+    prompt: str,
+    timestamps: _AttemptTimestamps,
+    emit: Callable[..., str],
+) -> tuple[list[bytearray], tuple[threading.Thread, threading.Thread, threading.Thread]]:
+    stdout_chunks = bytearray()
+    stderr_chunks = bytearray()
+    timestamp_lock = threading.Lock()
+
+    def write_stdin() -> None:
+        try:
+            assert owned.process.stdin is not None
+            owned.process.stdin.write(prompt.encode("utf-8"))
+            owned.process.stdin.flush()
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+        finally:
+            _close_pipe(owned.process.stdin)
+            emit("cli_stdin_closed")
+
+    def read_pipe(stream: object, chunks: bytearray, timestamp_name: str) -> None:
+        while True:
+            try:
+                chunk = stream.read1(65536)  # type: ignore[attr-defined]
+            except (OSError, ValueError):
+                break
+            if not chunk:
+                break
+            with timestamp_lock:
+                if getattr(timestamps, timestamp_name) is None:
+                    setattr(timestamps, timestamp_name, _utc_now())
+            chunks.extend(chunk)
+        _close_pipe(stream)
+
+    assert owned.process.stdout is not None
+    assert owned.process.stderr is not None
+    writer = threading.Thread(target=write_stdin, name=f"claude-stdin-{owned.process.pid}", daemon=True)
+    stdout_reader = threading.Thread(
+        target=read_pipe,
+        args=(owned.process.stdout, stdout_chunks, "first_stdout_at"),
+        name=f"claude-stdout-{owned.process.pid}",
+        daemon=True,
+    )
+    stderr_reader = threading.Thread(
+        target=read_pipe,
+        args=(owned.process.stderr, stderr_chunks, "first_stderr_at"),
+        name=f"claude-stderr-{owned.process.pid}",
+        daemon=True,
+    )
+    stdout_reader.start()
+    stderr_reader.start()
+    writer.start()
+    return [stdout_chunks, stderr_chunks], (writer, stdout_reader, stderr_reader)
+
+
+def _drain_workers(
+    owned: OwnedProcess,
+    workers: tuple[threading.Thread, ...],
+    grace_seconds: float,
+) -> bool:
+    _close_pipe(owned.process.stdin)
+    deadline = time.monotonic() + grace_seconds
+    for worker in workers:
+        worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    return not any(worker.is_alive() for worker in workers)
 
 
 def run_claude_cli(
     command: tuple[str, ...],
     prompt: str,
     cwd: Path,
-    timeout_seconds: int,
+    timeout_seconds: int | float,
     *,
+    timeout_policy: ClaudeCliTimeoutPolicy | None = None,
     event_sink: LifecycleEventSink | None = None,
     role_attempt_number: int = 1,
     physical_attempt_start: int = 1,
 ) -> ClaudeCliRunResult:
+    policy = timeout_policy or ClaudeCliTimeoutPolicy(execution_timeout_seconds=float(timeout_seconds))
     attempts: list[AgentRunAttemptEvidence] = []
     last_error: OSError | None = None
 
@@ -136,7 +228,9 @@ def run_claude_cli(
         attempt_id = str(uuid4())
         started_at = _utc_now()
         started_monotonic = time.monotonic()
-        deadline_at = (datetime.now(UTC) + timedelta(seconds=timeout_seconds)).isoformat()
+        deadline_at = (
+            datetime.now(UTC) + timedelta(seconds=policy.execution_timeout_seconds)
+        ).isoformat()
         events: list[AgentLifecycleEvent] = []
         emit = _event_emitter(
             attempt_id=attempt_id,
@@ -144,88 +238,130 @@ def run_claude_cli(
             started_monotonic=started_monotonic,
             event_sink=event_sink,
         )
-
         emit(
-            "cli_started",
+            "cli_start_requested",
             details={
                 "requested_executable": candidate[0] if candidate else None,
                 "resolved_executable": _resolved_executable(candidate[0], cwd) if candidate else None,
                 "argv": list(candidate),
-                "configured_timeout_seconds": timeout_seconds,
+                "configured_timeout_seconds": policy.execution_timeout_seconds,
                 "attempt_deadline_at": deadline_at,
             },
         )
 
-        completed: CompletedProcess[str] | None = None
-        stdout = ""
-        stderr = ""
+        timestamps = _AttemptTimestamps()
+        owned: OwnedProcess | None = None
+        output_chunks = [bytearray(), bytearray()]
+        workers: tuple[threading.Thread, ...] = ()
         exit_code: int | None = None
         outcome = "success"
         timeout_phase: str | None = None
         termination_status = "not_required"
-        timeout_fired_at: str | None = None
-        pipe_drain_finished_at: str | None = None
         error: PlanningAgentError | None = None
+        cleanup_complete = True
+        stdout = ""
+        stderr = ""
 
         try:
-            completed = subprocess.run(
-                list(candidate),
-                input=prompt,
-                cwd=str(cwd),
-                shell=False,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_seconds,
-                check=False,
+            owned = spawn_owned_process(candidate, cwd=cwd)
+            timestamps.process_started_at = emit(
+                "cli_started",
+                details={
+                    "pid": owned.identifiers.pid,
+                    "process_group_id": owned.identifiers.process_group_id,
+                    "job_id": owned.identifiers.job_id,
+                },
             )
-            stdout = completed.stdout or ""
-            stderr = completed.stderr or ""
-            exit_code = completed.returncode
-            pipe_drain_finished_at = emit("cli_pipe_drain_completed", observation="inferred")
-            if completed.returncode != 0:
+            output_chunks, workers = _start_pipe_workers(owned, prompt, timestamps, emit)
+            execution_deadline = started_monotonic + policy.execution_timeout_seconds
+            execution_completed = _wait_for_tree_exit(owned, execution_deadline)
+
+            if not execution_completed:
+                outcome = "timed_out"
+                timeout_phase = "execution"
+                timestamps.timeout_fired_at = emit(
+                    "cli_timeout_fired",
+                    details={"timeout_seconds": policy.execution_timeout_seconds},
+                )
+                timestamps.terminate_started_at = emit("cli_terminate_started")
+                termination_status = owned.request_termination()
+                terminated = _wait_for_tree_exit(
+                    owned, time.monotonic() + policy.terminate_grace_seconds
+                )
+                timestamps.terminate_finished_at = emit(
+                    "cli_terminate_completed", details={"tree_exited": terminated}
+                )
+                if terminated:
+                    termination_status = "graceful_terminated"
+                else:
+                    timeout_phase = "terminate_grace"
+                    timestamps.force_kill_started_at = emit("cli_force_kill_started")
+                    termination_status = owned.force_kill()
+                    killed = _wait_for_tree_exit(
+                        owned, time.monotonic() + policy.kill_grace_seconds
+                    )
+                    timestamps.force_kill_finished_at = emit(
+                        "cli_force_kill_completed", details={"tree_exited": killed}
+                    )
+                    if killed:
+                        termination_status = "force_killed"
+                    else:
+                        outcome = "termination_timed_out"
+                        timeout_phase = "force_kill_grace"
+                        termination_status = "cleanup_incomplete"
+                        cleanup_complete = False
+
+            exit_code = owned.process.poll()
+            timestamps.pipe_drain_started_at = emit("cli_pipe_drain_started")
+            pipes_drained = _drain_workers(owned, workers, policy.pipe_drain_grace_seconds)
+            if pipes_drained:
+                timestamps.pipe_drain_finished_at = emit("cli_pipe_drain_completed")
+            else:
+                outcome = "termination_timed_out"
+                timeout_phase = "pipe_drain"
+                termination_status = "cleanup_incomplete"
+                cleanup_complete = False
+                emit("cli_pipe_drain_timed_out")
+
+            stdout = bytes(output_chunks[0]).decode("utf-8", errors="replace")
+            stderr = bytes(output_chunks[1]).decode("utf-8", errors="replace")
+            if outcome == "timed_out" and cleanup_complete:
+                error = PlanningAgentExecutionTimeoutError(
+                    f"Claude CLI timed out after {policy.execution_timeout_seconds} seconds"
+                )
+            elif outcome == "termination_timed_out":
+                error = PlanningAgentTerminationTimeoutError(
+                    "Claude CLI process-tree cleanup exceeded its bounded grace periods"
+                )
+            elif exit_code != 0:
                 outcome = "exited_nonzero"
-                detail = (stderr or stdout or f"exit {completed.returncode}").strip()
-                error = PlanningAgentError(f"Claude CLI failed: {detail}")
+                detail = _bounded_summary(stderr or stdout) or f"exit {exit_code}"
+                error = PlanningAgentError(f"Claude CLI failed: {detail.strip()}")
             elif not stdout.strip():
                 outcome = "empty_output"
                 error = PlanningAgentInvalidOutputError("Claude CLI returned empty output")
         except FileNotFoundError as exc:
             last_error = exc
             outcome = "start_failed"
-            termination_status = "not_observed"
-        except TimeoutExpired as exc:
-            stdout = _normalize_output(exc.stdout)
-            stderr = _normalize_output(exc.stderr)
-            outcome = "timed_out"
-            timeout_phase = "subprocess_run_wait"
-            termination_status = "delegated_to_subprocess_run_unobserved"
-            timeout_fired_at = emit(
-                "cli_timeout_fired",
-                observation="inferred",
-                details={"timeout_seconds": timeout_seconds},
-            )
-            error = PlanningAgentTimeoutError(
-                f"Claude CLI timed out after {timeout_seconds} seconds"
-            )
+            termination_status = "start_failed"
         except OSError as exc:
             outcome = "start_failed"
-            termination_status = "not_observed"
+            termination_status = "start_failed"
             error = PlanningAgentUnavailableError(f"Claude CLI failed to start: {exc}")
+        finally:
+            if owned is not None:
+                if workers and any(worker.is_alive() for worker in workers):
+                    _close_pipe(owned.process.stdin)
+                owned.close()
 
+        stdout_bytes = len(output_chunks[0])
+        stderr_bytes = len(output_chunks[1])
         finished_at = emit(
             "cli_completed",
-            details={
-                "outcome": outcome,
-                "exit_code": exit_code,
-                "timeout_phase": timeout_phase,
-            },
+            details={"outcome": outcome, "exit_code": exit_code, "timeout_phase": timeout_phase},
         )
         duration_ms = int((time.monotonic() - started_monotonic) * 1000)
-        limitations = list(_BASE_LIMITATIONS)
-        if outcome == "timed_out":
-            limitations.append("timeout_observed_after_subprocess_run_cleanup")
+        identifiers = owned.identifiers if owned is not None else None
         evidence = AgentRunAttemptEvidence(
             schema_version=1,
             attempt_id=attempt_id,
@@ -235,35 +371,35 @@ def run_claude_cli(
             requested_executable=candidate[0] if candidate else None,
             resolved_executable=_resolved_executable(candidate[0], cwd) if candidate else None,
             argv=tuple(candidate),
-            pid=None,
-            process_group_id=None,
-            job_id=None,
-            configured_timeout_seconds=float(timeout_seconds),
+            pid=identifiers.pid if identifiers else None,
+            process_group_id=identifiers.process_group_id if identifiers else None,
+            job_id=identifiers.job_id if identifiers else None,
+            configured_timeout_seconds=float(policy.execution_timeout_seconds),
             attempt_deadline_at=deadline_at,
             whole_job_remaining_budget_seconds=None,
             process_start_requested_at=started_at,
-            process_started_at=None,
-            first_stdout_at=None,
-            first_stderr_at=None,
-            timeout_fired_at=timeout_fired_at,
-            terminate_started_at=None,
-            terminate_finished_at=None,
-            force_kill_started_at=None,
-            force_kill_finished_at=None,
-            pipe_drain_started_at=None,
-            pipe_drain_finished_at=pipe_drain_finished_at,
+            process_started_at=timestamps.process_started_at,
+            first_stdout_at=timestamps.first_stdout_at,
+            first_stderr_at=timestamps.first_stderr_at,
+            timeout_fired_at=timestamps.timeout_fired_at,
+            terminate_started_at=timestamps.terminate_started_at,
+            terminate_finished_at=timestamps.terminate_finished_at,
+            force_kill_started_at=timestamps.force_kill_started_at,
+            force_kill_finished_at=timestamps.force_kill_finished_at,
+            pipe_drain_started_at=timestamps.pipe_drain_started_at,
+            pipe_drain_finished_at=timestamps.pipe_drain_finished_at,
             finished_at=finished_at,
             duration_ms=duration_ms,
             exit_code=exit_code,
             outcome=outcome,
             timeout_phase=timeout_phase,
             termination_status=termination_status,
-            stdout_bytes=len(stdout.encode("utf-8")),
-            stderr_bytes=len(stderr.encode("utf-8")),
+            stdout_bytes=stdout_bytes,
+            stderr_bytes=stderr_bytes,
             stdout_summary=_bounded_summary(stdout),
             stderr_summary=_bounded_summary(stderr),
             lifecycle_events=tuple(events),
-            observation_limitations=tuple(limitations),
+            observation_limitations=_BASE_LIMITATIONS,
         )
         attempts.append(evidence)
 
@@ -271,13 +407,13 @@ def run_claude_cli(
             continue
         if error is not None:
             raise _attach_attempts(error, attempts)
-
-        assert completed is not None
+        assert owned is not None
+        assert exit_code is not None
         return ClaudeCliRunResult(
             argv=tuple(candidate),
             stdout=stdout.strip(),
             stderr=stderr,
-            returncode=completed.returncode,
+            returncode=exit_code,
             started_at=started_at,
             finished_at=finished_at,
             duration_ms=duration_ms,
@@ -286,6 +422,5 @@ def run_claude_cli(
         )
 
     raise _attach_attempts(
-        PlanningAgentUnavailableError(f"Claude CLI executable not found: {last_error}"),
-        attempts,
+        PlanningAgentUnavailableError(f"Claude CLI executable not found: {last_error}"), attempts
     )

@@ -80,6 +80,14 @@ class PlanningAgentTimeoutError(PlanningAgentError):
     """Raised when an agent runtime exceeds its timeout."""
 
 
+class PlanningAgentExecutionTimeoutError(PlanningAgentTimeoutError):
+    """Raised when execution times out and bounded cleanup completes."""
+
+
+class PlanningAgentTerminationTimeoutError(PlanningAgentTimeoutError):
+    """Raised when process-tree or pipe cleanup exceeds its grace periods."""
+
+
 class PlanningAgentInvalidOutputError(PlanningAgentError):
     """Raised when an agent runtime returns unparsable or invalid output."""
 

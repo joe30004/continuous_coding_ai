@@ -53,7 +53,7 @@ from requirement_planning.core import (
     resolve_planning_language,
 )
 
-from .config import ClaudeCliAgentConfig
+from .config import ClaudeCliAgentConfig, ClaudeCliTimeoutPolicy
 from .output_parser import parse_claude_cli_output
 from .run_directory import COMPLEXITY_MODEL_TEXT, PLANNING_POLICY_TEXT, create_run_directory
 from .runner import run_claude_cli
@@ -288,6 +288,12 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     current_prompt,
                     run_directory.path,
                     self.config.timeout_seconds,
+                    timeout_policy=ClaudeCliTimeoutPolicy(
+                        execution_timeout_seconds=float(self.config.timeout_seconds),
+                        terminate_grace_seconds=self.config.terminate_grace_seconds,
+                        kill_grace_seconds=self.config.kill_grace_seconds,
+                        pipe_drain_grace_seconds=self.config.pipe_drain_grace_seconds,
+                    ),
                     event_sink=record_event,
                     role_attempt_number=attempts,
                     physical_attempt_start=physical_attempt,
@@ -321,6 +327,8 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                         working_directory=str(run_directory.path),
                         error=exc,
                     )
+                if isinstance(exc, PlanningAgentError):
+                    exc.attach_attempt_evidence(role_evidence)
                 raise
 
             physical_attempt += len(result.attempts)

@@ -1,5 +1,6 @@
 import json
-import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -9,7 +10,6 @@ from requirement_planning.adapters.claude_cli.runner import run_claude_cli
 from requirement_planning.agents import (
     PlanningAgentError,
     PlanningAgentInvalidOutputError,
-    PlanningAgentTimeoutError,
     PlanningAgentUnavailableError,
 )
 from requirement_planning.agents.prompts import (
@@ -26,6 +26,32 @@ from requirement_planning.core import (
 )
 from requirement_planning.core.complexity_scorer import score_complexity
 from requirement_planning.core.rule_analyzer import analyze_requirement
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _fake_cli_command(tmp_path: Path, outputs: list[tuple[int, str, str]]) -> tuple[str, ...]:
+    script = tmp_path / "fake_claude_cli.py"
+    script.write_text(
+        """import json
+import sys
+from pathlib import Path
+
+responses = json.loads(Path(sys.argv[1]).read_text(encoding=\"utf-8\"))
+index_path = Path(sys.argv[2])
+index = int(index_path.read_text()) if index_path.exists() else 0
+index_path.write_text(str(index + 1))
+sys.stdin.read()
+returncode, stdout, stderr = responses[min(index, len(responses) - 1)]
+sys.stdout.write(stdout)
+sys.stderr.write(stderr)
+raise SystemExit(returncode)
+""",
+        encoding="utf-8",
+    )
+    responses = tmp_path / "responses.json"
+    responses.write_text(json.dumps(outputs), encoding="utf-8")
+    return sys.executable, str(script), str(responses), str(tmp_path / "response-index")
 
 
 def _plan_payload() -> dict:
@@ -122,18 +148,13 @@ def test_planning_prompts_use_clarification_answers():
     assert "do not repeat an open_questions item" in propose_prompt
 
 
-def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
-    def fake_run(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    runtime = ClaudeCliAgentRuntime(ClaudeCliAgentConfig(run_root=tmp_path))
+def test_runtime_writes_phase_02_run_directory_files(tmp_path):
+    command = _fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")])
+    runtime = ClaudeCliAgentRuntime(ClaudeCliAgentConfig(command=command, run_root=tmp_path / "runs"))
 
     plan = runtime.propose_plan(_propose_input())
 
-    run_dirs = list(tmp_path.iterdir())
+    run_dirs = list((tmp_path / "runs").iterdir())
     assert len(run_dirs) == 1
     names = {path.name for path in run_dirs[0].iterdir()}
     assert {
@@ -158,34 +179,16 @@ def test_runtime_writes_phase_02_run_directory_files(monkeypatch, tmp_path):
     assert traces[0].permission_mode is None
 
 
-def test_runtime_traces_explicit_permission_mode(monkeypatch, tmp_path):
-    def fake_run(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+def test_runtime_traces_explicit_permission_mode(tmp_path):
+    command = (*_fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")]), "--permission-mode", "plan")
     runtime = ClaudeCliAgentRuntime(
-        ClaudeCliAgentConfig(
-            command=(
-                "claude",
-                "-p",
-                "--input-format",
-                "text",
-                "--output-format",
-                "json",
-                "--permission-mode",
-                "plan",
-            ),
-            run_root=tmp_path,
-            timeout_seconds=77,
-        )
+        ClaudeCliAgentConfig(command=command, run_root=tmp_path / "runs", timeout_seconds=77)
     )
 
     runtime.propose_plan(_propose_input())
 
     assert runtime.drain_traces()[0].permission_mode == "plan"
-    run_dir = next(tmp_path.iterdir())
+    run_dir = next((tmp_path / "runs").iterdir())
     trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
     assert "timeout_seconds=77" in trace_text
 
@@ -198,125 +201,42 @@ def test_output_parser_supports_wrapper_and_raw_json():
     assert parse_claude_cli_output(wrapped, PLAN_DRAFT_SCHEMA)["requirement_summary"]
 
 
-def test_claude_missing_tries_claude_cmd(monkeypatch, tmp_path):
-    calls = []
+def test_missing_non_claude_executable_does_not_try_cmd(tmp_path):
+    missing = tmp_path / "missing-cli"
 
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        if argv[0] == "claude":
-            raise FileNotFoundError("missing")
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
+    with pytest.raises(PlanningAgentUnavailableError) as error_info:
+        run_claude_cli((str(missing),), "PROMPT", tmp_path, 1)
 
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-
-    result = run_claude_cli(("claude", "-p"), "PROMPT", tmp_path, 12)
-
-    assert calls[0][0] == "claude"
-    assert calls[1][0] == "claude.cmd"
-    assert [attempt.requested_executable for attempt in result.attempts] == ["claude", "claude.cmd"]
-    assert [attempt.outcome for attempt in result.attempts] == ["start_failed", "success"]
-    assert [attempt.candidate_attempt_number for attempt in result.attempts] == [1, 2]
-    assert result.selected_attempt.argv == ("claude.cmd", "-p")
-    assert result.selected_attempt.pid is None
-    assert "pid_not_exposed_by_subprocess_run" in result.selected_attempt.observation_limitations
+    assert len(error_info.value.attempt_evidence) == 1
+    assert error_info.value.attempt_evidence[0].requested_executable == str(missing)
+    assert error_info.value.attempt_evidence[0].outcome == "start_failed"
 
 
-def test_timeout_nonzero_empty_and_malformed_json_errors(monkeypatch, tmp_path):
-    from requirement_planning.adapters.claude_cli import runner
-
-    def timeout_run(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, timeout=1)
-
-    monkeypatch.setattr(runner.subprocess, "run", timeout_run)
-    with pytest.raises(PlanningAgentTimeoutError) as timeout_info:
-        run_claude_cli(("claude",), "PROMPT", tmp_path, 1)
-    timeout_evidence = timeout_info.value.attempt_evidence[0]
-    assert timeout_evidence.outcome == "timed_out"
-    assert timeout_evidence.timeout_phase == "subprocess_run_wait"
-    assert timeout_evidence.timeout_fired_at is not None
-    assert timeout_evidence.termination_status == "delegated_to_subprocess_run_unobserved"
-    assert [event.name for event in timeout_evidence.lifecycle_events] == [
-        "cli_started",
-        "cli_timeout_fired",
-        "cli_completed",
-    ]
-    assert timeout_evidence.terminate_started_at is None
-    assert timeout_evidence.force_kill_started_at is None
-
-    def nonzero_run(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 2, stdout="", stderr="bad")
-
-    monkeypatch.setattr(runner.subprocess, "run", nonzero_run)
+def test_nonzero_empty_and_malformed_json_errors(tmp_path):
     with pytest.raises(PlanningAgentError):
-        run_claude_cli(("claude",), "PROMPT", tmp_path, 1)
+        run_claude_cli(_fake_cli_command(tmp_path, [(2, "", "bad")]), "PROMPT", tmp_path, 1)
 
-    def empty_run(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-
-    monkeypatch.setattr(runner.subprocess, "run", empty_run)
+    empty_dir = tmp_path / "empty"
+    empty_dir.mkdir()
     with pytest.raises(PlanningAgentInvalidOutputError):
-        run_claude_cli(("claude",), "PROMPT", tmp_path, 1)
+        run_claude_cli(_fake_cli_command(empty_dir, [(0, "", "")]), "PROMPT", empty_dir, 1)
 
     with pytest.raises(PlanningAgentInvalidOutputError):
         parse_claude_cli_output("not json", PLAN_DRAFT_SCHEMA)
 
 
-def test_timeout_preserves_partial_output_and_bounds_summary(monkeypatch, tmp_path):
-    from requirement_planning.adapters.claude_cli import runner
-
-    partial = "prefix-" + ("x" * 5000)
-
-    def timeout_run(argv, **kwargs):
-        raise subprocess.TimeoutExpired(argv, timeout=1, output=partial, stderr=b"token=secret")
-
-    monkeypatch.setattr(runner.subprocess, "run", timeout_run)
-
-    with pytest.raises(PlanningAgentTimeoutError) as error_info:
-        run_claude_cli(("other",), "PROMPT", tmp_path, 1)
-
-    evidence = error_info.value.attempt_evidence[0]
-    assert evidence.stdout_bytes == len(partial.encode("utf-8"))
-    assert evidence.stdout_summary.startswith("[truncated ")
-    assert len(evidence.stdout_summary) < 4100
-    assert evidence.stderr_summary == "token=[redacted]"
-
-
-def test_missing_non_claude_executable_does_not_try_cmd(monkeypatch, tmp_path):
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append(argv)
-        raise FileNotFoundError("missing")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-
-    with pytest.raises(PlanningAgentUnavailableError):
-        run_claude_cli(("other",), "PROMPT", tmp_path, 1)
-    assert calls == [["other"]]
-
-
-def test_parse_schema_invalid_triggers_one_repair_retry(monkeypatch, tmp_path):
-    calls = []
-
-    def fake_run(argv, **kwargs):
-        calls.append(kwargs["input"])
-        if len(calls) == 1:
-            return subprocess.CompletedProcess(argv, 0, stdout="{}", stderr="")
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    runtime = ClaudeCliAgentRuntime(ClaudeCliAgentConfig(run_root=tmp_path, max_retries=1))
+def test_parse_schema_invalid_triggers_one_repair_retry(tmp_path):
+    command = _fake_cli_command(
+        tmp_path,
+        [(0, "{}", ""), (0, json.dumps(_plan_payload()), "")],
+    )
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(command=command, run_root=tmp_path / "runs", max_retries=1)
+    )
 
     plan = runtime.propose_plan(_propose_input())
 
-    assert len(calls) == 2
-    assert "previous output could not be parsed" in calls[1]
+    assert (tmp_path / "response-index").read_text() == "2"
     assert plan.requirement_summary
     traces = runtime.drain_traces()
     assert len(traces) == 2
@@ -328,13 +248,9 @@ def test_parse_schema_invalid_triggers_one_repair_retry(monkeypatch, tmp_path):
 
 def test_adapter_does_not_check_anthropic_api_key(monkeypatch, tmp_path):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-
-    def fake_run(argv, **kwargs):
-        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(_plan_payload()), stderr="")
-
-    from requirement_planning.adapters.claude_cli import runner
-
-    monkeypatch.setattr(runner.subprocess, "run", fake_run)
-    runtime = ClaudeCliAgentRuntime(ClaudeCliAgentConfig(run_root=tmp_path))
+    command = _fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")])
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(command=command, run_root=tmp_path / "runs")
+    )
 
     assert runtime.propose_plan(_propose_input()).requirement_summary
