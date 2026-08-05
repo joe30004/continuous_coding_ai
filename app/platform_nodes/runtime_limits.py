@@ -12,6 +12,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS = 600
 DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS = 720
+DEFAULT_WORK_ITEM_PLANNING_TOTAL_TIMEOUT_SECONDS = 240
+DEFAULT_WORK_ITEM_COMPLEXITY_TIMEOUT_SECONDS = 45
+DEFAULT_WORK_ITEM_PLAN_GENERATOR_TIMEOUT_SECONDS = 150
+DEFAULT_WORK_ITEM_REPAIR_TIMEOUT_SECONDS = 45
+DEFAULT_WORK_ITEM_TERMINATE_GRACE_SECONDS = 5
+DEFAULT_WORK_ITEM_KILL_GRACE_SECONDS = 5
+DEFAULT_WORK_ITEM_PIPE_DRAIN_GRACE_SECONDS = 3
+DEFAULT_WORK_ITEM_MAX_INVALID_OUTPUT_REPAIRS = 1
 MIN_RUNTIME_LIMIT_SECONDS = 1
 MAX_RUNTIME_LIMIT_SECONDS = 3600
 DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT = 3
@@ -63,6 +71,15 @@ CapabilityLockName = Literal[
 DEFAULT_RUNTIME_LIMITS_YAML = f"""version: 1
 agent_backend_timeout_seconds: {DEFAULT_AGENT_BACKEND_TIMEOUT_SECONDS}
 task_graph_activity_timeout_seconds: {DEFAULT_TASK_GRAPH_ACTIVITY_TIMEOUT_SECONDS}
+work_item_planning:
+  total_timeout_seconds: {DEFAULT_WORK_ITEM_PLANNING_TOTAL_TIMEOUT_SECONDS}
+  complexity_judge_timeout_seconds: {DEFAULT_WORK_ITEM_COMPLEXITY_TIMEOUT_SECONDS}
+  plan_generator_timeout_seconds: {DEFAULT_WORK_ITEM_PLAN_GENERATOR_TIMEOUT_SECONDS}
+  invalid_output_repair_timeout_seconds: {DEFAULT_WORK_ITEM_REPAIR_TIMEOUT_SECONDS}
+  terminate_grace_seconds: {DEFAULT_WORK_ITEM_TERMINATE_GRACE_SECONDS}
+  kill_grace_seconds: {DEFAULT_WORK_ITEM_KILL_GRACE_SECONDS}
+  pipe_drain_grace_seconds: {DEFAULT_WORK_ITEM_PIPE_DRAIN_GRACE_SECONDS}
+  max_invalid_output_repairs: {DEFAULT_WORK_ITEM_MAX_INVALID_OUTPUT_REPAIRS}
 task_execution:
   concurrency:
     max_running_tasks_per_project: {DEFAULT_MAX_RUNNING_TASKS_PER_PROJECT}
@@ -177,6 +194,46 @@ class CodeTaskIsolationConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
 
+class WorkItemPlanningRuntimeLimits(BaseModel):
+    total_timeout_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_PLANNING_TOTAL_TIMEOUT_SECONDS, gt=0, le=3600
+    )
+    complexity_judge_timeout_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_COMPLEXITY_TIMEOUT_SECONDS, gt=0, le=3600
+    )
+    plan_generator_timeout_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_PLAN_GENERATOR_TIMEOUT_SECONDS, gt=0, le=3600
+    )
+    invalid_output_repair_timeout_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_REPAIR_TIMEOUT_SECONDS, gt=0, le=3600
+    )
+    terminate_grace_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_TERMINATE_GRACE_SECONDS, ge=0, le=300
+    )
+    kill_grace_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_KILL_GRACE_SECONDS, ge=0, le=300
+    )
+    pipe_drain_grace_seconds: float = Field(
+        default=DEFAULT_WORK_ITEM_PIPE_DRAIN_GRACE_SECONDS, ge=0, le=300
+    )
+    max_invalid_output_repairs: int = Field(
+        default=DEFAULT_WORK_ITEM_MAX_INVALID_OUTPUT_REPAIRS, ge=0, le=10
+    )
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="after")
+    def _validate_role_timeouts(self) -> "WorkItemPlanningRuntimeLimits":
+        for name in (
+            "complexity_judge_timeout_seconds",
+            "plan_generator_timeout_seconds",
+            "invalid_output_repair_timeout_seconds",
+        ):
+            if getattr(self, name) > self.total_timeout_seconds:
+                raise ValueError(f"{name} must not exceed total_timeout_seconds")
+        return self
+
+
 class RuntimeLimitsConfig(BaseModel):
     version: Literal[1] = 1
     agent_backend_timeout_seconds: int = Field(
@@ -190,6 +247,9 @@ class RuntimeLimitsConfig(BaseModel):
         le=MAX_RUNTIME_LIMIT_SECONDS,
     )
     task_execution: TaskExecutionConfig = Field(default_factory=TaskExecutionConfig)
+    work_item_planning: WorkItemPlanningRuntimeLimits = Field(
+        default_factory=WorkItemPlanningRuntimeLimits
+    )
     code_task_isolation: CodeTaskIsolationConfig = Field(default_factory=CodeTaskIsolationConfig)
 
     model_config = ConfigDict(extra="forbid")

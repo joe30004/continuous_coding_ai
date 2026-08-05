@@ -40,6 +40,7 @@ from app.db.repository import (
     TASK_STATUS_RUNNING,
     TASK_STATUS_SUCCEEDED,
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
+    WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING,
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
@@ -82,6 +83,7 @@ from requirement_planning.core import (
     PlanDraft,
     PlanStepDraft,
     ProcessPhaseDraft,
+    normalize_plan,
 )
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
 
@@ -392,7 +394,11 @@ def test_repository_generate_work_item_plan_default_runtime_uses_runtime_limits(
     assert detail.plan.id
     assert len(captured_configs) == 1
     config = captured_configs[0]
-    assert config.timeout_seconds == 777
+    assert config.timeout_seconds == 240
+    assert config.complexity_timeout_seconds == 45
+    assert config.plan_generator_timeout_seconds == 150
+    assert config.invalid_output_repair_timeout_seconds == 45
+    assert config.max_invalid_output_repairs == 1
     assert "--permission-mode" not in config.command
     assert "plan" not in config.command
 
@@ -445,6 +451,108 @@ def test_repository_generate_work_item_plan_records_failure_and_restores_status(
     assert attempt.error["message"] == "deterministic validation failure"
     assert attempt.error["exception_type"] == "ValueError"
     assert attempt.error["stage"] == "validation"
+
+
+def test_repository_abort_plan_generation_is_idempotent_and_blocks_late_persistence(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Abort generated plan")
+    preparation = repository._prepare_work_item_plan_generation(
+        work_item.id,
+        created_by="test",
+        generation_job_id="job-abort-123",
+        emit_progress=lambda *_args, **_kwargs: None,
+    )
+
+    assert repository.abort_work_item_plan_generation(
+        "job-abort-123",
+        code="total_deadline_exceeded",
+        stage="persistence",
+        reason="deadline",
+    )
+    assert not repository.abort_work_item_plan_generation(
+        "job-abort-123",
+        code="total_deadline_exceeded",
+        stage="persistence",
+        reason="deadline",
+    )
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED
+    assert attempt.error["code"] == "total_deadline_exceeded"
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_DRAFT
+
+    with pytest.raises(WorkItemPlanConflictError, match="state changed|already finalized"):
+        repository._persist_generated_work_item_plan(
+            preparation,
+            final_plan=normalize_plan(_concrete_work_item_plan(_complexity("S"))),
+            traces=[],
+            created_by="test",
+        )
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM work_item_plans WHERE work_item_id = ?",
+            (work_item.id,),
+        ).fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM work_item_plan_steps").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM planning_agent_run_traces").fetchone()[0] == 0
+        assert connection.execute("SELECT COUNT(*) FROM planning_approval_records").fetchone()[0] == 0
+
+
+def test_repository_rejects_new_generation_while_attempt_is_running(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Fence generated plan")
+    repository._prepare_work_item_plan_generation(
+        work_item.id,
+        created_by="test",
+        generation_job_id="job-first",
+        emit_progress=lambda *_args, **_kwargs: None,
+    )
+    repository.update_work_item_status(work_item.id, WORK_ITEM_STATUS_DRAFT)
+
+    with pytest.raises(WorkItemPlanConflictError, match="already in progress"):
+        repository._prepare_work_item_plan_generation(
+            work_item.id,
+            created_by="test",
+            generation_job_id="job-second",
+            emit_progress=lambda *_args, **_kwargs: None,
+        )
+
+
+def test_repository_recovers_stale_plan_generation_attempt_once(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Recover generated plan")
+    repository._prepare_work_item_plan_generation(
+        work_item.id,
+        created_by="test",
+        generation_job_id="job-recover-123",
+        emit_progress=lambda *_args, **_kwargs: None,
+    )
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING
+
+    assert repository.recover_stale_work_item_plan_generation_attempts() == {
+        "recovered": 1,
+        "restored": 1,
+        "skipped_restore": 0,
+    }
+    assert repository.recover_stale_work_item_plan_generation_attempts() == {
+        "recovered": 0,
+        "restored": 0,
+        "skipped_restore": 0,
+    }
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED
+    assert attempt.error["code"] == "startup_recovery"
+    refreshed = repository.get_work_item(work_item.id)
+    assert refreshed is not None
+    assert refreshed.status == WORK_ITEM_STATUS_DRAFT
 
 
 def test_retry_sqlite_busy_retries_then_succeeds():

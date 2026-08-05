@@ -1,4 +1,8 @@
+import math
+import threading
+import time
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from requirement_planning.core import (
@@ -12,12 +16,66 @@ from requirement_planning.core import (
 )
 
 
+class PlanningExecutionBudget:
+    """One monotonic, thread-safe budget shared by a planning job."""
+
+    def __init__(self, total_timeout_seconds: float):
+        if not math.isfinite(total_timeout_seconds) or total_timeout_seconds <= 0:
+            raise ValueError("total_timeout_seconds must be greater than zero")
+        self.total_timeout_seconds = float(total_timeout_seconds)
+        self.started_monotonic = time.monotonic()
+        self.deadline_monotonic = self.started_monotonic + self.total_timeout_seconds
+        self.started_at = datetime.now(UTC)
+        self.deadline_at = self.started_at + timedelta(seconds=self.total_timeout_seconds)
+        self._cancelled = threading.Event()
+        self._reason: str | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def deadline_at_iso(self) -> str:
+        return self.deadline_at.isoformat()
+
+    @property
+    def cancellation_reason(self) -> str | None:
+        with self._lock:
+            return self._reason
+
+    def elapsed_seconds(self) -> float:
+        return max(0.0, time.monotonic() - self.started_monotonic)
+
+    def remaining_seconds(self) -> float:
+        return max(0.0, self.deadline_monotonic - time.monotonic())
+
+    def timeout_for(self, requested_seconds: float) -> float:
+        self.raise_if_stopped()
+        return min(float(requested_seconds), self.remaining_seconds())
+
+    def cancel(self, reason: str | None = None) -> bool:
+        with self._lock:
+            if self._cancelled.is_set():
+                return False
+            self._reason = reason or "planning job cancelled"
+            self._cancelled.set()
+            return True
+
+    def raise_if_stopped(self) -> None:
+        if self._cancelled.is_set():
+            raise PlanningAgentCancelledError(
+                self.cancellation_reason or "planning job cancelled"
+            )
+        if self.remaining_seconds() <= 0:
+            raise PlanningAgentDeadlineExceededError(
+                "planning job exceeded its total execution deadline"
+            )
+
+
 @dataclass(frozen=True)
 class AnalyzeRequirementInput:
     requirement: RequirementInput
     context: PlanningContext
     policy: PlanningPolicy
     rule_analysis: RequirementAnalysis
+    budget: PlanningExecutionBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -27,6 +85,7 @@ class AssessComplexityInput:
     policy: PlanningPolicy
     analysis: RequirementAnalysis
     rule_complexity: ComplexityAssessment
+    budget: PlanningExecutionBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -37,6 +96,7 @@ class ProposePlanInput:
     analysis: RequirementAnalysis
     complexity: ComplexityAssessment
     rule_predictions: AutomationPredictionBundle | None = None
+    budget: PlanningExecutionBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -47,6 +107,7 @@ class ReviewPlanInput:
     analysis: RequirementAnalysis
     complexity: ComplexityAssessment
     plan: PlanDraft
+    budget: PlanningExecutionBudget | None = None
 
 
 @dataclass(frozen=True)
@@ -78,6 +139,14 @@ class PlanningAgentUnavailableError(PlanningAgentError):
 
 class PlanningAgentTimeoutError(PlanningAgentError):
     """Raised when an agent runtime exceeds its timeout."""
+
+
+class PlanningAgentDeadlineExceededError(PlanningAgentTimeoutError):
+    """Raised when the shared planning job budget is exhausted."""
+
+
+class PlanningAgentCancelledError(PlanningAgentError):
+    """Raised when planning is cooperatively cancelled."""
 
 
 class PlanningAgentExecutionTimeoutError(PlanningAgentTimeoutError):

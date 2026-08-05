@@ -15,6 +15,7 @@ from requirement_planning.agents import (
     PlanningAgentParseError,
     PlanningAgentRuntime,
     PlanningAgentSchemaValidationError,
+    PlanningExecutionBudget,
     ProposePlanInput,
     ReviewPlanInput,
     ReviewPlanOutput,
@@ -105,6 +106,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             },
             context_payload={"context": input.context, "policy": input.policy},
             converter=requirement_analysis_from_payload,
+            budget=input.budget,
         )
 
     def assess_complexity(self, input: AssessComplexityInput) -> ComplexityAssessment:
@@ -120,6 +122,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             },
             context_payload={"context": input.context, "policy": input.policy},
             converter=complexity_assessment_from_payload,
+            budget=input.budget,
         )
 
     def propose_plan(self, input: ProposePlanInput) -> PlanDraft:
@@ -145,6 +148,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             },
             context_payload={"context": input.context, "policy": input.policy},
             converter=convert,
+            budget=input.budget,
         )
 
     def review_plan(self, input: ReviewPlanInput) -> ReviewPlanOutput:
@@ -161,6 +165,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             },
             context_payload={"context": input.context, "policy": input.policy},
             converter=review_plan_output_from_payload,
+            budget=input.budget,
         )
 
     def _append_trace(
@@ -229,6 +234,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         input_payload: dict[str, Any],
         context_payload: dict[str, Any],
         converter: Callable[[dict[str, Any]], T],
+        budget: PlanningExecutionBudget | None = None,
     ) -> T:
         run_directory = create_run_directory(self.config.run_root)
         run_directory.write_json("input.json", to_json_safe(input_payload))
@@ -279,7 +285,21 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
 
         while True:
             attempts += 1
-            run_directory.append_trace(f"attempt={attempts} status=started")
+            configured_timeout = (
+                self.config.timeout_for_role(role)
+                if attempts == 1
+                else self.config.repair_timeout()
+            )
+            effective_timeout = (
+                budget.timeout_for(configured_timeout)
+                if budget is not None
+                else configured_timeout
+            )
+            run_directory.append_trace(
+                f"attempt={attempts} status=started configured_timeout_seconds={configured_timeout} "
+                f"effective_timeout_seconds={effective_timeout} "
+                f"remaining_budget_seconds={budget.remaining_seconds() if budget else 'unbounded'}"
+            )
             started_at = _utc_now()
             started_monotonic = time.monotonic()
             try:
@@ -287,9 +307,9 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     self.config.command,
                     current_prompt,
                     run_directory.path,
-                    self.config.timeout_seconds,
+                    effective_timeout,
                     timeout_policy=ClaudeCliTimeoutPolicy(
-                        execution_timeout_seconds=float(self.config.timeout_seconds),
+                        execution_timeout_seconds=effective_timeout,
                         terminate_grace_seconds=self.config.terminate_grace_seconds,
                         kill_grace_seconds=self.config.kill_grace_seconds,
                         pipe_drain_grace_seconds=self.config.pipe_drain_grace_seconds,
@@ -297,6 +317,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     event_sink=record_event,
                     role_attempt_number=attempts,
                     physical_attempt_start=physical_attempt,
+                    budget=budget,
                 )
             except Exception as exc:
                 evidence_items = tuple(getattr(exc, "attempt_evidence", ()))
@@ -347,16 +368,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             )
             try:
                 parsed = parse_claude_cli_output(result.stdout, schema)
-                converted = converter(parsed)
-                run_directory.append_trace(f"attempt={attempts} status=success")
-                append_attempt_trace(
-                    replace(result.selected_attempt, outcome="success"),
-                    output_text=result.stdout,
-                    parse_status="success",
-                    schema_status="success",
-                )
-                return converted
-            except (PlanningAgentInvalidOutputError, ValueError, TypeError, KeyError) as exc:
+            except (PlanningAgentParseError, PlanningAgentSchemaValidationError) as exc:
                 run_directory.append_trace(f"attempt={attempts} status=invalid_output error={exc}")
                 parse_status, schema_status = _status_for_exception(exc)
                 outcome = "parse_failed" if parse_status == "failed" else "schema_failed"
@@ -369,11 +381,19 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     error=exc,
                 )
                 role_evidence[-1] = failed_evidence
-                if attempts > self.config.max_retries:
-                    if isinstance(exc, PlanningAgentError):
-                        error = type(exc)(str(exc))
-                    else:
-                        error = PlanningAgentInvalidOutputError(str(exc))
+                if attempts > self.config.invalid_output_repairs():
+                    error = type(exc)(str(exc))
                     raise error.attach_attempt_evidence(role_evidence) from exc
                 current_prompt = build_repair_prompt(prompt, exc, schema)
                 run_directory.write_text("prompt.md", current_prompt)
+                continue
+
+            converted = converter(parsed)
+            run_directory.append_trace(f"attempt={attempts} status=success")
+            append_attempt_trace(
+                replace(result.selected_attempt, outcome="success"),
+                output_text=result.stdout,
+                parse_status="success",
+                schema_status="success",
+            )
+            return converted

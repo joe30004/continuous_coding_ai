@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -10,9 +11,12 @@ import pytest
 from requirement_planning.adapters.claude_cli import ClaudeCliTimeoutPolicy
 from requirement_planning.adapters.claude_cli.runner import run_claude_cli
 from requirement_planning.agents import (
+    PlanningAgentCancelledError,
+    PlanningAgentDeadlineExceededError,
     PlanningAgentError,
     PlanningAgentExecutionTimeoutError,
     PlanningAgentTimeoutError,
+    PlanningExecutionBudget,
 )
 
 FIXTURE = Path(__file__).parent / "helpers" / "claude_cli_blocking_fixture.py"
@@ -107,6 +111,53 @@ def test_timeout_is_bounded_cleans_tree_and_preserves_partial_output(tmp_path):
         for line in evidence.stdout_summary.splitlines():
             if line.startswith("child_pid="):
                 pytest.fail("partial-output mode should not have spawned a child")
+
+
+def test_whole_job_deadline_is_distinct_and_bounded(tmp_path):
+    budget = PlanningExecutionBudget(0.05)
+    started = time.monotonic()
+
+    with pytest.raises(PlanningAgentDeadlineExceededError) as error_info:
+        run_claude_cli(
+            _command("partial-output"),
+            "PROMPT",
+            tmp_path,
+            10,
+            timeout_policy=_short_policy(execution=10),
+            budget=budget,
+        )
+
+    assert time.monotonic() - started <= 1.8
+    evidence = error_info.value.attempt_evidence[0]
+    assert evidence.timeout_phase == "whole_job_deadline"
+    assert evidence.whole_job_remaining_budget_seconds is not None
+    assert evidence.configured_timeout_seconds <= 0.051
+    assert "whole_job_budget_not_available" not in evidence.observation_limitations
+
+
+def test_explicit_budget_cancellation_stops_running_process(tmp_path):
+    budget = PlanningExecutionBudget(10)
+
+    def cancel_budget():
+        time.sleep(0.05)
+        budget.cancel("cancelled by runner test")
+
+    canceller = threading.Thread(target=cancel_budget)
+    canceller.start()
+    try:
+        with pytest.raises(PlanningAgentCancelledError, match="cancelled by runner test") as error_info:
+            run_claude_cli(
+                _command("partial-output"),
+                "PROMPT",
+                tmp_path,
+                10,
+                timeout_policy=_short_policy(execution=10),
+                budget=budget,
+            )
+    finally:
+        canceller.join()
+
+    assert error_info.value.attempt_evidence[0].timeout_phase == "cancelled"
 
 
 def test_timeout_kills_descendant_holding_inherited_pipes(tmp_path):

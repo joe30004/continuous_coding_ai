@@ -211,6 +211,7 @@ from app.platform_nodes.registry import NodeRegistration
 from app.platform_nodes.runtime_limits import (
     default_runtime_limits,
     read_runtime_limits_text,
+    resolve_runtime_limits,
     validate_runtime_limits_yaml,
     write_runtime_limits,
 )
@@ -250,11 +251,11 @@ from app.services.task_template_runner import (
     create_and_start_task_from_template,
 )
 from app.services.work_item_observability import WorkItemObservabilityService
-from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.services.work_item_plan_execution_starter import (
     WorkItemPlanExecutionStartTemporalError,
     start_work_item_plan_execution_workflow,
 )
+from app.services.work_item_plan_generation import WorkItemPlanGenerationService
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import (
@@ -1319,9 +1320,15 @@ def update_runtime_limits(
         _path, _exists, yaml_text = read_runtime_limits_text(settings)
         current, _errors = validate_runtime_limits_yaml(yaml_text)
         merged = (current or default_runtime_limits()).model_dump(mode="json")
-        for field_name in request.model_fields_set:
-            value = getattr(request, field_name)
-            merged[field_name] = value.model_dump(mode="json") if hasattr(value, "model_dump") else value
+
+        def merge_patch(target: dict, patch: dict) -> None:
+            for key, value in patch.items():
+                if isinstance(value, dict) and isinstance(target.get(key), dict):
+                    merge_patch(target[key], value)
+                else:
+                    target[key] = value
+
+        merge_patch(merged, request.model_dump(mode="json", exclude_unset=True))
         if "code_task_isolation" in request.model_fields_set and "task_execution" not in request.model_fields_set:
             legacy_concurrency = (merged.get("code_task_isolation") or {}).get("concurrency") or {}
             task_execution = merged.setdefault("task_execution", {})
@@ -2540,25 +2547,45 @@ async def start_project_work_item_plan_generation_job(
             )
         )
 
-    def runner(progress_callback, job_context):
-        worker_repository = repository.__class__(
+    planning_limits = resolve_runtime_limits(repository.settings).work_item_planning
+
+    def worker_repository():
+        return repository.__class__(
             repository.sqlite_path,
             settings=repository.settings,
             planning_human_gate_mode=repository._planning_human_gate_mode_override,
         )
-        detail = worker_repository.generate_work_item_plan(
+
+    def runner(progress_callback, job_context):
+        detail = worker_repository().generate_work_item_plan(
             work_item_id,
             created_by=current_user.audit_display if current_user.authenticated else "claude_cli",
             progress_callback=progress_callback,
             generation_job_id=job_context.job_id,
+            budget=job_context.budget,
         )
         return to_work_item_plan_detail_response(detail).model_dump(mode="json")
+
+    def durable_finalizer(job_id: str, code: str, stage: str, reason: str) -> bool:
+        return worker_repository().abort_work_item_plan_generation(
+            job_id,
+            code=code,
+            stage=stage,
+            reason=reason,
+        )
 
     job = service.start_job(
         project_id=project_id,
         work_item_id=work_item_id,
         stream_url_factory=stream_url_factory,
         runner=runner,
+        total_timeout_seconds=planning_limits.total_timeout_seconds,
+        cleanup_allowance_seconds=(
+            planning_limits.terminate_grace_seconds
+            + planning_limits.kill_grace_seconds
+            + planning_limits.pipe_drain_grace_seconds
+        ),
+        durable_finalizer=durable_finalizer,
     )
     return WorkItemPlanGenerationJobResponse(**service.job_response(job))
 

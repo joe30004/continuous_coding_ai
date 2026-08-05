@@ -12,6 +12,7 @@ from app.db.repository import (
     TASK_STATUS_FAILED,
     TASK_STATUS_QUEUED,
     TASK_STATUS_SUCCEEDED,
+    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     WORKFLOW_RUN_CANCELLED,
     WORKFLOW_RUN_FAILED,
     WORKFLOW_RUN_QUEUED,
@@ -19,7 +20,6 @@ from app.db.repository import (
     WORKFLOW_START_OUTBOX_ACKED,
     WORKFLOW_START_OUTBOX_FAILED,
     WORKFLOW_START_OUTBOX_PENDING,
-    WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
     TaskRepository,
 )
 from app.services import reconciler as reconciler_module
@@ -526,7 +526,7 @@ async def test_reconciler_rejects_orphan_materialized_task_outbox(sqlite_path):
 
     assert result.started == 0
     assert result.acked == 0
-    assert result.failed == 1
+    assert result.failed == reconciler_module.DEFAULT_WORKFLOW_START_OUTBOX_MAX_ATTEMPTS
     assert any("WorkItemPlanExecutionWorkflow" in error for error in result.errors)
     assert temporal.calls == []
     outbox = repository.get_workflow_start_outbox(task_id)

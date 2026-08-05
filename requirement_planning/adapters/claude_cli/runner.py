@@ -11,11 +11,13 @@ from uuid import uuid4
 from requirement_planning.agents import (
     AgentLifecycleEvent,
     AgentRunAttemptEvidence,
+    PlanningAgentCancelledError,
+    PlanningAgentDeadlineExceededError,
     PlanningAgentError,
     PlanningAgentExecutionTimeoutError,
-    PlanningAgentInvalidOutputError,
     PlanningAgentTerminationTimeoutError,
     PlanningAgentUnavailableError,
+    PlanningExecutionBudget,
 )
 
 from .config import ClaudeCliTimeoutPolicy
@@ -219,17 +221,23 @@ def run_claude_cli(
     event_sink: LifecycleEventSink | None = None,
     role_attempt_number: int = 1,
     physical_attempt_start: int = 1,
+    budget: PlanningExecutionBudget | None = None,
 ) -> ClaudeCliRunResult:
     policy = timeout_policy or ClaudeCliTimeoutPolicy(execution_timeout_seconds=float(timeout_seconds))
     attempts: list[AgentRunAttemptEvidence] = []
     last_error: OSError | None = None
 
     for candidate_index, candidate in enumerate(_candidate_commands(command), start=1):
+        whole_job_remaining = None
+        effective_timeout = policy.execution_timeout_seconds
+        if budget is not None:
+            effective_timeout = budget.timeout_for(effective_timeout)
+            whole_job_remaining = budget.remaining_seconds()
         attempt_id = str(uuid4())
         started_at = _utc_now()
         started_monotonic = time.monotonic()
         deadline_at = (
-            datetime.now(UTC) + timedelta(seconds=policy.execution_timeout_seconds)
+            datetime.now(UTC) + timedelta(seconds=effective_timeout)
         ).isoformat()
         events: list[AgentLifecycleEvent] = []
         emit = _event_emitter(
@@ -244,7 +252,7 @@ def run_claude_cli(
                 "requested_executable": candidate[0] if candidate else None,
                 "resolved_executable": _resolved_executable(candidate[0], cwd) if candidate else None,
                 "argv": list(candidate),
-                "configured_timeout_seconds": policy.execution_timeout_seconds,
+                "configured_timeout_seconds": effective_timeout,
                 "attempt_deadline_at": deadline_at,
             },
         )
@@ -273,15 +281,36 @@ def run_claude_cli(
                 },
             )
             output_chunks, workers = _start_pipe_workers(owned, prompt, timestamps, emit)
-            execution_deadline = started_monotonic + policy.execution_timeout_seconds
-            execution_completed = _wait_for_tree_exit(owned, execution_deadline)
+            execution_deadline = started_monotonic + effective_timeout
+            stop_error: PlanningAgentError | None = None
+            while not owned.tree_has_exited():
+                if budget is not None:
+                    try:
+                        budget.raise_if_stopped()
+                    except (PlanningAgentDeadlineExceededError, PlanningAgentCancelledError) as exc:
+                        stop_error = exc
+                        break
+                remaining = execution_deadline - time.monotonic()
+                if remaining <= 0:
+                    stop_error = PlanningAgentExecutionTimeoutError(
+                        f"Claude CLI timed out after {effective_timeout} seconds"
+                    )
+                    break
+                time.sleep(min(_POLL_INTERVAL_SECONDS, remaining))
+            execution_completed = stop_error is None
 
             if not execution_completed:
                 outcome = "timed_out"
-                timeout_phase = "execution"
+                timeout_phase = (
+                    "whole_job_deadline"
+                    if isinstance(stop_error, PlanningAgentDeadlineExceededError)
+                    else "cancelled"
+                    if isinstance(stop_error, PlanningAgentCancelledError)
+                    else "execution"
+                )
                 timestamps.timeout_fired_at = emit(
                     "cli_timeout_fired",
-                    details={"timeout_seconds": policy.execution_timeout_seconds},
+                    details={"timeout_seconds": effective_timeout, "phase": timeout_phase},
                 )
                 timestamps.terminate_started_at = emit("cli_terminate_started")
                 termination_status = owned.request_termination()
@@ -326,8 +355,8 @@ def run_claude_cli(
             stdout = bytes(output_chunks[0]).decode("utf-8", errors="replace")
             stderr = bytes(output_chunks[1]).decode("utf-8", errors="replace")
             if outcome == "timed_out" and cleanup_complete:
-                error = PlanningAgentExecutionTimeoutError(
-                    f"Claude CLI timed out after {policy.execution_timeout_seconds} seconds"
+                error = stop_error or PlanningAgentExecutionTimeoutError(
+                    f"Claude CLI timed out after {effective_timeout} seconds"
                 )
             elif outcome == "termination_timed_out":
                 error = PlanningAgentTerminationTimeoutError(
@@ -337,9 +366,6 @@ def run_claude_cli(
                 outcome = "exited_nonzero"
                 detail = _bounded_summary(stderr or stdout) or f"exit {exit_code}"
                 error = PlanningAgentError(f"Claude CLI failed: {detail.strip()}")
-            elif not stdout.strip():
-                outcome = "empty_output"
-                error = PlanningAgentInvalidOutputError("Claude CLI returned empty output")
         except FileNotFoundError as exc:
             last_error = exc
             outcome = "start_failed"
@@ -374,9 +400,9 @@ def run_claude_cli(
             pid=identifiers.pid if identifiers else None,
             process_group_id=identifiers.process_group_id if identifiers else None,
             job_id=identifiers.job_id if identifiers else None,
-            configured_timeout_seconds=float(policy.execution_timeout_seconds),
+            configured_timeout_seconds=float(effective_timeout),
             attempt_deadline_at=deadline_at,
-            whole_job_remaining_budget_seconds=None,
+            whole_job_remaining_budget_seconds=whole_job_remaining,
             process_start_requested_at=started_at,
             process_started_at=timestamps.process_started_at,
             first_stdout_at=timestamps.first_stdout_at,
@@ -399,7 +425,11 @@ def run_claude_cli(
             stdout_summary=_bounded_summary(stdout),
             stderr_summary=_bounded_summary(stderr),
             lifecycle_events=tuple(events),
-            observation_limitations=_BASE_LIMITATIONS,
+            observation_limitations=(
+                tuple(item for item in _BASE_LIMITATIONS if item != "whole_job_budget_not_available")
+                if budget is not None
+                else _BASE_LIMITATIONS
+            ),
         )
         attempts.append(evidence)
 

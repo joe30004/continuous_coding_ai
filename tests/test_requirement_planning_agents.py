@@ -1,7 +1,11 @@
+import pytest
 
 from requirement_planning.agents import (
     MockAgentRuntime,
+    PlanningAgentCancelledError,
+    PlanningAgentDeadlineExceededError,
     PlanningAgentTimeoutError,
+    PlanningExecutionBudget,
     ReviewPlanOutput,
     plan_requirement_with_runtime,
     plan_requirement_with_runtime_complexity,
@@ -226,6 +230,53 @@ def test_work_item_path_calls_complexity_and_plan_generator_for_small_requiremen
     assert metadata["planning_language"] == "zh-CN"
     assert "requirement_analyzer" not in runtime.calls
     assert "plan_reviewer" not in runtime.calls
+
+
+def test_work_item_path_shares_budget_identity_across_roles():
+    seen_budgets = []
+
+    class CapturingRuntime(MockAgentRuntime):
+        def assess_complexity(self, input):
+            seen_budgets.append(input.budget)
+            return super().assess_complexity(input)
+
+        def propose_plan(self, input):
+            seen_budgets.append(input.budget)
+            return super().propose_plan(input)
+
+    budget = PlanningExecutionBudget(10)
+    runtime = CapturingRuntime(plan=_concrete_plan(complexity=_complexity("S")))
+
+    plan_work_item_with_runtime(_m_requirement(), runtime=runtime, budget=budget)
+
+    assert seen_budgets == [budget, budget]
+
+
+def test_work_item_path_does_not_fallback_after_budget_cancellation():
+    class CancellingRuntime(MockAgentRuntime):
+        def assess_complexity(self, input):
+            self.calls.append("complexity_judge")
+            input.budget.cancel("cancelled by test")
+            return _complexity("S")
+
+    budget = PlanningExecutionBudget(10)
+    runtime = CancellingRuntime()
+
+    with pytest.raises(PlanningAgentCancelledError, match="cancelled by test"):
+        plan_work_item_with_runtime(_m_requirement(), runtime=runtime, budget=budget)
+
+    assert runtime.calls == ["complexity_judge"]
+
+
+def test_work_item_path_does_not_start_roles_after_deadline():
+    budget = PlanningExecutionBudget(10)
+    budget.deadline_monotonic = budget.started_monotonic
+    runtime = MockAgentRuntime()
+
+    with pytest.raises(PlanningAgentDeadlineExceededError):
+        plan_work_item_with_runtime(_m_requirement(), runtime=runtime, budget=budget)
+
+    assert runtime.calls == []
 
 
 def test_work_item_path_preserves_concrete_agent_plan_and_reconciled_complexity():

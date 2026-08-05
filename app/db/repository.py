@@ -48,6 +48,7 @@ from requirement_planning.adapters.claude_cli import ClaudeCliAgentConfig, Claud
 from requirement_planning.agents import (
     AgentRunTrace,
     PlanningAgentRuntime,
+    PlanningExecutionBudget,
     plan_work_item_with_runtime,
 )
 from requirement_planning.agents.conversion import to_json_safe
@@ -2915,9 +2916,20 @@ class TaskRepository:
         return resolve_human_gate_policy_config(self.settings).work_item_planning.human_gate_mode
 
     def _default_work_item_planning_runtime(self) -> PlanningAgentRuntime:
-        limits = resolve_runtime_limits(self.settings)
+        planning = resolve_runtime_limits(self.settings).work_item_planning
         return ClaudeCliAgentRuntime(
-            ClaudeCliAgentConfig(timeout_seconds=limits.agent_backend_timeout_seconds)
+            ClaudeCliAgentConfig(
+                timeout_seconds=int(planning.total_timeout_seconds),
+                complexity_timeout_seconds=planning.complexity_judge_timeout_seconds,
+                plan_generator_timeout_seconds=planning.plan_generator_timeout_seconds,
+                invalid_output_repair_timeout_seconds=(
+                    planning.invalid_output_repair_timeout_seconds
+                ),
+                max_invalid_output_repairs=planning.max_invalid_output_repairs,
+                terminate_grace_seconds=planning.terminate_grace_seconds,
+                kill_grace_seconds=planning.kill_grace_seconds,
+                pipe_drain_grace_seconds=planning.pipe_drain_grace_seconds,
+            )
         )
 
     def ensure_default_project(self) -> ProjectRecord:
@@ -3425,13 +3437,18 @@ class TaskRepository:
         runtime: PlanningAgentRuntime | None = None,
         progress_callback: WorkItemPlanProgressCallback | None = None,
         generation_job_id: str | None = None,
+        budget: PlanningExecutionBudget | None = None,
     ) -> WorkItemPlanDetail:
+        resolved_budget = budget or PlanningExecutionBudget(
+            resolve_runtime_limits(self.settings).work_item_planning.total_timeout_seconds
+        )
         return self._generate_work_item_plan(
             work_item_id,
             created_by=created_by,
             runtime=runtime or self._default_work_item_planning_runtime(),
             progress_callback=progress_callback,
             generation_job_id=generation_job_id,
+            budget=resolved_budget,
         )
 
     def generate_rule_only_work_item_plan(
@@ -3556,7 +3573,7 @@ class TaskRepository:
                 """
                 SELECT * FROM work_item_plan_generation_attempts
                 WHERE work_item_id = ?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT 1
                 """,
                 (work_item_id,),
@@ -3572,6 +3589,7 @@ class TaskRepository:
         job_id: str | None,
         created_by: str | None,
         now: str,
+        budget: PlanningExecutionBudget | None = None,
     ) -> None:
         connection.execute(
             """
@@ -3594,6 +3612,11 @@ class TaskRepository:
                     {
                         "previous_status": work_item.status,
                         "previous_plan_id": work_item.current_plan_id,
+                        "generation_job_id": job_id,
+                        "total_timeout_seconds": (
+                            budget.total_timeout_seconds if budget is not None else None
+                        ),
+                        "deadline_at": budget.deadline_at_iso if budget is not None else None,
                     }
                 ),
                 now,
@@ -3608,15 +3631,23 @@ class TaskRepository:
         attempt_id: str,
         plan_id: str,
         now: str,
-    ) -> None:
-        connection.execute(
+    ) -> bool:
+        cursor = connection.execute(
             """
             UPDATE work_item_plan_generation_attempts
             SET status = ?, completed_at = ?, plan_id = ?, error_json = NULL, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status = ?
             """,
-            (WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED, now, plan_id, now, attempt_id),
+            (
+                WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
+                now,
+                plan_id,
+                now,
+                attempt_id,
+                WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING,
+            ),
         )
+        return cursor.rowcount == 1
 
     def _mark_work_item_plan_generation_attempt_failed_in_connection(
         self,
@@ -3625,12 +3656,12 @@ class TaskRepository:
         attempt_id: str,
         error: dict[str, Any],
         now: str,
-    ) -> None:
-        connection.execute(
+    ) -> bool:
+        cursor = connection.execute(
             """
             UPDATE work_item_plan_generation_attempts
             SET status = ?, completed_at = ?, error_json = ?, updated_at = ?
-            WHERE id = ?
+            WHERE id = ? AND status = ?
             """,
             (
                 WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
@@ -3638,8 +3669,10 @@ class TaskRepository:
                 _json_dumps_any(_bound_json(error)),
                 now,
                 attempt_id,
+                WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING,
             ),
         )
+        return cursor.rowcount == 1
 
     def _prepare_work_item_plan_generation(
         self,
@@ -3648,6 +3681,7 @@ class TaskRepository:
         created_by: str | None,
         generation_job_id: str | None,
         emit_progress: Callable[..., None],
+        budget: PlanningExecutionBudget | None = None,
     ) -> WorkItemPlanGenerationPreparation:
         def operation() -> WorkItemPlanGenerationPreparation:
             now = current_timestamp()
@@ -3661,7 +3695,15 @@ class TaskRepository:
                 if work_item_row is None:
                     raise WorkItemNotFoundError(f"Work item not found: {work_item_id}")
                 work_item = _work_item_from_row(work_item_row)
-                if work_item.status == WORK_ITEM_STATUS_PLANNING:
+                running_attempt = connection.execute(
+                    """
+                    SELECT id FROM work_item_plan_generation_attempts
+                    WHERE work_item_id = ? AND status = ?
+                    LIMIT 1
+                    """,
+                    (work_item_id, WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING),
+                ).fetchone()
+                if running_attempt is not None or work_item.status == WORK_ITEM_STATUS_PLANNING:
                     raise WorkItemPlanConflictError("Work item plan generation is already in progress")
                 self._create_work_item_plan_generation_attempt_in_connection(
                     connection,
@@ -3670,6 +3712,7 @@ class TaskRepository:
                     job_id=generation_job_id,
                     created_by=created_by,
                     now=now,
+                    budget=budget,
                 )
                 connection.execute(
                     "UPDATE work_items SET status = ?, updated_at = ? WHERE id = ?",
@@ -3712,31 +3755,165 @@ class TaskRepository:
             now = current_timestamp()
             with open_connection(self.sqlite_path) as connection:
                 connection.execute("BEGIN IMMEDIATE")
-                self._mark_work_item_plan_generation_attempt_failed_in_connection(
+                finalized = self._mark_work_item_plan_generation_attempt_failed_in_connection(
                     connection,
                     attempt_id=preparation.attempt_id,
                     error=error,
                     now=now,
                 )
-                connection.execute(
-                    """
-                    UPDATE work_items
-                    SET status = ?, current_plan_id = ?, updated_at = ?
-                    WHERE id = ? AND status = ?
-                    """,
-                    (
-                        preparation.previous_status,
-                        preparation.previous_plan_id,
-                        now,
-                        preparation.work_item.id,
-                        WORK_ITEM_STATUS_PLANNING,
-                    ),
+                if not finalized:
+                    return
+                self._restore_work_item_after_generation_failure_in_connection(
+                    connection,
+                    work_item_id=preparation.work_item.id,
+                    metadata={
+                        "previous_status": preparation.previous_status,
+                        "previous_plan_id": preparation.previous_plan_id,
+                    },
+                    now=now,
                 )
 
         try:
             retry_sqlite_busy(operation)
         except Exception:
             return
+
+    def abort_work_item_plan_generation(
+        self,
+        generation_job_id: str,
+        *,
+        code: str,
+        stage: str,
+        reason: str,
+    ) -> bool:
+        """Idempotently fail the running attempt owned by a service job."""
+
+        def operation() -> bool:
+            now = current_timestamp()
+            with open_connection(self.sqlite_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute(
+                    """
+                    SELECT * FROM work_item_plan_generation_attempts
+                    WHERE job_id = ? AND status = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (generation_job_id, WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING),
+                ).fetchone()
+                if row is None:
+                    return False
+                metadata = _decode_json(row["metadata_json"])
+                finalized = self._mark_work_item_plan_generation_attempt_failed_in_connection(
+                    connection,
+                    attempt_id=str(row["id"]),
+                    error={
+                        "code": code,
+                        "stage": stage,
+                        "reason": reason,
+                        "message": reason,
+                        "exception_type": "PlanGenerationAborted",
+                        "retryable": code in {"total_deadline_exceeded", "service_cancelled"},
+                    },
+                    now=now,
+                )
+                if not finalized:
+                    return False
+                self._restore_work_item_after_generation_failure_in_connection(
+                    connection,
+                    work_item_id=str(row["work_item_id"]),
+                    metadata=metadata,
+                    now=now,
+                )
+                return True
+
+        return retry_sqlite_busy(operation)
+
+    def recover_stale_work_item_plan_generation_attempts(self) -> dict[str, int]:
+        """Fail attempts left running by an earlier API process."""
+
+        def operation() -> dict[str, int]:
+            recovered = 0
+            restored = 0
+            skipped_restore = 0
+            now = current_timestamp()
+            with open_connection(self.sqlite_path) as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                rows = connection.execute(
+                    """
+                    SELECT * FROM work_item_plan_generation_attempts
+                    WHERE status = ?
+                    ORDER BY created_at, id
+                    """,
+                    (WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING,),
+                ).fetchall()
+                for row in rows:
+                    finalized = self._mark_work_item_plan_generation_attempt_failed_in_connection(
+                        connection,
+                        attempt_id=str(row["id"]),
+                        error={
+                            "code": "startup_recovery",
+                            "stage": "startup",
+                            "reason": "Plan generation was interrupted by process restart",
+                            "message": "Plan generation was interrupted by process restart",
+                            "exception_type": "PlanGenerationInterrupted",
+                            "retryable": True,
+                        },
+                        now=now,
+                    )
+                    if not finalized:
+                        continue
+                    recovered += 1
+                    metadata = _decode_json(row["metadata_json"])
+                    if self._restore_work_item_after_generation_failure_in_connection(
+                        connection,
+                        work_item_id=str(row["work_item_id"]),
+                        metadata=metadata,
+                        now=now,
+                    ):
+                        restored += 1
+                    else:
+                        skipped_restore += 1
+            return {
+                "recovered": recovered,
+                "restored": restored,
+                "skipped_restore": skipped_restore,
+            }
+
+        return retry_sqlite_busy(operation)
+
+    def _restore_work_item_after_generation_failure_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        work_item_id: str,
+        metadata: dict[str, Any] | None,
+        now: str,
+    ) -> bool:
+        if not isinstance(metadata, dict):
+            return False
+        previous_status = metadata.get("previous_status")
+        previous_plan_id = metadata.get("previous_plan_id")
+        if not isinstance(previous_status, str) or not (
+            previous_plan_id is None or isinstance(previous_plan_id, str)
+        ):
+            return False
+        cursor = connection.execute(
+            """
+            UPDATE work_items
+            SET status = ?, current_plan_id = ?, updated_at = ?
+            WHERE id = ? AND status = ? AND current_plan_id IS ?
+            """,
+            (
+                previous_status,
+                previous_plan_id,
+                now,
+                work_item_id,
+                WORK_ITEM_STATUS_PLANNING,
+                previous_plan_id,
+            ),
+        )
+        return cursor.rowcount == 1
 
     def _persist_generated_work_item_plan(
         self,
@@ -3793,20 +3970,34 @@ class TaskRepository:
                     plan_id=plan_id,
                     now=now,
                 )
-                connection.execute(
+                work_item_cursor = connection.execute(
                     """
                     UPDATE work_items
                     SET current_plan_id = ?, status = ?, updated_at = ?
-                    WHERE id = ?
+                    WHERE id = ? AND status = ?
                     """,
-                    (plan_id, WORK_ITEM_STATUS_AWAITING_APPROVAL, now, preparation.work_item.id),
+                    (
+                        plan_id,
+                        WORK_ITEM_STATUS_AWAITING_APPROVAL,
+                        now,
+                        preparation.work_item.id,
+                        WORK_ITEM_STATUS_PLANNING,
+                    ),
                 )
-                self._mark_work_item_plan_generation_attempt_succeeded_in_connection(
+                if work_item_cursor.rowcount != 1:
+                    raise WorkItemPlanConflictError(
+                        "Work item planning state changed before Plan persistence"
+                    )
+                finalized = self._mark_work_item_plan_generation_attempt_succeeded_in_connection(
                     connection,
                     attempt_id=preparation.attempt_id,
                     plan_id=plan_id,
                     now=now,
                 )
+                if not finalized:
+                    raise WorkItemPlanConflictError(
+                        "Plan generation attempt was already finalized"
+                    )
                 detail = self._get_work_item_plan_detail_in_connection(
                     connection,
                     preparation.work_item.id,
@@ -3826,6 +4017,7 @@ class TaskRepository:
         runtime: PlanningAgentRuntime | None,
         progress_callback: WorkItemPlanProgressCallback | None,
         generation_job_id: str | None = None,
+        budget: PlanningExecutionBudget | None = None,
     ) -> WorkItemPlanDetail:
         def emit_progress(event_type: str, **data: Any) -> None:
             if progress_callback is None:
@@ -3843,6 +4035,7 @@ class TaskRepository:
                 created_by=created_by,
                 generation_job_id=generation_job_id,
                 emit_progress=emit_progress,
+                budget=budget,
             )
             work_item = preparation.work_item
             emit_progress("work_item_loaded", work_item_id=work_item.id, status=work_item.status)
@@ -3874,10 +4067,13 @@ class TaskRepository:
                     planning_context,
                     runtime=runtime,
                     progress_callback=progress_callback,
+                    budget=budget,
                 )
                 final_plan = result.final_plan
                 traces = result.traces or []
             stage = "validation"
+            if budget is not None:
+                budget.raise_if_stopped()
             planning_language = resolve_planning_language(requirement.metadata, planning_context.metadata)
             human_gate_mode = self._planning_human_gate_mode()
             draft_for_gates = replace(final_plan, validation=None)
@@ -3887,15 +4083,18 @@ class TaskRepository:
                 materialization_requested=human_gate_mode == "always_require",
                 language=planning_language,
             )
+            validation_target = final_plan if human_gate_mode == "always_skip" else draft_for_gates
             final_plan = replace(final_plan, human_gates=draft_for_gates.human_gates)
             emit_progress("validation_started")
-            validation = validate_plan(final_plan)
+            validation = validate_plan(validation_target)
             if not validation.ok:
                 errors = "; ".join(issue.message for issue in validation.errors)
                 raise ValueError(errors or "Generated plan failed validation")
             _validate_work_item_plan_steps(final_plan.decomposition.steps)
             emit_progress("validation_completed", validation_status="ok")
             stage = "persistence"
+            if budget is not None:
+                budget.raise_if_stopped()
             emit_progress("persistence_started")
             detail, version = self._persist_generated_work_item_plan(
                 preparation,

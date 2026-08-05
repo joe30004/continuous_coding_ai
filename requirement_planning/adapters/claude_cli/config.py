@@ -41,6 +41,10 @@ class ClaudeCliAgentConfig:
     terminate_grace_seconds: float = 5.0
     kill_grace_seconds: float = 5.0
     pipe_drain_grace_seconds: float = 3.0
+    complexity_timeout_seconds: float | None = None
+    plan_generator_timeout_seconds: float | None = None
+    invalid_output_repair_timeout_seconds: float | None = None
+    max_invalid_output_repairs: int | None = None
 
     def __post_init__(self) -> None:
         ClaudeCliTimeoutPolicy(
@@ -49,3 +53,27 @@ class ClaudeCliAgentConfig:
             kill_grace_seconds=self.kill_grace_seconds,
             pipe_drain_grace_seconds=self.pipe_drain_grace_seconds,
         )
+        for name in (
+            "complexity_timeout_seconds",
+            "plan_generator_timeout_seconds",
+            "invalid_output_repair_timeout_seconds",
+        ):
+            value = getattr(self, name)
+            if value is not None and (not math.isfinite(value) or value <= 0):
+                raise ValueError(f"{name} must be finite and greater than zero")
+        if self.max_invalid_output_repairs is not None and not 0 <= self.max_invalid_output_repairs <= 10:
+            raise ValueError("max_invalid_output_repairs must be between zero and ten")
+
+    def timeout_for_role(self, role: str) -> float:
+        if role == "complexity_judge" and self.complexity_timeout_seconds is not None:
+            return self.complexity_timeout_seconds
+        if role == "plan_generator" and self.plan_generator_timeout_seconds is not None:
+            return self.plan_generator_timeout_seconds
+        return float(self.timeout_seconds)
+
+    def repair_timeout(self) -> float:
+        value = self.invalid_output_repair_timeout_seconds
+        return float(self.timeout_seconds if value is None else value)
+
+    def invalid_output_repairs(self) -> int:
+        return self.max_retries if self.max_invalid_output_repairs is None else self.max_invalid_output_repairs

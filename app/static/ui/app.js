@@ -3761,6 +3761,7 @@
       const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
       const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
       const autoExecution = limits.task_execution?.auto_execution || {};
+      const planning = limits.work_item_planning || {};
       return `
         <div class="message ok">Runtime limits 配置有效</div>
         <p class="muted">
@@ -3770,6 +3771,13 @@
           Running Tasks/WorkItem: ${escapeHtml(concurrency.max_running_tasks_per_work_item || '-')} ·
           Code Tasks/project: ${escapeHtml(concurrency.max_code_tasks_per_project || '-')} ·
           Docs/tests Tasks/project: ${escapeHtml(concurrency.max_doc_test_tasks_per_project || '-')}
+        </p>
+        <p class="muted">
+          WorkItem planning total: ${escapeHtml(planning.total_timeout_seconds ?? '-')}s ·
+          Complexity: ${escapeHtml(planning.complexity_judge_timeout_seconds ?? '-')}s ·
+          Generator: ${escapeHtml(planning.plan_generator_timeout_seconds ?? '-')}s ·
+          Repair: ${escapeHtml(planning.invalid_output_repair_timeout_seconds ?? '-')}s ·
+          Max repairs: ${escapeHtml(planning.max_invalid_output_repairs ?? '-')}
         </p>
         <p class="muted">
           任务自动执行：${autoExecution.enabled === false ? '关闭' : '开启'} ·
@@ -3789,12 +3797,21 @@
       const legacyConcurrency = limits.code_task_isolation?.concurrency || {};
       const concurrency = limits.task_execution?.concurrency || legacyConcurrency || {};
       const autoExecution = limits.task_execution?.auto_execution || {};
+      const planning = limits.work_item_planning || {};
       document.querySelector('#runtime-limit-agent-backend-timeout').value = limits.agent_backend_timeout_seconds || '';
       document.querySelector('#runtime-limit-task-graph-timeout').value = limits.task_graph_activity_timeout_seconds || '';
       document.querySelector('#runtime-limit-max-running-tasks-per-project').value = concurrency.max_running_tasks_per_project || 3;
       document.querySelector('#runtime-limit-max-running-tasks-per-work-item').value = concurrency.max_running_tasks_per_work_item || 2;
       document.querySelector('#runtime-limit-max-code-tasks-per-project').value = concurrency.max_code_tasks_per_project || 1;
       document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value = concurrency.max_doc_test_tasks_per_project || 2;
+      document.querySelector('#runtime-limit-work-item-planning-total-timeout').value = planning.total_timeout_seconds ?? 240;
+      document.querySelector('#runtime-limit-work-item-planning-complexity-timeout').value = planning.complexity_judge_timeout_seconds ?? 45;
+      document.querySelector('#runtime-limit-work-item-planning-generator-timeout').value = planning.plan_generator_timeout_seconds ?? 150;
+      document.querySelector('#runtime-limit-work-item-planning-repair-timeout').value = planning.invalid_output_repair_timeout_seconds ?? 45;
+      document.querySelector('#runtime-limit-work-item-planning-terminate-grace').value = planning.terminate_grace_seconds ?? 5;
+      document.querySelector('#runtime-limit-work-item-planning-kill-grace').value = planning.kill_grace_seconds ?? 5;
+      document.querySelector('#runtime-limit-work-item-planning-pipe-drain-grace').value = planning.pipe_drain_grace_seconds ?? 3;
+      document.querySelector('#runtime-limit-work-item-planning-max-repairs').value = planning.max_invalid_output_repairs ?? 1;
       document.querySelector('#runtime-limit-auto-execution-enabled').checked = autoExecution.enabled !== false;
       document.querySelector('#runtime-limit-auto-execution-scope').value = autoExecution.scope || 'materialized_work_items';
       document.querySelector('#runtime-limits-result').innerHTML = runtimeLimitsResultHtml(data);
@@ -3815,6 +3832,15 @@
       const maxDocTestTasks = Number(document.querySelector('#runtime-limit-max-doc-test-tasks-per-project').value);
       const autoExecutionEnabled = document.querySelector('#runtime-limit-auto-execution-enabled').checked;
       const autoExecutionScope = document.querySelector('#runtime-limit-auto-execution-scope').value || 'materialized_work_items';
+      const planningTotalTimeout = Number(document.querySelector('#runtime-limit-work-item-planning-total-timeout').value);
+      const planningComplexityTimeout = Number(document.querySelector('#runtime-limit-work-item-planning-complexity-timeout').value);
+      const planningGeneratorTimeout = Number(document.querySelector('#runtime-limit-work-item-planning-generator-timeout').value);
+      const planningRepairTimeout = Number(document.querySelector('#runtime-limit-work-item-planning-repair-timeout').value);
+      const planningTerminateGrace = Number(document.querySelector('#runtime-limit-work-item-planning-terminate-grace').value);
+      const planningKillGrace = Number(document.querySelector('#runtime-limit-work-item-planning-kill-grace').value);
+      const planningPipeDrainGrace = Number(document.querySelector('#runtime-limit-work-item-planning-pipe-drain-grace').value);
+      const planningMaxRepairs = Number(document.querySelector('#runtime-limit-work-item-planning-max-repairs').value);
+      const currentPlanning = state.runtimeLimits?.limits?.work_item_planning || {};
       const currentTaskExecution = state.runtimeLimits?.limits?.task_execution || {};
       const currentTaskExecutionConcurrency = currentTaskExecution.concurrency || {};
       const currentIsolation = state.runtimeLimits?.limits?.code_task_isolation || {};
@@ -3824,6 +3850,17 @@
         body: JSON.stringify({
           agent_backend_timeout_seconds: agentBackendTimeout,
           task_graph_activity_timeout_seconds: taskGraphTimeout,
+          work_item_planning: {
+            ...currentPlanning,
+            total_timeout_seconds: planningTotalTimeout,
+            complexity_judge_timeout_seconds: planningComplexityTimeout,
+            plan_generator_timeout_seconds: planningGeneratorTimeout,
+            invalid_output_repair_timeout_seconds: planningRepairTimeout,
+            terminate_grace_seconds: planningTerminateGrace,
+            kill_grace_seconds: planningKillGrace,
+            pipe_drain_grace_seconds: planningPipeDrainGrace,
+            max_invalid_output_repairs: planningMaxRepairs,
+          },
           task_execution: {
             ...currentTaskExecution,
             concurrency: {

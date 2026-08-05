@@ -9,7 +9,7 @@ from requirement_planning.adapters.claude_cli.output_parser import parse_claude_
 from requirement_planning.adapters.claude_cli.runner import run_claude_cli
 from requirement_planning.agents import (
     PlanningAgentError,
-    PlanningAgentInvalidOutputError,
+    PlanningAgentParseError,
     PlanningAgentUnavailableError,
 )
 from requirement_planning.agents.prompts import (
@@ -218,10 +218,17 @@ def test_nonzero_empty_and_malformed_json_errors(tmp_path):
 
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
-    with pytest.raises(PlanningAgentInvalidOutputError):
-        run_claude_cli(_fake_cli_command(empty_dir, [(0, "", "")]), "PROMPT", empty_dir, 1)
+    result = run_claude_cli(
+        _fake_cli_command(empty_dir, [(0, "", "")]),
+        "PROMPT",
+        empty_dir,
+        1,
+    )
+    assert result.stdout == ""
+    with pytest.raises(PlanningAgentParseError):
+        parse_claude_cli_output(result.stdout, PLAN_DRAFT_SCHEMA)
 
-    with pytest.raises(PlanningAgentInvalidOutputError):
+    with pytest.raises(PlanningAgentParseError):
         parse_claude_cli_output("not json", PLAN_DRAFT_SCHEMA)
 
 

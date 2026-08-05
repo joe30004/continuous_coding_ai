@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
+
+from requirement_planning.agents import PlanningExecutionBudget
 
 PLAN_GENERATION_STATUS_QUEUED = "queued"
 PLAN_GENERATION_STATUS_RUNNING = "running"
@@ -19,6 +22,7 @@ PLAN_GENERATION_TERMINAL_STATUSES = {
 
 ProgressCallback = Callable[[str, dict[str, Any]], None]
 StreamUrlFactory = Callable[[str], str]
+DurableFinalizer = Callable[[str, str, str, str], object]
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,7 @@ class PlanGenerationJobContext:
     job_id: str
     project_id: str
     work_item_id: str
+    budget: PlanningExecutionBudget
 
 
 PlanGenerationRunner = Callable[[ProgressCallback, PlanGenerationJobContext], dict[str, Any]]
@@ -55,11 +60,17 @@ class PlanGenerationJob:
     project_id: str
     work_item_id: str
     stream_url: str
+    budget: PlanningExecutionBudget
+    cleanup_allowance_seconds: float
+    durable_finalizer: DurableFinalizer | None = None
     status: str = PLAN_GENERATION_STATUS_QUEUED
+    stage: str = "queued"
     events: list[PlanGenerationEvent] = field(default_factory=list)
     subscribers: set[asyncio.Queue[PlanGenerationEvent]] = field(default_factory=set)
     result: dict[str, Any] | None = None
     error: str | None = None
+    task: asyncio.Task[None] | None = None
+    worker_task: asyncio.Task[dict[str, Any]] | None = None
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
     next_event_id: int = 1
@@ -90,6 +101,9 @@ class WorkItemPlanGenerationService:
         work_item_id: str,
         stream_url_factory: StreamUrlFactory,
         runner: PlanGenerationRunner,
+        total_timeout_seconds: float = 240,
+        cleanup_allowance_seconds: float = 13,
+        durable_finalizer: DurableFinalizer | None = None,
     ) -> PlanGenerationJob:
         self._cleanup_terminal_jobs()
         active_key = (project_id, work_item_id)
@@ -105,11 +119,14 @@ class WorkItemPlanGenerationService:
             project_id=project_id,
             work_item_id=work_item_id,
             stream_url=stream_url_factory(job_id),
+            budget=PlanningExecutionBudget(total_timeout_seconds),
+            cleanup_allowance_seconds=max(0.0, float(cleanup_allowance_seconds)),
+            durable_finalizer=durable_finalizer,
         )
         self._jobs[job.id] = job
         self._active_by_work_item[active_key] = job.id
         loop = asyncio.get_running_loop()
-        asyncio.create_task(self._run_job(job.id, runner, loop))
+        job.task = asyncio.create_task(self._run_job(job.id, runner, loop))
         return job
 
     def get_job(self, job_id: str) -> PlanGenerationJob | None:
@@ -174,7 +191,12 @@ class WorkItemPlanGenerationService:
         job = self._jobs.get(job_id)
         if job is None:
             return
-        self._emit(job, "job_started", "Plan 生成任务已提交。", {"status": PLAN_GENERATION_STATUS_RUNNING})
+        self._emit(
+            job,
+            "job_started",
+            "Plan 生成任务已提交。",
+            {**self._budget_data(job), "stage": "running"},
+        )
         heartbeat_task = asyncio.create_task(self._heartbeat(job_id))
 
         def progress_callback(event_type: str, data: dict[str, Any]) -> None:
@@ -185,31 +207,121 @@ class WorkItemPlanGenerationService:
             job_id=job.id,
             project_id=job.project_id,
             work_item_id=job.work_item_id,
+            budget=job.budget,
+        )
+        job.worker_task = asyncio.create_task(
+            asyncio.to_thread(runner, progress_callback, context)
         )
         try:
-            result = await asyncio.to_thread(runner, progress_callback, context)
-        except Exception as exc:
-            job.error = str(exc)
-            self._emit(
-                job,
-                "job_failed",
-                "Plan 生成失败。",
-                {"status": PLAN_GENERATION_STATUS_FAILED, "error": str(exc)},
+            done, _pending = await asyncio.wait(
+                {job.worker_task},
+                timeout=job.budget.remaining_seconds(),
             )
-        else:
-            job.result = result
-            plan_id = (result.get("plan") or {}).get("id")
-            self._emit(
+            if not done:
+                await self._stop_job(
+                    job,
+                    code="total_deadline_exceeded",
+                    stage=job.stage,
+                    reason="Plan generation exceeded its total execution deadline",
+                )
+                return
+            try:
+                result = job.worker_task.result()
+            except Exception as exc:
+                reason = str(exc) or type(exc).__name__
+                await self._run_finalizer(
+                    job,
+                    code="generation_failed",
+                    stage=job.stage,
+                    reason=reason,
+                )
+                self._finish_failed(
+                    job,
+                    code="generation_failed",
+                    stage=job.stage,
+                    reason=reason,
+                )
+            else:
+                self._finish_succeeded(job, result)
+        except asyncio.CancelledError:
+            await self._stop_job(
                 job,
-                "plan_completed",
-                "Plan 已生成。",
-                {"status": PLAN_GENERATION_STATUS_SUCCEEDED, "plan_id": plan_id, "detail": result},
+                code="service_cancelled",
+                stage=job.stage,
+                reason="Plan generation service task was cancelled",
             )
+            raise
         finally:
             heartbeat_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await heartbeat_task
             active_key = (job.project_id, job.work_item_id)
             if self._active_by_work_item.get(active_key) == job.id:
                 self._active_by_work_item.pop(active_key, None)
+
+    async def _stop_job(
+        self,
+        job: PlanGenerationJob,
+        *,
+        code: str,
+        stage: str,
+        reason: str,
+    ) -> None:
+        job.budget.cancel(reason)
+        worker_task = job.worker_task
+        if worker_task is not None and not worker_task.done():
+            done, _pending = await asyncio.wait(
+                {worker_task},
+                timeout=job.cleanup_allowance_seconds,
+            )
+            if done:
+                try:
+                    result = worker_task.result()
+                except Exception:
+                    pass
+                else:
+                    self._finish_succeeded(job, result)
+                    return
+            else:
+                worker_task.add_done_callback(self._consume_worker_result)
+        finalized = await self._run_finalizer(job, code=code, stage=stage, reason=reason)
+        if finalized is False and worker_task is not None and worker_task.done():
+            try:
+                result = worker_task.result()
+            except Exception:
+                pass
+            else:
+                self._finish_succeeded(job, result)
+                return
+        self._finish_failed(job, code=code, stage=stage, reason=reason)
+
+    async def _run_finalizer(
+        self,
+        job: PlanGenerationJob,
+        *,
+        code: str,
+        stage: str,
+        reason: str,
+    ) -> bool | None:
+        if job.durable_finalizer is None:
+            return None
+        try:
+            return bool(
+                await asyncio.to_thread(
+                    job.durable_finalizer,
+                    job.id,
+                    code,
+                    stage,
+                    reason,
+                )
+            )
+        except Exception:
+            return None
+
+    @staticmethod
+    def _consume_worker_result(task: asyncio.Task[dict[str, Any]]) -> None:
+        with suppress(Exception, asyncio.CancelledError):
+            task.result()
 
     async def _heartbeat(self, job_id: str) -> None:
         try:
@@ -218,12 +330,12 @@ class WorkItemPlanGenerationService:
                 job = self._jobs.get(job_id)
                 if job is None or job.is_terminal:
                     return
-                elapsed = max(0, int((datetime.now(UTC) - job.created_at).total_seconds()))
+                elapsed = max(0, int(job.budget.elapsed_seconds()))
                 self._emit(
                     job,
                     "heartbeat",
                     f"Plan 仍在生成中，已等待 {elapsed} 秒。",
-                    {"status": job.status, "elapsed_seconds": elapsed},
+                    self._budget_data(job),
                 )
         except asyncio.CancelledError:
             return
@@ -238,7 +350,61 @@ class WorkItemPlanGenerationService:
         job = self._jobs.get(job_id)
         if job is None or job.is_terminal:
             return
-        self._emit(job, event_type, message, data)
+        job.stage = event_type
+        payload = {**data, **self._budget_data(job)}
+        self._emit(job, event_type, message, payload)
+
+    def _finish_succeeded(self, job: PlanGenerationJob, result: dict[str, Any]) -> bool:
+        if job.is_terminal:
+            return False
+        job.result = result
+        plan_id = (result.get("plan") or {}).get("id")
+        self._emit(
+            job,
+            "plan_completed",
+            "Plan 已生成。",
+            {
+                **self._budget_data(job),
+                "stage": "completed",
+                "plan_id": plan_id,
+                "detail": result,
+            },
+        )
+        return True
+
+    def _finish_failed(
+        self,
+        job: PlanGenerationJob,
+        *,
+        code: str,
+        stage: str,
+        reason: str,
+    ) -> bool:
+        if job.is_terminal:
+            return False
+        job.error = reason
+        self._emit(
+            job,
+            "job_failed",
+            "Plan 生成失败。",
+            {
+                **self._budget_data(job),
+                "code": code,
+                "stage": stage,
+                "error": reason,
+            },
+        )
+        return True
+
+    @staticmethod
+    def _budget_data(job: PlanGenerationJob) -> dict[str, Any]:
+        return {
+            "status": job.status,
+            "stage": job.stage,
+            "elapsed_seconds": round(job.budget.elapsed_seconds(), 3),
+            "remaining_seconds": round(job.budget.remaining_seconds(), 3),
+            "deadline_at": job.budget.deadline_at_iso,
+        }
 
     def _emit(
         self,
@@ -247,15 +413,21 @@ class WorkItemPlanGenerationService:
         message: str,
         data: dict[str, Any],
     ) -> None:
+        if job.is_terminal:
+            return
         if event_type == "job_started":
             job.status = PLAN_GENERATION_STATUS_RUNNING
+            job.stage = "running"
         elif event_type == "plan_completed":
             job.status = PLAN_GENERATION_STATUS_SUCCEEDED
+            job.stage = "completed"
         elif event_type == "job_failed":
             job.status = PLAN_GENERATION_STATUS_FAILED
+            job.stage = str(data.get("stage") or job.stage)
         job.updated_at = datetime.now(UTC)
         payload = dict(data)
-        payload.setdefault("status", job.status)
+        payload["status"] = job.status
+        payload.setdefault("stage", job.stage)
         event = PlanGenerationEvent(
             id=job.next_event_id,
             type=event_type,

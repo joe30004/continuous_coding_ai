@@ -18,7 +18,10 @@ def create_app() -> FastAPI:
     try:
         init_db(settings.sqlite_path)
         log_event(logger, "api.database.initialized", sqlite_path=settings.sqlite_path)
-        TaskRepository(settings.sqlite_path).ensure_builtin_workflow_definitions()
+        repository = TaskRepository(settings.sqlite_path, settings=settings)
+        recovery = repository.recover_stale_work_item_plan_generation_attempts()
+        log_event(logger, "api.work_item_plan_generation.recovered", **recovery)
+        repository.ensure_builtin_workflow_definitions()
         log_event(logger, "api.workflow_definitions.initialized")
     except Exception:
         log_exception(logger, "api.startup.failed")

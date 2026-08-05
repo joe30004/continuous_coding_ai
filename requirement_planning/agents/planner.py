@@ -28,6 +28,8 @@ from .runtime import (
     AgentRunTrace,
     AnalyzeRequirementInput,
     AssessComplexityInput,
+    PlanningAgentCancelledError,
+    PlanningAgentDeadlineExceededError,
     PlanningAgentError,
     PlanningAgentInvalidOutputError,
     PlanningAgentParseError,
@@ -35,6 +37,7 @@ from .runtime import (
     PlanningAgentSchemaValidationError,
     PlanningAgentTimeoutError,
     PlanningAgentUnavailableError,
+    PlanningExecutionBudget,
     ProposePlanInput,
     ReviewPlanInput,
     ReviewPlanOutput,
@@ -52,6 +55,16 @@ class AgentPlanningResult:
 
 
 PlanningProgressCallback = Callable[[str, dict[str, object]], None]
+
+
+def _budget_progress(budget: PlanningExecutionBudget | None) -> dict[str, object]:
+    if budget is None:
+        return {}
+    return {
+        "elapsed_seconds": budget.elapsed_seconds(),
+        "remaining_seconds": budget.remaining_seconds(),
+        "deadline_at": budget.deadline_at_iso,
+    }
 
 
 def _emit_progress(
@@ -327,9 +340,12 @@ def plan_work_item_with_runtime(
     policy: PlanningPolicy | None = None,
     runtime: PlanningAgentRuntime | None = None,
     progress_callback: PlanningProgressCallback | None = None,
+    budget: PlanningExecutionBudget | None = None,
 ) -> AgentPlanningResult:
     resolved_policy = policy or default_planning_policy()
     resolved_context = context or PlanningContext()
+    if budget is not None:
+        budget.raise_if_stopped()
 
     normalized = normalize_requirement(input)
     language = resolve_planning_language(normalized.metadata, resolved_context.metadata)
@@ -351,10 +367,23 @@ def plan_work_item_with_runtime(
         return AgentPlanningResult(final_plan=final_plan, used_agent=False, traces=[])
 
     try:
-        _emit_progress(progress_callback, "complexity_started")
-        agent_complexity = runtime.assess_complexity(
-            AssessComplexityInput(normalized, resolved_context, resolved_policy, analysis, rule_complexity)
+        _emit_progress(
+            progress_callback, "complexity_started", **_budget_progress(budget)
         )
+        if budget is not None:
+            budget.raise_if_stopped()
+        agent_complexity = runtime.assess_complexity(
+            AssessComplexityInput(
+                normalized,
+                resolved_context,
+                resolved_policy,
+                analysis,
+                rule_complexity,
+                budget,
+            )
+        )
+        if budget is not None:
+            budget.raise_if_stopped()
         complexity = reconcile_complexity(rule_complexity, agent_complexity, resolved_policy)
         _emit_progress(
             progress_callback,
@@ -364,6 +393,8 @@ def plan_work_item_with_runtime(
             final_complexity_size=complexity.size,
             final_complexity_score=complexity.score,
         )
+    except (PlanningAgentDeadlineExceededError, PlanningAgentCancelledError):
+        raise
     except (PlanningAgentError, ValueError, TypeError, KeyError) as exc:
         _emit_progress(
             progress_callback,
@@ -395,10 +426,24 @@ def plan_work_item_with_runtime(
         resolved_policy,
     )
     try:
-        _emit_progress(progress_callback, "plan_generation_started")
-        draft = runtime.propose_plan(
-            ProposePlanInput(normalized, resolved_context, resolved_policy, analysis, complexity, rule_predictions)
+        _emit_progress(
+            progress_callback, "plan_generation_started", **_budget_progress(budget)
         )
+        if budget is not None:
+            budget.raise_if_stopped()
+        draft = runtime.propose_plan(
+            ProposePlanInput(
+                normalized,
+                resolved_context,
+                resolved_policy,
+                analysis,
+                complexity,
+                rule_predictions,
+                budget,
+            )
+        )
+        if budget is not None:
+            budget.raise_if_stopped()
         _emit_progress(progress_callback, "plan_generation_completed")
         existing_agent = draft.agent
         merged_predictions = merge_prediction_bundles(rule_predictions, draft.prediction_hints, resolved_policy)
@@ -418,7 +463,13 @@ def plan_work_item_with_runtime(
         )
         draft = apply_prediction_hints_to_plan(draft, merged_predictions)
         draft = apply_human_gate_policy(draft, resolved_policy, language=language)
+        if budget is not None:
+            budget.raise_if_stopped()
         final_plan = normalize_plan(draft, resolved_policy, language=language)
+        if budget is not None:
+            budget.raise_if_stopped()
+    except (PlanningAgentDeadlineExceededError, PlanningAgentCancelledError):
+        raise
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
         _emit_progress(
             progress_callback,
@@ -442,6 +493,8 @@ def plan_work_item_with_runtime(
             language=language,
         )
 
+    if budget is not None:
+        budget.raise_if_stopped()
     return AgentPlanningResult(
         final_plan=final_plan,
         used_agent=used_agent,

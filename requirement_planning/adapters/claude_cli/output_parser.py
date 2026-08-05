@@ -2,7 +2,6 @@ import json
 from typing import Any
 
 from requirement_planning.agents import (
-    PlanningAgentInvalidOutputError,
     PlanningAgentParseError,
     PlanningAgentSchemaValidationError,
 )
@@ -67,10 +66,10 @@ def parse_claude_cli_output(stdout: str, schema: dict[str, Any]) -> dict[str, An
     if isinstance(parsed, dict) and isinstance(parsed.get("result"), str):
         parsed = _json_loads_lenient(parsed["result"])
     if not isinstance(parsed, dict):
-        raise PlanningAgentInvalidOutputError("Agent output must be a JSON object")
+        raise PlanningAgentSchemaValidationError("Agent output must be a JSON object")
     canonical = canonicalize_payload(parsed)
     if not isinstance(canonical, dict):
-        raise PlanningAgentInvalidOutputError("Agent output must be a JSON object")
+        raise PlanningAgentSchemaValidationError("Agent output must be a JSON object")
     try:
         validate_json_schema_instance(canonical, schema)
     except SchemaValidationError as exc:

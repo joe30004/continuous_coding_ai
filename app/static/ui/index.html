@@ -517,6 +517,41 @@
           <div class="section-divider"></div>
           <div class="stack">
             <div>
+              <h4>WorkItem Plan 生成</h4>
+              <p class="muted">
+                这些限制共享同一 whole-job 预算；通用 Claude backend timeout 不再控制 WorkItem planning。
+              </p>
+            </div>
+            <div class="form-grid two-columns">
+              <label>总超时（秒）
+                <input id="runtime-limit-work-item-planning-total-timeout" type="number" min="1" max="3600" step="1">
+              </label>
+              <label>复杂度判断超时（秒）
+                <input id="runtime-limit-work-item-planning-complexity-timeout" type="number" min="1" max="3600" step="1">
+              </label>
+              <label>Plan 生成超时（秒）
+                <input id="runtime-limit-work-item-planning-generator-timeout" type="number" min="1" max="3600" step="1">
+              </label>
+              <label>无效输出修复超时（秒）
+                <input id="runtime-limit-work-item-planning-repair-timeout" type="number" min="1" max="3600" step="1">
+              </label>
+              <label>Terminate grace（秒）
+                <input id="runtime-limit-work-item-planning-terminate-grace" type="number" min="0" max="300" step="1">
+              </label>
+              <label>Kill grace（秒）
+                <input id="runtime-limit-work-item-planning-kill-grace" type="number" min="0" max="300" step="1">
+              </label>
+              <label>Pipe drain grace（秒）
+                <input id="runtime-limit-work-item-planning-pipe-drain-grace" type="number" min="0" max="300" step="1">
+              </label>
+              <label>无效输出最大修复次数
+                <input id="runtime-limit-work-item-planning-max-repairs" type="number" min="0" max="10" step="1">
+              </label>
+            </div>
+          </div>
+          <div class="section-divider"></div>
+          <div class="stack">
+            <div>
               <h4>任务自动执行</h4>
               <p class="muted">
                 由后台 reconciler / worker 自动启动符合条件的已物化 WorkItem 任务；普通 CREATED 任务不会被全局自动启动。
@@ -537,8 +572,9 @@
           <p class="muted">
             节点级 <code>backend.timeout_seconds</code> 会覆盖全局 Claude 执行超时；显式 Local CLI profile
             timeout 会覆盖全局默认。任务图超时是每次 Temporal activity attempt 的限制，重试可能让总耗时更长；
-            通常应大于最长 Claude 执行超时加 graph overhead。Task execution 并发限制只控制已物化 Task 的启动/运行容量，
-            不限制 WorkItem 创建、规划或物化；请求里的 maxParallel 仅临时收紧本次 ready Task 启动批次。
+            通常应大于最长 Claude 执行超时加 graph overhead。WorkItem planning 使用上方独立的共享总预算和 role timeout；
+            Task execution 并发限制只控制已物化 Task 的启动/运行容量，不限制 WorkItem 创建、规划或物化；
+            请求里的 maxParallel 仅临时收紧本次 ready Task 启动批次。
           </p>
           <div class="row">
             <button id="save-runtime-limits-button" type="button">保存 Runtime Limits</button>

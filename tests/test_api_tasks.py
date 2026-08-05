@@ -69,6 +69,7 @@ class ApiTestRepository(TaskRepository):
         runtime=None,
         progress_callback=None,
         generation_job_id: str | None = None,
+        budget=None,
     ):
         return self.generate_rule_only_work_item_plan(
             work_item_id,
@@ -212,9 +213,66 @@ def test_runtime_limits_api_round_trips_code_task_isolation(sqlite_path, tmp_pat
     update = client.put("/runtime-limits", json=payload)
 
     assert update.status_code == 200
-    assert update.json()["limits"] == payload
+    updated_limits = update.json()["limits"]
+    assert {key: updated_limits[key] for key in payload} == payload
+    assert updated_limits["work_item_planning"] == {
+        "total_timeout_seconds": 240.0,
+        "complexity_judge_timeout_seconds": 45.0,
+        "plan_generator_timeout_seconds": 150.0,
+        "invalid_output_repair_timeout_seconds": 45.0,
+        "terminate_grace_seconds": 5.0,
+        "kill_grace_seconds": 5.0,
+        "pipe_drain_grace_seconds": 3.0,
+        "max_invalid_output_repairs": 1,
+    }
     assert "task_execution" in runtime_limits_path.read_text(encoding="utf-8")
     assert "code_task_isolation" in runtime_limits_path.read_text(encoding="utf-8")
+
+
+def test_runtime_limits_api_deep_merges_work_item_planning_patch(sqlite_path, tmp_path):
+    runtime_limits_path = tmp_path / "runtime_limits.yaml"
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            runtime_limits_path=str(runtime_limits_path),
+        ),
+    )
+
+    response = client.put(
+        "/runtime-limits",
+        json={"work_item_planning": {"terminate_grace_seconds": 0}},
+    )
+
+    assert response.status_code == 200
+    planning = response.json()["limits"]["work_item_planning"]
+    assert planning["terminate_grace_seconds"] == 0
+    assert planning["total_timeout_seconds"] == 240
+    assert planning["plan_generator_timeout_seconds"] == 150
+    assert planning["max_invalid_output_repairs"] == 1
+
+
+def test_runtime_limits_api_rejects_role_timeout_above_total(sqlite_path, tmp_path):
+    client = build_client(
+        sqlite_path,
+        settings_override=lambda: Settings(
+            sqlite_path=sqlite_path,
+            runtime_limits_path=str(tmp_path / "runtime_limits.yaml"),
+        ),
+    )
+
+    response = client.put(
+        "/runtime-limits",
+        json={
+            "work_item_planning": {
+                "total_timeout_seconds": 30,
+                "complexity_judge_timeout_seconds": 31,
+            }
+        },
+    )
+
+    assert response.status_code == 400
+    assert "must not exceed total_timeout_seconds" in response.json()["detail"]
 
 
 def test_human_gate_policy_api_reads_defaults_and_saves(sqlite_path, tmp_path):
@@ -703,6 +761,7 @@ class FailingApiTestRepository(ApiTestRepository):
         runtime=None,
         progress_callback=None,
         generation_job_id: str | None = None,
+        budget=None,
     ):
         work_item = self.get_work_item(work_item_id)
         assert work_item is not None

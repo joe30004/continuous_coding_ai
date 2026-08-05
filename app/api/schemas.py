@@ -1977,15 +1977,55 @@ class RuntimeLimitsIsolation(BaseModel):
     locks: RuntimeLimitsIsolationLocks = Field(default_factory=RuntimeLimitsIsolationLocks)
 
 
+class RuntimeLimitsWorkItemPlanning(BaseModel):
+    total_timeout_seconds: float = Field(default=240, gt=0, le=3600)
+    complexity_judge_timeout_seconds: float = Field(default=45, gt=0, le=3600)
+    plan_generator_timeout_seconds: float = Field(default=150, gt=0, le=3600)
+    invalid_output_repair_timeout_seconds: float = Field(default=45, gt=0, le=3600)
+    terminate_grace_seconds: float = Field(default=5, ge=0, le=300)
+    kill_grace_seconds: float = Field(default=5, ge=0, le=300)
+    pipe_drain_grace_seconds: float = Field(default=3, ge=0, le=300)
+    max_invalid_output_repairs: int = Field(default=1, ge=0, le=10)
+
+    @model_validator(mode="after")
+    def validate_role_timeouts(self) -> RuntimeLimitsWorkItemPlanning:
+        for name in (
+            "complexity_judge_timeout_seconds",
+            "plan_generator_timeout_seconds",
+            "invalid_output_repair_timeout_seconds",
+        ):
+            if getattr(self, name) > self.total_timeout_seconds:
+                raise ValueError(f"{name} must not exceed total_timeout_seconds")
+        return self
+
+
+class RuntimeLimitsWorkItemPlanningPatch(BaseModel):
+    total_timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
+    complexity_judge_timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
+    plan_generator_timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
+    invalid_output_repair_timeout_seconds: float | None = Field(default=None, gt=0, le=3600)
+    terminate_grace_seconds: float | None = Field(default=None, ge=0, le=300)
+    kill_grace_seconds: float | None = Field(default=None, ge=0, le=300)
+    pipe_drain_grace_seconds: float | None = Field(default=None, ge=0, le=300)
+    max_invalid_output_repairs: int | None = Field(default=None, ge=0, le=10)
+
+
 class RuntimeLimitsValues(BaseModel):
     agent_backend_timeout_seconds: int = Field(ge=1, le=3600)
     task_graph_activity_timeout_seconds: int = Field(ge=1, le=3600)
     task_execution: RuntimeLimitsTaskExecution = Field(default_factory=RuntimeLimitsTaskExecution)
+    work_item_planning: RuntimeLimitsWorkItemPlanning = Field(
+        default_factory=RuntimeLimitsWorkItemPlanning
+    )
     code_task_isolation: RuntimeLimitsIsolation = Field(default_factory=RuntimeLimitsIsolation)
 
 
-class UpdateRuntimeLimitsRequest(RuntimeLimitsValues):
-    pass
+class UpdateRuntimeLimitsRequest(BaseModel):
+    agent_backend_timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
+    task_graph_activity_timeout_seconds: int | None = Field(default=None, ge=1, le=3600)
+    task_execution: RuntimeLimitsTaskExecution | None = None
+    work_item_planning: RuntimeLimitsWorkItemPlanningPatch | None = None
+    code_task_isolation: RuntimeLimitsIsolation | None = None
 
 
 class RuntimeLimitsResponse(BaseModel):
