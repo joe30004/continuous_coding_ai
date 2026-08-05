@@ -1,5 +1,7 @@
 from requirement_planning.core import (
     ComplexityAssessment,
+    RequirementInput,
+    analyze_requirement,
     default_planning_policy,
     reconcile_complexity,
     score_complexity,
@@ -49,6 +51,32 @@ def test_rule_scorer_detects_workflow_medium_complexity():
     assert assessment.size == "M"
     assert assessment.requires_agent is True
     assert assessment.dimension_scores["moduleImpact"] == 2
+
+
+def test_broad_product_creation_has_conservative_medium_floor():
+    broad_cases = [
+        ("创建一个任务管理应用", ""),
+        ("开发一个协作系统", ""),
+        ("搭建一个内容平台", ""),
+        ("创建一个3D版贪吃蛇游戏", ""),
+        ("构建业务产品", "包含前端、后端、数据库和部署"),
+    ]
+
+    for title, description in broad_cases:
+        assessment = score_complexity(
+            analyze_requirement(RequirementInput(title=title, description=description))
+        )
+        assert assessment.score >= 6
+        assert assessment.size in {"M", "L", "XL"}
+        assert assessment.dimension_scores["moduleImpact"] >= 2
+        assert assessment.dimension_scores["scopeSize"] >= 2
+        assert assessment.dimension_scores["verification"] >= 2
+
+
+def test_narrow_product_copy_changes_remain_xs_or_s():
+    for title in ("修改设置页文案", "修正游戏标题", "Fix game title copy"):
+        assessment = score_complexity(analyze_requirement(RequirementInput(title=title)))
+        assert assessment.size in {"XS", "S"}
 
 
 def test_reconciler_returns_rule_result_without_agent_result():

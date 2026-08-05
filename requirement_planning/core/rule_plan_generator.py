@@ -1,3 +1,4 @@
+from dataclasses import replace
 from typing import Any
 
 from .localization import PlanningMessages, planning_messages, resolve_planning_language
@@ -34,6 +35,8 @@ def _step(
     risk_level: str = "low",
     human_gate_required: bool = False,
     metadata: dict[str, object] | None = None,
+    affected_areas: list[str] | None = None,
+    verification_strategy: list[str] | None = None,
 ) -> PlanStepDraft:
     return PlanStepDraft(
         id=f"step-{index}",
@@ -45,8 +48,10 @@ def _step(
         dependencies=list(dependencies or []),
         delivery_phase_id=delivery_phase_id,
         process_phase_id=process_phase_id,
-        affected_areas=list(analysis.suggested_context_needs),
-        verification_strategy=[messages.default_verification_strategy],
+        affected_areas=list(affected_areas or []),
+        verification_strategy=list(
+            verification_strategy or [messages.default_verification_strategy]
+        ),
         risk_level=risk_level,  # type: ignore[arg-type]
         human_gate_required=human_gate_required,
         metadata=dict(metadata or {}),
@@ -334,6 +339,136 @@ def _m_frontend_parallel_decomposition(analysis: RequirementAnalysis, messages: 
     return PlanDecomposition(strategy="process_phase", process_phases=phases, steps=steps)
 
 
+def _is_three_d_game(analysis: RequirementAnalysis) -> bool:
+    signals = set(analysis.risk_signals)
+    return "three_d_game" in signals and "broad_product_creation" in signals
+
+
+def _three_d_game_decomposition(
+    analysis: RequirementAnalysis,
+    messages: PlanningMessages,
+    *,
+    strategy: str,
+) -> PlanDecomposition:
+    zh = messages.default_acceptance_criteria.startswith("已")
+    phases = _process_phases(messages)
+
+    def text(zh_value: str, en_value: str) -> str:
+        return zh_value if zh else en_value
+
+    steps = [
+        _step(
+            1,
+            text("检查仓库与技术基线", "Inspect repository and technical baseline"),
+            text("检查现有项目结构、运行方式、依赖和可复用组件，并记录不得臆造的技术边界。", "Inspect the project structure, runtime, dependencies, reusable components, and technical boundaries."),
+            text("形成仓库基线、可复用能力和待确认技术约束清单。", "Repository baseline, reusable capabilities, and unresolved technical constraints."),
+            analysis,
+            messages,
+            process_phase_id="process-1",
+            affected_areas=["project_baseline", "runtime"],
+            metadata={"workPackageRole": "discovery"},
+        ),
+        _step(
+            2,
+            text("确认平台、渲染方案与产品范围", "Confirm platform, rendering approach, and product scope"),
+            text("关闭未决问题，确定目标平台、项目技术栈、3D 渲染方案、首版玩法、验证方式和交付物。", "Resolve open questions for the target platform, project stack, 3D rendering approach, initial gameplay, validation, and deliverables."),
+            text("形成可执行的产品与技术契约，明确未回答问题对后续实现的约束。", "An actionable product and technical contract that records constraints from unresolved questions."),
+            analysis,
+            messages,
+            process_phase_id="process-2",
+            dependencies=["step-1"],
+            affected_areas=["product_scope", "rendering_architecture"],
+            human_gate_required=bool(analysis.unclear_points),
+            metadata={"workPackageRole": "contract"},
+        ),
+        _step(
+            3,
+            text("构建 3D 场景与渲染循环", "Build the 3D scene and rendering loop"),
+            text("实现游戏场景、相机、光照、渲染循环和基础模型/材质资源。", "Implement the game scene, camera, lighting, rendering loop, and baseline model/material assets."),
+            text("可稳定渲染并更新的 3D 游戏场景。", "A stable, updating 3D game scene."),
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-2"],
+            risk_level="medium",
+            affected_areas=["rendering_scene", "assets"],
+            verification_strategy=[text("运行渲染烟雾检查并检查场景、相机和光照。", "Run a rendering smoke check of the scene, camera, and lighting.")],
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            4,
+            text("实现移动、增长与碰撞", "Implement movement, growth, and collision"),
+            text("实现蛇的定时移动、转向约束、身体增长以及边界和自身碰撞。", "Implement timed snake movement, turning constraints, body growth, and boundary/self collision."),
+            text("具有确定性规则且可测试的核心移动与碰撞逻辑。", "Deterministic and testable core movement and collision logic."),
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-2"],
+            risk_level="medium",
+            affected_areas=["gameplay_state", "collision"],
+            verification_strategy=[text("用单元测试覆盖移动、转向、增长和碰撞边界。", "Cover movement, turning, growth, and collision boundaries with unit tests.")],
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            5,
+            text("实现食物、计分与游戏生命周期", "Implement food, scoring, and game lifecycle"),
+            text("实现食物生成、得分、失败状态和重新开始流程，并与核心玩法状态集成。", "Implement food spawning, scoring, failure state, and restart flow integrated with gameplay state."),
+            text("可完整开始、游玩、失败并重启的一局游戏。", "A complete game session that can start, play, fail, and restart."),
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-4"],
+            affected_areas=["gameplay_state", "scoring"],
+            verification_strategy=[text("测试食物生成、计分、失败和重启状态转换。", "Test food spawning, scoring, failure, and restart state transitions.")],
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            6,
+            text("添加输入、HUD 与可用性", "Add input, HUD, and usability"),
+            text("接入目标平台输入，显示分数和游戏状态，并处理暂停、重启和基础可用性反馈。", "Connect target-platform input, display score and game state, and handle pause, restart, and basic usability feedback."),
+            text("输入响应稳定且游戏状态清晰可见的交互界面。", "A responsive input layer and UI with clearly visible game state."),
+            analysis,
+            messages,
+            process_phase_id="process-3",
+            dependencies=["step-2"],
+            affected_areas=["input", "hud_ui"],
+            verification_strategy=[text("手工验证键盘/控制输入、HUD 和重启流程。", "Manually verify controls, HUD, and restart flow.")],
+            metadata={"workPackageRole": "implementation"},
+        ),
+        _step(
+            7,
+            text("执行自动化与运行渲染验证", "Run automated and runtime rendering validation"),
+            text("集成场景、玩法和界面，运行自动化检查，并手工验证帧循环、视觉结果和完整游戏流程。", "Integrate scene, gameplay, and UI; run automated checks and manually validate the frame loop, visuals, and full game flow."),
+            text("自动化结果和可复现的运行/渲染验证证据。", "Automated results and reproducible runtime/rendering validation evidence."),
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=["step-3", "step-5", "step-6"],
+            risk_level="medium",
+            affected_areas=["runtime_verification", "rendering_scene", "gameplay_state", "hud_ui"],
+            verification_strategy=[text("运行测试、启动应用并完成一局 3D 贪吃蛇手工验收。", "Run tests, launch the application, and complete a manual 3D Snake acceptance session.")],
+            metadata={"workPackageRole": "integration"},
+        ),
+        _step(
+            8,
+            text("整理运行与交付说明", "Document runtime and delivery"),
+            text("记录环境、安装、启动、控制方式、验证步骤、已知限制和交付物位置。", "Document environment, installation, startup, controls, validation steps, known limitations, and deliverable locations."),
+            text("可由他人复现运行和验证的交付说明。", "Delivery instructions that another person can use to reproduce runtime and validation."),
+            analysis,
+            messages,
+            process_phase_id="process-4",
+            dependencies=["step-7"],
+            affected_areas=["delivery_documentation"],
+            metadata={"workPackageRole": "delivery"},
+        ),
+    ]
+    return PlanDecomposition(
+        strategy=strategy,  # type: ignore[arg-type]
+        process_phases=phases,
+        steps=steps,
+    )
+
+
 def _m_decomposition(analysis: RequirementAnalysis, messages: PlanningMessages) -> PlanDecomposition:
     phases = _process_phases(messages)
     steps = [
@@ -512,7 +647,48 @@ def generate_rule_plan(
     messages = planning_messages(resolved_language)
     strategy = select_strategy(complexity, analysis=analysis)
     human_gates: list[HumanGateDraft] = []
-    if strategy == "direct_task":
+    if _is_three_d_game(analysis):
+        decomposition = _three_d_game_decomposition(
+            analysis,
+            messages,
+            strategy="clarification_first" if strategy == "clarification_first" else "process_phase",
+        )
+        if complexity.size in {"L", "XL"}:
+            decomposition = PlanDecomposition(
+                strategy=(
+                    "clarification_first"
+                    if strategy == "clarification_first"
+                    else "delivery_then_process_phase"
+                ),
+                delivery_phases=[
+                    DeliveryPhaseDraft(
+                        "delivery-1",
+                        messages.l_mvp_name,
+                        1,
+                        messages.l_mvp_goal,
+                        _criteria(analysis, messages),
+                    )
+                ],
+                process_phases=[
+                    ProcessPhaseDraft(
+                        phase.id,
+                        phase.name,
+                        phase.order,
+                        phase.goal,
+                        "delivery-1",
+                    )
+                    for phase in decomposition.process_phases
+                ],
+                steps=[
+                    replace(step, delivery_phase_id="delivery-1")
+                    for step in decomposition.steps
+                ],
+            )
+        if strategy == "clarification_first":
+            human_gates = [
+                HumanGateDraft(True, messages.unclear_acceptance_reason, "before_plan_acceptance")
+            ]
+    elif strategy == "direct_task":
         decomposition = PlanDecomposition(strategy=strategy, steps=_xs_steps(analysis, messages))
     elif strategy == "steps_only":
         decomposition = PlanDecomposition(strategy=strategy, steps=_s_steps(analysis, messages))
@@ -527,7 +703,27 @@ def generate_rule_plan(
             HumanGateDraft(True, messages.xl_materialization_reason, "before_materialization"),
         ]
     else:
-        decomposition = PlanDecomposition(strategy="clarification_first", steps=_xs_steps(analysis, messages))
+        if complexity.size in {"L", "XL"}:
+            sized_decomposition = (
+                _xl_decomposition(analysis, messages)
+                if complexity.size == "XL"
+                else _l_decomposition(analysis, messages)
+            )
+            decomposition = PlanDecomposition(
+                strategy="clarification_first",
+                delivery_phases=sized_decomposition.delivery_phases,
+                process_phases=sized_decomposition.process_phases,
+                steps=sized_decomposition.steps,
+            )
+        elif complexity.size == "M":
+            sized_decomposition = _m_decomposition(analysis, messages)
+            decomposition = PlanDecomposition(
+                strategy="clarification_first",
+                process_phases=sized_decomposition.process_phases,
+                steps=sized_decomposition.steps,
+            )
+        else:
+            decomposition = PlanDecomposition(strategy="clarification_first", steps=_xs_steps(analysis, messages))
         human_gates = [
             HumanGateDraft(True, messages.unclear_acceptance_reason, "before_plan_acceptance")
         ]

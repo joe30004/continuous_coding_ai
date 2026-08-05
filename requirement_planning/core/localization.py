@@ -17,6 +17,15 @@ class PlanningMessages:
     workflow_context: str
     verification_context: str
     unclear_requirement: str
+    product_platform_question: str
+    project_baseline_question: str
+    rendering_stack_question: str
+    feature_scope_question: str
+    verification_question: str
+    deliverables_question: str
+    clarification_assumption_template: str
+    clarification_acceptance: str
+    product_context: str
     unresolved_acceptance: str
     affected_area_prefix: str
     constraint_prefix: str
@@ -116,6 +125,15 @@ _ZH_CN_MESSAGES = PlanningMessages(
     workflow_context="Workflow、调度器、API 或持久化上下文",
     verification_context="验证和回归预期",
     unclear_requirement="需求包含不明确、待定或需要确认的细节。",
+    product_platform_question="目标运行平台是什么（浏览器、桌面、移动端或其他）？",
+    project_baseline_question="应复用现有项目技术栈，还是创建独立项目？",
+    rendering_stack_question="3D 引擎或渲染方案是什么？",
+    feature_scope_question="首版需要包含哪些玩法、界面、音频和资源范围？",
+    verification_question="需要哪些自动化检查和手工运行/渲染验证？",
+    deliverables_question="预期交付物是什么（源代码、资源、构建产物和运行说明）？",
+    clarification_assumption_template="澄清：{question} -> {answer}",
+    clarification_acceptance="先前已回答的澄清问题已纳入计划。",
+    product_context="目标平台、技术栈、功能范围、验证方式和交付物",
     unresolved_acceptance="执行前已解决阻塞性不明确点。",
     affected_area_prefix="影响区域",
     constraint_prefix="约束",
@@ -194,6 +212,15 @@ _EN_US_MESSAGES = PlanningMessages(
     workflow_context="Workflow, scheduler, API, or persistence context",
     verification_context="Verification and regression expectations",
     unclear_requirement="Requirement includes unclear, pending, or confirmation-needed details.",
+    product_platform_question="What is the target runtime platform (browser, desktop, mobile, or other)?",
+    project_baseline_question="Should this reuse the existing project stack or create a standalone project?",
+    rendering_stack_question="Which 3D engine or rendering approach should be used?",
+    feature_scope_question="Which gameplay, UI, audio, and asset scope is required for the first version?",
+    verification_question="Which automated checks and manual runtime/rendering validation are required?",
+    deliverables_question="What deliverables are expected (source, assets, build output, and run instructions)?",
+    clarification_assumption_template="Clarification: {question} -> {answer}",
+    clarification_acceptance="Previously answered clarification questions are incorporated into the plan.",
+    product_context="Target platform, technical stack, feature scope, verification, and deliverables",
     unresolved_acceptance="Blocking unclear points are resolved before execution.",
     affected_area_prefix="Affected area",
     constraint_prefix="Constraint",

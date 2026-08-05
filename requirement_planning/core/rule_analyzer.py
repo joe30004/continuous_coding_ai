@@ -1,6 +1,7 @@
 from typing import Any
 
-from .localization import planning_messages, resolve_planning_language
+from .localization import PlanningMessages, planning_messages, resolve_planning_language
+from .rule_semantics import classify_requirement_semantics
 from .types import PlanningContext, RequirementAnalysis, RequirementInput
 
 _LOW_SCOPE_TERMS = ("typo", "文案", "copy", "wording", "label", "默认值", "default value")
@@ -41,10 +42,32 @@ def _clarification_answers_from_metadata(*metadata_values: dict[str, Any] | None
     return answers
 
 
-def _format_clarification_assumption(answer: dict[str, Any]) -> str:
+def _normalize_question(value: object) -> str:
+    return " ".join(str(value or "").casefold().split()).rstrip("?？。. ")
+
+
+def _format_clarification_assumption(
+    answer: dict[str, Any],
+    messages: PlanningMessages,
+) -> str:
     question = answer.get("question")
-    question_text = question if isinstance(question, str) else "previous open question"
-    return f"Clarification: {question_text} -> {str(answer.get('answer') or '').strip()}"
+    question_text = question if isinstance(question, str) else messages.unclear_requirement
+    return messages.clarification_assumption_template.format(
+        question=question_text,
+        answer=str(answer.get("answer") or "").strip(),
+    )
+
+
+def _unanswered_questions(
+    questions: list[str],
+    answers: list[dict[str, Any]],
+) -> list[str]:
+    answered = {
+        _normalize_question(answer.get("question"))
+        for answer in answers
+        if isinstance(answer.get("question"), str)
+    }
+    return [question for question in questions if _normalize_question(question) not in answered]
 
 
 def analyze_requirement(
@@ -59,6 +82,7 @@ def analyze_requirement(
     )
     messages = planning_messages(resolved_language)
     text = "\n".join(part for part in (input.title, input.description) if part)
+    semantics = classify_requirement_semantics(input.title, input.description)
     clarification_answers = _clarification_answers_from_metadata(
         input.metadata,
         context.metadata if context is not None else None,
@@ -71,16 +95,26 @@ def analyze_requirement(
     risk_signals: list[str] = []
     suggested_context_needs: list[str] = []
 
-    if input.description:
+    if input.description and not semantics.title_only:
         assumptions.append(messages.description_scope_assumption)
     else:
         assumptions.append(messages.title_only_assumption)
         _append_if_missing(suggested_context_needs, messages.detailed_requirement_description)
 
+    for signal in semantics.signals:
+        _append_if_missing(risk_signals, signal)
+
     if clarification_answers:
         for clarification_answer in clarification_answers:
-            _append_if_missing(assumptions, _format_clarification_assumption(clarification_answer))
-        acceptance_criteria.append("Previously answered clarification questions are incorporated into the plan.")
+            _append_if_missing(
+                assumptions,
+                _format_clarification_assumption(clarification_answer, messages),
+            )
+        acceptance_criteria.append(messages.clarification_acceptance)
+        _append_if_missing(
+            acceptance_criteria,
+            "Previously answered clarification questions are incorporated into the plan.",
+        )
 
     if _contains_any(text, _LOW_SCOPE_TERMS):
         _append_if_missing(risk_signals, "low_scope_change")
@@ -95,9 +129,23 @@ def analyze_requirement(
     if _contains_any(text, _VERIFICATION_TERMS):
         _append_if_missing(risk_signals, "advanced_verification_needed")
         _append_if_missing(suggested_context_needs, messages.verification_context)
-    if _contains_any(text, _UNCLEAR_TERMS) and not clarification_answers:
+    if _contains_any(text, _UNCLEAR_TERMS):
         unclear_points.append(messages.unclear_requirement)
-        acceptance_criteria.append(messages.unresolved_acceptance)
+    if semantics.insufficient_context:
+        product_questions = [
+            messages.product_platform_question,
+            messages.project_baseline_question,
+            messages.feature_scope_question,
+            messages.verification_question,
+            messages.deliverables_question,
+        ]
+        if semantics.three_d:
+            product_questions.insert(2, messages.rendering_stack_question)
+        unclear_points.extend(product_questions)
+        _append_if_missing(suggested_context_needs, messages.product_context)
+    unclear_points = _unanswered_questions(unclear_points, clarification_answers)
+    if unclear_points:
+        _append_if_missing(acceptance_criteria, messages.unresolved_acceptance)
 
     if context is not None:
         for affected_area in context.affected_areas:

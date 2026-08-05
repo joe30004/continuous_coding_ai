@@ -1,6 +1,7 @@
 from requirement_planning.core import (
     AUTOMATION_IMPACT_HINTS_KEY,
     RequirementInput,
+    analyze_requirement,
     compile_execution_plan,
     execution_plan_to_wire,
     plan_requirement_rule_only,
@@ -73,6 +74,70 @@ def test_rule_only_clarification_metadata_resolves_unclear_points():
         for step in clarified_plan.decomposition.steps
         for criterion in step.acceptance_criteria
     )
+
+
+def test_three_d_snake_rule_only_plan_is_concrete_and_clarification_aware():
+    plan = plan_requirement_rule_only(RequirementInput(title="创建一个3D版贪吃蛇游戏"))
+
+    assert plan.complexity.size in {"M", "L", "XL"}
+    assert plan.complexity.score >= 6
+    assert plan.decomposition.strategy == "clarification_first"
+    assert len(plan.open_questions) == 6
+    assert "目标运行平台" in plan.open_questions[0]
+    assert any("3D 引擎" in question for question in plan.open_questions)
+    assert len(plan.decomposition.steps) == 8
+    assert all(step.title != "完成需求" for step in plan.decomposition.steps)
+    titles = " ".join(step.title for step in plan.decomposition.steps)
+    for term in ("基线", "渲染", "碰撞", "计分", "输入", "验证", "交付"):
+        assert term in titles
+    assert plan.decomposition.steps[-2].dependencies == ["step-3", "step-5", "step-6"]
+    assert validate_plan(plan).ok is True
+    assert "详细需求描述" not in {
+        area for step in plan.decomposition.steps for area in step.affected_areas
+    }
+
+
+def test_three_d_snake_clarification_answers_resolve_question_by_question():
+    initial = plan_requirement_rule_only(RequirementInput(title="创建一个3D版贪吃蛇游戏"))
+    answered_question = initial.open_questions[0]
+    clarified = plan_requirement_rule_only(
+        RequirementInput(
+            title="创建一个3D版贪吃蛇游戏",
+            description="创建一个3D版贪吃蛇游戏",
+            metadata={
+                "planning": {
+                    "clarifications": {
+                        "answers": [
+                            {"question": answered_question, "answer": "浏览器"},
+                        ]
+                    }
+                }
+            },
+        )
+    )
+
+    assert answered_question not in clarified.open_questions
+    assert len(clarified.open_questions) == 5
+    assert any(
+        "澄清：" in assumption
+        for assumption in analyze_requirement(
+        RequirementInput(
+            title="创建一个3D版贪吃蛇游戏",
+            description="创建一个3D版贪吃蛇游戏",
+            metadata={"planning": {"clarifications": {"answers": [{"question": answered_question, "answer": "浏览器"}]}}},
+        )
+    ).assumptions)
+
+
+def test_three_d_snake_rule_only_supports_english_output():
+    plan = plan_requirement_rule_only(
+        RequirementInput(
+            title="Create a 3D Snake game",
+            metadata={"planningLanguage": "en-US"},
+        )
+    )
+    assert any("target runtime platform" in question for question in plan.open_questions)
+    assert plan.decomposition.steps[0].title == "Inspect repository and technical baseline"
 
 
 def test_rule_only_generation_validates_representative_sizes():

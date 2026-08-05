@@ -29,13 +29,24 @@ def _score_from_signals(analysis: RequirementAnalysis) -> dict[ComplexityDimensi
 
     if analysis.unclear_points:
         dimensions["clarity"] = 3
-    elif any("Only the requirement title" in assumption for assumption in analysis.assumptions):
+    elif "title_only" in signals:
         dimensions["clarity"] = 1
 
-    if "workflow_or_system_impact" in signals:
+    broad_signals = {"broad_product_creation", "cross_layer_impact"}
+    if "workflow_or_system_impact" in signals or signals & broad_signals:
         dimensions["moduleImpact"] = 2
         dimensions["scopeSize"] = 2
         dimensions["verification"] = max(dimensions["verification"], 2)
+    if (
+        "three_d_rendering" in signals or "realtime_interaction" in signals
+    ) and "broad_product_creation" in signals:
+        dimensions["dependency"] = max(dimensions["dependency"], 2)
+        dimensions["verification"] = max(dimensions["verification"], 2)
+    if "cross_layer_impact" in signals:
+        dimensions["dependency"] = max(dimensions["dependency"], 2)
+        dimensions["deliverySpan"] = max(dimensions["deliverySpan"], 2)
+    if "insufficient_context" in signals:
+        dimensions["clarity"] = max(dimensions["clarity"], 2)
     if "state_or_data_risk" in signals:
         dimensions["stateRisk"] = 3
         dimensions["verification"] = max(dimensions["verification"], 3)
@@ -44,7 +55,7 @@ def _score_from_signals(analysis: RequirementAnalysis) -> dict[ComplexityDimensi
         dimensions["dependency"] = max(dimensions["dependency"], 1)
     if "advanced_verification_needed" in signals:
         dimensions["verification"] = max(dimensions["verification"], 3)
-    if "low_scope_change" in signals:
+    if "low_scope_change" in signals and not signals & broad_signals:
         dimensions["scopeSize"] = min(dimensions["scopeSize"], 1)
         dimensions["moduleImpact"] = min(dimensions["moduleImpact"], 1)
 

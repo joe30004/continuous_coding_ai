@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from .rule_semantics import classify_requirement_semantics
 from .types import (
     FinalPlan,
     RequirementInput,
@@ -150,7 +151,10 @@ def validate_fallback_plan_quality(
             )
         )
 
-    broad_requirement = any(term in requirement_text for term in _BROAD_REQUIREMENT_TERMS)
+    semantics = classify_requirement_semantics(requirement.title, requirement.description)
+    broad_requirement = semantics.broad_product_creation or semantics.cross_layer or any(
+        term in requirement_text for term in _BROAD_REQUIREMENT_TERMS
+    )
     if broad_requirement and plan.complexity.size in {"XS", "S"} and len(steps) <= 1:
         issues.append(
             _issue(
@@ -160,6 +164,41 @@ def validate_fallback_plan_quality(
             )
         )
 
+    if semantics.three_d_game and semantics.broad_product_creation:
+        plan_text = _normalized_text(
+            " ".join(
+                value
+                for step in steps
+                for value in (
+                    step.title,
+                    step.description,
+                    step.expected_output,
+                    " ".join(step.affected_areas),
+                    " ".join(step.verification_strategy),
+                )
+            )
+        )
+        required_coverage = {
+            "baseline_scope": ("基线", "范围", "baseline", "scope", "platform"),
+            "rendering": ("3d", "渲染", "场景", "rendering", "scene"),
+            "gameplay": ("移动", "碰撞", "玩法", "movement", "collision", "gameplay"),
+            "input_ui": ("输入", "hud", "界面", "input", "ui"),
+            "runtime_verification": ("验证", "测试", "运行", "verification", "test", "runtime"),
+        }
+        missing = [
+            name
+            for name, terms in required_coverage.items()
+            if not any(term in plan_text for term in terms)
+        ]
+        if missing:
+            issues.append(
+                _issue(
+                    "missing_product_decomposition",
+                    "The 3D game fallback is missing required coverage: " + ", ".join(missing),
+                    "decomposition.steps",
+                )
+            )
+
     issue_codes = {issue.code for issue in issues}
     substantive_issue_codes = {
         "generic_single_step",
@@ -168,6 +207,7 @@ def validate_fallback_plan_quality(
         "acceptance_restatement",
         "missing_affected_areas",
         "missing_verification_strategy",
+        "missing_product_decomposition",
         "complexity_scope_mismatch",
     }
     generic_failure = agent_failure and generic_single_step and len(issue_codes) >= 2

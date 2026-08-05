@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from .human_gate_policy import merge_human_gates
 from .planning_policy import default_planning_policy
+from .rule_semantics import classify_requirement_semantics
 from .types import (
     ComplexityAssessment,
     HumanGateDraft,
@@ -300,6 +301,7 @@ def build_rule_prediction_bundle(
 ) -> AutomationPredictionBundle:
     resolved_policy = policy or default_planning_policy()
     text = _text_for_prediction(requirement, context, analysis)
+    semantics = classify_requirement_semantics(requirement.title, requirement.description)
     area_hints: list[AffectedAreaHint] = []
     path_hints: list[AffectedPathHint] = []
     capability_hints: list[CapabilityLockHint] = []
@@ -311,8 +313,13 @@ def build_rule_prediction_bundle(
 
     for area in (context.affected_areas if context is not None else []):
         area_hints.append(AffectedAreaHint(area=area, source="context", confidence=0.65, reason="Planning context lists this affected area."))
-    for area in analysis.suggested_context_needs:
-        area_hints.append(AffectedAreaHint(area=area, source="rule", confidence=0.6, reason="Rule analysis suggested this context need."))
+
+    if semantics.three_d_game:
+        reason = "Requirement describes a 3D game with rendering, gameplay, input, and runtime validation concerns."
+        for area in ("rendering_scene", "gameplay_state", "input", "hud_ui", "assets", "runtime_verification"):
+            area_hints.append(AffectedAreaHint(area=area, confidence=0.75, reason=reason))
+        for strategy in ("unit", "runtime_smoke", "rendering_manual"):
+            verification_hints.append(VerificationHint(strategy=strategy, confidence=0.75, reason=reason))
 
     for rule in _RULES:
         if not _keyword_matches(text, rule.keywords):
@@ -362,7 +369,15 @@ def build_rule_prediction_bundle(
 
     task_split = TaskSplitHint()
     frontend_like = _keyword_matches(text, _STEP_MATCH_TERMS["frontend"])
-    if complexity.size == "M" and frontend_like:
+    if semantics.three_d_game and complexity.size in ("M", "L", "XL"):
+        task_split = TaskSplitHint(
+            recommended=True,
+            reason="3D game work should be split into contract-first rendering, gameplay, UI, and verification packages.",
+            max_parallel_tasks=3,
+            suggested_task_type="multi_task",
+            confidence=0.8,
+        )
+    elif complexity.size == "M" and frontend_like:
         task_split = TaskSplitHint(
             recommended=True,
             reason="Medium frontend work should be split into contract-first parallel implementation packages.",
