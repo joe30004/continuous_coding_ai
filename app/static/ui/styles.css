@@ -267,6 +267,12 @@
       border-color: #fecaca;
       color: var(--bad);
     }
+    .callout.warn {
+      background: var(--soft-warn);
+      border-color: #fde68a;
+    }
+    .work-item-plan-status-card .detail-grid { margin-top: 0; }
+    .work-item-plan-degraded-warning p { margin: 0; }
     .hidden { display: none; }
     .sr-only {
       height: 1px;

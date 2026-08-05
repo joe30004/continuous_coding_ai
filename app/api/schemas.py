@@ -107,6 +107,59 @@ class WorkItemPlanStepGroupResponse(BaseModel):
     steps: list[WorkItemPlanStepResponse]
 
 
+class WorkItemPlanActionEligibilityResponse(BaseModel):
+    allowed: bool
+    reason: str | None = None
+
+
+class WorkItemPlanTraceSummaryResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    role: str
+    provider: str
+    started_at: str = Field(alias="startedAt")
+    finished_at: str = Field(alias="finishedAt")
+    duration_ms: int = Field(alias="durationMs")
+    exit_code: int | None = Field(default=None, alias="exitCode")
+    parse_status: str = Field(alias="parseStatus")
+    schema_validation_status: str = Field(alias="schemaValidationStatus")
+    fallback_used: str | None = Field(default=None, alias="fallbackUsed")
+    error_summary: str | None = Field(default=None, alias="errorSummary")
+    configured_timeout_seconds: float | None = Field(default=None, alias="configuredTimeoutSeconds")
+    attempt_duration_ms: int | None = Field(default=None, alias="attemptDurationMs")
+    attempt_outcome: str | None = Field(default=None, alias="attemptOutcome")
+    timeout_phase: str | None = Field(default=None, alias="timeoutPhase")
+    termination_status: str | None = Field(default=None, alias="terminationStatus")
+    observation_limitations: list[str] = Field(default_factory=list, alias="observationLimitations")
+
+
+class WorkItemPlanGenerationStatusResponse(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    source: str
+    outcome: str | None = None
+    degraded: bool
+    agent_status: str = Field(alias="agentStatus")
+    failure_stage: str | None = Field(default=None, alias="failureStage")
+    failure_code: str | None = Field(default=None, alias="failureCode")
+    failure_reason: str | None = Field(default=None, alias="failureReason")
+    fallback_used: bool = Field(alias="fallbackUsed")
+    fallback_persisted: bool | None = Field(default=None, alias="fallbackPersisted")
+    semantic_quality_status: str = Field(alias="semanticQualityStatus")
+    execution_plan_status: str = Field(alias="executionPlanStatus")
+    execution_plan_compiled: bool | None = Field(default=None, alias="executionPlanCompiled")
+    plan_generator_invoked: bool | None = Field(default=None, alias="planGeneratorInvoked")
+    configured_timeout_seconds: float | None = Field(default=None, alias="configuredTimeoutSeconds")
+    actual_duration_ms: int | None = Field(default=None, alias="actualDurationMs")
+    timeout_phase: str | None = Field(default=None, alias="timeoutPhase")
+    termination_status: str | None = Field(default=None, alias="terminationStatus")
+    regenerate: WorkItemPlanActionEligibilityResponse
+    approve: WorkItemPlanActionEligibilityResponse
+    materialize: WorkItemPlanActionEligibilityResponse
+    traces: list[WorkItemPlanTraceSummaryResponse] = Field(default_factory=list)
+    inferred_fields: list[str] = Field(default_factory=list, alias="inferredFields")
+
+
 class WorkItemPlanDetailResponse(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -115,6 +168,10 @@ class WorkItemPlanDetailResponse(BaseModel):
     steps: list[WorkItemPlanStepResponse]
     grouped_steps: list[WorkItemPlanStepGroupResponse]
     execution_plan: dict[str, Any] | None = Field(default=None, alias="executionPlan")
+    generation_status: WorkItemPlanGenerationStatusResponse | None = Field(
+        default=None,
+        alias="generationStatus",
+    )
 
 
 class WorkItemExecutionPackageResponse(BaseModel):

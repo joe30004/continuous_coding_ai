@@ -5383,6 +5383,113 @@
       `;
     }
 
+    function workItemPlanGenerationStatus(detail = state.selectedWorkItemPlanDetail) {
+      return detail?.generationStatus || detail?.generation_status || null;
+    }
+
+    function workItemPlanActionEligibility(action, detail = state.selectedWorkItemPlanDetail) {
+      const status = workItemPlanGenerationStatus(detail);
+      const policy = status?.[action];
+      return policy && typeof policy.allowed === 'boolean'
+        ? policy
+        : { allowed: Boolean(detail?.plan?.id), reason: null };
+    }
+
+    function workItemPlanBooleanLabel(value) {
+      if (value === true) return 'Yes';
+      if (value === false) return 'No';
+      return 'Unknown';
+    }
+
+    function workItemPlanStatusLabel(value) {
+      if (value === null || value === undefined || value === '') return 'Unknown';
+      if (value === 'not_applicable') return 'Not applicable';
+      return String(value);
+    }
+
+    function workItemPlanDurationLabel(durationMs) {
+      if (durationMs === null || durationMs === undefined) return 'Unknown';
+      return `${(Number(durationMs) / 1000).toFixed(3)} s`;
+    }
+
+    function renderWorkItemPlanGenerationStatus(detail) {
+      const status = workItemPlanGenerationStatus(detail);
+      if (!status) return '';
+      const agentStatus = status.agentStatus ?? status.agent_status;
+      const failureStage = status.failureStage ?? status.failure_stage;
+      const failureCode = status.failureCode ?? status.failure_code;
+      const failureReason = status.failureReason ?? status.failure_reason;
+      const fallbackPersisted = status.fallbackPersisted ?? status.fallback_persisted;
+      const semanticQuality = status.semanticQualityStatus ?? status.semantic_quality_status;
+      const executionStatus = status.executionPlanStatus ?? status.execution_plan_status;
+      const executionCompiled = status.executionPlanCompiled ?? status.execution_plan_compiled;
+      const planGeneratorInvoked = status.planGeneratorInvoked ?? status.plan_generator_invoked;
+      const configuredTimeout = status.configuredTimeoutSeconds ?? status.configured_timeout_seconds;
+      const actualDuration = status.actualDurationMs ?? status.actual_duration_ms;
+      const traces = status.traces || [];
+      const degradedWarning = status.degraded ? `
+        <div class="callout bad stack work-item-plan-degraded-warning">
+          <strong>当前 Plan 是降级结果，暂不可批准或执行</strong>
+          <p>${escapeHtml(
+            failureStage
+              ? `Claude 规划在 ${failureStage} 阶段${agentStatus === 'timed_out' ? '超时' : '失败'}。`
+              : 'Claude 规划未成功完成。'
+          )}</p>
+          <p>当前内容是 ${escapeHtml(status.source || 'rule_only')} 持久化 fallback，不是完整的 Claude 生成 Plan。请重新生成 Plan 后继续。</p>
+        </div>
+      ` : '';
+      return `
+        ${degradedWarning}
+        <div class="callout stack work-item-plan-status-card">
+          <div class="row spread">
+            <div><strong>Plan generation status / 生成状态</strong><p class="muted">Schema、语义质量和执行计划编译状态分别展示。</p></div>
+            <span class="badge ${badgeClass(status.degraded ? 'failed' : status.outcome || agentStatus)}">${escapeHtml(status.degraded ? 'degraded' : status.outcome || 'available')}</span>
+          </div>
+          <div class="detail-grid">
+            <div class="detail-item"><small class="muted">Plan source</small><div>${escapeHtml(workItemPlanStatusLabel(status.source))}</div></div>
+            <div class="detail-item"><small class="muted">Agent generation</small><div>${escapeHtml(workItemPlanStatusLabel(agentStatus))}</div></div>
+            <div class="detail-item"><small class="muted">Failure stage / code</small><div>${escapeHtml(`${workItemPlanStatusLabel(failureStage)} / ${workItemPlanStatusLabel(failureCode)}`)}</div></div>
+            <div class="detail-item"><small class="muted">Configured timeout</small><div>${escapeHtml(configuredTimeout === null || configuredTimeout === undefined ? 'Unknown' : `${configuredTimeout} s`)}</div></div>
+            <div class="detail-item"><small class="muted">Actual duration</small><div>${escapeHtml(workItemPlanDurationLabel(actualDuration))}</div></div>
+            <div class="detail-item"><small class="muted">Fallback persisted</small><div>${escapeHtml(workItemPlanBooleanLabel(fallbackPersisted))}</div></div>
+            <div class="detail-item"><small class="muted">Semantic quality</small><div>${escapeHtml(workItemPlanStatusLabel(semanticQuality))}</div></div>
+            <div class="detail-item"><small class="muted">Execution plan</small><div>${escapeHtml(`${workItemPlanStatusLabel(executionStatus)} / compiled ${workItemPlanBooleanLabel(executionCompiled)}`)}</div></div>
+            <div class="detail-item"><small class="muted">Plan generator invoked</small><div>${escapeHtml(workItemPlanBooleanLabel(planGeneratorInvoked))}</div></div>
+          </div>
+          ${(failureReason || status.fallbackUsed || status.fallback_used) ? `
+            <details>
+              <summary>Fallback details</summary>
+              <pre class="log-content">${escapeHtml(formatPayload({
+                stage: failureStage,
+                code: failureCode,
+                reason: failureReason,
+                persisted: fallbackPersisted,
+                timeoutPhase: status.timeoutPhase ?? status.timeout_phase,
+                terminationStatus: status.terminationStatus ?? status.termination_status,
+              }))}</pre>
+            </details>
+          ` : ''}
+          ${traces.length ? `
+            <details>
+              <summary>Agent trace summary (${escapeHtml(traces.length)})</summary>
+              <div class="artifact-list">${traces.map((trace) => `
+                <article class="artifact stage-card">
+                  <div class="row spread"><strong>${escapeHtml(trace.role)}</strong><span class="badge ${badgeClass(trace.attemptOutcome || trace.attempt_outcome || trace.parseStatus || trace.parse_status)}">${escapeHtml(trace.attemptOutcome || trace.attempt_outcome || trace.parseStatus || trace.parse_status)}</span></div>
+                  <div class="detail-grid">
+                    <div class="detail-item"><small class="muted">Provider</small><div>${escapeHtml(trace.provider)}</div></div>
+                    <div class="detail-item"><small class="muted">Duration</small><div>${escapeHtml(workItemPlanDurationLabel(trace.attemptDurationMs ?? trace.attempt_duration_ms ?? trace.durationMs ?? trace.duration_ms))}</div></div>
+                    <div class="detail-item"><small class="muted">Parse / schema</small><div>${escapeHtml(`${trace.parseStatus || trace.parse_status} / ${trace.schemaValidationStatus || trace.schema_validation_status}`)}</div></div>
+                    <div class="detail-item"><small class="muted">Termination</small><div>${escapeHtml(workItemPlanStatusLabel(trace.terminationStatus ?? trace.termination_status))}</div></div>
+                  </div>
+                  ${(trace.errorSummary || trace.error_summary) ? `<p class="muted">${escapeHtml(trace.errorSummary || trace.error_summary)}</p>` : ''}
+                </article>
+              `).join('')}</div>
+            </details>
+          ` : ''}
+        </div>
+      `;
+    }
+
     function renderWorkItemActions() {
       const target = document.querySelector('#work-item-actions');
       if (!target) return;
@@ -5394,7 +5501,16 @@
       const planId = selectedWorkItemPlanId();
       const isGeneratingPlan = Boolean(state.planningJob) && !['succeeded', 'failed'].includes(state.planningJob.status);
       const disabled = state.workItemActionPending ? 'disabled' : '';
-      const planDisabled = !planId || state.workItemActionPending ? 'disabled' : '';
+      const approveEligibility = workItemPlanActionEligibility('approve');
+      const materializeEligibility = workItemPlanActionEligibility('materialize');
+      const generationStatus = workItemPlanGenerationStatus();
+      const reparallelizeAllowed = Boolean(planId)
+        && !generationStatus?.degraded
+        && !state.selectedWorkItemPlanDetail?.plan?.open_questions?.length;
+      const approveDisabled = !planId || state.workItemActionPending || !approveEligibility.allowed ? 'disabled' : '';
+      const rejectDisabled = !planId || state.workItemActionPending ? 'disabled' : '';
+      const materializeDisabled = !planId || state.workItemActionPending || !materializeEligibility.allowed ? 'disabled' : '';
+      const reparallelizeDisabled = state.workItemActionPending || !reparallelizeAllowed ? 'disabled' : '';
       const latestPlanningEvent = state.planningEvents[state.planningEvents.length - 1] || null;
       const planningStatus = state.planningJob?.status || latestPlanningEvent?.data?.status || 'queued';
       const planningPanel = state.planningJob ? `
@@ -5449,9 +5565,10 @@
                 <p class="muted">批准或拒绝当前 Plan。</p>
               </div>
               <div class="work-item-action-bar">
-                <button type="button" data-work-item-action="approve-plan" ${planDisabled}>批准 Plan</button>
-                <button type="button" class="secondary" data-work-item-action="reject-plan" ${planDisabled}>拒绝 Plan</button>
+                <button type="button" data-work-item-action="approve-plan" ${approveDisabled}>批准 Plan</button>
+                <button type="button" class="secondary" data-work-item-action="reject-plan" ${rejectDisabled}>拒绝 Plan</button>
               </div>
+              ${approveEligibility.reason ? `<small class="muted">${escapeHtml(approveEligibility.reason)}</small>` : ''}
               <label>拒绝原因
                 <input id="work-item-reject-reason" placeholder="拒绝 Plan 时填写（可选）">
               </label>
@@ -5462,12 +5579,12 @@
                 <p class="muted">预览并创建实际任务。</p>
               </div>
               <label>物化模式
-                <select id="work-item-materialization-mode" ${planDisabled}>
+                <select id="work-item-materialization-mode" ${materializeDisabled}>
                   ${MATERIALIZATION_MODES.map((mode) => `<option value="${escapeHtml(mode)}" ${mode === state.selectedWorkItemMaterializationMode ? 'selected' : ''}>${escapeHtml(mode)}</option>`).join('')}
                 </select>
               </label>
               <label>并行化策略
-                <select id="work-item-parallelization-mode" ${planDisabled}>
+                <select id="work-item-parallelization-mode" ${materializeDisabled}>
                   ${PARALLELIZATION_MODES.map((mode) => `<option value="${escapeHtml(mode)}" ${mode === state.selectedWorkItemParallelizationMode ? 'selected' : ''}>${escapeHtml(parallelizationModeLabel(mode))}</option>`).join('')}
                 </select>
                 <small class="muted">${escapeHtml(parallelizationModeDescription(state.selectedWorkItemParallelizationMode))}</small>
@@ -5475,18 +5592,19 @@
               <details class="stack">
                 <summary>高级：物化后立即启动执行工作流</summary>
                 <label class="checkbox-label">
-                  <input id="work-item-materialization-auto-start" type="checkbox" ${planDisabled}>
+                  <input id="work-item-materialization-auto-start" type="checkbox" ${materializeDisabled}>
                   <span>物化后立即启动 WorkItem 执行工作流</span>
                 </label>
                 <label>并行数
-                  <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="留空则使用默认限制，例如：2" ${planDisabled} disabled>
+                  <input id="work-item-materialization-max-parallel" type="number" min="1" step="1" placeholder="留空则使用默认限制，例如：2" ${materializeDisabled} disabled>
                 </label>
               </details>
               <p class="muted">自动启动会创建 WorkItem 执行工作流：按依赖选择可执行批次，每批完成后先集成 PatchSet，再启动下游批次。</p>
+              ${materializeEligibility.reason ? `<small class="muted">${escapeHtml(materializeEligibility.reason)}</small>` : ''}
               <div class="work-item-action-bar">
-                <button type="button" class="secondary" data-work-item-action="preview-materialization" ${planDisabled}>预览物化</button>
-                <button type="button" class="secondary" data-work-item-action="reparallelize-plan" ${planDisabled}>重新并行化 Plan / Reparallelize Plan</button>
-                <button type="button" data-work-item-action="materialize-plan" ${planDisabled}>物化为任务</button>
+                <button type="button" class="secondary" data-work-item-action="preview-materialization" ${materializeDisabled}>预览物化</button>
+                <button type="button" class="secondary" data-work-item-action="reparallelize-plan" ${reparallelizeDisabled}>重新并行化 Plan / Reparallelize Plan</button>
+                <button type="button" data-work-item-action="materialize-plan" ${materializeDisabled}>物化为任务</button>
               </div>
             </div>
           </div>
@@ -5530,10 +5648,26 @@
       const openQuestions = plan.open_questions || [];
       const executionPlan = workItemPlanExecutionPlan(detail);
       if (!executionPlan) {
-        const message = openQuestions.length
-          ? '当前 PLAN 仍有待澄清问题；提交答案后会重新生成最终 PLAN，并在最终 PLAN 中持久化并行执行 DAG。'
-          : '当前 PLAN 未满足 execution plan compiler policy，将在物化时使用 fallback 策略。';
-        return `<div class="callout ${openQuestions.length ? 'warn' : ''}"><strong>PLAN 并行化 / Execution DAG</strong><p class="muted">${escapeHtml(message)}</p></div>`;
+        const generationStatus = workItemPlanGenerationStatus(detail);
+        const executionStatus = generationStatus?.executionPlanStatus ?? generationStatus?.execution_plan_status ?? plan.execution_plan_status ?? 'unknown';
+        let message;
+        let kind = '';
+        if (openQuestions.length) {
+          message = '当前 PLAN 仍有待澄清问题；提交答案后会重新生成最终 PLAN，并在最终 PLAN 中持久化并行执行 DAG。';
+          kind = 'warn';
+        } else if (generationStatus?.degraded) {
+          message = '当前内容是降级 fallback，不具备执行资格。请重新生成 Plan。';
+          kind = 'bad';
+        } else if (executionStatus === 'not_eligible') {
+          message = '当前 Plan 按 compiler policy 无需编译 Execution DAG；支持的物化模式可使用既有 fallback 路径。';
+        } else if (executionStatus === 'failed') {
+          message = 'Execution plan compiler 执行失败；请查看编译诊断并重新生成 Plan。';
+          kind = 'bad';
+        } else {
+          message = '历史数据无法确认是否编译过 Execution DAG；不会把缺失状态推断为成功。';
+          kind = 'warn';
+        }
+        return `<div class="callout ${kind}"><strong>PLAN 并行化 / Execution DAG</strong><p class="muted">${escapeHtml(message)}</p></div>`;
       }
       const packages = diagnosticList(executionPlan.packages);
       const waves = diagnosticList(executionPlan.waves);
@@ -5598,6 +5732,7 @@
             </div>
             <span class="badge ${badgeClass(plan.status)}">${escapeHtml(plan.status)}</span>
           </div>
+          ${renderWorkItemPlanGenerationStatus(detail)}
           <div class="detail-grid">
             <div class="detail-item"><small class="muted">Complexity</small><div>${escapeHtml(plan.complexity_size)} / ${escapeHtml(plan.complexity_score)}</div></div>
             <div class="detail-item"><small class="muted">Strategy</small><div>${escapeHtml(plan.decomposition_strategy)}</div></div>
@@ -7149,20 +7284,34 @@
       const planId = state.selectedWorkItemOverview.current_plan?.id;
       if (planId) {
         const encodedPlanId = encodeURIComponent(planId);
-        const [detail, approvals, structure, executionPlan, executionDetail, executionRunFallback, patchQueue, integrationStatus] = await Promise.all([
-          api(`${base}/plans/${encodedPlanId}`),
+        const detail = await api(`${base}/plans/${encodedPlanId}`);
+        state.selectedWorkItemPlanDetail = detail;
+        const executionPlan = workItemPlanExecutionPlan(detail);
+        const executionStatus = workItemPlanGenerationStatus(detail)?.executionPlanStatus
+          ?? workItemPlanGenerationStatus(detail)?.execution_plan_status
+          ?? detail?.plan?.execution_plan_status
+          ?? 'unknown';
+        const executionRunMarker = detail?.plan?.raw_plan?.executionRun || detail?.plan?.raw_plan?.execution_run || null;
+        const [approvals, structure, patchQueue, integrationStatus] = await Promise.all([
           api(`${base}/plans/${encodedPlanId}/approvals`),
           api(`${base}/plans/${encodedPlanId}/structure`),
-          optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`),
-          optionalApi(`${base}/plans/${encodedPlanId}/execution/detail`),
-          optionalApi(`${base}/plans/${encodedPlanId}/execution/status`),
           optionalApi(`${base}/patch-queue?plan_id=${encodedPlanId}`),
           optionalApi(`${base}/integration/status?plan_id=${encodedPlanId}`),
         ]);
-        state.selectedWorkItemPlanDetail = detail;
+        let executionDetail = null;
+        let executionRunFallback = null;
+        if (executionRunMarker) {
+          executionDetail = await optionalApi(`${base}/plans/${encodedPlanId}/execution/detail`);
+          if (!executionDetail) {
+            executionRunFallback = await optionalApi(`${base}/plans/${encodedPlanId}/execution/status`);
+          }
+        }
         state.selectedWorkItemApprovals = approvals;
         state.selectedWorkItemStructure = structure;
         state.selectedWorkItemExecutionPlan = executionPlan;
+        if (!executionPlan && !['not_eligible', 'failed', 'unknown'].includes(executionStatus)) {
+          state.selectedWorkItemExecutionPlan = await optionalApi(`${base}/execution-plan?plan_id=${encodedPlanId}`);
+        }
         state.selectedWorkItemExecutionDetail = executionDetail;
         state.selectedWorkItemExecutionRun = executionDetail?.execution || executionRunFallback;
         state.selectedWorkItemPatchQueue = patchQueue;
@@ -7354,14 +7503,21 @@
         return;
       }
       updatePlanningJobFromEvent(event);
-      if (event.type === 'plan_completed') {
+      if (event.type === 'plan_completed' || event.type === 'plan_degraded') {
         closePlanningEventSource();
-        state.planningJob = { ...state.planningJob, status: 'succeeded' };
+        const degraded = event.type === 'plan_degraded';
+        const outcome = event.data?.outcome || event.data?.generation_outcome || (degraded ? 'degraded_fallback' : state.planningJob?.outcome);
+        state.planningJob = { ...state.planningJob, status: 'succeeded', outcome };
         const detail = event.data?.detail;
         if (detail) state.selectedWorkItemPlanDetail = detail;
-        setWorkItemActionPending(false);
-        showMessage(`Plan 已生成：${event.data?.plan_id || detail?.plan?.id || '-'}`, 'ok');
+        if (degraded) {
+          showMessage('Plan 已保存为降级 fallback；请查看原因并重新生成，当前结果不可批准或执行。', 'warn');
+        } else {
+          showMessage(`Plan 已生成：${event.data?.plan_id || detail?.plan?.id || '-'}`, 'ok');
+        }
         await refreshSelectedWorkItemAfterMutation();
+        await refreshSelectedWorkItemPlanGenerationAttempt();
+        setWorkItemActionPending(false);
       } else if (event.type === 'job_failed') {
         closePlanningEventSource();
         state.planningJob = { ...state.planningJob, status: 'failed' };
@@ -7405,6 +7561,7 @@
         'persistence_completed',
         'heartbeat',
         'plan_completed',
+        'plan_degraded',
         'job_failed',
       ].forEach((eventType) => {
         source.addEventListener(eventType, (event) => {

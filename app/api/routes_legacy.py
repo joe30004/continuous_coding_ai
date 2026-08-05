@@ -1,4 +1,5 @@
 import re
+from dataclasses import asdict
 from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path, PurePath
@@ -194,6 +195,7 @@ from app.db.repository import (
     WorkItemNotFoundError,
     WorkItemPlanConflictError,
     WorkItemPlanNotFoundError,
+    derive_work_item_plan_generation_status,
 )
 from app.platform_nodes.agent_backends import AnthropicSdkBackendConfig, LocalCliBackendConfig
 from app.platform_nodes.agent_backends.profiles import (
@@ -354,7 +356,11 @@ def to_planning_approval_record_response(record) -> PlanningApprovalRecordRespon
     return PlanningApprovalRecordResponse(**record.__dict__)
 
 
-def to_work_item_plan_detail_response(detail) -> WorkItemPlanDetailResponse:
+def to_work_item_plan_detail_response(
+    detail,
+    *,
+    generation_status=None,
+) -> WorkItemPlanDetailResponse:
     steps = [to_work_item_plan_step_response(step) for step in detail.steps]
     grouped_steps: list[WorkItemPlanStepGroupResponse] = []
     groups: dict[tuple[str | None, str | None], WorkItemPlanStepGroupResponse] = {}
@@ -380,6 +386,31 @@ def to_work_item_plan_detail_response(detail) -> WorkItemPlanDetailResponse:
         steps=steps,
         grouped_steps=grouped_steps,
         execution_plan=detail.plan.raw_plan.get("executionPlan"),
+        generation_status=asdict(generation_status) if generation_status is not None else None,
+    )
+
+
+def to_work_item_plan_detail_response_with_status(
+    repository: TaskRepository,
+    detail,
+) -> WorkItemPlanDetailResponse:
+    traces = repository.list_planning_agent_run_traces(
+        work_item_id=detail.work_item.id,
+        plan_id=detail.plan.id,
+    )
+    approval_records = repository.list_planning_approval_records(
+        detail.work_item.id,
+        detail.plan.id,
+    )
+    generation_status = derive_work_item_plan_generation_status(
+        detail.plan,
+        traces,
+        approval_records=approval_records,
+        human_gate_mode=repository._planning_human_gate_mode(),
+    )
+    return to_work_item_plan_detail_response(
+        detail,
+        generation_status=generation_status,
     )
 
 
@@ -2502,7 +2533,7 @@ def generate_project_work_item_plan(
         project_id=project_id,
         after={"plan_id": detail.plan.id},
     )
-    return to_work_item_plan_detail_response(detail)
+    return to_work_item_plan_detail_response_with_status(repository, detail)
 
 
 @router.get(
@@ -2557,15 +2588,19 @@ async def start_project_work_item_plan_generation_job(
         )
 
     def runner(progress_callback, job_context):
-        detail = worker_repository().generate_work_item_plan(
+        job_repository = worker_repository()
+        detail = job_repository.generate_work_item_plan(
             work_item_id,
             created_by=current_user.audit_display if current_user.authenticated else "claude_cli",
             progress_callback=progress_callback,
             generation_job_id=job_context.job_id,
             budget=job_context.budget,
         )
-        response = to_work_item_plan_detail_response(detail).model_dump(mode="json")
-        attempt = worker_repository().get_work_item_plan_generation_attempt_by_job_id(
+        response = to_work_item_plan_detail_response_with_status(
+            job_repository,
+            detail,
+        ).model_dump(mode="json")
+        attempt = job_repository.get_work_item_plan_generation_attempt_by_job_id(
             job_context.job_id
         )
         return {
@@ -2674,7 +2709,7 @@ def get_project_work_item_plan(
     detail = repository.get_work_item_plan_detail(work_item_id, plan_id)
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
-    return to_work_item_plan_detail_response(detail)
+    return to_work_item_plan_detail_response_with_status(repository, detail)
 
 
 @router.get(
@@ -2756,7 +2791,7 @@ def approve_project_work_item_plan(
         project_id=project_id,
         reason=request.comment if request else None,
     )
-    return to_work_item_plan_detail_response(detail)
+    return to_work_item_plan_detail_response_with_status(repository, detail)
 
 
 @router.post(
@@ -2793,7 +2828,7 @@ def reject_project_work_item_plan(
         project_id=project_id,
         reason=request.reason,
     )
-    return to_work_item_plan_detail_response(detail)
+    return to_work_item_plan_detail_response_with_status(repository, detail)
 
 
 @router.get(

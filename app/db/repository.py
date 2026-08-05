@@ -736,6 +736,58 @@ class WorkItemPlanDetail:
 
 
 @dataclass(frozen=True)
+class WorkItemPlanActionEligibility:
+    allowed: bool
+    reason: str | None = None
+
+
+@dataclass(frozen=True)
+class WorkItemPlanTraceSummary:
+    role: str
+    provider: str
+    started_at: str
+    finished_at: str
+    duration_ms: int
+    exit_code: int | None
+    parse_status: str
+    schema_validation_status: str
+    fallback_used: str | None
+    error_summary: str | None
+    configured_timeout_seconds: float | None
+    attempt_duration_ms: int | None
+    attempt_outcome: str | None
+    timeout_phase: str | None
+    termination_status: str | None
+    observation_limitations: list[str]
+
+
+@dataclass(frozen=True)
+class WorkItemPlanGenerationStatus:
+    source: str
+    outcome: str | None
+    degraded: bool
+    agent_status: str
+    failure_stage: str | None
+    failure_code: str | None
+    failure_reason: str | None
+    fallback_used: bool
+    fallback_persisted: bool | None
+    semantic_quality_status: str
+    execution_plan_status: str
+    execution_plan_compiled: bool | None
+    plan_generator_invoked: bool | None
+    configured_timeout_seconds: float | None
+    actual_duration_ms: int | None
+    timeout_phase: str | None
+    termination_status: str | None
+    regenerate: WorkItemPlanActionEligibility
+    approve: WorkItemPlanActionEligibility
+    materialize: WorkItemPlanActionEligibility
+    traces: list[WorkItemPlanTraceSummary]
+    inferred_fields: list[str]
+
+
+@dataclass(frozen=True)
 class WorkItemPlanGenerationAttemptRecord:
     id: str
     project_id: str
@@ -2160,19 +2212,24 @@ def _work_item_plan_generation_attempt_from_row(row: Any) -> WorkItemPlanGenerat
     )
 
 
-def _work_item_plan_is_degraded(plan: WorkItemPlanRecord) -> bool:
+def _work_item_plan_agent_metadata(plan: WorkItemPlanRecord) -> tuple[dict[str, Any], dict[str, Any]]:
+    agent = plan.raw_plan.get("agent") if isinstance(plan.raw_plan, dict) else None
+    if not isinstance(agent, dict):
+        return {}, {}
+    metadata = agent.get("metadata")
+    return agent, metadata if isinstance(metadata, dict) else {}
+
+
+def _work_item_plan_degraded_from_metadata(
+    plan: WorkItemPlanRecord,
+    agent_metadata: dict[str, Any],
+) -> bool:
     if plan.status == WORK_ITEM_PLAN_STATUS_DEGRADED:
         return True
     if plan.semantic_quality_status == "failed":
         return True
     if plan.semantic_quality_status == "passed":
         return False
-    metadata = plan.raw_plan.get("agent") if isinstance(plan.raw_plan, dict) else None
-    if not isinstance(metadata, dict):
-        metadata = {}
-    agent_metadata = metadata.get("metadata")
-    if not isinstance(agent_metadata, dict):
-        agent_metadata = {}
     outcome = agent_metadata.get("generation_outcome")
     if outcome in {"degraded_fallback", "degraded_rule_only"}:
         return True
@@ -2182,6 +2239,257 @@ def _work_item_plan_is_degraded(plan: WorkItemPlanRecord) -> bool:
             agent_metadata.get("plan_source") == "rule_only"
             and agent_metadata.get("fallback_reason_code")
         )
+    )
+
+
+def _work_item_plan_is_degraded(plan: WorkItemPlanRecord) -> bool:
+    _agent, agent_metadata = _work_item_plan_agent_metadata(plan)
+    return _work_item_plan_degraded_from_metadata(plan, agent_metadata)
+
+
+def _optional_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _optional_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _work_item_plan_trace_summary(trace: PlanningAgentRunTraceRecord) -> WorkItemPlanTraceSummary:
+    attempt = trace.cli_attempt if isinstance(trace.cli_attempt, dict) else {}
+    limitations = attempt.get("observation_limitations")
+    if not isinstance(limitations, (list, tuple)):
+        limitations = []
+    return WorkItemPlanTraceSummary(
+        role=trace.agent_role,
+        provider=trace.agent_provider,
+        started_at=trace.started_at,
+        finished_at=trace.finished_at,
+        duration_ms=trace.duration_ms,
+        exit_code=trace.exit_code,
+        parse_status=trace.parse_status,
+        schema_validation_status=trace.schema_validation_status,
+        fallback_used=trace.fallback_used,
+        error_summary=trace.error_summary,
+        configured_timeout_seconds=_optional_float(attempt.get("configured_timeout_seconds")),
+        attempt_duration_ms=_optional_int(attempt.get("duration_ms")),
+        attempt_outcome=str(attempt["outcome"]) if attempt.get("outcome") is not None else None,
+        timeout_phase=str(attempt["timeout_phase"]) if attempt.get("timeout_phase") is not None else None,
+        termination_status=(
+            str(attempt["termination_status"])
+            if attempt.get("termination_status") is not None
+            else None
+        ),
+        observation_limitations=[str(item) for item in limitations],
+    )
+
+
+def _work_item_plan_action_eligibility(
+    plan: WorkItemPlanRecord,
+    *,
+    degraded: bool,
+    approval_records: list[PlanningApprovalRecord] | None = None,
+    human_gate_mode: PlanningHumanGateMode | None = None,
+) -> tuple[WorkItemPlanActionEligibility, WorkItemPlanActionEligibility, WorkItemPlanActionEligibility]:
+    regenerate = WorkItemPlanActionEligibility(allowed=True)
+    if degraded:
+        reason = "This Plan is a degraded fallback and must be regenerated before approval or materialization."
+        return (
+            regenerate,
+            WorkItemPlanActionEligibility(allowed=False, reason=reason),
+            WorkItemPlanActionEligibility(allowed=False, reason=reason),
+        )
+    approve = WorkItemPlanActionEligibility(
+        allowed=plan.status == WORK_ITEM_PLAN_STATUS_PROPOSED,
+        reason=(
+            None
+            if plan.status == WORK_ITEM_PLAN_STATUS_PROPOSED
+            else "Only proposed WorkItem Plans can be approved."
+        ),
+    )
+    materialize_reason = None
+    if plan.status not in {
+        WORK_ITEM_PLAN_STATUS_APPROVED,
+        WORK_ITEM_PLAN_STATUS_MATERIALIZED,
+    }:
+        materialize_reason = "Approve this WorkItem Plan before previewing or materializing it."
+    elif plan.validation_status not in {"ok", "success"} or plan.validation_errors:
+        materialize_reason = "Resolve blocking Plan validation errors before materialization."
+    elif plan.open_questions:
+        materialize_reason = "Resolve the Plan's open questions before materialization."
+    elif plan.status == WORK_ITEM_PLAN_STATUS_APPROVED and human_gate_mode != "always_skip":
+        required_stages = {
+            str(gate.get("stage") or "")
+            for gate in plan.human_gates
+            if isinstance(gate, dict) and gate.get("required")
+        }
+        approved_stages = {
+            record.gate_stage
+            for record in approval_records or []
+            if record.approval_status == APPROVAL_STATUS_APPROVED
+            and record.required_reason != SPEC_FREEZE_GATE_REASON
+        }
+        missing_stages = sorted(required_stages - approved_stages)
+        if missing_stages:
+            materialize_reason = (
+                "Approve required human gates before materialization: "
+                + ", ".join(missing_stages)
+                + "."
+            )
+    materialize = WorkItemPlanActionEligibility(
+        allowed=materialize_reason is None,
+        reason=materialize_reason,
+    )
+    return regenerate, approve, materialize
+
+
+def derive_work_item_plan_generation_status(
+    plan: WorkItemPlanRecord,
+    traces: list[PlanningAgentRunTraceRecord] | None = None,
+    *,
+    approval_records: list[PlanningApprovalRecord] | None = None,
+    human_gate_mode: PlanningHumanGateMode | None = None,
+) -> WorkItemPlanGenerationStatus:
+    traces = list(traces or [])
+    agent, metadata = _work_item_plan_agent_metadata(plan)
+    inferred_fields: list[str] = []
+    outcome = str(metadata["generation_outcome"]) if metadata.get("generation_outcome") else None
+    source = str(metadata.get("plan_source") or agent.get("provider") or "unknown")
+    degraded = _work_item_plan_degraded_from_metadata(plan, metadata)
+    if outcome is None and degraded:
+        outcome = "degraded_fallback"
+        inferred_fields.append("outcome")
+
+    failure_code = str(metadata["fallback_reason_code"]) if metadata.get("fallback_reason_code") else None
+    agent_status_value = metadata.get("agent_generation_status")
+    if agent_status_value:
+        agent_status = str(agent_status_value)
+    elif failure_code == "agent_timeout":
+        agent_status = "timed_out"
+        inferred_fields.append("agent_status")
+    elif metadata.get("original_agent_status"):
+        agent_status = str(metadata["original_agent_status"])
+        inferred_fields.append("agent_status")
+    elif source == "rule_only":
+        agent_status = "not_applicable"
+        inferred_fields.append("agent_status")
+    else:
+        agent_status = "unknown"
+
+    semantic_quality_status = plan.semantic_quality_status or "unknown"
+    if plan.semantic_quality_status is None:
+        inferred_fields.append("semantic_quality_status")
+    execution_plan = plan.raw_plan.get("executionPlan") if isinstance(plan.raw_plan, dict) else None
+    execution_plan_status = plan.execution_plan_status
+    if execution_plan_status is None:
+        execution_plan_status = "compiled" if isinstance(execution_plan, dict) else "unknown"
+        inferred_fields.append("execution_plan_status")
+    execution_plan_compiled = (
+        True
+        if execution_plan_status == "compiled"
+        else False
+        if execution_plan_status in {"not_eligible", "failed"}
+        else None
+    )
+
+    failure_stage = str(metadata["fallback_stage"]) if metadata.get("fallback_stage") else None
+    selected_trace = next(
+        (trace for trace in traces if failure_stage and trace.agent_role == failure_stage),
+        None,
+    )
+    if selected_trace is None:
+        selected_trace = next(
+            (
+                trace
+                for trace in traces
+                if trace.error_summary
+                or (trace.cli_attempt or {}).get("outcome") in {"timed_out", "failed"}
+            ),
+            traces[0] if traces else None,
+        )
+    selected_attempt = (
+        selected_trace.cli_attempt
+        if selected_trace is not None and isinstance(selected_trace.cli_attempt, dict)
+        else {}
+    )
+
+    explicit_invoked = metadata.get("plan_generator_invoked")
+    if isinstance(explicit_invoked, bool):
+        plan_generator_invoked = explicit_invoked
+    elif any(trace.agent_role == "plan_generator" for trace in traces):
+        plan_generator_invoked = True
+        inferred_fields.append("plan_generator_invoked")
+    elif traces and failure_stage == "complexity_judge":
+        plan_generator_invoked = False
+        inferred_fields.append("plan_generator_invoked")
+    elif source == "rule_only" and not metadata.get("fallback_used"):
+        plan_generator_invoked = False
+        inferred_fields.append("plan_generator_invoked")
+    else:
+        plan_generator_invoked = None
+
+    configured_timeout = _optional_float(metadata.get("configured_timeout_seconds"))
+    if configured_timeout is None:
+        configured_timeout = _optional_float(selected_attempt.get("configured_timeout_seconds"))
+        if configured_timeout is not None:
+            inferred_fields.append("configured_timeout_seconds")
+    actual_duration = _optional_int(metadata.get("actual_duration_ms"))
+    if actual_duration is None and selected_trace is not None:
+        actual_duration = _optional_int(selected_attempt.get("duration_ms")) or selected_trace.duration_ms
+        inferred_fields.append("actual_duration_ms")
+    timeout_phase = metadata.get("timeout_phase") or selected_attempt.get("timeout_phase")
+    termination_status = metadata.get("termination_status") or selected_attempt.get("termination_status")
+    fallback_used = bool(metadata.get("fallback_used") or any(trace.fallback_used for trace in traces))
+    fallback_persisted_value = metadata.get("fallback_persisted")
+    fallback_persisted = fallback_persisted_value if isinstance(fallback_persisted_value, bool) else None
+    regenerate, approve, materialize = _work_item_plan_action_eligibility(
+        plan,
+        degraded=degraded,
+        approval_records=approval_records,
+        human_gate_mode=human_gate_mode,
+    )
+
+    return WorkItemPlanGenerationStatus(
+        source=source,
+        outcome=outcome,
+        degraded=degraded,
+        agent_status=agent_status,
+        failure_stage=failure_stage,
+        failure_code=failure_code,
+        failure_reason=(
+            str(metadata["fallback_reason_summary"])
+            if metadata.get("fallback_reason_summary")
+            else selected_trace.error_summary
+            if selected_trace is not None
+            else None
+        ),
+        fallback_used=fallback_used,
+        fallback_persisted=fallback_persisted,
+        semantic_quality_status=semantic_quality_status,
+        execution_plan_status=str(execution_plan_status),
+        execution_plan_compiled=execution_plan_compiled,
+        plan_generator_invoked=plan_generator_invoked,
+        configured_timeout_seconds=configured_timeout,
+        actual_duration_ms=actual_duration,
+        timeout_phase=str(timeout_phase) if timeout_phase is not None else None,
+        termination_status=(
+            str(termination_status) if termination_status is not None else None
+        ),
+        regenerate=regenerate,
+        approve=approve,
+        materialize=materialize,
+        traces=[_work_item_plan_trace_summary(trace) for trace in traces[:10]],
+        inferred_fields=list(dict.fromkeys(inferred_fields)),
     )
 
 
@@ -4039,6 +4347,7 @@ class TaskRepository:
                     version=version,
                     final_plan=final_plan,
                     status=plan_status,
+                    outcome=outcome,
                     semantic_quality=quality,
                     created_by=created_by,
                     now=now,
@@ -4273,12 +4582,25 @@ class TaskRepository:
         version: int,
         final_plan: FinalPlan,
         status: str,
+        outcome: str,
         semantic_quality: SemanticQualityResult,
         created_by: str | None,
         now: str,
     ) -> None:
         raw_plan = to_json_safe(final_plan)
         raw_plan.pop("execution_plan", None)
+        agent_payload = raw_plan.get("agent")
+        if not isinstance(agent_payload, dict):
+            agent_payload = {"provider": "rule_only" if outcome.endswith("rule_only") else "unknown"}
+            raw_plan["agent"] = agent_payload
+        agent_metadata = agent_payload.get("metadata")
+        if not isinstance(agent_metadata, dict):
+            agent_metadata = {}
+            agent_payload["metadata"] = agent_metadata
+        agent_metadata.setdefault("plan_source", agent_payload.get("provider") or "unknown")
+        agent_metadata.setdefault("generation_outcome", outcome)
+        if outcome == "succeeded_rule_only":
+            agent_metadata.setdefault("agent_generation_status", "not_applicable")
         execution_plan_status = "not_eligible"
         if should_compile_execution_plan(final_plan):
             try:

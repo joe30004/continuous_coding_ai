@@ -733,6 +733,8 @@ def test_project_work_item_plan_generation_job_streams_events(sqlite_path):
         assert completed["event"] == "plan_completed"
         assert completed["data"]["status"] == "succeeded"
         assert completed["data"]["detail"]["plan"]["status"] == "proposed"
+        assert completed["data"]["detail"]["generation_status"] is not None
+        assert completed["data"]["detail"]["generation_status"]["source"] == "rule_only"
 
         status_response = client.get(
             f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate-jobs/{job['job_id']}"
@@ -915,6 +917,8 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     detail = generate_response.json()
     assert detail["work_item"]["status"] == "awaiting_approval"
     assert detail["plan"]["status"] == "proposed"
+    assert detail["generationStatus"] is not None
+    assert detail["generationStatus"]["approve"]["allowed"] is True
     assert detail["steps"]
     assert detail["grouped_steps"]
     plan_id = detail["plan"]["id"]
@@ -923,7 +927,18 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}"
     )
     assert get_response.status_code == 200
-    assert get_response.json()["plan"]["id"] == plan_id
+    get_detail = get_response.json()
+    assert get_detail["plan"]["id"] == plan_id
+    generation_status = get_detail["generationStatus"]
+    assert generation_status["source"] == "rule_only"
+    assert generation_status["degraded"] is False
+    assert generation_status["agentStatus"] == "not_applicable"
+    assert generation_status["semanticQualityStatus"] == "passed"
+    assert generation_status["executionPlanStatus"] in {"compiled", "not_eligible"}
+    assert generation_status["regenerate"]["allowed"] is True
+    assert generation_status["approve"]["allowed"] is True
+    assert generation_status["materialize"]["allowed"] is False
+    assert generation_status["traces"] == []
 
     approvals_response = client.get(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/approvals"
@@ -936,7 +951,11 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
         json={"decided_by": "api-test", "comment": "approved"},
     )
     assert approve_response.status_code == 200
-    assert approve_response.json()["work_item"]["status"] == "approved"
+    approved_detail = approve_response.json()
+    assert approved_detail["work_item"]["status"] == "approved"
+    assert approved_detail["generationStatus"] is not None
+    assert approved_detail["generationStatus"]["materialize"]["allowed"] is False
+    assert "before_materialization" in approved_detail["generationStatus"]["materialize"]["reason"]
 
     blocked_materialize_response = client.post(
         f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/materialize"
@@ -3628,6 +3647,14 @@ def test_ui_prototype_renders(sqlite_path):
     assert "taskPlanId" in ui_source
     assert "/execution-runs" in ui_source
     assert "/execution/detail" in ui_source
+    assert "Plan generation status / 生成状态" in ui_source
+    assert "workItemPlanGenerationStatus" in ui_source
+    assert "workItemPlanActionEligibility" in ui_source
+    assert "work-item-plan-degraded-warning" in ui_source
+    assert "plan_degraded" in ui_source
+    assert "当前内容是降级 fallback，不具备执行资格" in ui_source
+    assert "executionRunMarker" in ui_source
+    assert "if (executionRunMarker)" in ui_source
     assert "/execution/continue" in ui_source
     assert "Execution Run 控制面" in ui_source
     assert "Next action" in ui_source

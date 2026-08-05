@@ -9,6 +9,7 @@ import pytest
 from app.config import Settings, resolve_app_path
 from app.db.connection import open_connection, retry_sqlite_busy
 from app.db.repository import (
+    APPROVAL_STATUS_APPROVED,
     AUTOMATION_DECISION_WOULD_RUN,
     AUTOMATION_EXECUTION_STARTED,
     AUTOMATION_EXECUTION_SUCCEEDED,
@@ -70,6 +71,7 @@ from app.db.repository import (
     WorkItemNotFoundError,
     WorkItemPlanConflictError,
     current_timestamp,
+    derive_work_item_plan_generation_status,
 )
 from app.db.schema import DEFAULT_PROJECT_ID, init_db
 from app.workflows.loader import DEFAULT_WORKFLOW_PATH
@@ -400,6 +402,220 @@ def test_repository_persists_degraded_fallback_without_approvals(sqlite_path):
     assert detail.plan.raw_plan["agent"]["metadata"]["fallback_persisted"] is True
     with pytest.raises(WorkItemPlanConflictError, match="regenerated before approval"):
         repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+
+
+def test_work_item_plan_generation_status_exposes_degraded_fallback_diagnostics(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning status", "/repo/planning-status")
+    work_item = repository.create_work_item(project_id=project.id, title="Degraded fallback")
+    preparation = repository._prepare_work_item_plan_generation(
+        work_item.id,
+        created_by="test",
+        generation_job_id="job-degraded-status",
+        emit_progress=lambda *_args, **_kwargs: None,
+    )
+    final_plan = normalize_plan(_concrete_work_item_plan(_complexity("S")))
+    final_plan = replace(
+        final_plan,
+        agent=AgentPlanMetadata(
+            provider="rule_only",
+            metadata={
+                "fallback_used": "rule_only",
+                "fallback_stage": "complexity_judge",
+                "fallback_reason_code": "agent_timeout",
+                "fallback_reason_summary": "Claude CLI timed out",
+                "plan_source": "rule_only",
+                "original_agent_status": "failed",
+            },
+        ),
+    )
+    quality = SemanticQualityResult(
+        status="failed",
+        issues=[SemanticQualityIssue(code="generic_single_step", message="Too generic")],
+    )
+    trace = AgentRunTrace(
+        run_id="trace-timeout",
+        agent_provider="ClaudeCliAgentRuntime",
+        agent_role="complexity_judge",
+        prompt_template_version="v1",
+        input_hash="input",
+        context_hash=None,
+        output_hash=None,
+        command="claude",
+        working_directory="/repo",
+        permission_mode=None,
+        started_at="2026-08-06T00:00:00+00:00",
+        finished_at="2026-08-06T00:00:45+00:00",
+        duration_ms=45123,
+        exit_code=None,
+        parse_status="failed",
+        schema_validation_status="failed",
+        error_summary="Claude CLI timed out",
+        attempt_evidence=AgentRunAttemptEvidence(
+            schema_version=1,
+            attempt_id="attempt-1",
+            role_attempt_number=1,
+            candidate_attempt_number=1,
+            physical_attempt_number=1,
+            requested_executable="claude",
+            resolved_executable="claude.cmd",
+            argv=("claude", "-p"),
+            pid=123,
+            process_group_id=None,
+            job_id=None,
+            configured_timeout_seconds=45,
+            attempt_deadline_at=None,
+            whole_job_remaining_budget_seconds=200,
+            process_start_requested_at="2026-08-06T00:00:00+00:00",
+            process_started_at="2026-08-06T00:00:00+00:00",
+            first_stdout_at=None,
+            first_stderr_at=None,
+            timeout_fired_at="2026-08-06T00:00:45+00:00",
+            terminate_started_at="2026-08-06T00:00:45+00:00",
+            terminate_finished_at="2026-08-06T00:00:45+00:00",
+            force_kill_started_at=None,
+            force_kill_finished_at=None,
+            pipe_drain_started_at="2026-08-06T00:00:45+00:00",
+            pipe_drain_finished_at="2026-08-06T00:00:45+00:00",
+            finished_at="2026-08-06T00:00:45+00:00",
+            duration_ms=45123,
+            exit_code=None,
+            outcome="timed_out",
+            timeout_phase="execution",
+            termination_status="graceful_terminated",
+            stdout_bytes=0,
+            stderr_bytes=0,
+            stdout_summary=None,
+            stderr_summary=None,
+            lifecycle_events=(),
+            observation_limitations=(),
+        ),
+    )
+    detail, _version = repository._persist_generated_work_item_plan(
+        preparation,
+        final_plan=final_plan,
+        traces=[trace],
+        created_by="test",
+        outcome="degraded_fallback",
+        semantic_quality=quality,
+    )
+
+    traces = repository.list_planning_agent_run_traces(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+    )
+    status = derive_work_item_plan_generation_status(detail.plan, traces)
+
+    assert status.source == "rule_only"
+    assert status.outcome == "degraded_fallback"
+    assert status.degraded is True
+    assert status.agent_status == "timed_out"
+    assert status.failure_stage == "complexity_judge"
+    assert status.failure_code == "agent_timeout"
+    assert status.configured_timeout_seconds == 45
+    assert status.actual_duration_ms == 45123
+    assert status.termination_status == "graceful_terminated"
+    assert status.plan_generator_invoked is False
+    assert status.semantic_quality_status == "failed"
+    assert status.execution_plan_status == detail.plan.execution_plan_status
+    assert status.regenerate.allowed is True
+    assert status.approve.allowed is False
+    assert status.materialize.allowed is False
+    assert status.traces[0].role == "complexity_judge"
+    assert not hasattr(status.traces[0], "command")
+
+
+def test_work_item_plan_generation_status_matches_materialization_gate_policy(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_require")
+    project = repository.create_project("Plan gates", "/repo/plan-gates")
+    work_item = repository.create_work_item(project_id=project.id, title="Gated plan")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    detail = repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="reviewer")
+    approval_records = repository.list_planning_approval_records(work_item.id, detail.plan.id)
+
+    gated = derive_work_item_plan_generation_status(
+        detail.plan,
+        approval_records=approval_records,
+        human_gate_mode="always_require",
+    )
+
+    assert gated.materialize.allowed is False
+    assert "before_materialization" in (gated.materialize.reason or "")
+
+    for record in approval_records:
+        if record.gate_stage == "before_materialization":
+            repository.decide_planning_approval_record(
+                work_item.id,
+                detail.plan.id,
+                record.id,
+                approval_status=APPROVAL_STATUS_APPROVED,
+                approver="reviewer",
+            )
+    approval_records = repository.list_planning_approval_records(work_item.id, detail.plan.id)
+    approved = derive_work_item_plan_generation_status(
+        detail.plan,
+        approval_records=approval_records,
+        human_gate_mode="always_require",
+    )
+    assert approved.materialize.allowed is True
+
+    materialized = repository.materialize_work_item_plan(
+        work_item.id,
+        detail.plan.id,
+        mode="multi_task",
+    )
+    materialized_plan = repository.get_work_item_plan(detail.plan.id)
+    assert materialized.created is True
+    assert materialized_plan is not None
+    status = derive_work_item_plan_generation_status(
+        materialized_plan,
+        approval_records=approval_records,
+        human_gate_mode="always_require",
+    )
+    assert status.materialize.allowed is True
+    assert status.materialize.reason is None
+
+
+def test_work_item_plan_generation_status_preserves_healthy_rule_only_and_unknowns(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Rule status", "/repo/rule-status")
+    work_item = repository.create_work_item(project_id=project.id, title="Small rule plan")
+    detail = repository.generate_work_item_plan(work_item.id, runtime=None)
+    healthy_plan = replace(
+        detail.plan,
+        status=WORK_ITEM_PLAN_STATUS_PROPOSED,
+        semantic_quality_status="passed",
+        raw_plan={
+            **detail.plan.raw_plan,
+            "agent": {
+                "provider": "rule_only",
+                "metadata": {
+                    "plan_source": "rule_only",
+                    "generation_outcome": "succeeded_rule_only",
+                    "agent_generation_status": "not_applicable",
+                },
+            },
+        },
+    )
+    healthy = derive_work_item_plan_generation_status(healthy_plan)
+
+    assert healthy.source == "rule_only"
+    assert healthy.degraded is False
+    assert healthy.agent_status == "not_applicable"
+    assert healthy.semantic_quality_status == "passed"
+    assert healthy.execution_plan_status == "not_eligible"
+    assert healthy.execution_plan_compiled is False
+
+    legacy = replace(
+        healthy_plan,
+        semantic_quality_status=None,
+        execution_plan_status=None,
+        raw_plan={**detail.plan.raw_plan, "executionPlan": None},
+    )
+    unknown = derive_work_item_plan_generation_status(legacy)
+    assert unknown.semantic_quality_status == "unknown"
+    assert unknown.execution_plan_status == "unknown"
+    assert unknown.execution_plan_compiled is None
 
 
 def test_repository_generate_work_item_plan_default_runtime_uses_runtime_limits(
