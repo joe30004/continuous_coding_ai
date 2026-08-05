@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -43,6 +44,7 @@ from app.db.repository import (
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_RUNNING,
     WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
+    WORK_ITEM_PLAN_STATUS_DEGRADED,
     WORK_ITEM_PLAN_STATUS_PROPOSED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
     WORK_ITEM_PLAN_STATUS_SUPERSEDED,
@@ -52,6 +54,7 @@ from app.db.repository import (
     WORK_ITEM_STATUS_DRAFT,
     WORK_ITEM_STATUS_MATERIALIZING,
     WORK_ITEM_STATUS_PARTIALLY_FAILED,
+    WORK_ITEM_STATUS_PLAN_DEGRADED,
     WORK_ITEM_STATUS_RUNNING,
     WORK_ITEM_STATUS_WAITING,
     WORKFLOW_RUN_CANCELLED,
@@ -77,12 +80,15 @@ from requirement_planning.agents import (
     MockAgentRuntime,
 )
 from requirement_planning.core import (
+    AgentPlanMetadata,
     ComplexityAssessment,
     DeliveryPhaseDraft,
     PlanDecomposition,
     PlanDraft,
     PlanStepDraft,
     ProcessPhaseDraft,
+    SemanticQualityIssue,
+    SemanticQualityResult,
     normalize_plan,
 )
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
@@ -342,6 +348,60 @@ def test_repository_generate_work_item_plan_persists_claude_plan_metadata(sqlite
     assert attempt.error is None
 
 
+def test_repository_persists_degraded_fallback_without_approvals(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Degraded fallback",
+    )
+    preparation = repository._prepare_work_item_plan_generation(
+        work_item.id,
+        created_by="test",
+        generation_job_id="job-degraded",
+        emit_progress=lambda *_args, **_kwargs: None,
+    )
+    final_plan = normalize_plan(_concrete_work_item_plan(_complexity("S")))
+    final_plan = replace(
+        final_plan,
+        agent=AgentPlanMetadata(
+            provider="rule_only",
+            metadata={
+                "fallback_used": "rule_only",
+                "plan_source": "rule_only",
+                "fallback_reason_code": "agent_timeout",
+                "original_agent_status": "failed",
+            },
+        ),
+    )
+    quality = SemanticQualityResult(
+        status="failed",
+        issues=[SemanticQualityIssue(code="generic_single_step", message="Too generic")],
+    )
+
+    detail, _version = repository._persist_generated_work_item_plan(
+        preparation,
+        final_plan=final_plan,
+        traces=[],
+        created_by="test",
+        outcome="degraded_fallback",
+        semantic_quality=quality,
+    )
+
+    assert detail.plan.status == WORK_ITEM_PLAN_STATUS_DEGRADED
+    assert detail.work_item.status == WORK_ITEM_STATUS_PLAN_DEGRADED
+    assert detail.plan.semantic_quality_status == "failed"
+    assert detail.plan.semantic_quality_errors[0]["code"] == "generic_single_step"
+    assert repository.list_planning_approval_records(work_item.id, detail.plan.id) == []
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED
+    assert attempt.outcome == "degraded_fallback"
+    assert detail.plan.raw_plan["agent"]["metadata"]["fallback_persisted"] is True
+    with pytest.raises(WorkItemPlanConflictError, match="regenerated before approval"):
+        repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+
+
 def test_repository_generate_work_item_plan_default_runtime_uses_runtime_limits(
     sqlite_path,
     tmp_path,
@@ -451,6 +511,7 @@ def test_repository_generate_work_item_plan_records_failure_and_restores_status(
     assert attempt.error["message"] == "deterministic validation failure"
     assert attempt.error["exception_type"] == "ValueError"
     assert attempt.error["stage"] == "validation"
+    assert attempt.outcome == "failed"
 
 
 def test_repository_abort_plan_generation_is_idempotent_and_blocks_late_persistence(sqlite_path):
@@ -479,6 +540,7 @@ def test_repository_abort_plan_generation_is_idempotent_and_blocks_late_persiste
     attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
     assert attempt is not None
     assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED
+    assert attempt.outcome == "timed_out"
     assert attempt.error["code"] == "total_deadline_exceeded"
     refreshed = repository.get_work_item(work_item.id)
     assert refreshed is not None
@@ -549,6 +611,7 @@ def test_repository_recovers_stale_plan_generation_attempt_once(sqlite_path):
     attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
     assert attempt is not None
     assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED
+    assert attempt.outcome == "failed"
     assert attempt.error["code"] == "startup_recovery"
     refreshed = repository.get_work_item(work_item.id)
     assert refreshed is not None

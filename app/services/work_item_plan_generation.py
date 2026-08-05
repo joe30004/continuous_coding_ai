@@ -68,6 +68,7 @@ class PlanGenerationJob:
     events: list[PlanGenerationEvent] = field(default_factory=list)
     subscribers: set[asyncio.Queue[PlanGenerationEvent]] = field(default_factory=set)
     result: dict[str, Any] | None = None
+    outcome: str | None = None
     error: str | None = None
     task: asyncio.Task[None] | None = None
     worker_task: asyncio.Task[dict[str, Any]] | None = None
@@ -138,6 +139,7 @@ class WorkItemPlanGenerationService:
             "job_id": job.id,
             "status": job.status,
             "stream_url": job.stream_url,
+            "outcome": job.outcome,
         }
 
     def job_status_response(self, job: PlanGenerationJob) -> dict[str, Any]:
@@ -145,6 +147,7 @@ class WorkItemPlanGenerationService:
             "job_id": job.id,
             "status": job.status,
             "stream_url": job.stream_url,
+            "outcome": job.outcome,
             "result": job.result,
             "error": job.error,
         }
@@ -172,7 +175,7 @@ class WorkItemPlanGenerationService:
                     continue
                 yield self.format_sse(event)
                 after_id = event.id
-                if event.type in {"plan_completed", "job_failed"}:
+                if event.type in {"plan_completed", "plan_degraded", "job_failed"}:
                     return
         finally:
             job.subscribers.discard(queue)
@@ -357,17 +360,25 @@ class WorkItemPlanGenerationService:
     def _finish_succeeded(self, job: PlanGenerationJob, result: dict[str, Any]) -> bool:
         if job.is_terminal:
             return False
-        job.result = result
-        plan_id = (result.get("plan") or {}).get("id")
+        detail = result.get("detail") if isinstance(result.get("detail"), dict) else result
+        job.result = detail
+        job.outcome = str(result.get("generation_outcome") or "") or None
+        plan_id = (detail.get("plan") or {}).get("id")
+        degraded = job.outcome in {"degraded_fallback", "degraded_rule_only"}
         self._emit(
             job,
-            "plan_completed",
-            "Plan 已生成。",
+            "plan_degraded" if degraded else "plan_completed",
+            (
+                "Plan 已降级保存，请重新生成后再审批。"
+                if degraded
+                else "Plan 已生成。"
+            ),
             {
                 **self._budget_data(job),
-                "stage": "completed",
+                "stage": "degraded" if degraded else "completed",
                 "plan_id": plan_id,
-                "detail": result,
+                "outcome": job.outcome,
+                "detail": detail,
             },
         )
         return True
@@ -382,6 +393,12 @@ class WorkItemPlanGenerationService:
     ) -> bool:
         if job.is_terminal:
             return False
+        if code == "total_deadline_exceeded":
+            job.outcome = "timed_out"
+        elif code == "service_cancelled":
+            job.outcome = "cancelled"
+        else:
+            job.outcome = "failed"
         job.error = reason
         self._emit(
             job,
@@ -391,6 +408,7 @@ class WorkItemPlanGenerationService:
                 **self._budget_data(job),
                 "code": code,
                 "stage": stage,
+                "outcome": job.outcome,
                 "error": reason,
             },
         )
@@ -418,9 +436,9 @@ class WorkItemPlanGenerationService:
         if event_type == "job_started":
             job.status = PLAN_GENERATION_STATUS_RUNNING
             job.stage = "running"
-        elif event_type == "plan_completed":
+        elif event_type in {"plan_completed", "plan_degraded"}:
             job.status = PLAN_GENERATION_STATUS_SUCCEEDED
-            job.stage = "completed"
+            job.stage = "degraded" if event_type == "plan_degraded" else "completed"
         elif event_type == "job_failed":
             job.status = PLAN_GENERATION_STATUS_FAILED
             job.stage = str(data.get("stage") or job.stage)

@@ -523,6 +523,9 @@ CREATE TABLE IF NOT EXISTS work_item_plans (
   raw_plan_json TEXT NOT NULL,
   validation_status TEXT NOT NULL,
   validation_errors_json TEXT,
+  semantic_quality_status TEXT,
+  semantic_quality_errors_json TEXT,
+  execution_plan_status TEXT,
   created_by TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
@@ -1736,6 +1739,9 @@ def _migrate_work_item_tables(connection) -> None:
           raw_plan_json TEXT NOT NULL,
           validation_status TEXT NOT NULL,
           validation_errors_json TEXT,
+          semantic_quality_status TEXT,
+          semantic_quality_errors_json TEXT,
+          execution_plan_status TEXT,
           created_by TEXT,
           created_at TEXT NOT NULL,
           updated_at TEXT NOT NULL,
@@ -1787,6 +1793,7 @@ def _migrate_work_item_tables(connection) -> None:
           work_item_id TEXT NOT NULL,
           job_id TEXT,
           status TEXT NOT NULL,
+          outcome TEXT,
           created_by TEXT,
           started_at TEXT NOT NULL,
           completed_at TEXT,
@@ -1823,6 +1830,19 @@ def _migrate_work_item_tables(connection) -> None:
         )
         """
     )
+    for column_name, column_type in (
+        ("semantic_quality_status", "TEXT"),
+        ("semantic_quality_errors_json", "TEXT"),
+        ("execution_plan_status", "TEXT"),
+    ):
+        if not _table_has_column(connection, "work_item_plans", column_name):
+            connection.execute(
+                f"ALTER TABLE work_item_plans ADD COLUMN {column_name} {column_type}"
+            )
+    if not _table_has_column(connection, "work_item_plan_generation_attempts", "outcome"):
+        connection.execute(
+            "ALTER TABLE work_item_plan_generation_attempts ADD COLUMN outcome TEXT"
+        )
     connection.execute(
         "CREATE INDEX IF NOT EXISTS idx_work_items_project_status "
         "ON work_items(project_id, status, created_at)"

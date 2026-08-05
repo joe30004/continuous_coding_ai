@@ -8,6 +8,21 @@ if TYPE_CHECKING:
 
 RequirementSource = Literal["manual", "scheduler", "api", "agent"]
 RequirementSize = Literal["XS", "S", "M", "L", "XL"]
+PlanGenerationOutcome = Literal[
+    "succeeded_agent",
+    "succeeded_rule_only",
+    "degraded_fallback",
+    "degraded_rule_only",
+]
+AgentGenerationStatus = Literal[
+    "succeeded",
+    "not_requested",
+    "timed_out",
+    "unavailable",
+    "invalid_output",
+    "failed",
+]
+SemanticQualityStatus = Literal["passed", "failed", "unknown"]
 ComplexityDimension = Literal[
     "clarity",
     "moduleImpact",
@@ -326,6 +341,23 @@ class ValidationIssue:
     message: str
     path: str = ""
     severity: Literal["error", "warning"] = "error"
+
+
+@dataclass(frozen=True)
+class SemanticQualityIssue:
+    code: str
+    message: str
+    path: str | None = None
+
+
+@dataclass(frozen=True)
+class SemanticQualityResult:
+    status: SemanticQualityStatus
+    issues: list[SemanticQualityIssue] = field(default_factory=list)
+
+    @property
+    def passed(self) -> bool:
+        return self.status == "passed"
 
 
 @dataclass(frozen=True)

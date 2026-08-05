@@ -46,6 +46,7 @@ from app.workflows.loader import (
 from app.workflows.validator import validate_workflow
 from requirement_planning.adapters.claude_cli import ClaudeCliAgentConfig, ClaudeCliAgentRuntime
 from requirement_planning.agents import (
+    AgentPlanningResult,
     AgentRunTrace,
     PlanningAgentRuntime,
     PlanningExecutionBudget,
@@ -60,6 +61,7 @@ from requirement_planning.core import (
     PlanningHumanGateMode,
     PlanStepDraft,
     RequirementInput,
+    SemanticQualityResult,
     acceptance_test_skeleton_to_wire,
     apply_human_gate_policy,
     compile_execution_plan,
@@ -71,6 +73,7 @@ from requirement_planning.core import (
     spec_freeze_policy_for_plan,
     spec_freeze_to_wire,
     validate_execution_plan_wire,
+    validate_fallback_plan_quality,
     validate_plan,
 )
 
@@ -227,6 +230,7 @@ SPEC_FREEZE_GATE_MARKER = SPEC_FREEZE_GATE_STAGE_MARKER
 WORK_ITEM_STATUS_DRAFT = "draft"
 WORK_ITEM_STATUS_PLANNING = "planning"
 WORK_ITEM_STATUS_AWAITING_APPROVAL = "awaiting_approval"
+WORK_ITEM_STATUS_PLAN_DEGRADED = "plan_degraded"
 WORK_ITEM_STATUS_APPROVED = "approved"
 WORK_ITEM_STATUS_MATERIALIZING = "materializing"
 WORK_ITEM_STATUS_RUNNING = "running"
@@ -242,6 +246,7 @@ WORK_ITEM_STATUSES = {
     WORK_ITEM_STATUS_DRAFT,
     WORK_ITEM_STATUS_PLANNING,
     WORK_ITEM_STATUS_AWAITING_APPROVAL,
+    WORK_ITEM_STATUS_PLAN_DEGRADED,
     WORK_ITEM_STATUS_APPROVED,
     WORK_ITEM_STATUS_MATERIALIZING,
     WORK_ITEM_STATUS_RUNNING,
@@ -253,12 +258,14 @@ WORK_ITEM_STATUSES = {
 }
 
 WORK_ITEM_PLAN_STATUS_PROPOSED = "proposed"
+WORK_ITEM_PLAN_STATUS_DEGRADED = "degraded"
 WORK_ITEM_PLAN_STATUS_APPROVED = "approved"
 WORK_ITEM_PLAN_STATUS_REJECTED = "rejected"
 WORK_ITEM_PLAN_STATUS_SUPERSEDED = "superseded"
 WORK_ITEM_PLAN_STATUS_MATERIALIZED = "materialized"
 WORK_ITEM_PLAN_STATUSES = {
     WORK_ITEM_PLAN_STATUS_PROPOSED,
+    WORK_ITEM_PLAN_STATUS_DEGRADED,
     WORK_ITEM_PLAN_STATUS_APPROVED,
     WORK_ITEM_PLAN_STATUS_REJECTED,
     WORK_ITEM_PLAN_STATUS_SUPERSEDED,
@@ -683,6 +690,9 @@ class WorkItemPlanRecord:
     raw_plan: dict[str, Any]
     validation_status: str
     validation_errors: list[Any] | None
+    semantic_quality_status: str | None
+    semantic_quality_errors: list[Any] | None
+    execution_plan_status: str | None
     created_by: str | None
     created_at: str
     updated_at: str
@@ -732,6 +742,7 @@ class WorkItemPlanGenerationAttemptRecord:
     work_item_id: str
     job_id: str | None
     status: str
+    outcome: str | None
     created_by: str | None
     started_at: str
     completed_at: str | None
@@ -2137,6 +2148,7 @@ def _work_item_plan_generation_attempt_from_row(row: Any) -> WorkItemPlanGenerat
         work_item_id=row["work_item_id"],
         job_id=row["job_id"],
         status=row["status"],
+        outcome=row["outcome"] if _row_has_column(row, "outcome") else None,
         created_by=row["created_by"],
         started_at=_format_timestamp(row["started_at"]),
         completed_at=_format_optional_timestamp(row["completed_at"]),
@@ -2145,6 +2157,31 @@ def _work_item_plan_generation_attempt_from_row(row: Any) -> WorkItemPlanGenerat
         metadata=_decode_json(row["metadata_json"]),
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
+    )
+
+
+def _work_item_plan_is_degraded(plan: WorkItemPlanRecord) -> bool:
+    if plan.status == WORK_ITEM_PLAN_STATUS_DEGRADED:
+        return True
+    if plan.semantic_quality_status == "failed":
+        return True
+    if plan.semantic_quality_status == "passed":
+        return False
+    metadata = plan.raw_plan.get("agent") if isinstance(plan.raw_plan, dict) else None
+    if not isinstance(metadata, dict):
+        metadata = {}
+    agent_metadata = metadata.get("metadata")
+    if not isinstance(agent_metadata, dict):
+        agent_metadata = {}
+    outcome = agent_metadata.get("generation_outcome")
+    if outcome in {"degraded_fallback", "degraded_rule_only"}:
+        return True
+    return bool(
+        agent_metadata.get("original_agent_status") == "failed"
+        or (
+            agent_metadata.get("plan_source") == "rule_only"
+            and agent_metadata.get("fallback_reason_code")
+        )
     )
 
 
@@ -2165,6 +2202,21 @@ def _work_item_plan_from_row(row: Any) -> WorkItemPlanRecord:
         raw_plan=_decode_json(row["raw_plan_json"]) or {},
         validation_status=row["validation_status"],
         validation_errors=_decode_json_any(row["validation_errors_json"]),
+        semantic_quality_status=(
+            row["semantic_quality_status"]
+            if _row_has_column(row, "semantic_quality_status")
+            else None
+        ),
+        semantic_quality_errors=(
+            _decode_json_any(row["semantic_quality_errors_json"])
+            if _row_has_column(row, "semantic_quality_errors_json")
+            else None
+        ),
+        execution_plan_status=(
+            row["execution_plan_status"]
+            if _row_has_column(row, "execution_plan_status")
+            else None
+        ),
         created_by=row["created_by"],
         created_at=_format_timestamp(row["created_at"]),
         updated_at=_format_timestamp(row["updated_at"]),
@@ -3580,6 +3632,22 @@ class TaskRepository:
             ).fetchone()
         return _work_item_plan_generation_attempt_from_row(row) if row is not None else None
 
+    def get_work_item_plan_generation_attempt_by_job_id(
+        self,
+        generation_job_id: str,
+    ) -> WorkItemPlanGenerationAttemptRecord | None:
+        with open_connection(self.sqlite_path) as connection:
+            row = connection.execute(
+                """
+                SELECT * FROM work_item_plan_generation_attempts
+                WHERE job_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (generation_job_id,),
+            ).fetchone()
+        return _work_item_plan_generation_attempt_from_row(row) if row is not None else None
+
     def _create_work_item_plan_generation_attempt_in_connection(
         self,
         connection: sqlite3.Connection,
@@ -3630,16 +3698,18 @@ class TaskRepository:
         *,
         attempt_id: str,
         plan_id: str,
+        outcome: str,
         now: str,
     ) -> bool:
         cursor = connection.execute(
             """
             UPDATE work_item_plan_generation_attempts
-            SET status = ?, completed_at = ?, plan_id = ?, error_json = NULL, updated_at = ?
+            SET status = ?, outcome = ?, completed_at = ?, plan_id = ?, error_json = NULL, updated_at = ?
             WHERE id = ? AND status = ?
             """,
             (
                 WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED,
+                outcome,
                 now,
                 plan_id,
                 now,
@@ -3657,14 +3727,26 @@ class TaskRepository:
         error: dict[str, Any],
         now: str,
     ) -> bool:
+        code = str(error.get("code") or "")
+        exception_type = str(error.get("exception_type") or "")
+        if code == "total_deadline_exceeded" or exception_type in {
+            "PlanningAgentDeadlineExceededError",
+            "PlanningAgentTimeoutError",
+        }:
+            outcome = "timed_out"
+        elif code == "service_cancelled" or exception_type == "PlanningAgentCancelledError":
+            outcome = "cancelled"
+        else:
+            outcome = "failed"
         cursor = connection.execute(
             """
             UPDATE work_item_plan_generation_attempts
-            SET status = ?, completed_at = ?, error_json = ?, updated_at = ?
+            SET status = ?, outcome = ?, completed_at = ?, error_json = ?, updated_at = ?
             WHERE id = ? AND status = ?
             """,
             (
                 WORK_ITEM_PLAN_GENERATION_ATTEMPT_FAILED,
+                outcome,
                 now,
                 _json_dumps_any(_bound_json(error)),
                 now,
@@ -3922,6 +4004,8 @@ class TaskRepository:
         final_plan: FinalPlan,
         traces: list[AgentRunTrace],
         created_by: str | None,
+        outcome: str = "succeeded_rule_only",
+        semantic_quality: SemanticQualityResult | None = None,
     ) -> tuple[WorkItemPlanDetail, int]:
         def operation() -> tuple[WorkItemPlanDetail, int]:
             now = current_timestamp()
@@ -3933,13 +4017,29 @@ class TaskRepository:
                     (preparation.work_item.id,),
                 ).fetchone()
                 version = int(version_row["next_version"])
+                quality = semantic_quality or SemanticQualityResult(status="passed")
+                approval_ready = quality.passed and outcome not in {
+                    "degraded_fallback",
+                    "degraded_rule_only",
+                }
+                plan_status = (
+                    WORK_ITEM_PLAN_STATUS_PROPOSED
+                    if approval_ready
+                    else WORK_ITEM_PLAN_STATUS_DEGRADED
+                )
+                work_item_status = (
+                    WORK_ITEM_STATUS_AWAITING_APPROVAL
+                    if approval_ready
+                    else WORK_ITEM_STATUS_PLAN_DEGRADED
+                )
                 self._insert_work_item_plan_in_connection(
                     connection,
                     plan_id=plan_id,
                     work_item_id=preparation.work_item.id,
                     version=version,
                     final_plan=final_plan,
-                    status=WORK_ITEM_PLAN_STATUS_PROPOSED,
+                    status=plan_status,
+                    semantic_quality=quality,
                     created_by=created_by,
                     now=now,
                 )
@@ -3957,19 +4057,20 @@ class TaskRepository:
                         plan_id=plan_id,
                         now=now,
                     )
-                self._create_planning_approval_records_for_plan_in_connection(
-                    connection,
-                    work_item_id=preparation.work_item.id,
-                    plan_id=plan_id,
-                    final_plan=final_plan,
-                    now=now,
-                )
-                self._create_spec_freeze_approval_record_for_plan_in_connection(
-                    connection,
-                    work_item_id=preparation.work_item.id,
-                    plan_id=plan_id,
-                    now=now,
-                )
+                if approval_ready:
+                    self._create_planning_approval_records_for_plan_in_connection(
+                        connection,
+                        work_item_id=preparation.work_item.id,
+                        plan_id=plan_id,
+                        final_plan=final_plan,
+                        now=now,
+                    )
+                    self._create_spec_freeze_approval_record_for_plan_in_connection(
+                        connection,
+                        work_item_id=preparation.work_item.id,
+                        plan_id=plan_id,
+                        now=now,
+                    )
                 work_item_cursor = connection.execute(
                     """
                     UPDATE work_items
@@ -3978,7 +4079,7 @@ class TaskRepository:
                     """,
                     (
                         plan_id,
-                        WORK_ITEM_STATUS_AWAITING_APPROVAL,
+                        work_item_status,
                         now,
                         preparation.work_item.id,
                         WORK_ITEM_STATUS_PLANNING,
@@ -3992,12 +4093,38 @@ class TaskRepository:
                     connection,
                     attempt_id=preparation.attempt_id,
                     plan_id=plan_id,
+                    outcome=outcome,
                     now=now,
                 )
                 if not finalized:
                     raise WorkItemPlanConflictError(
                         "Plan generation attempt was already finalized"
                     )
+                fallback_metadata = (
+                    final_plan.agent.metadata if final_plan.agent is not None else {}
+                )
+                if fallback_metadata.get("fallback_used") == "rule_only":
+                    plan_row = connection.execute(
+                        "SELECT raw_plan_json FROM work_item_plans WHERE id = ?",
+                        (plan_id,),
+                    ).fetchone()
+                    raw_plan = (
+                        _decode_json(plan_row["raw_plan_json"])
+                        if plan_row is not None
+                        else None
+                    )
+                    if isinstance(raw_plan, dict):
+                        agent = raw_plan.get("agent")
+                        if isinstance(agent, dict):
+                            metadata = agent.get("metadata")
+                            if not isinstance(metadata, dict):
+                                metadata = {}
+                                agent["metadata"] = metadata
+                            metadata["fallback_persisted"] = True
+                            connection.execute(
+                                "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+                                (_json_dumps_any(raw_plan), plan_id),
+                            )
                 detail = self._get_work_item_plan_detail_in_connection(
                     connection,
                     preparation.work_item.id,
@@ -4060,7 +4187,19 @@ class TaskRepository:
                     rule_complexity_size=final_plan.complexity.size,
                     rule_complexity_score=final_plan.complexity.score,
                 )
-                traces: list[AgentRunTrace] = []
+                quality = validate_fallback_plan_quality(
+                    requirement, final_plan, agent_failure=False
+                )
+                result = AgentPlanningResult(
+                    final_plan=final_plan,
+                    used_agent=False,
+                    traces=[],
+                    outcome=(
+                        "succeeded_rule_only" if quality.passed else "degraded_rule_only"
+                    ),
+                    agent_generation_status="not_requested",
+                    semantic_quality=quality,
+                )
             else:
                 result = plan_work_item_with_runtime(
                     requirement,
@@ -4069,8 +4208,16 @@ class TaskRepository:
                     progress_callback=progress_callback,
                     budget=budget,
                 )
-                final_plan = result.final_plan
-                traces = result.traces or []
+            final_plan = result.final_plan
+            traces = result.traces or []
+            outcome = result.outcome or (
+                "succeeded_agent" if result.used_agent else "succeeded_rule_only"
+            )
+            semantic_quality = result.semantic_quality or validate_fallback_plan_quality(
+                requirement,
+                final_plan,
+                agent_failure=result.fallback_reason is not None,
+            )
             stage = "validation"
             if budget is not None:
                 budget.raise_if_stopped()
@@ -4100,13 +4247,16 @@ class TaskRepository:
                 preparation,
                 final_plan=final_plan,
                 traces=traces,
+                outcome=outcome,
+                semantic_quality=semantic_quality,
                 created_by=created_by,
             )
             emit_progress(
                 "persistence_completed",
                 plan_id=detail.plan.id,
                 version=version,
-                work_item_status=WORK_ITEM_STATUS_AWAITING_APPROVAL,
+                work_item_status=detail.work_item.status,
+                outcome=outcome,
             )
             return detail
         except Exception as exc:
@@ -4123,20 +4273,31 @@ class TaskRepository:
         version: int,
         final_plan: FinalPlan,
         status: str,
+        semantic_quality: SemanticQualityResult,
         created_by: str | None,
         now: str,
     ) -> None:
         raw_plan = to_json_safe(final_plan)
         raw_plan.pop("execution_plan", None)
+        execution_plan_status = "not_eligible"
         if should_compile_execution_plan(final_plan):
-            execution_plan = compile_execution_plan(final_plan, plan_id=plan_id)
-            raw_plan["executionPlan"] = execution_plan_to_wire(execution_plan)
-            if execution_plan.spec_freeze is not None:
-                raw_plan["specFreeze"] = spec_freeze_to_wire(execution_plan.spec_freeze)
-            if execution_plan.acceptance_test_skeleton is not None:
-                raw_plan["acceptanceTestSkeleton"] = acceptance_test_skeleton_to_wire(
-                    execution_plan.acceptance_test_skeleton
-                )
+            try:
+                execution_plan = compile_execution_plan(final_plan, plan_id=plan_id)
+            except Exception as exc:  # noqa: BLE001 - compiler diagnostics must not discard the Plan.
+                execution_plan_status = "failed"
+                raw_plan["executionPlanCompilationError"] = {
+                    "type": exc.__class__.__name__,
+                    "message": str(exc)[:1000],
+                }
+            else:
+                execution_plan_status = "compiled"
+                raw_plan["executionPlan"] = execution_plan_to_wire(execution_plan)
+                if execution_plan.spec_freeze is not None:
+                    raw_plan["specFreeze"] = spec_freeze_to_wire(execution_plan.spec_freeze)
+                if execution_plan.acceptance_test_skeleton is not None:
+                    raw_plan["acceptanceTestSkeleton"] = acceptance_test_skeleton_to_wire(
+                        execution_plan.acceptance_test_skeleton
+                    )
         validation = final_plan.validation or validate_plan(final_plan)
         validation_errors = to_json_safe(validation.errors) if validation.errors else None
         connection.execute(
@@ -4157,11 +4318,14 @@ class TaskRepository:
               raw_plan_json,
               validation_status,
               validation_errors_json,
+              semantic_quality_status,
+              semantic_quality_errors_json,
+              execution_plan_status,
               created_by,
               created_at,
               updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 plan_id,
@@ -4179,6 +4343,11 @@ class TaskRepository:
                 _json_dumps_any(raw_plan),
                 "ok" if validation.ok else "failed",
                 _json_dumps_any(validation_errors) if validation_errors is not None else None,
+                semantic_quality.status,
+                _json_dumps_any(to_json_safe(semantic_quality.issues))
+                if semantic_quality.issues
+                else None,
+                execution_plan_status,
                 created_by,
                 now,
                 now,
@@ -7565,6 +7734,10 @@ class TaskRepository:
             if plan_row is None:
                 raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
             plan = _work_item_plan_from_row(plan_row)
+            if _work_item_plan_is_degraded(plan):
+                raise WorkItemPlanConflictError(
+                    "Degraded work item plans must be regenerated before approval"
+                )
             if plan.status != WORK_ITEM_PLAN_STATUS_PROPOSED:
                 raise WorkItemPlanConflictError("Only proposed work item plans can be approved")
             has_acceptance_gate = any(
@@ -7966,6 +8139,10 @@ class TaskRepository:
     ) -> None:
         if detail.plan.status != WORK_ITEM_PLAN_STATUS_APPROVED:
             raise WorkItemPlanConflictError("Only approved work item plans can be materialized")
+        if _work_item_plan_is_degraded(detail.plan):
+            raise WorkItemPlanConflictError(
+                "Degraded work item plans must be regenerated before materialization"
+            )
         if detail.plan.validation_status not in {"ok", "success"}:
             raise WorkItemPlanConflictError("Only valid work item plans can be materialized")
         if detail.plan.validation_errors:
@@ -9555,6 +9732,16 @@ class TaskRepository:
             )
         if mode not in {"multi_task", "execution_plan"}:
             raise WorkItemMaterializationNotImplementedError(f"Unsupported materialization mode: {mode}")
+        if mode == "execution_plan":
+            legacy_execution_plan = detail.plan.raw_plan.get("executionPlan")
+            execution_plan_compiled = detail.plan.execution_plan_status == "compiled" or (
+                detail.plan.execution_plan_status is None
+                and isinstance(legacy_execution_plan, dict)
+            )
+            if not execution_plan_compiled:
+                raise WorkItemPlanConflictError(
+                    "A compiled executionPlan is required for execution_plan materialization"
+                )
         _validate_persisted_work_item_plan_steps(detail.steps)
         execution_plan, spec_freeze, acceptance_test_skeleton = self._execution_plan_for_parallelization_mode(
             detail,

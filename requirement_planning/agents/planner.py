@@ -2,11 +2,14 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from requirement_planning.core import (
+    AgentGenerationStatus,
     AgentPlanMetadata,
     FinalPlan,
+    PlanGenerationOutcome,
     PlanningContext,
     PlanningPolicy,
     RequirementInput,
+    SemanticQualityResult,
     analyze_requirement,
     apply_human_gate_policy,
     apply_prediction_hints_to_plan,
@@ -20,6 +23,7 @@ from requirement_planning.core import (
     reconcile_complexity,
     resolve_planning_language,
     score_complexity,
+    validate_fallback_plan_quality,
 )
 from requirement_planning.core.plan_validator import PlanValidationError
 
@@ -52,6 +56,9 @@ class AgentPlanningResult:
     fallback_reason_code: str | None = None
     review: ReviewPlanOutput | None = None
     traces: list[AgentRunTrace] | None = None
+    outcome: PlanGenerationOutcome | None = None
+    agent_generation_status: AgentGenerationStatus | None = None
+    semantic_quality: SemanticQualityResult | None = None
 
 
 PlanningProgressCallback = Callable[[str, dict[str, object]], None]
@@ -103,6 +110,60 @@ def fallback_code_for_exception(exc: Exception) -> str:
     if isinstance(exc, PlanningAgentError):
         return "agent_execution_failed"
     return "agent_conversion_failed"
+
+
+def agent_generation_status_for_fallback_code(reason_code: str) -> AgentGenerationStatus:
+    if reason_code == "agent_timeout":
+        return "timed_out"
+    if reason_code == "agent_unavailable":
+        return "unavailable"
+    if reason_code in {
+        "json_parse_failed",
+        "schema_validation_failed",
+        "agent_invalid_output",
+        "plan_validation_failed",
+    }:
+        return "invalid_output"
+    return "failed"
+
+
+def _semantic_metadata(
+    outcome: PlanGenerationOutcome,
+    agent_status: AgentGenerationStatus,
+    quality: SemanticQualityResult,
+) -> dict[str, object]:
+    return {
+        "generation_outcome": outcome,
+        "agent_generation_status": agent_status,
+        "semantic_quality_status": quality.status,
+        "semantic_quality_issues": [
+            {"code": issue.code, "message": issue.message, "path": issue.path}
+            for issue in quality.issues
+        ],
+    }
+
+
+def _fallback_outcome(
+    agent_status: AgentGenerationStatus,
+    quality: SemanticQualityResult,
+) -> PlanGenerationOutcome:
+    if agent_status == "timed_out" or not quality.passed:
+        return "degraded_fallback"
+    return "succeeded_rule_only"
+
+
+def _with_generation_metadata(
+    final_plan: FinalPlan,
+    outcome: PlanGenerationOutcome,
+    agent_status: AgentGenerationStatus,
+    quality: SemanticQualityResult,
+) -> FinalPlan:
+    existing = final_plan.agent
+    if existing is None:
+        return final_plan
+    metadata = dict(existing.metadata)
+    metadata.update(_semantic_metadata(outcome, agent_status, quality))
+    return replace(final_plan, agent=replace(existing, metadata=metadata))
 
 
 def _with_fallback_metadata(
@@ -158,12 +219,19 @@ def _fallback(
         policy=policy,
         language=language,
     )
+    quality = validate_fallback_plan_quality(requirement, final_plan, agent_failure=True)
+    agent_status = agent_generation_status_for_fallback_code(reason_code)
+    outcome = _fallback_outcome(agent_status, quality)
+    final_plan = _with_generation_metadata(final_plan, outcome, agent_status, quality)
     return AgentPlanningResult(
         final_plan=final_plan,
         used_agent=True,
         fallback_reason=reason,
         fallback_reason_code=reason_code,
         traces=_drain_traces(runtime),
+        outcome=outcome,
+        agent_generation_status=agent_status,
+        semantic_quality=quality,
     )
 
 
@@ -319,6 +387,10 @@ def _work_item_rule_fallback(
         ),
     )
     final_plan = normalize_plan(draft, policy, language=language)
+    quality = validate_fallback_plan_quality(requirement, final_plan, agent_failure=True)
+    agent_status = agent_generation_status_for_fallback_code(reason_code)
+    outcome = _fallback_outcome(agent_status, quality)
+    final_plan = _with_generation_metadata(final_plan, outcome, agent_status, quality)
     return AgentPlanningResult(
         final_plan=final_plan,
         used_agent=runtime is not None,
@@ -331,6 +403,9 @@ def _work_item_rule_fallback(
             final_complexity=complexity,
             fallback_used="rule_only",
         ),
+        outcome=outcome,
+        agent_generation_status=agent_status,
+        semantic_quality=quality,
     )
 
 
@@ -364,7 +439,17 @@ def plan_work_item_with_runtime(
 
     if runtime is None:
         final_plan = plan_requirement_rule_only(normalized, resolved_context, resolved_policy)
-        return AgentPlanningResult(final_plan=final_plan, used_agent=False, traces=[])
+        quality = validate_fallback_plan_quality(normalized, final_plan, agent_failure=False)
+        outcome: PlanGenerationOutcome = "succeeded_rule_only" if quality.passed else "degraded_rule_only"
+        final_plan = _with_generation_metadata(final_plan, outcome, "not_requested", quality)
+        return AgentPlanningResult(
+            final_plan=final_plan,
+            used_agent=False,
+            traces=[],
+            outcome=outcome,
+            agent_generation_status="not_requested",
+            semantic_quality=quality,
+        )
 
     try:
         _emit_progress(
@@ -495,6 +580,12 @@ def plan_work_item_with_runtime(
 
     if budget is not None:
         budget.raise_if_stopped()
+    final_plan = _with_generation_metadata(
+        final_plan,
+        "succeeded_agent",
+        "succeeded",
+        SemanticQualityResult(status="passed"),
+    )
     return AgentPlanningResult(
         final_plan=final_plan,
         used_agent=used_agent,
@@ -504,6 +595,9 @@ def plan_work_item_with_runtime(
             agent_complexity=agent_complexity,
             final_complexity=complexity,
         ),
+        outcome="succeeded_agent",
+        agent_generation_status="succeeded",
+        semantic_quality=SemanticQualityResult(status="passed"),
     )
 
 
@@ -579,6 +673,21 @@ def plan_requirement_with_runtime_complexity(
         )
 
     final_plan = normalize_plan(draft, resolved_policy, language=language)
+    if fallback_reason is not None:
+        quality = validate_fallback_plan_quality(normalized, final_plan, agent_failure=True)
+        agent_status = agent_generation_status_for_fallback_code(
+            fallback_reason_code or "agent_execution_failed"
+        )
+        outcome = _fallback_outcome(agent_status, quality)
+    elif runtime is None:
+        quality = validate_fallback_plan_quality(normalized, final_plan, agent_failure=False)
+        agent_status = "not_requested"
+        outcome = "succeeded_rule_only" if quality.passed else "degraded_rule_only"
+    else:
+        quality = SemanticQualityResult(status="passed")
+        agent_status = "succeeded"
+        outcome = "succeeded_agent"
+    final_plan = _with_generation_metadata(final_plan, outcome, agent_status, quality)
     traces = _annotate_traces(
         _drain_traces(runtime),
         rule_complexity=rule_complexity,
@@ -592,6 +701,9 @@ def plan_requirement_with_runtime_complexity(
         fallback_reason=fallback_reason,
         fallback_reason_code=fallback_reason_code,
         traces=traces,
+        outcome=outcome,
+        agent_generation_status=agent_status,
+        semantic_quality=quality,
     )
 
 
@@ -613,10 +725,19 @@ def plan_requirement_with_runtime(
     route = route_for_size(rule_complexity.size, routing_policy)
 
     if runtime is None or not route.use_agent:
+        final_plan = plan_requirement_rule_only(normalized, resolved_context, resolved_policy)
+        quality = validate_fallback_plan_quality(normalized, final_plan, agent_failure=False)
+        outcome: PlanGenerationOutcome = (
+            "succeeded_rule_only" if quality.passed else "degraded_rule_only"
+        )
+        final_plan = _with_generation_metadata(final_plan, outcome, "not_requested", quality)
         return AgentPlanningResult(
-            final_plan=plan_requirement_rule_only(normalized, resolved_context, resolved_policy),
+            final_plan=final_plan,
             used_agent=False,
             traces=[],
+            outcome=outcome,
+            agent_generation_status="not_requested",
+            semantic_quality=quality,
         )
 
     try:
@@ -670,7 +791,19 @@ def plan_requirement_with_runtime(
                 )
 
         final_plan = normalize_plan(draft, resolved_policy, language=language)
-        return AgentPlanningResult(final_plan=final_plan, used_agent=True, review=review, traces=_drain_traces(runtime))
+        quality = SemanticQualityResult(status="passed")
+        final_plan = _with_generation_metadata(
+            final_plan, "succeeded_agent", "succeeded", quality
+        )
+        return AgentPlanningResult(
+            final_plan=final_plan,
+            used_agent=True,
+            review=review,
+            traces=_drain_traces(runtime),
+            outcome="succeeded_agent",
+            agent_generation_status="succeeded",
+            semantic_quality=quality,
+        )
     except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
         return _fallback(
             normalized,

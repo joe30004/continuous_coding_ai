@@ -60,6 +60,9 @@ class WorkItemPlanSummaryResponse(BaseModel):
     raw_plan: dict[str, Any]
     validation_status: str
     validation_errors: list[Any] | None
+    semantic_quality_status: str | None = None
+    semantic_quality_errors: list[Any] | None = None
+    execution_plan_status: str | None = None
     created_by: str | None
     created_at: str
     updated_at: str
@@ -391,6 +394,7 @@ class WorkItemPlanGenerationAttemptResponse(BaseModel):
     work_item_id: str
     job_id: str | None
     status: str
+    outcome: str | None = None
     created_by: str | None
     started_at: str
     completed_at: str | None
@@ -405,12 +409,14 @@ class WorkItemPlanGenerationJobResponse(BaseModel):
     job_id: str
     status: str
     stream_url: str
+    outcome: str | None = None
 
 
 class WorkItemPlanGenerationJobStatusResponse(BaseModel):
     job_id: str
     status: str
     stream_url: str
+    outcome: str | None = None
     result: dict[str, Any] | None = None
     error: str | None = None
 

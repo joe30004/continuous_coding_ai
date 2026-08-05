@@ -2564,7 +2564,14 @@ async def start_project_work_item_plan_generation_job(
             generation_job_id=job_context.job_id,
             budget=job_context.budget,
         )
-        return to_work_item_plan_detail_response(detail).model_dump(mode="json")
+        response = to_work_item_plan_detail_response(detail).model_dump(mode="json")
+        attempt = worker_repository().get_work_item_plan_generation_attempt_by_job_id(
+            job_context.job_id
+        )
+        return {
+            "generation_outcome": attempt.outcome if attempt is not None else None,
+            "detail": response,
+        }
 
     def durable_finalizer(job_id: str, code: str, stage: str, reason: str) -> bool:
         return worker_repository().abort_work_item_plan_generation(

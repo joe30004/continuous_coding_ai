@@ -19,7 +19,9 @@ from requirement_planning.core import (
     PlanStepDraft,
     ProcessPhaseDraft,
     RequirementInput,
+    normalize_plan,
     plan_requirement_rule_only,
+    validate_fallback_plan_quality,
     validate_plan,
 )
 from requirement_planning.core.types import COMPLEXITY_DIMENSIONS
@@ -314,6 +316,79 @@ def test_work_item_path_falls_back_on_complexity_failure():
     assert result.final_plan.decomposition.steps[0].title == "分析需求"
 
 
+def test_fallback_quality_rejects_generic_plan_after_agent_failure():
+    requirement = RequirementInput(
+        title="重构工作流系统",
+        description="重构工作流系统并完成端到端验证",
+    )
+    generic = PlanDraft(
+        requirement_summary=requirement.title,
+        complexity=_complexity("S"),
+        decomposition=PlanDecomposition(
+            strategy="steps_only",
+            steps=[
+                PlanStepDraft(
+                    id="complete",
+                    title="完成需求",
+                    description=f"{requirement.title} {requirement.description}",
+                    order=1,
+                    expected_output="已实现并验证需求结果",
+                    acceptance_criteria=["需求已实现"],
+                )
+            ],
+        ),
+    )
+
+    quality = validate_fallback_plan_quality(
+        requirement,
+        normalize_plan(generic),
+        agent_failure=True,
+    )
+
+    assert quality.status == "failed"
+    assert {
+        "generic_single_step",
+        "non_concrete_output",
+        "requirement_restatement",
+        "missing_affected_areas",
+        "complexity_scope_mismatch",
+    } <= {issue.code for issue in quality.issues}
+
+
+def test_fallback_quality_allows_concrete_one_step_plan():
+    requirement = RequirementInput(
+        title="Fix settings label typo",
+        description="Replace the misspelled label in app/static/ui/app.js.",
+    )
+    concrete = PlanDraft(
+        requirement_summary=requirement.title,
+        complexity=_complexity("XS"),
+        decomposition=PlanDecomposition(
+            strategy="direct_task",
+            steps=[
+                PlanStepDraft(
+                    id="fix-label",
+                    title="Correct the settings label",
+                    description="Update the misspelled settings label without changing behavior.",
+                    order=1,
+                    expected_output="The settings page displays the corrected label.",
+                    acceptance_criteria=["The corrected label is visible."],
+                    affected_areas=["app/static/ui/app.js"],
+                    verification_strategy=["Open the settings page and verify the label."],
+                )
+            ],
+        ),
+    )
+
+    quality = validate_fallback_plan_quality(
+        requirement,
+        normalize_plan(concrete),
+        agent_failure=True,
+    )
+
+    assert quality.status == "passed"
+
+
 def test_work_item_path_preserves_timeout_fallback_code_for_complexity_failure():
     class TimeoutComplexityRuntime(MockAgentRuntime):
         def assess_complexity(self, input):
@@ -331,6 +406,10 @@ def test_work_item_path_preserves_timeout_fallback_code_for_complexity_failure()
     assert metadata["fallback_used"] == "rule_only"
     assert metadata["fallback_stage"] == "complexity_judge"
     assert metadata["fallback_reason_code"] == "agent_timeout"
+    assert result.agent_generation_status == "timed_out"
+    assert result.outcome == "degraded_fallback"
+    assert metadata["agent_generation_status"] == "timed_out"
+    assert metadata["generation_outcome"] == result.outcome
 
 
 def test_work_item_path_falls_back_on_plan_generator_failure():

@@ -40,6 +40,7 @@ async def test_watchdog_cancels_budget_finalizes_once_and_ignores_late_progress(
     assert job.task is not None
     await job.task
     assert job.status == "failed"
+    assert job.outcome == "timed_out"
     assert job.budget.cancellation_reason
     assert len(finalizer_calls) == 1
     assert finalizer_calls[0][0] == job.id
@@ -97,6 +98,36 @@ async def test_worker_success_during_cleanup_wins_over_watchdog_failure():
 
 
 @pytest.mark.asyncio
+async def test_degraded_result_emits_terminal_plan_degraded_event():
+    service = WorkItemPlanGenerationService(heartbeat_seconds=1)
+
+    def runner(_progress, _context):
+        return {
+            "generation_outcome": "degraded_fallback",
+            "detail": {"plan": {"id": "degraded-plan"}},
+        }
+
+    job = service.start_job(
+        project_id="project",
+        work_item_id="work-item",
+        stream_url_factory=lambda job_id: f"/jobs/{job_id}/events",
+        runner=runner,
+    )
+
+    assert job.task is not None
+    await job.task
+    assert job.status == "succeeded"
+    assert job.stage == "degraded"
+    assert job.outcome == "degraded_fallback"
+    assert job.result == {"plan": {"id": "degraded-plan"}}
+    assert [event.type for event in job.events].count("plan_degraded") == 1
+    assert not [event for event in job.events if event.type == "plan_completed"]
+    terminal = job.events[-1]
+    assert terminal.data["outcome"] == "degraded_fallback"
+    assert terminal.data["plan_id"] == "degraded-plan"
+
+
+@pytest.mark.asyncio
 async def test_runner_failure_uses_durable_finalizer():
     service = WorkItemPlanGenerationService(heartbeat_seconds=1)
     finalizer_calls = []
@@ -120,6 +151,7 @@ async def test_runner_failure_uses_durable_finalizer():
     await job.task
     assert job.status == "failed"
     assert job.error == "generation broke"
+    assert job.outcome == "failed"
     assert len(finalizer_calls) == 1
     assert finalizer_calls[0][1:] == ("generation_failed", "running", "generation broke")
     assert [event.type for event in job.events].count("job_failed") == 1

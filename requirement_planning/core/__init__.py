@@ -41,10 +41,12 @@ from .predictions import (
 from .requirement_normalizer import RequirementNormalizationError, normalize_requirement
 from .rule_analyzer import analyze_requirement
 from .rule_plan_generator import generate_rule_plan
+from .semantic_quality import validate_fallback_plan_quality
 from .strategy_selector import select_strategy
 from .types import (
     HUMAN_GATE_STAGES,
     AcceptanceTestSkeletonDraft,
+    AgentGenerationStatus,
     AgentPlanMetadata,
     ComplexityAssessment,
     ComplexityDimension,
@@ -66,6 +68,7 @@ from .types import (
     ParallelizationMode,
     PlanDecomposition,
     PlanDraft,
+    PlanGenerationOutcome,
     PlanningContext,
     PlanningPolicy,
     PlanStepDraft,
@@ -75,6 +78,9 @@ from .types import (
     RequirementSize,
     RequirementSource,
     RiskLevel,
+    SemanticQualityIssue,
+    SemanticQualityResult,
+    SemanticQualityStatus,
     SpecFreezeDraft,
     SpecFreezePolicyDecision,
     ValidationIssue,
@@ -89,6 +95,7 @@ __all__ = [
     "ACCEPTANCE_TEST_SKELETON_PACKAGE_ID",
     "AUTOMATION_IMPACT_HINTS_KEY",
     "AcceptanceTestSkeletonDraft",
+    "AgentGenerationStatus",
     "AgentPlanMetadata",
     "AutomationPredictionBundle",
     "DEFAULT_PLANNING_LANGUAGE",
@@ -114,6 +121,7 @@ __all__ = [
     "HumanGateStage",
     "PlanDecomposition",
     "PlanDraft",
+    "PlanGenerationOutcome",
     "PlanValidationError",
     "PlanningHumanGateMode",
     "PlanningContext",
@@ -127,6 +135,9 @@ __all__ = [
     "RequirementSize",
     "RequirementSource",
     "RiskLevel",
+    "SemanticQualityIssue",
+    "SemanticQualityResult",
+    "SemanticQualityStatus",
     "SPEC_FREEZE_ARTIFACT",
     "SPEC_FREEZE_GATE_STAGE_MARKER",
     "SPEC_FREEZE_PACKAGE_ID",
@@ -167,5 +178,6 @@ __all__ = [
     "strategy_for_size",
     "try_plan_requirement_rule_only",
     "validate_execution_plan_wire",
+    "validate_fallback_plan_quality",
     "validate_plan",
 ]
