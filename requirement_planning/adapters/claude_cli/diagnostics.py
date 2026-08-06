@@ -526,6 +526,32 @@ def _cleanup_worker_tree(
     return sorted(set(terminated))
 
 
+def _environment_diagnostics() -> dict[str, Any]:
+    """Return credential/transport metadata without exposing secret values."""
+    names = (
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_PROFILE",
+        "ANTHROPIC_BASE_URL",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+    )
+    present = {name: bool(os.environ.get(name)) for name in names}
+    sources = [
+        name
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE")
+        if present[name]
+    ]
+    return {
+        "present": present,
+        "credential_sources": sources,
+        "precedence_conflict": present["ANTHROPIC_API_KEY"] and (
+            present["ANTHROPIC_AUTH_TOKEN"] or present["ANTHROPIC_PROFILE"]
+        ),
+    }
+
+
 def classify_evidence(
     evidence: Mapping[str, Any] | None,
     *,
@@ -582,10 +608,13 @@ def classify_evidence(
         return {"status": "failed", "classification": "incomplete"}
 
     exception_type = str(failed.get("exception_type", ""))
-    if exception_type.endswith(
-        ("PlanningAgentTimeoutError", "PlanningAgentExecutionTimeoutError")
-    ):
-        classification = "runner_timeout"
+    attempt_evidence = failed.get("attempt_evidence", ())
+    if exception_type.endswith(("PlanningAgentTimeoutError", "PlanningAgentExecutionTimeoutError")):
+        first_attempt = attempt_evidence[0] if attempt_evidence and isinstance(attempt_evidence[0], Mapping) else {}
+        if not first_attempt.get("first_stdout_at") and not first_attempt.get("first_stderr_at"):
+            classification = "unresponsive_startup"
+        else:
+            classification = "runner_timeout"
     elif exception_type.endswith("PlanningAgentTerminationTimeoutError"):
         classification = "post_timeout_cleanup_or_pipe_drain"
     elif exception_type.endswith("PlanningAgentUnavailableError"):
@@ -593,7 +622,13 @@ def classify_evidence(
     elif exception_type.endswith("PlanningAgentInvalidOutputError") or failed.get("validation"):
         classification = "invalid_output"
     elif exception_type.endswith("PlanningAgentError"):
-        classification = "cli_error"
+        message = str(failed.get("message", "")).lower()
+        if any(marker in message for marker in ("authentication", "unauthorized", "invalid api key", "401")):
+            classification = "auth_failed"
+        elif any(marker in message for marker in ("proxy", "connect", "network", "502", "503")):
+            classification = "proxy_or_transport_failed"
+        else:
+            classification = "cli_error"
     else:
         classification = "internal_error"
     return {"status": "failed", "classification": classification, "failed_check": failed.get("check")}
@@ -629,6 +664,7 @@ def run_self_check(
         event_sink,
         "self_check_started",
         command=list(command),
+        environment=_environment_diagnostics(),
         timeout_seconds=timeout_seconds,
         watchdog_seconds=watchdog_seconds,
     )

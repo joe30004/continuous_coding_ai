@@ -1,3 +1,4 @@
+import os
 import re
 import shutil
 import threading
@@ -66,9 +67,44 @@ def _utc_now() -> str:
 
 
 def _candidate_commands(command: tuple[str, ...]) -> list[tuple[str, ...]]:
-    if command and command[0] == "claude":
-        return [command, ("claude.cmd", *command[1:])]
+    # Do not silently invoke the Windows batch shim.  It can leave cmd.exe
+    # waiting for confirmation after a timeout and hide the real CLI stderr.
     return [command]
+
+
+def _resolve_claude_command(command: tuple[str, ...]) -> tuple[str, ...]:
+    """Bypass the Windows batch shim and invoke the installed CLI entry directly."""
+    if os.name != "nt" or not command or Path(command[0]).name.lower() != "claude":
+        return command
+    entrypoint = os.environ.get("CLAUDE_CLI_ENTRYPOINT")
+    node = os.environ.get("CLAUDE_CLI_NODE") or shutil.which("node.exe") or shutil.which("node")
+    wrapper = shutil.which("claude.cmd")
+    install_roots = [Path(wrapper).parent] if wrapper else []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        install_roots.append(Path(appdata) / "npm")
+    install_roots.extend(
+        [
+            Path.home() / ".npm-global" / "lib",
+            Path.home() / "AppData" / "Roaming" / "npm",
+        ]
+    )
+    if not entrypoint:
+        native_candidates = [
+            root / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
+            for root in install_roots
+        ]
+        native = next((path for path in native_candidates if path.is_file()), None)
+        if native is not None:
+            return (str(native), *command[1:])
+        script_candidates = [
+            root / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+            for root in install_roots
+        ]
+        entrypoint = next((str(path) for path in script_candidates if path.is_file()), None)
+    if node and entrypoint and Path(entrypoint).is_file():
+        return (node, entrypoint, *command[1:])
+    return command
 
 
 def _bounded_summary(value: str) -> str | None:
@@ -222,12 +258,16 @@ def run_claude_cli(
     role_attempt_number: int = 1,
     physical_attempt_start: int = 1,
     budget: PlanningExecutionBudget | None = None,
+    artifact_dir: Path | None = None,
 ) -> ClaudeCliRunResult:
     policy = timeout_policy or ClaudeCliTimeoutPolicy(execution_timeout_seconds=float(timeout_seconds))
+    output_directory = artifact_dir or cwd
+    output_directory.mkdir(parents=True, exist_ok=True)
     attempts: list[AgentRunAttemptEvidence] = []
     last_error: OSError | None = None
 
-    for candidate_index, candidate in enumerate(_candidate_commands(command), start=1):
+    for candidate_index, configured_candidate in enumerate(_candidate_commands(command), start=1):
+        candidate = _resolve_claude_command(configured_candidate)
         whole_job_remaining = None
         effective_timeout = policy.execution_timeout_seconds
         if budget is not None:
@@ -249,9 +289,10 @@ def run_claude_cli(
         emit(
             "cli_start_requested",
             details={
-                "requested_executable": candidate[0] if candidate else None,
+                "requested_executable": configured_candidate[0] if configured_candidate else None,
                 "resolved_executable": _resolved_executable(candidate[0], cwd) if candidate else None,
                 "argv": list(candidate),
+                "resolution_changed_argv": candidate != configured_candidate,
                 "configured_timeout_seconds": effective_timeout,
                 "attempt_deadline_at": deadline_at,
             },
@@ -312,6 +353,7 @@ def run_claude_cli(
                     "cli_timeout_fired",
                     details={"timeout_seconds": effective_timeout, "phase": timeout_phase},
                 )
+                owned.close_stdin()
                 timestamps.terminate_started_at = emit("cli_terminate_started")
                 termination_status = owned.request_termination()
                 terminated = _wait_for_tree_exit(
@@ -375,6 +417,12 @@ def run_claude_cli(
             termination_status = "start_failed"
             error = PlanningAgentUnavailableError(f"Claude CLI failed to start: {exc}")
         finally:
+            # Preserve raw streams even when startup fails before normal result assembly.
+            try:
+                (output_directory / "stdout.raw").write_bytes(bytes(output_chunks[0]))
+                (output_directory / "stderr.raw").write_bytes(bytes(output_chunks[1]))
+            except OSError:
+                pass
             if owned is not None:
                 if workers and any(worker.is_alive() for worker in workers):
                     _close_pipe(owned.process.stdin)
@@ -394,7 +442,9 @@ def run_claude_cli(
             role_attempt_number=role_attempt_number,
             candidate_attempt_number=candidate_index,
             physical_attempt_number=physical_attempt_start + candidate_index - 1,
-            requested_executable=candidate[0] if candidate else None,
+            requested_executable=(
+                configured_candidate[0] if configured_candidate else None
+            ),
             resolved_executable=_resolved_executable(candidate[0], cwd) if candidate else None,
             argv=tuple(candidate),
             pid=identifiers.pid if identifiers else None,
@@ -441,7 +491,7 @@ def run_claude_cli(
         assert exit_code is not None
         return ClaudeCliRunResult(
             argv=tuple(candidate),
-            stdout=stdout.strip(),
+            stdout=stdout,
             stderr=stderr,
             returncode=exit_code,
             started_at=started_at,

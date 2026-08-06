@@ -3275,10 +3275,14 @@ class TaskRepository:
             return self._planning_human_gate_mode_override
         return resolve_human_gate_policy_config(self.settings).work_item_planning.human_gate_mode
 
-    def _default_work_item_planning_runtime(self) -> PlanningAgentRuntime:
+    def _default_work_item_planning_runtime(self, project_root: str | None = None) -> PlanningAgentRuntime:
         planning = resolve_runtime_limits(self.settings).work_item_planning
+        project_path = resolve_app_path(project_root) if project_root else None
+        project_aware = bool(project_path and Path(project_path).is_dir())
         return ClaudeCliAgentRuntime(
             ClaudeCliAgentConfig(
+                working_directory_mode="project_aware" if project_aware else "temporary",
+                project_root=project_path if project_aware else None,
                 timeout_seconds=int(planning.total_timeout_seconds),
                 complexity_timeout_seconds=planning.complexity_judge_timeout_seconds,
                 plan_generator_timeout_seconds=planning.plan_generator_timeout_seconds,
@@ -3802,10 +3806,17 @@ class TaskRepository:
         resolved_budget = budget or PlanningExecutionBudget(
             resolve_runtime_limits(self.settings).work_item_planning.total_timeout_seconds
         )
+        resolved_runtime = runtime
+        if resolved_runtime is None:
+            work_item = self.get_work_item(work_item_id)
+            project = self.get_project(work_item.project_id) if work_item is not None else None
+            resolved_runtime = self._default_work_item_planning_runtime(
+                project.repo_path if project is not None else None
+            )
         return self._generate_work_item_plan(
             work_item_id,
             created_by=created_by,
-            runtime=runtime or self._default_work_item_planning_runtime(),
+            runtime=resolved_runtime,
             progress_callback=progress_callback,
             generation_job_id=generation_job_id,
             budget=resolved_budget,
@@ -4475,13 +4486,19 @@ class TaskRepository:
             )
             work_item = preparation.work_item
             emit_progress("work_item_loaded", work_item_id=work_item.id, status=work_item.status)
+            requirement_metadata = dict(work_item.metadata or {})
+            project = self.get_project(work_item.project_id)
+            if project is not None:
+                project_metadata = dict(requirement_metadata.get("project") or {})
+                project_metadata["repo_path"] = project.repo_path
+                requirement_metadata["project"] = project_metadata
             requirement = RequirementInput(
                 id=work_item.id,
                 title=work_item.title,
                 description=work_item.description or "",
                 requester=work_item.requester,
                 source=work_item.source,
-                metadata=work_item.metadata or {},
+                metadata=requirement_metadata,
             )
             stage = "context"
             emit_progress("context_started")

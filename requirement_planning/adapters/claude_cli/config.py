@@ -45,8 +45,14 @@ class ClaudeCliAgentConfig:
     plan_generator_timeout_seconds: float | None = None
     invalid_output_repair_timeout_seconds: float | None = None
     max_invalid_output_repairs: int | None = None
+    project_root: Path | str | None = None
+    workspace_root: Path | None = None
 
     def __post_init__(self) -> None:
+        if self.working_directory_mode not in {"temporary", "project_aware", "isolated_snapshot"}:
+            raise ValueError("working_directory_mode must be temporary, project_aware, or isolated_snapshot")
+        if self.working_directory_mode != "temporary" and self.project_root is None:
+            raise ValueError("project_root is required for project-aware planning")
         ClaudeCliTimeoutPolicy(
             execution_timeout_seconds=float(self.timeout_seconds),
             terminate_grace_seconds=self.terminate_grace_seconds,

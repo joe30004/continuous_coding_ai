@@ -19,11 +19,22 @@ class OwnedProcess:
     identifiers: OwnedProcessIdentifiers
     _job_handle: Any | None = field(default=None, repr=False)
 
+    def close_stdin(self) -> None:
+        pipe = self.process.stdin
+        if pipe is None or pipe.closed:
+            return
+        try:
+            pipe.close()
+        except OSError:
+            pass
+
     def request_termination(self) -> str:
         if self.tree_has_exited():
             return "already_exited"
         try:
             if os.name == "nt":
+                # CTRL_BREAK is best effort for native console processes. The Job
+                # Object remains the authoritative tree-wide termination boundary.
                 self.process.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 os.killpg(self.process.pid, signal.SIGTERM)
@@ -81,7 +92,7 @@ def spawn_owned_process(argv: tuple[str, ...], *, cwd: Path) -> OwnedProcess:
     creationflags = 0
     popen_kwargs: dict[str, object] = {}
     if os.name == "nt":
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | 0x00000004  # CREATE_SUSPENDED
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         popen_kwargs["start_new_session"] = True
 
@@ -98,10 +109,8 @@ def spawn_owned_process(argv: tuple[str, ...], *, cwd: Path) -> OwnedProcess:
     job_handle = None
     try:
         job_handle = _create_kill_on_close_job(process) if os.name == "nt" else None
-        if os.name == "nt":
-            if job_handle is None:
-                raise OSError("failed to assign Claude CLI process to an owned Windows Job Object")
-            _resume_process(process)
+        if os.name == "nt" and job_handle is None:
+            raise OSError("failed to assign Claude CLI process to an owned Windows Job Object")
     except Exception:
         if job_handle is not None:
             _close_job(job_handle)

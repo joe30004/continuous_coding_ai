@@ -58,6 +58,7 @@ from .config import ClaudeCliAgentConfig, ClaudeCliTimeoutPolicy
 from .output_parser import parse_claude_cli_output
 from .run_directory import COMPLEXITY_MODEL_TEXT, PLANNING_POLICY_TEXT, create_run_directory
 from .runner import run_claude_cli
+from .workspace import PlanningWorkspace, create_planning_workspace
 
 T = TypeVar("T")
 PROMPT_TEMPLATE_VERSION = "phase05.v2"
@@ -98,7 +99,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="requirement_analyzer",
-            prompt=build_analyze_requirement_prompt(language),
+            prompt=build_analyze_requirement_prompt(
+                language,
+                project_aware=self.config.working_directory_mode != "temporary",
+            ),
             schema=REQUIREMENT_ANALYSIS_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -113,7 +117,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="complexity_judge",
-            prompt=build_assess_complexity_prompt(language),
+            prompt=build_assess_complexity_prompt(
+                language,
+                project_aware=self.config.working_directory_mode != "temporary",
+            ),
             schema=COMPLEXITY_ASSESSMENT_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -138,7 +145,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
 
         return self._invoke_role(
             role="plan_generator",
-            prompt=build_propose_plan_prompt(language),
+            prompt=build_propose_plan_prompt(
+                language,
+                project_aware=self.config.working_directory_mode != "temporary",
+            ),
             schema=PLAN_DRAFT_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -155,7 +165,10 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         language = resolve_planning_language(input.requirement.metadata, input.context.metadata)
         return self._invoke_role(
             role="plan_reviewer",
-            prompt=build_review_plan_prompt(language),
+            prompt=build_review_plan_prompt(
+                language,
+                project_aware=self.config.working_directory_mode != "temporary",
+            ),
             schema=PLAN_REVIEW_SCHEMA,
             input_payload={
                 "requirement": input.requirement,
@@ -237,13 +250,37 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         budget: PlanningExecutionBudget | None = None,
     ) -> T:
         run_directory = create_run_directory(self.config.run_root)
+        workspace = (
+            PlanningWorkspace(source_root=None, path=run_directory.path, mode="temporary")
+            if self.config.working_directory_mode == "temporary"
+            else create_planning_workspace(
+                source_root=self.config.project_root,
+                mode=self.config.working_directory_mode,
+                workspace_root=self.config.workspace_root or self.config.run_root,
+            )
+        )
+        cli_cwd = workspace.path
         run_directory.write_json("input.json", to_json_safe(input_payload))
         run_directory.write_json("context.json", to_json_safe(context_payload))
         run_directory.write_text("planning-policy.md", PLANNING_POLICY_TEXT)
         run_directory.write_text("complexity-model.md", COMPLEXITY_MODEL_TEXT)
         run_directory.write_json("output-schema.json", schema)
         run_directory.write_text("prompt.md", prompt)
-        run_directory.append_trace(f"run_id={run_directory.run_id} role={role} cwd={run_directory.path}")
+        for name in (
+            "input.json",
+            "context.json",
+            "planning-policy.md",
+            "complexity-model.md",
+            "output-schema.json",
+            "prompt.md",
+        ):
+            (workspace.path / name).write_bytes((run_directory.path / name).read_bytes())
+        run_directory.append_trace(f"run_id={run_directory.run_id} role={role} cwd={cli_cwd}")
+        run_directory.append_trace(f"artifact_dir={run_directory.path}")
+        run_directory.append_trace(
+            f"workspace_mode={workspace.mode} source_root={workspace.source_root or ''} "
+            f"copied_files={workspace.copied_files}"
+        )
         run_directory.append_trace("command=" + " ".join(self.config.command))
         run_directory.append_trace(f"timeout_seconds={self.config.timeout_seconds}")
 
@@ -278,10 +315,15 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 output_text=output_text,
                 parse_status=parse_status,
                 schema_validation_status=schema_status,
-                working_directory=str(run_directory.path),
+                working_directory=str(cli_cwd),
                 attempt_evidence=evidence,
                 error=error,
             )
+
+        def cleanup_workspace() -> None:
+            workspace.cleanup()
+            if workspace.cleanup_error:
+                run_directory.append_trace(f"workspace_cleanup_error={workspace.cleanup_error}")
 
         while True:
             attempts += 1
@@ -306,8 +348,9 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 result = run_claude_cli(
                     self.config.command,
                     current_prompt,
-                    run_directory.path,
+                    cli_cwd,
                     effective_timeout,
+                    artifact_dir=run_directory.path,
                     timeout_policy=ClaudeCliTimeoutPolicy(
                         execution_timeout_seconds=effective_timeout,
                         terminate_grace_seconds=self.config.terminate_grace_seconds,
@@ -320,6 +363,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     budget=budget,
                 )
             except Exception as exc:
+                cleanup_workspace()
                 evidence_items = tuple(getattr(exc, "attempt_evidence", ()))
                 if evidence_items:
                     role_evidence.extend(evidence_items)
@@ -345,7 +389,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                         exit_code=None,
                         parse_status="not_attempted",
                         schema_validation_status="not_attempted",
-                        working_directory=str(run_directory.path),
+                        working_directory=str(cli_cwd),
                         error=exc,
                     )
                 if isinstance(exc, PlanningAgentError):
@@ -383,12 +427,18 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 role_evidence[-1] = failed_evidence
                 if attempts > self.config.invalid_output_repairs():
                     error = type(exc)(str(exc))
+                    cleanup_workspace()
                     raise error.attach_attempt_evidence(role_evidence) from exc
                 current_prompt = build_repair_prompt(prompt, exc, schema)
                 run_directory.write_text("prompt.md", current_prompt)
+                (workspace.path / "prompt.md").write_text(current_prompt, encoding="utf-8")
                 continue
 
-            converted = converter(parsed)
+            try:
+                converted = converter(parsed)
+            except Exception:
+                cleanup_workspace()
+                raise
             run_directory.append_trace(f"attempt={attempts} status=success")
             append_attempt_trace(
                 replace(result.selected_attempt, outcome="success"),
@@ -396,4 +446,5 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 parse_status="success",
                 schema_status="success",
             )
+            cleanup_workspace()
             return converted

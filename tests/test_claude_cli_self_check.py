@@ -42,7 +42,21 @@ def test_classification_is_evidence_based():
         ]
     }
 
+    timeout_without_output = {
+        "checks": [
+            {
+                "check": "structured_probe",
+                "outcome": "failed",
+                "exception_type": "requirement_planning.agents.PlanningAgentExecutionTimeoutError",
+                "attempt_evidence": [
+                    {"first_stdout_at": None, "first_stderr_at": None},
+                ],
+            }
+        ]
+    }
+
     assert classify_evidence(healthy) == {"status": "passed", "classification": "healthy"}
+    assert classify_evidence(timeout_without_output)["classification"] == "unresponsive_startup"
     assert classify_evidence(unavailable) == {
         "status": "failed",
         "classification": "cli_unavailable",

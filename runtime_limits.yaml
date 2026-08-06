@@ -1,21 +1,24 @@
 version: 1
 agent_backend_timeout_seconds: 600
 task_graph_activity_timeout_seconds: 720
-work_item_planning:
-  total_timeout_seconds: 240
-  complexity_judge_timeout_seconds: 45
-  plan_generator_timeout_seconds: 150
-  invalid_output_repair_timeout_seconds: 45
-  terminate_grace_seconds: 5
-  kill_grace_seconds: 5
-  pipe_drain_grace_seconds: 3
-  max_invalid_output_repairs: 1
 task_execution:
   concurrency:
     max_running_tasks_per_project: 3
     max_running_tasks_per_work_item: 2
     max_code_tasks_per_project: 2
     max_doc_test_tasks_per_project: 2
+  auto_execution:
+    enabled: true
+    scope: materialized_work_items
+work_item_planning:
+  total_timeout_seconds: 240.0
+  complexity_judge_timeout_seconds: 90.0
+  plan_generator_timeout_seconds: 150.0
+  invalid_output_repair_timeout_seconds: 45.0
+  terminate_grace_seconds: 5.0
+  kill_grace_seconds: 5.0
+  pipe_drain_grace_seconds: 3.0
+  max_invalid_output_repairs: 1
 code_task_isolation:
   concurrency:
     max_code_tasks_per_project: 2

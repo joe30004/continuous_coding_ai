@@ -47,7 +47,9 @@ def test_timeout_policy_rejects_invalid_values():
 def test_runner_closes_stdin_and_reads_stdout_and_stderr(tmp_path):
     result = run_claude_cli(_command("success"), "PROMPT", tmp_path, 2)
 
-    assert result.stdout == "prompt=PROMPT"
+    assert result.stdout.replace("\r\n", "\n") == "prompt=PROMPT\n"
+    assert (tmp_path / "stdout.raw").read_bytes().decode().replace("\r\n", "\n") == "prompt=PROMPT\n"
+    assert (tmp_path / "stderr.raw").read_bytes().decode().replace("\r\n", "\n") == "diagnostic stderr\n"
     assert result.stderr.replace("\r\n", "\n") == "diagnostic stderr\n"
     assert result.selected_attempt.pid is not None
     assert result.selected_attempt.process_started_at is not None
@@ -65,10 +67,30 @@ def test_runner_closes_stdin_and_reads_stdout_and_stderr(tmp_path):
     ]
 
 
+def test_runner_writes_raw_streams_only_to_artifact_directory(tmp_path):
+    cwd = tmp_path / "cwd"
+    artifact_dir = tmp_path / "artifacts"
+    cwd.mkdir()
+
+    result = run_claude_cli(
+        _command("success"),
+        "PROMPT",
+        cwd,
+        2,
+        artifact_dir=artifact_dir,
+    )
+
+    assert result.stdout.replace("\r\n", "\n") == "prompt=PROMPT\n"
+    assert (artifact_dir / "stdout.raw").read_bytes().decode().replace("\r\n", "\n") == "prompt=PROMPT\n"
+    assert (artifact_dir / "stderr.raw").read_bytes().decode().replace("\r\n", "\n") == "diagnostic stderr\n"
+    assert not (cwd / "stdout.raw").exists()
+    assert not (cwd / "stderr.raw").exists()
+
+
 def test_runner_consumes_large_stdout_and_stderr_without_deadlock(tmp_path):
     result = run_claude_cli(_command("large-output"), "PROMPT", tmp_path, 3)
 
-    assert len(result.stdout) == 200_000
+    assert len(result.stdout.rstrip("\r\n")) == 200_000
     assert len(result.stderr.strip()) == 200_000
 
 

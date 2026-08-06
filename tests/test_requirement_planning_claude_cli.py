@@ -41,6 +41,8 @@ responses = json.loads(Path(sys.argv[1]).read_text(encoding=\"utf-8\"))
 index_path = Path(sys.argv[2])
 index = int(index_path.read_text()) if index_path.exists() else 0
 index_path.write_text(str(index + 1))
+if len(sys.argv) > 3:
+    Path(sys.argv[3]).write_text(str(Path.cwd()), encoding="utf-8")
 sys.stdin.read()
 returncode, stdout, stderr = responses[min(index, len(responses) - 1)]
 sys.stdout.write(stdout)
@@ -261,3 +263,29 @@ def test_adapter_does_not_check_anthropic_api_key(monkeypatch, tmp_path):
     )
 
     assert runtime.propose_plan(_propose_input()).requirement_summary
+
+
+def test_project_aware_runtime_uses_snapshot_and_keeps_artifacts_separate(tmp_path: Path) -> None:
+    repo_path = tmp_path / "target-repository"
+    repo_path.mkdir()
+    (repo_path / "module.py").write_text("VALUE = 42\\n", encoding="utf-8")
+    command = (*_fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")]), str(tmp_path / "observed-cwd"))
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=command,
+            run_root=tmp_path / "runs",
+            working_directory_mode="project_aware",
+            project_root=repo_path,
+        )
+    )
+    runtime.propose_plan(_propose_input())
+    run_dir = next((tmp_path / "runs").iterdir())
+    observed = Path((tmp_path / "observed-cwd").read_text(encoding="utf-8"))
+    assert observed != run_dir
+    assert observed.name.startswith("planning-workspace-")
+    assert not observed.exists()
+    assert (repo_path / "module.py").read_text(encoding="utf-8") == "VALUE = 42\\n"
+    trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
+    assert f"cwd={observed}" in trace_text
+    assert f"artifact_dir={run_dir}" in trace_text
+    assert runtime.drain_traces()[0].working_directory == str(observed)
