@@ -1,0 +1,6 @@
+---
+description: Python verification for this FastAPI and Temporal repository
+globs: ["app/**/*.py", "requirement_planning/**/*.py", "tests/**/*.py", "scripts/**/*.py"]
+alwaysApply: false
+---
+Run focused `python -m pytest` tests, then `python -m ruff check app tests requirement_planning scripts`. Use `python scripts/smoke_check.py --expect degraded` for API/runtime changes.

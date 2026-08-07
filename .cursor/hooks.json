@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "hooks": {
+    "postToolUse": [
+      {
+        "command": "wscript //nologo \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/hook-runner.vbs\" \"C:/nvm4w/nodejs/node.exe\" \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/bin.js\" learn observe"
+      }
+    ],
+    "postToolUseFailure": [
+      {
+        "command": "wscript //nologo \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/hook-runner.vbs\" \"C:/nvm4w/nodejs/node.exe\" \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/bin.js\" learn observe --failure"
+      }
+    ],
+    "userPromptSubmit": [
+      {
+        "command": "wscript //nologo \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/hook-runner.vbs\" \"C:/nvm4w/nodejs/node.exe\" \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/bin.js\" learn observe --prompt"
+      }
+    ],
+    "sessionEnd": [
+      {
+        "command": "wscript //nologo \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/hook-runner.vbs\" \"C:/nvm4w/nodejs/node.exe\" \"C:/nvm4w/nodejs/node_modules/@rely-ai/caliber/dist/bin.js\" learn finalize --auto"
+      }
+    ]
+  }
+}

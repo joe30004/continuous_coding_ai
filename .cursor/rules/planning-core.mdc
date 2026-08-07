@@ -1,0 +1,6 @@
+---
+description: Pure requirement planning conventions
+globs: ["requirement_planning/**/*.py"]
+alwaysApply: false
+---
+Keep `requirement_planning/core/` free of application and execution imports. Preserve dataclass contracts, schema validation, dependency-cycle checks, normalization, localization, and human-gate policy.
