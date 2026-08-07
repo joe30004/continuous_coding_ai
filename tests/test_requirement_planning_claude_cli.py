@@ -1,4 +1,5 @@
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from requirement_planning.adapters.claude_cli.output_parser import parse_claude_
 from requirement_planning.adapters.claude_cli.runner import run_claude_cli
 from requirement_planning.agents import (
     PlanningAgentError,
+    PlanningAgentExecutionTimeoutError,
     PlanningAgentParseError,
     PlanningAgentUnavailableError,
 )
@@ -265,11 +267,39 @@ def test_adapter_does_not_check_anthropic_api_key(monkeypatch, tmp_path):
     assert runtime.propose_plan(_propose_input()).requirement_summary
 
 
-def test_project_aware_runtime_uses_snapshot_and_keeps_artifacts_separate(tmp_path: Path) -> None:
-    repo_path = tmp_path / "target-repository"
+def _init_runtime_git_repo(repo_path: Path) -> str:
     repo_path.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_path, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "config", "user.email", "tests@example.invalid"],
+        cwd=repo_path,
+        check=True,
+    )
+    subprocess.run(
+        ["git", "config", "user.name", "Tests"],
+        cwd=repo_path,
+        check=True,
+    )
     (repo_path / "module.py").write_text("VALUE = 42\\n", encoding="utf-8")
-    command = (*_fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")]), str(tmp_path / "observed-cwd"))
+    subprocess.run(["git", "add", "module.py"], cwd=repo_path, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_path, check=True)
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=repo_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_project_aware_runtime_uses_worktree_and_keeps_artifacts_separate(tmp_path: Path) -> None:
+    repo_path = tmp_path / "target-repository"
+    revision = _init_runtime_git_repo(repo_path)
+    (repo_path / "module.py").write_text("VALUE = 99\\n", encoding="utf-8")
+    command = (
+        *_fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")]),
+        str(tmp_path / "observed-cwd"),
+    )
     runtime = ClaudeCliAgentRuntime(
         ClaudeCliAgentConfig(
             command=command,
@@ -282,10 +312,194 @@ def test_project_aware_runtime_uses_snapshot_and_keeps_artifacts_separate(tmp_pa
     run_dir = next((tmp_path / "runs").iterdir())
     observed = Path((tmp_path / "observed-cwd").read_text(encoding="utf-8"))
     assert observed != run_dir
-    assert observed.name.startswith("planning-workspace-")
+    assert observed.name.startswith("planning-worktree-")
     assert not observed.exists()
-    assert (repo_path / "module.py").read_text(encoding="utf-8") == "VALUE = 42\\n"
+    assert (repo_path / "module.py").read_text(encoding="utf-8") == "VALUE = 99\\n"
     trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
     assert f"cwd={observed}" in trace_text
     assert f"artifact_dir={run_dir}" in trace_text
+    assert f"source_root={repo_path.resolve()}" in trace_text
+    assert f"worktree_path={observed}" in trace_text
+    assert f"revision={revision}" in trace_text
+    assert "source_dirty=True" in trace_text
+    assert "creation_status=created" in trace_text
+    assert "workspace_cleanup_status=cleaned" in trace_text
     assert runtime.drain_traces()[0].working_directory == str(observed)
+
+
+def test_shared_planning_attempt_reuses_one_worktree_and_traces_cleanup(tmp_path: Path) -> None:
+    repo_path = tmp_path / "target-repository"
+    _init_runtime_git_repo(repo_path)
+    command = (
+        *_fake_cli_command(
+            tmp_path,
+            [
+                (0, json.dumps(_plan_payload()), ""),
+                (0, json.dumps(_plan_payload()), ""),
+            ],
+        ),
+        str(tmp_path / "observed-cwd"),
+    )
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=command,
+            run_root=tmp_path / "runs",
+            working_directory_mode="isolated_snapshot",
+            project_root=repo_path,
+        )
+    )
+
+    with runtime.planning_attempt():
+        runtime.propose_plan(_propose_input())
+        first = Path((tmp_path / "observed-cwd").read_text(encoding="utf-8"))
+        runtime.propose_plan(_propose_input())
+        second = Path((tmp_path / "observed-cwd").read_text(encoding="utf-8"))
+        assert first == second
+        assert first.exists()
+
+    assert not first.exists()
+    run_dirs = list((tmp_path / "runs").iterdir())
+    assert len(run_dirs) == 2
+    for run_dir in run_dirs:
+        trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
+        assert "workspace_cleanup_status=cleaned" in trace_text
+
+
+@pytest.mark.parametrize(
+    ("outputs", "error_type"),
+    [
+        ([(2, "", "CLI failed")], PlanningAgentError),
+        ([(0, "{}", "")], PlanningAgentError),
+        ([(0, "not json", "")], PlanningAgentParseError),
+    ],
+)
+def test_project_aware_runtime_cleans_worktree_on_cli_and_output_failures(
+    tmp_path: Path,
+    outputs: list[tuple[int, str, str]],
+    error_type: type[Exception],
+) -> None:
+    repo_path = tmp_path / "target-repository"
+    _init_runtime_git_repo(repo_path)
+    observed_path = tmp_path / "observed-cwd"
+    command = (*_fake_cli_command(tmp_path, outputs), str(observed_path))
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=command,
+            run_root=tmp_path / "runs",
+            workspace_root=tmp_path / "worktrees",
+            working_directory_mode="project_aware",
+            project_root=repo_path,
+            max_retries=0,
+        )
+    )
+
+    with pytest.raises(error_type):
+        runtime.propose_plan(_propose_input())
+
+    observed = Path(observed_path.read_text(encoding="utf-8"))
+    assert not observed.exists()
+    run_dir = next((tmp_path / "runs").iterdir())
+    trace_text = (run_dir / "trace.log").read_text(encoding="utf-8")
+    assert "workspace_cleanup_status=cleaned" in trace_text
+
+
+def test_project_aware_runtime_cleans_worktree_on_converter_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_path = tmp_path / "target-repository"
+    _init_runtime_git_repo(repo_path)
+    observed_path = tmp_path / "observed-cwd"
+    command = (
+        *_fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")]),
+        str(observed_path),
+    )
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=command,
+            run_root=tmp_path / "runs",
+            working_directory_mode="isolated_snapshot",
+            project_root=repo_path,
+        )
+    )
+
+    def fail_conversion(*_args, **_kwargs):
+        raise RuntimeError("converter failed")
+
+    monkeypatch.setattr(
+        "requirement_planning.adapters.claude_cli.runtime.plan_draft_from_payload",
+        fail_conversion,
+    )
+
+    with pytest.raises(RuntimeError, match="converter failed"):
+        runtime.propose_plan(_propose_input())
+
+    observed = Path(observed_path.read_text(encoding="utf-8"))
+    assert not observed.exists()
+    run_dir = next((tmp_path / "runs").iterdir())
+    assert "workspace_cleanup_status=cleaned" in (run_dir / "trace.log").read_text(
+        encoding="utf-8"
+    )
+
+
+def test_project_aware_runtime_cleans_worktree_on_timeout(tmp_path: Path) -> None:
+    repo_path = tmp_path / "target-repository"
+    _init_runtime_git_repo(repo_path)
+    fixture = ROOT / "tests" / "helpers" / "claude_cli_blocking_fixture.py"
+    workspace_root = tmp_path / "worktrees"
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=(sys.executable, str(fixture), "--mode", "partial-output"),
+            run_root=tmp_path / "runs",
+            workspace_root=workspace_root,
+            working_directory_mode="project_aware",
+            project_root=repo_path,
+            timeout_seconds=0.1,
+            terminate_grace_seconds=0.1,
+            kill_grace_seconds=0.1,
+            pipe_drain_grace_seconds=0.1,
+        )
+    )
+
+    with pytest.raises(PlanningAgentExecutionTimeoutError):
+        runtime.propose_plan(_propose_input())
+
+    assert not list(workspace_root.glob("planning-worktree-*"))
+    assert "planning-worktree-" not in subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=repo_path,
+        text=True,
+        capture_output=True,
+        check=True,
+    ).stdout
+
+
+def test_staging_replaces_committed_symlink_without_mutating_target(tmp_path: Path) -> None:
+    if not hasattr(Path, "symlink_to"):
+        pytest.skip("symlinks are unavailable")
+    repo_path = tmp_path / "target-repository"
+    external = tmp_path / "external-input.json"
+    external.write_text("do not change", encoding="utf-8")
+    repo_path.mkdir()
+    subprocess.run(["git", "init"], cwd=repo_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "tests@example.invalid"], cwd=repo_path, check=True)
+    subprocess.run(["git", "config", "user.name", "Tests"], cwd=repo_path, check=True)
+    (repo_path / "module.py").write_text("VALUE = 42\n", encoding="utf-8")
+    try:
+        (repo_path / "input.json").symlink_to(external)
+    except OSError:
+        pytest.skip("symlink creation is unavailable")
+    subprocess.run(["git", "add", "module.py", "input.json"], cwd=repo_path, check=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=repo_path, check=True)
+    command = _fake_cli_command(tmp_path, [(0, json.dumps(_plan_payload()), "")])
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(
+            command=command,
+            run_root=tmp_path / "runs",
+            working_directory_mode="project_aware",
+            project_root=repo_path,
+        )
+    )
+
+    runtime.propose_plan(_propose_input())
+
+    assert external.read_text(encoding="utf-8") == "do not change"

@@ -1,8 +1,11 @@
+import os
+import tempfile
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from threading import RLock
 from typing import Any, TypeVar
 
@@ -87,6 +90,23 @@ def _status_for_exception(exc: Exception) -> tuple[str, str]:
     return "success", "failed"
 
 
+def _stage_artifact(source: Path, destination: Path) -> None:
+    """Atomically stage one regular file without following destination symlinks."""
+    temporary_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temporary:
+            temporary_path = temporary.name
+            temporary.write(source.read_bytes())
+        os.replace(temporary_path, destination)
+        temporary_path = None
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+
+
 class ClaudeCliAgentRuntime(PlanningAgentRuntime):
     def __init__(self, config: ClaudeCliAgentConfig | None = None):
         self.config = config or ClaudeCliAgentConfig()
@@ -96,7 +116,7 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
 
     @contextmanager
     def planning_attempt(self) -> Iterator[None]:
-        """Share one disposable project snapshot across one plan attempt."""
+        """Share one disposable detached Git worktree across one plan attempt."""
         if self.config.working_directory_mode == "temporary":
             yield
             return
@@ -289,29 +309,45 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 )
             )
         cli_cwd = workspace.path
-        run_directory.write_json("input.json", to_json_safe(input_payload))
-        run_directory.write_json("context.json", to_json_safe(context_payload))
-        run_directory.write_text("planning-policy.md", PLANNING_POLICY_TEXT)
-        run_directory.write_text("complexity-model.md", COMPLEXITY_MODEL_TEXT)
-        run_directory.write_json("output-schema.json", schema)
-        run_directory.write_text("prompt.md", prompt)
-        for name in (
-            "input.json",
-            "context.json",
-            "planning-policy.md",
-            "complexity-model.md",
-            "output-schema.json",
-            "prompt.md",
-        ):
-            (workspace.path / name).write_bytes((run_directory.path / name).read_bytes())
-        run_directory.append_trace(f"run_id={run_directory.run_id} role={role} cwd={cli_cwd}")
-        run_directory.append_trace(f"artifact_dir={run_directory.path}")
-        run_directory.append_trace(
-            f"workspace_mode={workspace.mode} source_root={workspace.source_root or ''} "
-            f"copied_files={workspace.copied_files}"
-        )
-        run_directory.append_trace("command=" + " ".join(self.config.command))
-        run_directory.append_trace(f"timeout_seconds={self.config.timeout_seconds}")
+
+        def cleanup_workspace() -> None:
+            if not owns_workspace or workspace.mode == "temporary":
+                return
+            workspace.cleanup()
+
+        try:
+            run_directory.write_json("input.json", to_json_safe(input_payload))
+            run_directory.write_json("context.json", to_json_safe(context_payload))
+            run_directory.write_text("planning-policy.md", PLANNING_POLICY_TEXT)
+            run_directory.write_text("complexity-model.md", COMPLEXITY_MODEL_TEXT)
+            run_directory.write_json("output-schema.json", schema)
+            run_directory.write_text("prompt.md", prompt)
+            for name in (
+                "input.json",
+                "context.json",
+                "planning-policy.md",
+                "complexity-model.md",
+                "output-schema.json",
+                "prompt.md",
+            ):
+                _stage_artifact(run_directory.path / name, workspace.path / name)
+            run_directory.append_trace(
+                f"run_id={run_directory.run_id} role={role} cwd={cli_cwd}"
+            )
+            run_directory.append_trace(f"artifact_dir={run_directory.path}")
+            run_directory.append_trace(
+                f"workspace_mode={workspace.mode} source_root={workspace.source_root or ''} "
+                f"worktree_path={workspace.path} revision={workspace.revision or ''} "
+                f"source_dirty={workspace.source_dirty if workspace.source_dirty is not None else ''} "
+                f"creation_status={workspace.creation_status} "
+                f"cleanup_status={workspace.cleanup_status}"
+            )
+            workspace.add_trace_sink(run_directory.append_trace)
+            run_directory.append_trace("command=" + " ".join(self.config.command))
+            run_directory.append_trace(f"timeout_seconds={self.config.timeout_seconds}")
+        except Exception:
+            cleanup_workspace()
+            raise
 
         current_prompt = prompt
         attempts = 0
@@ -348,13 +384,6 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                 attempt_evidence=evidence,
                 error=error,
             )
-
-        def cleanup_workspace() -> None:
-            if not owns_workspace or workspace.mode == "temporary":
-                return
-            workspace.cleanup()
-            if workspace.cleanup_error:
-                run_directory.append_trace(f"workspace_cleanup_error={workspace.cleanup_error}")
 
         while True:
             attempts += 1
@@ -462,7 +491,13 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     raise error.attach_attempt_evidence(role_evidence) from exc
                 current_prompt = build_repair_prompt(prompt, exc, schema)
                 run_directory.write_text("prompt.md", current_prompt)
-                (workspace.path / "prompt.md").write_text(current_prompt, encoding="utf-8")
+                try:
+                    _stage_artifact(
+                        run_directory.path / "prompt.md", workspace.path / "prompt.md"
+                    )
+                except Exception:
+                    cleanup_workspace()
+                    raise
                 continue
 
             try:

@@ -46,7 +46,7 @@ class ClaudeCliAgentConfig:
     invalid_output_repair_timeout_seconds: float | None = None
     max_invalid_output_repairs: int | None = None
     project_root: Path | str | None = None
-    workspace_root: Path | None = None
+    workspace_root: Path | None = None  # Parent directory for disposable planning worktrees.
 
     def __post_init__(self) -> None:
         if self.working_directory_mode not in {"temporary", "project_aware", "isolated_snapshot"}:
