@@ -35,14 +35,20 @@ class PlanningWorkspace:
     mode: str
     copied_files: int = 0
     cleanup_error: str | None = None
+    cleaned_up: bool = False
 
     def cleanup(self) -> None:
-        if self.mode == "temporary":
+        if self.cleaned_up or self.mode == "temporary":
             return
         try:
             shutil.rmtree(self.path, onerror=_remove_readonly)
+        except FileNotFoundError:
+            self.cleaned_up = True
+            return
         except OSError as exc:
             self.cleanup_error = str(exc)
+            return
+        self.cleaned_up = True
 
 
 def _validate_source_root(source_root: Path | str) -> Path:

@@ -4527,13 +4527,24 @@ class TaskRepository:
                     semantic_quality=quality,
                 )
             else:
-                result = plan_work_item_with_runtime(
-                    requirement,
-                    planning_context,
-                    runtime=runtime,
-                    progress_callback=progress_callback,
-                    budget=budget,
-                )
+                planning_attempt = getattr(runtime, "planning_attempt", None)
+                if callable(planning_attempt):
+                    with planning_attempt():
+                        result = plan_work_item_with_runtime(
+                            requirement,
+                            planning_context,
+                            runtime=runtime,
+                            progress_callback=progress_callback,
+                            budget=budget,
+                        )
+                else:
+                    result = plan_work_item_with_runtime(
+                        requirement,
+                        planning_context,
+                        runtime=runtime,
+                        progress_callback=progress_callback,
+                        budget=budget,
+                    )
             final_plan = result.final_plan
             traces = result.traces or []
             outcome = result.outcome or (

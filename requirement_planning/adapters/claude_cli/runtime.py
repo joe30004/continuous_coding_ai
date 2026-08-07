@@ -1,7 +1,9 @@
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+from threading import RLock
 from typing import Any, TypeVar
 
 from requirement_planning.agents import (
@@ -89,6 +91,30 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
     def __init__(self, config: ClaudeCliAgentConfig | None = None):
         self.config = config or ClaudeCliAgentConfig()
         self._traces: list[AgentRunTrace] = []
+        self._planning_workspace: PlanningWorkspace | None = None
+        self._planning_workspace_lock = RLock()
+
+    @contextmanager
+    def planning_attempt(self) -> Iterator[None]:
+        """Share one disposable project snapshot across one plan attempt."""
+        if self.config.working_directory_mode == "temporary":
+            yield
+            return
+        with self._planning_workspace_lock:
+            if self._planning_workspace is not None:
+                raise RuntimeError("Claude CLI planning runtime is already in use")
+            workspace = create_planning_workspace(
+                source_root=self.config.project_root,
+                mode=self.config.working_directory_mode,
+                workspace_root=self.config.workspace_root or self.config.run_root,
+            )
+            self._planning_workspace = workspace
+        try:
+            yield
+        finally:
+            workspace.cleanup()
+            with self._planning_workspace_lock:
+                self._planning_workspace = None
 
     def drain_traces(self) -> list[AgentRunTrace]:
         traces = list(self._traces)
@@ -250,15 +276,18 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
         budget: PlanningExecutionBudget | None = None,
     ) -> T:
         run_directory = create_run_directory(self.config.run_root)
-        workspace = (
-            PlanningWorkspace(source_root=None, path=run_directory.path, mode="temporary")
-            if self.config.working_directory_mode == "temporary"
-            else create_planning_workspace(
-                source_root=self.config.project_root,
-                mode=self.config.working_directory_mode,
-                workspace_root=self.config.workspace_root or self.config.run_root,
+        workspace = self._planning_workspace
+        owns_workspace = workspace is None and self.config.working_directory_mode != "temporary"
+        if workspace is None:
+            workspace = (
+                PlanningWorkspace(source_root=None, path=run_directory.path, mode="temporary")
+                if self.config.working_directory_mode == "temporary"
+                else create_planning_workspace(
+                    source_root=self.config.project_root,
+                    mode=self.config.working_directory_mode,
+                    workspace_root=self.config.workspace_root or self.config.run_root,
+                )
             )
-        )
         cli_cwd = workspace.path
         run_directory.write_json("input.json", to_json_safe(input_payload))
         run_directory.write_json("context.json", to_json_safe(context_payload))
@@ -321,6 +350,8 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             )
 
         def cleanup_workspace() -> None:
+            if not owns_workspace or workspace.mode == "temporary":
+                return
             workspace.cleanup()
             if workspace.cleanup_error:
                 run_directory.append_trace(f"workspace_cleanup_error={workspace.cleanup_error}")
