@@ -41,11 +41,11 @@ from app.temporal_app.activities import (
     mark_task_cancelled,
     mark_task_failed,
     mark_task_running,
+    materialize_repair_work_package_task,
     plan_task_execution,
     precheck_patch_for_integration,
     prepare_integration_target,
     prepare_work_item_plan_child_task_start,
-    materialize_repair_work_package_task,
     record_integration_full_verification,
     record_patch_apply_attempt_for_integration,
     record_work_item_plan_child_completed,
@@ -80,6 +80,8 @@ from app.temporal_app.project_agent_activities import (
 from app.temporal_app.worker import record_worker_heartbeats, run_reconciler_loop
 from app.temporal_app.workflows import (
     GRAPH_ACTIVITY_TIMEOUT,
+    GRAPH_RETRY,
+    SHORT_RETRY,
     IntegrationArbiterWorkflow,
     ProjectAgentWorkflow,
     TaskWorkflow,
@@ -92,6 +94,11 @@ def test_graph_activity_timeout_from_plan_uses_valid_limit():
     assert _graph_activity_timeout_from_plan(
         {"task_graph_activity_timeout_seconds": 1800}
     ).total_seconds() == 1800
+
+
+def test_graph_retry_does_not_replay_non_transactional_graph():
+    assert GRAPH_RETRY.maximum_attempts == 1
+    assert SHORT_RETRY.maximum_attempts == 5
 
 
 @pytest.mark.parametrize(

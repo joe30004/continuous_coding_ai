@@ -403,38 +403,57 @@ def canonicalize_unified_patch(patch_text: str, *, repo_root: Path | None = None
 
 def git_worktree_diff(repo_root: Path, *, base_ref: str | None = None, include_untracked: bool = True) -> CanonicalPatch:
     root = repo_root.resolve()
+    run_options = {
+        "cwd": str(root),
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "capture_output": True,
+        "check": False,
+    }
     top_level = subprocess.run(
         ["git", "rev-parse", "--show-toplevel"],
-        cwd=str(root),
-        text=True,
-        capture_output=True,
-        check=False,
+        **run_options,
     )
+    top_level_stdout = _stringify_output(top_level.stdout)
+    top_level_stderr = _stringify_output(top_level.stderr)
     if top_level.returncode != 0:
-        raise ValueError(top_level.stderr.strip() or top_level.stdout.strip() or "not a git worktree")
-    git_root = Path(top_level.stdout.strip()).resolve()
+        raise ValueError(top_level_stderr.strip() or top_level_stdout.strip() or "not a git worktree")
+    git_root = Path(top_level_stdout.strip()).resolve()
     if git_root != root:
         raise ValueError(f"worktree path is not the git root: {root}")
     if include_untracked:
         add_intent = subprocess.run(
             ["git", "add", "--intent-to-add", "--all"],
-            cwd=str(root),
-            text=True,
-            capture_output=True,
-            check=False,
+            **run_options,
         )
+        add_intent_stdout = _stringify_output(add_intent.stdout)
+        add_intent_stderr = _stringify_output(add_intent.stderr)
         if add_intent.returncode != 0:
-            raise ValueError(add_intent.stderr.strip() or add_intent.stdout.strip() or "git add --intent-to-add failed")
-    argv = ["git", "diff", "--binary", "--src-prefix=a/", "--dst-prefix=b/"]
+            raise ValueError(
+                add_intent_stderr.strip()
+                or add_intent_stdout.strip()
+                or "git add --intent-to-add failed"
+            )
+    argv = [
+        "git",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
     if base_ref:
         argv.append(str(base_ref))
-    completed = subprocess.run(argv, cwd=str(root), text=True, capture_output=True, check=False)
+    completed = subprocess.run(argv, **run_options)
+    stdout = _stringify_output(completed.stdout)
+    stderr = _stringify_output(completed.stderr)
     if completed.returncode != 0:
-        raise ValueError(completed.stderr.strip() or completed.stdout.strip() or "git diff failed")
-    diff = completed.stdout
-    if not diff.strip():
+        raise ValueError(stderr.strip() or stdout.strip() or "git diff failed")
+    if not stdout.strip():
         raise ValueError("Worktree did not produce a diff")
-    return canonicalize_unified_patch(diff, repo_root=root)
+    return canonicalize_unified_patch(stdout, repo_root=root)
 
 
 def _canonical_patch_header_path(path: str, prefix: str) -> str:

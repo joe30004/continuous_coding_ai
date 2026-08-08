@@ -14,7 +14,8 @@ PLAN_EXECUTION_ACTIVITY_TIMEOUT = timedelta(minutes=2)
 INTEGRATION_ACTIVITY_TIMEOUT = timedelta(minutes=5)
 PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)
-GRAPH_RETRY = RetryPolicy(maximum_attempts=3)
+# A graph activity can mutate files and invoke external agents, so replay is not retry-safe.
+GRAPH_RETRY = RetryPolicy(maximum_attempts=1)
 
 
 def _graph_activity_timeout_from_plan(plan: dict) -> timedelta:

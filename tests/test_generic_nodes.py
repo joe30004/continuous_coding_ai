@@ -1,3 +1,4 @@
+import subprocess
 import sys
 
 import pytest
@@ -264,6 +265,99 @@ def test_apply_patch_handles_removed_line_that_looks_like_file_header(tmp_path):
     )
 
     assert (tmp_path / "hello.txt").read_text(encoding="utf-8") == "before\nafter\n"
+
+
+def test_git_worktree_diff_uses_utf8_and_preserves_unicode(tmp_path, monkeypatch):
+    diff = (
+        "diff --git a/DOCS/契约.md b/DOCS/契约.md\n"
+        "new file mode 100644\n"
+        "--- /dev/null\n"
+        "+++ b/DOCS/契约.md\n"
+        "@@ -0,0 +1 @@\n"
+        "+验收基线\n"
+    )
+    calls = []
+    results = iter(
+        [
+            subprocess.CompletedProcess([], 0, stdout=f"{tmp_path.resolve()}\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout=diff, stderr=""),
+        ]
+    )
+
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return next(results)
+
+    monkeypatch.setattr(generic.subprocess, "run", fake_run)
+
+    result = generic.git_worktree_diff(tmp_path)
+
+    assert result.diff == diff
+    assert result.affected_paths == ["DOCS/契约.md"]
+    assert len(calls) == 3
+    assert calls[1][0] == ["git", "add", "--intent-to-add", "--all"]
+    assert calls[2][0] == [
+        "git",
+        "-c",
+        "core.quotePath=false",
+        "diff",
+        "--binary",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+    ]
+    for _argv, kwargs in calls:
+        assert kwargs["text"] is True
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        assert kwargs["capture_output"] is True
+        assert kwargs["check"] is False
+
+
+def test_git_worktree_diff_handles_real_unicode_path(tmp_path):
+    subprocess.run(
+        ["git", "init", "--quiet"],
+        cwd=tmp_path,
+        check=True,
+        capture_output=True,
+    )
+    unicode_file = tmp_path / "DOCS" / "契约.md"
+    unicode_file.parent.mkdir()
+    unicode_file.write_text("验收基线\n", encoding="utf-8")
+
+    result = generic.git_worktree_diff(tmp_path)
+
+    assert result.affected_paths == ["DOCS/契约.md"]
+    assert "+++ b/DOCS/契约.md" in result.diff
+
+
+def test_git_worktree_diff_handles_none_stdout(tmp_path, monkeypatch):
+    results = iter(
+        [
+            subprocess.CompletedProcess([], 0, stdout=f"{tmp_path.resolve()}\n", stderr=""),
+            subprocess.CompletedProcess([], 0, stdout=None, stderr=None),
+        ]
+    )
+    monkeypatch.setattr(generic.subprocess, "run", lambda *_args, **_kwargs: next(results))
+
+    with pytest.raises(ValueError, match="Worktree did not produce a diff"):
+        generic.git_worktree_diff(tmp_path, include_untracked=False)
+
+
+def test_git_worktree_diff_handles_missing_failure_output(tmp_path, monkeypatch):
+    monkeypatch.setattr(
+        generic.subprocess,
+        "run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout=None,
+            stderr=None,
+        ),
+    )
+
+    with pytest.raises(ValueError, match="not a git worktree"):
+        generic.git_worktree_diff(tmp_path)
 
 
 def test_run_command_captures_success(tmp_path):
