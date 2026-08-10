@@ -925,6 +925,55 @@ def test_render_template_supports_project_integration_base(tmp_path):
     assert rendered == "task-manager/integration/wi/plan abc123 main run-1"
 
 
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        ".task-manager/worktrees",
+        "./.task-manager/worktrees",
+        ".task-manager\\worktrees",
+    ],
+)
+def test_resolve_worktree_dir_allows_only_managed_internal_root(tmp_path, raw_path):
+    expected = tmp_path / ".task-manager" / "worktrees"
+
+    assert platform._resolve_worktree_dir(tmp_path, raw_path) == expected
+
+
+@pytest.mark.parametrize(
+    "raw_path",
+    [
+        ".task-manager",
+        ".task-manager/worktrees/custom",
+        ".task-manager/other",
+        ".git/worktrees",
+        "../worktrees",
+    ],
+)
+def test_resolve_worktree_dir_rejects_other_protected_paths(tmp_path, raw_path):
+    with pytest.raises(generic.PermissionError):
+        platform._resolve_worktree_dir(tmp_path, raw_path)
+
+
+def test_resolve_worktree_dir_does_not_relax_generic_path_protection(tmp_path):
+    with pytest.raises(generic.PermissionError, match=r"protected path \.task-manager"):
+        generic._resolve_project_path(tmp_path, ".task-manager/worktrees")
+
+
+def test_resolve_worktree_dir_rejects_managed_root_symlink(tmp_path):
+    external = tmp_path.parent / f"{tmp_path.name}-external-worktrees"
+    external.mkdir()
+    managed_parent = tmp_path / ".task-manager"
+    managed_parent.mkdir()
+    managed_root = managed_parent / "worktrees"
+    try:
+        managed_root.symlink_to(external, target_is_directory=True)
+    except OSError as exc:
+        pytest.skip(f"Directory symlinks are unavailable: {exc}")
+
+    with pytest.raises(generic.PermissionError, match="Invalid worktree_dir"):
+        platform._resolve_worktree_dir(tmp_path, ".task-manager/worktrees")
+
+
 def test_git_worktree_create_emits_worktree_artifact(tmp_path, monkeypatch):
     calls = []
 

@@ -6,7 +6,7 @@ import shlex
 import subprocess
 import urllib.error
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from time import perf_counter
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -2225,15 +2225,25 @@ def _ensure_command_allowed_by_name(command: str, permissions: dict[str, Any]) -
 def _resolve_worktree_dir(repo_root: Path, raw_path: str) -> Path:
     if not raw_path:
         raise generic.PermissionError("worktree_dir is required")
+    normalized_path = PurePosixPath(str(raw_path).replace("\\", "/"))
     candidate = Path(raw_path).expanduser()
     if candidate.is_absolute():
         target_path = candidate.resolve()
         if target_path == repo_root.resolve():
             raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
-        if ".git" in target_path.parts:
+        if {part.lower() for part in target_path.parts} & {".git", ".task-manager"}:
             raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
         return target_path
-    relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
+    if ".." in normalized_path.parts:
+        raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
+    if normalized_path.as_posix() == ".task-manager/worktrees":
+        root = repo_root.resolve()
+        lexical_target = root / ".task-manager" / "worktrees"
+        target_path = lexical_target.resolve()
+        if target_path != lexical_target:
+            raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
+        return target_path
+    relative_path, target_path = generic._resolve_project_path(repo_root, normalized_path.as_posix())
     if relative_path == "." or ".git" in relative_path.split("/"):
         raise generic.PermissionError(f"Invalid worktree_dir: {raw_path}")
     return target_path
