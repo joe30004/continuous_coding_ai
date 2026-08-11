@@ -1,6 +1,6 @@
 ---
 description: Deterministic Temporal orchestration boundaries
- globs: ["app/temporal_app/**/*.py", "app/workflows/**/*.yaml", "app/services/**/*.py"]
+globs: ["app/temporal_app/**/*.py", "app/workflows/**/*.yaml", "app/services/**/*.py"]
 alwaysApply: false
 ---
-Keep `app/temporal_app/workflows.py` deterministic. Put SQLite, filesystem, git, network, subprocess, and time side effects in activities or services. Preserve gates, locks, runtime limits, and recovery.
+Keep `app/temporal_app/workflows.py` deterministic. Put SQLite, filesystem, git, network, subprocess, and time side effects in activities or services. Keep file-mutating or agent-invoking graph activities single-attempt because replay is not retry-safe. Preserve gates, locks, runtime limits, and recovery.

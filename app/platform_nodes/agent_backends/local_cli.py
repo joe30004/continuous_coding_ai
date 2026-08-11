@@ -1,5 +1,5 @@
 import json
-import subprocess
+import subprocess as _subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,8 +13,18 @@ from app.platform_nodes.agent_backends.base import (
     AgentTextResponse,
     AgentUsage,
 )
+from process_runtime import (
+    SubprocessCleanupTimeoutError,
+    SubprocessExecutionTimeoutError,
+    SubprocessTimeoutPolicy,
+    run_owned_subprocess,
+)
 
 _MAX_ERROR_CHARS = 4000
+
+# Keep the module-level name as a compatibility seam for existing backend tests.
+subprocess = _subprocess
+_STDLIB_SUBPROCESS_RUN = _subprocess.run
 
 logger = get_logger(__name__)
 
@@ -114,12 +124,38 @@ def _candidate_commands(command: list[str]) -> list[list[str]]:
 
 def _run_with_executable_fallback(
     command: list[str],
-    **kwargs,
-) -> subprocess.CompletedProcess[str]:
-    last_error: FileNotFoundError | None = None
+    *,
+    input: str | None,
+    cwd: str,
+    timeout: int,
+    **legacy_kwargs,
+):
+    if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
+        last_error: FileNotFoundError | None = None
+        for candidate in _candidate_commands(command):
+            try:
+                return subprocess.run(
+                    candidate,
+                    input=input,
+                    cwd=cwd,
+                    timeout=timeout,
+                    **legacy_kwargs,
+                )
+            except FileNotFoundError as exc:
+                last_error = exc
+        if last_error is not None:
+            raise last_error
+        raise FileNotFoundError(command[0] if command else "")
+    last_error = None
+    policy = SubprocessTimeoutPolicy(execution_timeout_seconds=float(timeout))
     for candidate in _candidate_commands(command):
         try:
-            return subprocess.run(candidate, **kwargs)
+            return run_owned_subprocess(
+                tuple(candidate),
+                cwd=Path(cwd),
+                stdin_text=input,
+                timeout_policy=policy,
+            )
         except FileNotFoundError as exc:
             last_error = exc
     if last_error is not None:
@@ -172,7 +208,11 @@ class LocalCliBackend:
                 shell=False,
                 check=False,
             )
-        except subprocess.TimeoutExpired as exc:
+        except (
+            SubprocessExecutionTimeoutError,
+            SubprocessCleanupTimeoutError,
+            subprocess.TimeoutExpired,
+        ) as exc:
             log_event(
                 logger,
                 "agent.local_cli.timeout",

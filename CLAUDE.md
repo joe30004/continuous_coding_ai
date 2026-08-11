@@ -28,7 +28,7 @@ uvicorn app.main:app --reload
 - `app/main.py` creates the FastAPI app; `app/api/` owns routes, schemas, auth, and presenters.
 - `app/db/` owns SQLite schema, connections, and `TaskRepository`; use disposable databases in tests.
 - `app/services/` owns scheduling, reconciliation, patch queues, observability, and plan execution.
-- `app/temporal_app/workflows.py` must remain deterministic; put database, filesystem, git, network, clocks, and agent calls in `app/temporal_app/activities.py` or services.
+- `app/temporal_app/workflows.py` must remain deterministic; put database, filesystem, git, network, clocks, and agent calls in `app/temporal_app/activities.py` or services, and keep file-mutating or agent-invoking graph activities single-attempt because replay is not retry-safe.
 - `requirement_planning/core/` must not import `app`, FastAPI, Temporal, subprocess, or Anthropic; validate through `plan_requirement_rule_only()` and `normalize_plan()`.
 - Agent integrations use `requirement_planning/adapters/claude_cli/` or `app/platform_nodes/agent_backends/`; preserve schema validation, bounded timeouts, redacted traces, and retry limits.
 - Workflow definitions live in `app/workflows/defaults/`; validate YAML through `app/workflows/validator.py` and respect declared permissions.
@@ -80,6 +80,29 @@ Pin your choice (`/model` in Claude Code, or `CALIBER_MODEL` when using Caliber 
 
 <!-- /caliber:managed:model-config -->
 
+## Context efficiency
+
+- Prefer the smallest relevant context. Do not load unrelated skills, files, logs, or tool documentation.
+- For repository investigations, use CodeGraph or targeted reads before broad searches.
+- Delegate only when the task is genuinely parallel or broad.
+- Require subagents to return concise conclusions with file:line evidence; do not forward full transcripts, prompts, database rows, or logs.
+- After a fact is confirmed, summarize it once and refer to the summary instead of repeating the evidence.
+- When a task is diagnostic, report findings and stop; do not modify files unless requested.
+- Before adding a skill or agent, check whether its scope is relevant to the task.
+
+## Context and output limits
+
+- Never print an entire large file, log, JSON response, database dump, or build artifact.
+- For logs, use targeted searches, `tail -n 200`, or small line ranges.
+- For source files, inspect only relevant functions or line ranges.
+- Do not output images as base64 or data URLs.
+- Do not read binary files into the conversation.
+- For large JSON, use `jq` to select only necessary fields.
+- Before a long task phase ends, update `HANDOFF.md` with current status,
+  decisions, modified files, unresolved issues, and next steps.
+
+
+
 <!-- caliber:managed:sync -->
 ## Context Sync
 
@@ -87,3 +110,4 @@ This project uses [Caliber](https://github.com/caliber-ai-org/ai-setup) to keep 
 Configs update automatically before each commit via `caliber refresh`.
 If the pre-commit hook is not set up, run `/setup-caliber` to configure everything automatically.
 <!-- /caliber:managed:sync -->
+

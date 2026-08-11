@@ -13,12 +13,14 @@
 ```powershell
 python -m pytest -q
 python -m ruff check app tests requirement_planning scripts
+```
+```powershell
 python scripts/smoke_check.py --expect degraded
 ```
 
 ## Rules
 - Add focused tests under `tests/` and preserve existing API, gate, lock, and recovery semantics.
-- Never put SQLite, filesystem, git, network, subprocess, or time calls in `app/temporal_app/workflows.py`.
+- Never put SQLite, filesystem, git, network, subprocess, or time calls in `app/temporal_app/workflows.py`; keep file-mutating or agent-invoking graph activities single-attempt because replay is not retry-safe.
 - Keep `requirement_planning/core/` free of `app`, FastAPI, Temporal, subprocess, and Anthropic imports.
 - Use isolated or disposable databases; never remove `task_manager.db` or its WAL/SHM files.
 - Do not reset, clean, merge, push, or publish without explicit approval.

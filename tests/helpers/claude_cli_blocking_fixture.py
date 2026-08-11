@@ -42,6 +42,11 @@ if args.mode == "partial-output":
     time.sleep(60)
     raise SystemExit(0)
 
+if args.mode == "no-stdin-read":
+    print("stdin-unread", flush=True)
+    time.sleep(60)
+    raise SystemExit(0)
+
 if args.mode == "ignore-terminate" and os.name != "nt":
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 
