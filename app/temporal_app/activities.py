@@ -72,6 +72,7 @@ from app.graph.task_graph import (
 )
 from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.builtins import generic as patch_generic
+from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.runtime_limits import (
     allows_materialized_work_item_auto_execution,
     resolve_runtime_limits,
@@ -86,12 +87,14 @@ from app.work_item_human_gate_config import (
 from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 from app.workflows.compiler import next_node_after
 from app.workflows.isolation import (
+    build_materialized_execution_scope,
     extract_path_tokens,
     materialized_hints_to_isolation_plan,
     normalize_materialized_execution_hints,
     resource_locks_for_isolation_plan,
 )
 from app.workflows.loader import load_workflow_yaml_text
+from app.workflows.validator import validate_workflow
 
 logger = get_logger(__name__)
 
@@ -364,7 +367,8 @@ async def begin_work_item_plan_execution(payload: dict[str, Any]) -> dict[str, A
         workflow_run_id=payload.get("workflow_run_id") if isinstance(payload.get("workflow_run_id"), str) else None,
         failure_policy=str(payload.get("failure_policy") or WORK_ITEM_PLAN_EXECUTION_FAILURE_POLICY_FAIL_FAST),
         max_parallel=payload.get("max_parallel"),
-        force_new_attempt=bool(payload.get("force_new_attempt")),
+        # The starter reserves the attempt. This retryable activity only attaches to it.
+        force_new_attempt=False,
         selected_task_ids=payload.get("selected_task_ids") if isinstance(payload.get("selected_task_ids"), list) else None,
     )
     refreshed = _refresh_plan_execution_snapshot(repository, record.work_item_id, record.plan_id)
@@ -612,18 +616,62 @@ def _workflow_isolation_plan(workflow) -> dict[str, Any]:
 
 
 def _merge_isolation_plans(plans: list[dict[str, Any]]) -> dict[str, Any]:
-    capability_locks: list[str] = []
-    affected_paths: list[str] = []
+    merged_lists = {
+        field: list(
+            dict.fromkeys(
+                str(value)
+                for plan in plans
+                for value in plan.get(field, [])
+            )
+        )
+        for field in (
+            "capability_locks",
+            "affected_paths",
+            "owned_paths",
+            "read_only_paths",
+            "integration_only_paths",
+            "must_not_modify",
+        )
+    }
+    resource_lock_hints: list[dict[str, Any]] = []
+    seen_hints: set[str] = set()
     for plan in plans:
-        capability_locks.extend(str(capability) for capability in plan.get("capability_locks", []))
-        affected_paths.extend(str(path) for path in plan.get("affected_paths", []))
-    code_modification = any(bool(plan.get("code_modification")) for plan in plans)
+        for hint in plan.get("resource_lock_hints", []):
+            if not isinstance(hint, dict):
+                continue
+            key = repr(sorted(hint.items()))
+            if key not in seen_hints:
+                seen_hints.add(key)
+                resource_lock_hints.append(dict(hint))
     return {
         "task_type": "pipeline",
-        "code_modification": code_modification,
-        "capability_locks": sorted(set(capability_locks)),
-        "affected_paths": list(dict.fromkeys(affected_paths)),
+        "code_modification": any(bool(plan.get("code_modification")) for plan in plans),
+        **merged_lists,
+        "capability_locks": sorted(set(merged_lists["capability_locks"])),
+        "resource_lock_hints": resource_lock_hints,
         "human_gate_required": any(bool(plan.get("human_gate_required")) for plan in plans),
+    }
+
+
+def _merge_execution_scopes(scopes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not scopes:
+        return None
+    merged = {
+        key: list(dict.fromkeys(value for scope in scopes for value in scope.get(key, [])))
+        for key in ("write_allow", "write_deny", "review_allow", "review_deny")
+    }
+    return {
+        "required": True,
+        "source": "materialized_pipeline",
+        **merged,
+        "review_paths": merged["review_allow"],
+        "implementation_nodes": list(
+            dict.fromkeys(
+                node
+                for scope in scopes
+                for node in scope.get("implementation_nodes", [])
+            )
+        ),
     }
 
 
@@ -661,6 +709,69 @@ def _workflow_record_isolation_plan(
 
 def _workflow_record_is_code_modification(repository: TaskRepository, workflow_id: str, workflow_version: str) -> bool:
     return bool(_workflow_record_isolation_plan(repository, workflow_id, workflow_version)["code_modification"])
+
+
+def _workflow_execution_scope(
+    workflow,
+    isolation: dict[str, Any],
+    *,
+    materialized: bool,
+    case_sensitive: bool,
+) -> dict[str, Any] | None:
+    if not materialized:
+        return None
+    registry = build_default_registry()
+    validate_workflow(workflow, registry)
+    implementation_nodes: list[str] = []
+    for node in workflow.spec.nodes:
+        registration = registry.get(node.uses)
+        if "filesystem.write" in registration.capabilities:
+            implementation_nodes.append(node.id)
+    if not implementation_nodes:
+        return None
+    filesystem_permissions = workflow.spec.permissions.get("filesystem", {})
+    write_maximum = filesystem_permissions.get("write", [])
+    read_maximum = filesystem_permissions.get("read", []) or write_maximum
+    scope = build_materialized_execution_scope(
+        isolation,
+        workflow_write_maximum=write_maximum,
+        workflow_read_maximum=read_maximum,
+        case_sensitive=case_sensitive,
+    )
+    scope["implementation_nodes"] = implementation_nodes
+    return scope
+
+
+def _callable_accepts_keyword(callable_object: object, keyword: str) -> bool:
+    parameters = signature(callable_object).parameters
+    return keyword in parameters or any(
+        parameter.kind == parameter.VAR_KEYWORD
+        for parameter in parameters.values()
+    )
+
+
+def _workflow_record_execution_scope(
+    repository: TaskRepository,
+    workflow_id: str,
+    workflow_version: str,
+    workflow_sha256: str,
+    isolation: dict[str, Any],
+    *,
+    materialized: bool,
+    case_sensitive: bool,
+) -> dict[str, Any] | None:
+    workflow_definition = repository.get_workflow_definition(workflow_id, workflow_version)
+    if workflow_definition is None:
+        raise ValueError(f"Workflow definition not found: {workflow_id}@{workflow_version}")
+    if workflow_definition.sha256 != workflow_sha256:
+        raise ValueError(f"Workflow definition hash mismatch: {workflow_id}@{workflow_version}")
+    workflow = load_workflow_yaml_text(workflow_definition.yaml_text)
+    return _workflow_execution_scope(
+        workflow,
+        isolation,
+        materialized=materialized,
+        case_sensitive=case_sensitive,
+    )
 
 
 def _load_task_human_gate_decisions(repository: TaskRepository, task_id: str) -> list[dict]:
@@ -1200,17 +1311,39 @@ async def plan_task_execution(task_id: str) -> dict:
             raise ValueError(f"Task not found: {task_id}")
         runtime_limits = resolve_runtime_limits()
         graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
+        materialized_links = repository.list_materialized_task_links_for_task(task_id)
         materialized_hints = normalize_materialized_execution_hints(
             repository.get_materialized_task_execution_hints(task_id)
         )
+        materialized = bool(materialized_links) or materialized_hints is not None
+        if materialized_links and materialized_hints is None:
+            raise ValueError(
+                "Task execution scope preflight failed: materialized task execution hints are missing"
+            )
+        lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+        path_case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
         steps = repository.list_task_pipeline_steps(task_id)
         if steps:
             step_plans = []
             for step in steps:
-                isolation = _workflow_record_isolation_plan(
+                workflow_isolation = _workflow_record_isolation_plan(
                     repository,
                     step.workflow_id,
                     step.workflow_version,
+                )
+                step_metadata = step.metadata or {}
+                raw_step_hints = step_metadata.get("materializedExecutionHints")
+                step_hints = normalize_materialized_execution_hints(
+                    raw_step_hints if isinstance(raw_step_hints, dict) else materialized_hints
+                )
+                if materialized and step_hints is None:
+                    raise ValueError(
+                        "Task execution scope preflight failed: materialized pipeline step "
+                        f"{step.step_key} execution hints are missing"
+                    )
+                step_isolation = materialized_hints_to_isolation_plan(
+                    step_hints,
+                    fallback=workflow_isolation,
                 )
                 step_plans.append(
                     {
@@ -1220,20 +1353,40 @@ async def plan_task_execution(task_id: str) -> dict:
                         "workflow_id": step.workflow_id,
                         "workflow_version": step.workflow_version,
                         "workflow_sha256": step.workflow_sha256,
-                        "is_code_modification": bool(isolation["code_modification"]),
-                        "task_isolation": isolation,
+                        "is_code_modification": bool(step_isolation["code_modification"]),
+                        "task_isolation": step_isolation,
+                        "materialized": materialized,
                     }
                 )
             task_isolation = _merge_isolation_plans([step["task_isolation"] for step in step_plans])
-            task_isolation = materialized_hints_to_isolation_plan(
-                materialized_hints,
-                fallback=task_isolation,
-            )
+            if any(
+                step["task_isolation"].get("source") == "materialized_work_package"
+                for step in step_plans
+            ):
+                task_isolation["source"] = "materialized_work_package"
+            step_scopes = []
+            for step_plan in step_plans:
+                scope = _workflow_record_execution_scope(
+                    repository,
+                    step_plan["workflow_id"],
+                    step_plan["workflow_version"],
+                    step_plan["workflow_sha256"],
+                    step_plan["task_isolation"],
+                    materialized=bool(step_plan.pop("materialized")),
+                    case_sensitive=path_case_sensitive,
+                )
+                step_plan["execution_scope"] = scope
+                if scope is not None:
+                    step_scopes.append(scope)
+            execution_scope = _merge_execution_scopes(step_scopes)
+            if execution_scope is not None:
+                task_isolation["execution_scope"] = execution_scope
             is_code_modification = bool(task_isolation["code_modification"])
             result = {
                 "mode": "pipeline",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
                 "steps": step_plans,
+                "execution_scope": execution_scope,
             }
         else:
             task = repository.ensure_task_workflow_definition(task_id)
@@ -1248,10 +1401,22 @@ async def plan_task_execution(task_id: str) -> dict:
                 materialized_hints,
                 fallback=task_isolation,
             )
+            execution_scope = _workflow_record_execution_scope(
+                repository,
+                task.workflow_definition_id,
+                task.workflow_definition_version,
+                task.workflow_definition_sha256 or "",
+                task_isolation,
+                materialized=materialized,
+                case_sensitive=path_case_sensitive,
+            )
+            if execution_scope is not None:
+                task_isolation["execution_scope"] = execution_scope
             is_code_modification = bool(task_isolation["code_modification"])
             result = {
                 "mode": "single",
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
+                "execution_scope": execution_scope,
             }
         lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
         configured_ttl_seconds = int(getattr(lock_config, "resource_lock_ttl_seconds", 1800) or 1800)
@@ -1264,7 +1429,6 @@ async def plan_task_execution(task_id: str) -> dict:
         )
         human_gate_lock_strategy = str(getattr(lock_config, "human_gate_lock_strategy", "hold") or "hold")
         max_predicted_paths = int(getattr(lock_config, "max_predicted_paths", 20) or 0)
-        path_case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
         task_text = "\n".join(
             str(value)
             for value in (getattr(context.task, "title", ""), getattr(context.task, "description", ""))
@@ -1559,6 +1723,7 @@ async def _run_task_graph_for_workflow_run(
     initial_artifacts: list[dict] | None = None,
     entrypoint: str | None = None,
     initial_status: str = TASK_STATUS_RUNNING,
+    planned_execution_scope: dict[str, Any] | None = None,
 ) -> dict:
     started_at = time.monotonic()
     log_event(
@@ -1598,6 +1763,54 @@ async def _run_task_graph_for_workflow_run(
                 f"{workflow_run.workflow_id}@{workflow_run.workflow_version}"
             )
         workflow = load_workflow_yaml_text(workflow_definition.yaml_text)
+        materialized_links = repository.list_materialized_task_links_for_task(task_id)
+        raw_execution_hints = repository.get_materialized_task_execution_hints(task_id)
+        materialized = bool(materialized_links) or raw_execution_hints is not None
+        if materialized_links and raw_execution_hints is None:
+            raise ValueError(
+                "Task execution scope preflight failed: materialized task execution hints are missing"
+            )
+        if workflow_run.pipeline_step_order is not None:
+            pipeline_step = next(
+                (
+                    step
+                    for step in repository.list_task_pipeline_steps(task_id)
+                    if step.step_order == workflow_run.pipeline_step_order
+                ),
+                None,
+            )
+            step_metadata = pipeline_step.metadata if pipeline_step is not None else None
+            step_hints = (
+                step_metadata.get("materializedExecutionHints")
+                if isinstance(step_metadata, dict)
+                else None
+            )
+            if isinstance(step_hints, dict):
+                raw_execution_hints = step_hints
+        normalized_hints = normalize_materialized_execution_hints(raw_execution_hints)
+        if materialized and normalized_hints is None:
+            raise ValueError(
+                "Task execution scope preflight failed: materialized workflow execution hints "
+                "are invalid"
+            )
+        runtime_limits = resolve_runtime_limits()
+        lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
+        task_isolation = materialized_hints_to_isolation_plan(
+            normalized_hints,
+            fallback=_workflow_isolation_plan(workflow),
+        )
+        execution_scope = _workflow_execution_scope(
+            workflow,
+            task_isolation,
+            materialized=materialized,
+            case_sensitive=bool(getattr(lock_config, "path_case_sensitive", False)),
+        )
+        if planned_execution_scope is not None and execution_scope != planned_execution_scope:
+            raise ValueError(
+                "Task execution scope preflight failed: runtime scope differs from the locked plan"
+            )
+        if planned_execution_scope is not None:
+            execution_scope = planned_execution_scope
         project_context = {
             "id": project.id,
             "name": project.name,
@@ -1607,7 +1820,6 @@ async def _run_task_graph_for_workflow_run(
             "verify_timeout_seconds": settings.verify_timeout_seconds,
             "human_gate_decisions": _load_task_human_gate_decisions(repository, task_id),
         }
-        materialized_links = repository.list_materialized_task_links_for_task(task_id)
         materialized_link = materialized_links[0] if materialized_links else None
         execution_hints = repository.get_materialized_task_execution_hints(task_id) or {}
         execution_plan_hints = execution_hints.get("executionPlan") if isinstance(execution_hints, dict) else None
@@ -1687,6 +1899,8 @@ async def _run_task_graph_for_workflow_run(
         runner_mode = str(getattr(settings, "task_graph_runner_mode", "real") or "real").strip().lower()
         if runner_mode == "real":
             graph_parameters = signature(run_langgraph_task).parameters
+            if _callable_accepts_keyword(run_langgraph_task, "runtime_context"):
+                graph_kwargs["runtime_context"] = {"execution_scope": execution_scope}
             if "workflow" in graph_parameters:
                 graph_kwargs["workflow"] = workflow
             if "initial_artifacts" in graph_parameters:
@@ -1697,6 +1911,8 @@ async def _run_task_graph_for_workflow_run(
                 graph_kwargs["initial_status"] = initial_status
             result = run_langgraph_task(**graph_kwargs)
         elif runner_mode == "simulated":
+            if _callable_accepts_keyword(run_simulated_task_graph, "runtime_context"):
+                graph_kwargs["runtime_context"] = {"execution_scope": execution_scope}
             result = await run_simulated_task_graph(
                 **graph_kwargs,
                 workflow=workflow,
@@ -1773,7 +1989,11 @@ def _resolve_human_gate_node_id(repository: TaskRepository, human_gate: dict) ->
 
 
 @activity.defn
-async def resume_task_graph_after_human_gate(task_id: str, human_gate: dict) -> dict:
+async def resume_task_graph_after_human_gate(
+    task_id: str,
+    human_gate: dict,
+    planned_execution_scope: dict[str, Any] | None = None,
+) -> dict:
     started_at = time.monotonic()
     workflow_run_id = human_gate["workflow_run_id"]
     log_event(
@@ -1827,6 +2047,7 @@ async def resume_task_graph_after_human_gate(task_id: str, human_gate: dict) -> 
                 initial_artifacts=initial_artifacts,
                 entrypoint=resume_entrypoint,
                 initial_status=TASK_STATUS_SUCCEEDED,
+                planned_execution_scope=planned_execution_scope,
             )
     except Exception as exc:
         log_exception(
@@ -1851,7 +2072,11 @@ async def resume_task_graph_after_human_gate(task_id: str, human_gate: dict) -> 
 
 
 @activity.defn
-async def run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) -> dict:
+async def run_task_graph_for_workflow_run(
+    task_id: str,
+    workflow_run_id: str,
+    planned_execution_scope: dict[str, Any] | None = None,
+) -> dict:
     started_at = time.monotonic()
     log_event(
         logger,
@@ -1860,7 +2085,11 @@ async def run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) ->
         workflow_run_id=workflow_run_id,
     )
     try:
-        result = await _run_task_graph_for_workflow_run(task_id, workflow_run_id)
+        result = await _run_task_graph_for_workflow_run(
+            task_id,
+            workflow_run_id,
+            planned_execution_scope=planned_execution_scope,
+        )
     except Exception as exc:
         log_exception(
             logger,
@@ -1884,7 +2113,10 @@ async def run_task_graph_for_workflow_run(task_id: str, workflow_run_id: str) ->
 
 
 @activity.defn
-async def run_task_graph(task_id: str) -> dict:
+async def run_task_graph(
+    task_id: str,
+    planned_execution_scope: dict[str, Any] | None = None,
+) -> dict:
     started_at = time.monotonic()
     log_event(logger, "activity.run_task_graph.started", task_id=task_id)
     try:
@@ -1902,7 +2134,11 @@ async def run_task_graph(task_id: str) -> dict:
             },
             status=WORKFLOW_RUN_RUNNING,
         )
-        result = await _run_task_graph_for_workflow_run(task_id, workflow_run.id)
+        result = await _run_task_graph_for_workflow_run(
+            task_id,
+            workflow_run.id,
+            planned_execution_scope=planned_execution_scope,
+        )
         result.pop("workflow_run_id", None)
     except Exception as exc:
         log_exception(

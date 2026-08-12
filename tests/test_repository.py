@@ -1347,7 +1347,21 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
     assert refreshed is not None
     assert refreshed.status == WORK_ITEM_STATUS_PARTIALLY_FAILED
 
+    pipeline_step = repository.list_task_pipeline_steps(downstream_link.task_id)[0]
+    historical_run = repository.create_workflow_run_for_task_step(
+        task_id=downstream_link.task_id,
+        step_order=pipeline_step.step_order,
+    )
+    refreshed_sha = "sha256:refreshed-builtin-definition"
     with open_connection(sqlite_path) as connection:
+        connection.execute(
+            """
+            UPDATE workflow_definitions
+            SET sha256 = ?, is_builtin = 1
+            WHERE id = ? AND version = ?
+            """,
+            (refreshed_sha, pipeline_step.workflow_id, pipeline_step.workflow_version),
+        )
         connection.execute(
             """
             UPDATE tasks
@@ -1367,6 +1381,24 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
     reset = repository.reset_materialized_work_item_task_for_retry(work_item.id, downstream_link.task_id, actor="tester")
     assert reset.status == TASK_STATUS_CREATED
     assert reset.workflow_id is None
+    refreshed_step = repository.get_task_pipeline_step(
+        downstream_link.task_id,
+        pipeline_step.step_order,
+    )
+    assert refreshed_step is not None
+    assert refreshed_step.workflow_sha256 == refreshed_sha
+    assert repository.get_workflow_run(historical_run.id).workflow_sha256 == historical_run.workflow_sha256
+    retry_event = repository.get_task_detail(downstream_link.task_id).events[-1]
+    assert retry_event.type == "TASK_RETRY_REQUESTED"
+    assert retry_event.payload["refreshed_builtin_pipeline_steps"] == [
+        {
+            "step_id": pipeline_step.id,
+            "workflow_id": pipeline_step.workflow_id,
+            "workflow_version": pipeline_step.workflow_version,
+            "previous_sha256": pipeline_step.workflow_sha256,
+            "workflow_sha256": refreshed_sha,
+        }
+    ]
     with open_connection(sqlite_path) as connection:
         assert connection.execute(
             "SELECT COUNT(*) FROM workflow_start_outbox WHERE task_id = ?",

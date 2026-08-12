@@ -47,6 +47,12 @@ _PATH_EXTENSIONS = {
 }
 _DOC_TEST_PREFIXES = ("docs/", "doc/", "tests/", "test/")
 _DOC_TEST_SUFFIXES = (".md", ".rst", ".txt")
+_REPOSITORY_WIDE_PATTERN = "**/*"
+_PROTECTED_PATH_PARTS = {".git", ".task-manager"}
+
+
+class ExecutionScopeError(ValueError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -71,7 +77,7 @@ def normalize_repo_path(
         return None
     if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", path):
         return None
-    if re.match(r"^[A-Za-z]:[\\/]", path):
+    if re.match(r"^[A-Za-z]:", path):
         return None
     path = path.replace("\\", "/")
     path = re.sub(r"/{2,}", "/", path)
@@ -107,6 +113,177 @@ def normalize_declared_path(value: object, *, case_sensitive: bool = True) -> st
 def normalize_declared_paths(values: Iterable[object], *, case_sensitive: bool = True) -> list[str]:
     normalized = [normalize_declared_path(value, case_sensitive=case_sensitive) for value in values]
     return _dedupe(normalized)
+
+
+def normalize_permission_pattern(value: object, *, case_sensitive: bool = True) -> str:
+    text = str(value or "").strip().replace("\\", "/")
+    if text == _REPOSITORY_WIDE_PATTERN:
+        return text
+    if re.fullmatch(r"[^/*?\[\]]+\*", text) and "/" not in text:
+        return text if case_sensitive else text.lower()
+    normalized = normalize_declared_path(value, case_sensitive=case_sensitive)
+    if any(part.lower() in _PROTECTED_PATH_PARTS for part in normalized.split("/")):
+        raise ValueError(f"Protected repository path is not allowed: {value!r}")
+    return normalized
+
+
+def normalize_permission_patterns(
+    values: Iterable[object], *, case_sensitive: bool = True
+) -> list[str]:
+    return _dedupe(
+        normalize_permission_pattern(value, case_sensitive=case_sensitive) for value in values
+    )
+
+
+def path_matches_pattern(path: str, pattern: str, *, case_sensitive: bool = True) -> bool:
+    normalized_path = normalize_repo_path(path, case_sensitive=case_sensitive, allow_subtree=False)
+    normalized_pattern = normalize_permission_pattern(pattern, case_sensitive=case_sensitive)
+    if normalized_path is None:
+        return False
+    if normalized_pattern == _REPOSITORY_WIDE_PATTERN:
+        return True
+    if normalized_pattern.endswith("/**"):
+        prefix = normalized_pattern[:-3].rstrip("/")
+        return normalized_path == prefix or normalized_path.startswith(f"{prefix}/")
+    return normalized_path == normalized_pattern
+
+
+def path_pattern_contains(
+    maximum: str, requested: str, *, case_sensitive: bool = True
+) -> bool:
+    normalized_maximum = normalize_permission_pattern(maximum, case_sensitive=case_sensitive)
+    normalized_requested = normalize_permission_pattern(requested, case_sensitive=case_sensitive)
+    if normalized_maximum == _REPOSITORY_WIDE_PATTERN:
+        return True
+    if normalized_requested == _REPOSITORY_WIDE_PATTERN:
+        return False
+    maximum_subtree = normalized_maximum.endswith("/**")
+    requested_subtree = normalized_requested.endswith("/**")
+    maximum_prefix = normalized_maximum[:-3].rstrip("/") if maximum_subtree else normalized_maximum
+    requested_prefix = normalized_requested[:-3].rstrip("/") if requested_subtree else normalized_requested
+    if maximum_subtree:
+        return requested_prefix == maximum_prefix or requested_prefix.startswith(f"{maximum_prefix}/")
+    return not requested_subtree and requested_prefix == maximum_prefix
+
+
+def patterns_cover(
+    maximums: Iterable[object], requested: str, *, case_sensitive: bool = True
+) -> bool:
+    return any(
+        path_pattern_contains(str(maximum), requested, case_sensitive=case_sensitive)
+        for maximum in maximums
+    )
+
+
+def _scope_error(message: str) -> ExecutionScopeError:
+    return ExecutionScopeError(f"Task execution scope preflight failed: {message}")
+
+
+def _normalize_scope_paths(
+    values: Iterable[object], *, case_sensitive: bool, field: str
+) -> list[str]:
+    paths: list[str] = []
+    for value in values:
+        try:
+            normalized = normalize_permission_pattern(value, case_sensitive=case_sensitive)
+        except ValueError as exc:
+            raise _scope_error(f"invalid {field} path {value!r}: {exc}") from exc
+        if normalized == _REPOSITORY_WIDE_PATTERN:
+            raise _scope_error("repository-wide task scope is not allowed")
+        paths.append(normalized)
+    return _dedupe(paths)
+
+
+def _must_not_modify_path(value: object) -> bool:
+    text = str(value or "").strip().strip(_TRIM_CHARS).rstrip(".")
+    if not text:
+        return False
+    return (
+        "/" in text
+        or "\\" in text
+        or text.endswith("/**")
+        or text.startswith(".")
+        or bool(re.match(r"^[A-Za-z]:", text))
+        or any(text.lower().endswith(extension) for extension in _PATH_EXTENSIONS)
+        or text.lower() in {"dockerfile", "makefile", "license", "codeowners"}
+    )
+
+
+def build_materialized_execution_scope(
+    isolation: dict[str, Any],
+    *,
+    workflow_write_maximum: Iterable[object],
+    workflow_read_maximum: Iterable[object] | None = None,
+    case_sensitive: bool = True,
+) -> dict[str, Any]:
+    maximums = normalize_permission_patterns(
+        workflow_write_maximum,
+        case_sensitive=case_sensitive,
+    )
+    read_maximums = normalize_permission_patterns(
+        workflow_read_maximum or [],
+        case_sensitive=case_sensitive,
+    )
+    positive_values = list(isolation.get("owned_paths") or [])
+    if not positive_values:
+        positive_values = list(isolation.get("affected_paths") or [])
+    write_allow = _normalize_scope_paths(
+        positive_values,
+        case_sensitive=case_sensitive,
+        field="writable",
+    )
+    negatives = [
+        *(isolation.get("read_only_paths") or []),
+        *(isolation.get("integration_only_paths") or []),
+    ]
+    write_deny = _normalize_scope_paths(
+        negatives,
+        case_sensitive=case_sensitive,
+        field="non-writable",
+    )
+    path_like_must_not_modify = [
+        value
+        for value in isolation.get("must_not_modify") or []
+        if _must_not_modify_path(value)
+    ]
+    write_deny.extend(
+        _normalize_scope_paths(
+            path_like_must_not_modify,
+            case_sensitive=case_sensitive,
+            field="must-not-modify",
+        )
+    )
+    write_deny = _dedupe(write_deny)
+    write_allow = [
+        pattern
+        for pattern in write_allow
+        if not any(path_pattern_contains(denied, pattern, case_sensitive=case_sensitive) for denied in write_deny)
+    ]
+    if not write_allow:
+        raise _scope_error("effective write scope is empty")
+    for pattern in write_allow:
+        if not patterns_cover(maximums, pattern, case_sensitive=case_sensitive):
+            raise _scope_error(
+                f"{pattern} exceeds workflow filesystem.write maximum"
+            )
+    review_allow = list(write_allow)
+    if read_maximums:
+        for pattern in review_allow:
+            if not patterns_cover(read_maximums, pattern, case_sensitive=case_sensitive):
+                raise _scope_error(
+                    f"{pattern} exceeds workflow filesystem.read maximum"
+                )
+    return {
+        "required": True,
+        "source": "materialized_work_package",
+        "write_allow": write_allow,
+        "write_deny": write_deny,
+        "review_allow": review_allow,
+        "review_deny": write_deny,
+        "case_sensitive": case_sensitive,
+        # Keep the legacy key for callers/artifacts that have not migrated yet.
+        "review_paths": review_allow,
+    }
 
 
 def extract_path_tokens(text: str | None, *, max_paths: int = 20, case_sensitive: bool = True) -> list[str]:
@@ -479,7 +656,13 @@ def resource_locks_for_isolation_plan(
             lock["capability"] = capability
         resource_locks.append(lock)
     if bool(isolation.get("code_modification")) and path_module_locks_enabled:
-        owned_paths = list(isolation.get("owned_paths") or [])
+        execution_scope = isolation.get("execution_scope")
+        effective_paths = (
+            list(execution_scope.get("write_allow") or [])
+            if isinstance(execution_scope, dict)
+            else []
+        )
+        owned_paths = effective_paths or list(isolation.get("owned_paths") or [])
         if owned_paths:
             for raw_path in owned_paths:
                 normalized = normalize_repo_path(raw_path, case_sensitive=case_sensitive)

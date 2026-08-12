@@ -37,17 +37,9 @@ spec:
       allow: true
     filesystem:
       read:
-        - "app/**"
-        - "src/**"
-        - "tests/**"
-        - "DOCS/**"
-        - "README*"
-        - "pyproject.toml"
+        - "**/*"
       write:
-        - "app/**"
-        - "src/**"
-        - "tests/**"
-        - "DOCS/**"
+        - "**/*"
     commands:
       allow:
         - argv: ["claude"]

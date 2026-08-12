@@ -1,5 +1,6 @@
 import difflib
 import fnmatch
+import hashlib
 import os
 import re
 import subprocess
@@ -264,19 +265,33 @@ def _project_root(state: TaskGraphState) -> Path:
 
 
 def _resolve_project_path(repo_root: Path, raw_path: str) -> tuple[str, Path]:
+    normalized_text = str(raw_path).replace("\\", "/")
+    if normalized_text == "**/*":
+        return ".", repo_root
     if not raw_path or Path(raw_path).is_absolute():
         raise PermissionError(f"Project path must be relative: {raw_path}")
-    if raw_path.startswith("/"):
+    if raw_path.startswith("/") or re.match(r"^[A-Za-z]:", str(raw_path)):
         raise PermissionError(f"Project path must be relative: {raw_path}")
-    normalized = PurePosixPath(raw_path.replace("\\", "/"))
+    normalized = PurePosixPath(normalized_text)
     if ".." in normalized.parts:
         raise PermissionError(f"Project path cannot contain '..': {raw_path}")
+    protected_parts = {part.lower() for part in normalized.parts}
+    protected = protected_parts & {".git", ".task-manager"}
+    if protected:
+        name = sorted(protected)[0]
+        raise PermissionError(f"Refusing to modify protected path {name}: {raw_path}")
     relative_path = normalized.as_posix()
-    target = (repo_root / Path(*normalized.parts)).resolve()
-    if not _is_relative_to(target, repo_root):
+    root = repo_root.resolve()
+    target = (root / Path(*normalized.parts)).resolve()
+    if not _is_relative_to(target, root):
         raise PermissionError(f"Project path escapes repo_path: {raw_path}")
-    if ".git" in normalized.parts:
-        raise PermissionError(f"Refusing to modify .git path: {raw_path}")
+    for protected_name in (".git", ".task-manager"):
+        protected_root = (root / protected_name).resolve()
+        if target == protected_root or _is_relative_to(target, protected_root):
+            raise PermissionError(
+                f"Refusing to modify protected path {protected_name} through resolved alias: "
+                f"{raw_path}"
+            )
     return relative_path, target
 
 
@@ -294,10 +309,18 @@ def _resolve_cwd(repo_root: Path, raw_cwd: str) -> Path:
 
 
 def _ensure_write_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
-    write_patterns = permissions.get("filesystem", {}).get("write", [])
+    filesystem = permissions.get("filesystem", {})
+    write_patterns = filesystem.get("write", [])
+    write_denies = filesystem.get("write_deny", [])
+    case_sensitive = bool(filesystem.get("case_sensitive", True))
+    if _matches_any(relative_path, write_denies, case_sensitive=case_sensitive):
+        raise PermissionError(
+            "Path is denied by task execution scope: "
+            f"{relative_path}"
+        )
     if not write_patterns:
         raise PermissionError("Workflow does not allow filesystem writes")
-    if not _matches_any(relative_path, write_patterns):
+    if not _matches_any(relative_path, write_patterns, case_sensitive=case_sensitive):
         raise PermissionError(
             "Path is not allowed by workflow filesystem.write permissions: "
             f"{relative_path}"
@@ -324,16 +347,27 @@ def _ensure_command_allowed(argv: list[str], permissions: dict[str, Any]) -> Non
         raise PermissionError(f"Command is not allowed by workflow permissions: {command}")
 
 
-def _matches_any(relative_path: str, patterns: list[str]) -> bool:
+def _matches_any(
+    relative_path: str,
+    patterns: list[str],
+    *,
+    case_sensitive: bool = True,
+) -> bool:
     path = relative_path.replace("\\", "/")
+    if not case_sensitive:
+        path = path.lower()
     for pattern in patterns:
         normalized = str(pattern).replace("\\", "/")
+        if not case_sensitive:
+            normalized = normalized.lower()
         if normalized == "**/*":
             return True
         if fnmatch.fnmatchcase(path, normalized):
             return True
-        if normalized.endswith("/**") and path.startswith(normalized[:-3].rstrip("/") + "/"):
-            return True
+        if normalized.endswith("/**"):
+            prefix = normalized[:-3].rstrip("/")
+            if path == prefix or path.startswith(prefix + "/"):
+                return True
     return False
 
 
@@ -369,6 +403,38 @@ def _diff_text(relative_path: str, old_content: str, new_content: str) -> str:
 class CanonicalPatch:
     diff: str
     affected_paths: list[str]
+
+
+@dataclass(frozen=True)
+class WorktreeSnapshot:
+    digest: str
+    paths: tuple[str, ...]
+
+
+def snapshot_worktree(repo_root: Path) -> WorktreeSnapshot:
+    root = repo_root.resolve()
+    digest = hashlib.sha256()
+    paths: list[str] = []
+    excluded_roots = {".git", ".task-manager"}
+    for path in sorted(root.rglob("*"), key=lambda item: item.as_posix()):
+        relative_path = path.relative_to(root).as_posix()
+        if relative_path.split("/", 1)[0] in excluded_roots:
+            continue
+        paths.append(relative_path)
+        digest.update(relative_path.encode("utf-8", errors="surrogatepass"))
+        digest.update(b"\0")
+        if path.is_symlink():
+            digest.update(b"symlink\0")
+            digest.update(os.readlink(path).encode("utf-8", errors="surrogatepass"))
+        elif path.is_file():
+            digest.update(b"file\0")
+            digest.update(path.read_bytes())
+        elif path.is_dir():
+            digest.update(b"dir\0")
+        else:
+            digest.update(b"other\0")
+        digest.update(b"\0")
+    return WorktreeSnapshot(digest=digest.hexdigest(), paths=tuple(paths))
 
 
 def canonicalize_unified_patch(patch_text: str, *, repo_root: Path | None = None) -> CanonicalPatch:
@@ -469,8 +535,10 @@ def _validate_patch_relative_path(raw_path: str, repo_root: Path | None = None) 
         raise ValueError(f"Patch path must be relative: {raw_path}")
     if ".." in normalized.parts:
         raise ValueError(f"Patch path cannot contain '..': {raw_path}")
-    if ".git" in normalized.parts:
-        raise ValueError(f"Patch path cannot modify .git: {raw_path}")
+    protected = {part.lower() for part in normalized.parts} & {".git", ".task-manager"}
+    if protected:
+        name = sorted(protected)[0]
+        raise ValueError(f"Patch path cannot modify {name}: {raw_path}")
     relative_path = normalized.as_posix()
     if repo_root is not None:
         _resolve_project_path(repo_root, relative_path)
@@ -554,6 +622,51 @@ def _parse_unified_patch(patch_text: str, repo_root: Path) -> dict[str, str]:
 _HUNK_HEADER_PATTERN = re.compile(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
+def _normalize_unified_patch_hunk_counts(patch_text: str) -> str:
+    lines = patch_text.splitlines(keepends=True)
+    index = 0
+    while index < len(lines):
+        if not _is_patch_file_header(lines, index):
+            index += 1
+            continue
+        old_path = _patch_path(lines[index][4:].strip())
+        relative_path = _patch_path(lines[index + 1][4:].strip())
+        if relative_path == "/dev/null":
+            relative_path = old_path
+        index += 2
+        while index < len(lines) and not _is_patch_file_header(lines, index):
+            if not lines[index].startswith("@@"):
+                index += 1
+                continue
+            header_index = index
+            hunk_header = lines[index].strip()
+            match = _HUNK_HEADER_PATTERN.match(lines[index])
+            if match is None:
+                raise ValueError(f"Invalid unified diff hunk header: {hunk_header}")
+            index += 1
+            hunk_lines: list[str] = []
+            while (
+                index < len(lines)
+                and not lines[index].startswith("@@")
+                and not _is_patch_file_header(lines, index)
+            ):
+                hunk_lines.append(lines[index])
+                index += 1
+            old_count, new_count = _hunk_line_counts(relative_path, hunk_header, hunk_lines)
+            old_range = _format_hunk_range(int(match.group(1)), old_count, match.group(2) is not None)
+            new_range = _format_hunk_range(int(match.group(3)), new_count, match.group(4) is not None)
+            lines[header_index] = (
+                f"@@ -{old_range} +{new_range} @@" + lines[header_index][match.end() :]
+            )
+    return "".join(lines)
+
+
+def _format_hunk_range(start: int, count: int, count_was_explicit: bool) -> str:
+    if count == 1 and not count_was_explicit:
+        return str(start)
+    return f"{start},{count}"
+
+
 def _validate_unified_patch_syntax(patch_text: str) -> None:
     lines = patch_text.splitlines(keepends=True)
     index = 0
@@ -606,13 +719,11 @@ def _parse_hunk_header(line: str) -> tuple[int, int, int, int]:
     return old_start, old_count, new_start, new_count
 
 
-def _validate_hunk_line_counts(
+def _hunk_line_counts(
     relative_path: str,
     hunk_header: str,
-    old_count: int,
-    new_count: int,
     hunk_lines: list[str],
-) -> None:
+) -> tuple[int, int]:
     actual_old_count = 0
     actual_new_count = 0
     for line in hunk_lines:
@@ -627,6 +738,21 @@ def _validate_hunk_line_counts(
             continue
         else:
             raise ValueError(f"Unsupported patch line for {relative_path} at {hunk_header}: {line!r}")
+    return actual_old_count, actual_new_count
+
+
+def _validate_hunk_line_counts(
+    relative_path: str,
+    hunk_header: str,
+    old_count: int,
+    new_count: int,
+    hunk_lines: list[str],
+) -> None:
+    actual_old_count, actual_new_count = _hunk_line_counts(
+        relative_path,
+        hunk_header,
+        hunk_lines,
+    )
     if actual_old_count != old_count or actual_new_count != new_count:
         raise ValueError(
             f"Patch hunk line count mismatch for {relative_path} at {hunk_header}: "

@@ -1,3 +1,4 @@
+import re
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,6 +23,7 @@ from app.platform_nodes.agent_backends.profiles import (
 )
 from app.platform_nodes.builtins import generic
 from app.workflows.compiler import NodeFailedWithState
+from app.workflows.isolation import normalize_permission_patterns, patterns_cover
 
 logger = get_logger(__name__)
 
@@ -388,6 +390,39 @@ def agent_implement_cli(
     )
 
 
+def _effective_agent_paths(
+    config_paths: list[str], runtime: dict[str, Any]
+) -> tuple[list[str], list[str], str, bool]:
+    _ensure_allowed_patterns_are_safe(config_paths)
+    execution_scope = runtime.get("execution_scope")
+    if not isinstance(execution_scope, dict) or not execution_scope.get("required"):
+        return list(config_paths), [], "workflow_fallback", True
+    case_sensitive = bool(execution_scope.get("case_sensitive", True))
+    allowed = normalize_permission_patterns(
+        execution_scope.get("write_allow") or [], case_sensitive=case_sensitive
+    )
+    denied = normalize_permission_patterns(
+        execution_scope.get("write_deny") or [], case_sensitive=case_sensitive
+    )
+    maximums = normalize_permission_patterns(
+        runtime.get("workflow_permissions", {}).get("filesystem", {}).get("write", []),
+        case_sensitive=case_sensitive,
+    )
+    if not allowed:
+        raise generic.PermissionError("Task execution scope has no writable paths")
+    for pattern in allowed:
+        if not patterns_cover(maximums, pattern, case_sensitive=case_sensitive):
+            raise generic.PermissionError(
+                f"Task execution scope exceeds workflow filesystem.write maximum: {pattern}"
+            )
+    return (
+        allowed,
+        denied,
+        str(execution_scope.get("source") or "task_execution_scope"),
+        case_sensitive,
+    )
+
+
 def agent_implement_in_worktree(
     state: TaskGraphState,
     config: AgentImplementInWorktreeConfig,
@@ -400,13 +435,22 @@ def agent_implement_in_worktree(
 
     worktree_state = {**state, "project": {**state["project"], "repo_path": str(worktree_root)}}
     permissions = runtime.get("permissions", {})
-    _ensure_allowed_patterns_are_safe(config.allowed_paths)
+    effective_paths, denied_paths, scope_source, case_sensitive = _effective_agent_paths(
+        config.allowed_paths,
+        runtime,
+    )
     instruction = (
         generic._render_template(config.instruction, worktree_state)
         if config.instruction is not None
         else state["description"]
     )
-    prompt = _build_patch_prompt(worktree_state, config, instruction)
+    prompt = _build_patch_prompt(
+        worktree_state,
+        config,
+        instruction,
+        allowed_paths=effective_paths,
+        denied_paths=denied_paths,
+    )
     _ensure_project_budget_available(worktree_state)
     try:
         patch_result = _generate_extractable_patch(prompt, config, worktree_root, permissions)
@@ -427,7 +471,15 @@ def agent_implement_in_worktree(
 
     prepared_files = []
     for relative_path in touched_files:
-        _ensure_agent_path_allowed(relative_path, config.allowed_paths)
+        _ensure_agent_path_allowed(
+            relative_path, effective_paths, case_sensitive=case_sensitive
+        )
+        if generic._matches_any(
+            relative_path, denied_paths, case_sensitive=case_sensitive
+        ):
+            raise generic.PermissionError(
+                f"Patch path is denied by task execution scope: {relative_path}"
+            )
         generic._ensure_write_allowed(relative_path, permissions)
         _safe_relative_path, target_path = generic._resolve_project_path(
             worktree_root,
@@ -447,6 +499,18 @@ def agent_implement_in_worktree(
         canonical_patch = generic.canonicalize_unified_patch(patch_text, repo_root=worktree_root)
         patch_text = canonical_patch.diff
         touched_files = sorted(canonical_patch.affected_paths)
+    for relative_path in touched_files:
+        _ensure_agent_path_allowed(
+            relative_path, effective_paths, case_sensitive=case_sensitive
+        )
+        if generic._matches_any(
+            relative_path, denied_paths, case_sensitive=case_sensitive
+        ):
+            raise generic.PermissionError(
+                f"Patch path is denied by task execution scope: {relative_path}"
+            )
+        generic._ensure_write_allowed(relative_path, permissions)
+        generic._resolve_project_path(worktree_root, relative_path)
 
     backend_type = config.backend.type
     diff_state = _append_artifact(
@@ -464,6 +528,9 @@ def agent_implement_in_worktree(
                 "files": touched_files,
                 "applied": True,
                 "source": "agent_implement_in_worktree",
+                "scope_source": scope_source,
+                "allowed_paths": effective_paths,
+                "denied_paths": denied_paths,
                 "backend_type": backend_type,
                 "worktree_path": str(worktree_root),
                 "model": config.model,
@@ -499,7 +566,9 @@ def agent_implement_in_worktree(
                 "status": "patch_applied",
                 "applied": True,
                 "files_touched": touched_files,
-                "allowed_paths": config.allowed_paths,
+                "allowed_paths": effective_paths,
+                "denied_paths": denied_paths,
+                "scope_source": scope_source,
                 "diff": patch_text,
                 "backend_type": backend_type,
                 "worktree_path": str(worktree_root),
@@ -533,14 +602,23 @@ def _run_agent_implement(
 ) -> TaskGraphState:
     repo_root = generic._project_root(state)
     permissions = runtime.get("permissions", {})
-    _ensure_allowed_patterns_are_safe(config.allowed_paths)
+    effective_paths, denied_paths, scope_source, case_sensitive = _effective_agent_paths(
+        config.allowed_paths,
+        runtime,
+    )
 
     instruction = (
         generic._render_template(config.instruction, state)
         if config.instruction is not None
         else state["description"]
     )
-    prompt = _build_patch_prompt(state, config, instruction)
+    prompt = _build_patch_prompt(
+        state,
+        config,
+        instruction,
+        allowed_paths=effective_paths,
+        denied_paths=denied_paths,
+    )
     _ensure_project_budget_available(state)
     started_at = time.monotonic()
     log_event(
@@ -601,7 +679,15 @@ def _run_agent_implement(
     )
 
     for relative_path in touched_files:
-        _ensure_agent_path_allowed(relative_path, config.allowed_paths)
+        _ensure_agent_path_allowed(
+            relative_path, effective_paths, case_sensitive=case_sensitive
+        )
+        if generic._matches_any(
+            relative_path, denied_paths, case_sensitive=case_sensitive
+        ):
+            raise generic.PermissionError(
+                f"Patch path is denied by task execution scope: {relative_path}"
+            )
         generic._ensure_write_allowed(relative_path, permissions)
 
     backend_type = config.backend.type
@@ -654,7 +740,9 @@ def _run_agent_implement(
                 "status": "patch_generated",
                 "applied": False,
                 "files_touched": touched_files,
-                "allowed_paths": config.allowed_paths,
+                "allowed_paths": effective_paths,
+                "denied_paths": denied_paths,
+                "scope_source": scope_source,
                 "diff": patch_text,
                 "backend_type": backend_type,
                 "model": config.model,
@@ -821,7 +909,18 @@ def agent_review(
         if config.instruction is not None
         else state["description"]
     )
-    prompt = _build_review_prompt(state, config, instruction, permissions)
+    execution_scope = runtime.get("execution_scope")
+    materialized_scope = isinstance(execution_scope, dict) and execution_scope.get("required")
+    effective_include_paths = (
+        list(execution_scope.get("review_allow") or execution_scope.get("review_paths") or [])
+        if materialized_scope
+        else list(config.include_paths)
+    )
+    effective_deny_paths = (
+        list(execution_scope.get("review_deny") or []) if materialized_scope else []
+    )
+    scope_source = str(execution_scope.get("source")) if materialized_scope else "workflow_fallback"
+    prompt = _build_review_prompt(state, config, instruction, permissions, runtime=runtime)
     _ensure_project_budget_available(_review_state(state, config))
     response = _generate_backend_response(
         prompt,
@@ -847,14 +946,16 @@ def agent_review(
                 "model": config.model,
                 "effort": config.effort,
                 "request_id": response.request_id,
-                "include_paths": config.include_paths,
+                "include_paths": effective_include_paths,
+                "deny_paths": effective_deny_paths,
+                "scope_source": scope_source,
                 "usage": _response_usage_metadata(response),
             },
             preview_fields=[
                 preview_field("Backend", config.backend.type),
                 preview_field("Model", config.model),
                 preview_field("Effort", config.effort),
-                preview_field("Files", len(config.include_paths)),
+                preview_field("Paths", len(effective_include_paths)),
             ],
         ),
     )
@@ -1019,9 +1120,14 @@ def _build_patch_prompt(
     state: TaskGraphState,
     config: AgentImplementBaseConfig,
     instruction: str,
+    *,
+    allowed_paths: list[str] | None = None,
+    denied_paths: list[str] | None = None,
 ) -> str:
     artifacts = state["artifacts"][-config.context_artifact_limit :]
     artifact_summaries = []
+    effective_allowed_paths = list(allowed_paths or config.allowed_paths)
+    effective_denied_paths = list(denied_paths or [])
     for artifact in artifacts:
         payload = artifact.get("payload", {})
         summary = {
@@ -1053,7 +1159,10 @@ def _build_patch_prompt(
             f"- repo_path: {state['project'].get('repo_path', '')}",
             "",
             "Allowed patch paths:",
-            "\n".join(f"- {path}" for path in config.allowed_paths),
+            "\n".join(f"- {path}" for path in effective_allowed_paths),
+            "",
+            "Denied patch paths:",
+            "\n".join(f"- {path}" for path in effective_denied_paths) or "- None",
             "",
             "Recent workflow artifacts:",
             repr(artifact_summaries),
@@ -1075,6 +1184,8 @@ def _build_review_prompt(
     config: AgentReviewConfig,
     instruction: str,
     permissions: dict[str, Any],
+    *,
+    runtime: dict[str, Any] | None = None,
 ) -> str:
     artifacts = state["artifacts"][-config.context_artifact_limit :]
     artifact_summaries = []
@@ -1089,7 +1200,29 @@ def _build_review_prompt(
             }
         )
     review_state = _review_state(state, config)
-    included_files = _read_review_files(review_state, config, permissions)
+    execution_scope = (runtime or {}).get("execution_scope")
+    include_paths = (
+        list(execution_scope.get("review_allow") or execution_scope.get("review_paths") or [])
+        if isinstance(execution_scope, dict) and execution_scope.get("required")
+        else list(config.include_paths)
+    )
+    deny_paths = (
+        list(execution_scope.get("review_deny") or [])
+        if isinstance(execution_scope, dict) and execution_scope.get("required")
+        else []
+    )
+    included_files = _read_review_files(
+        review_state,
+        config,
+        permissions,
+        include_paths=include_paths,
+        deny_paths=deny_paths,
+        case_sensitive=bool(
+            execution_scope.get("case_sensitive", True)
+            if isinstance(execution_scope, dict)
+            else True
+        ),
+    )
     return "\n".join(
         [
             "Task title:",
@@ -1130,28 +1263,56 @@ def _read_review_files(
     state: TaskGraphState,
     config: AgentReviewConfig,
     permissions: dict[str, Any],
+    *,
+    include_paths: list[str] | None = None,
+    deny_paths: list[str] | None = None,
+    case_sensitive: bool = True,
 ) -> list[dict[str, Any]]:
-    if not config.include_paths:
+    selected_paths = list(config.include_paths if include_paths is None else include_paths)
+    selected_denies = list(deny_paths or [])
+    if not selected_paths:
         return []
     repo_root = generic._project_root(state)
-    included = []
-    for raw_path in config.include_paths:
-        relative_path, target_path = generic._resolve_project_path(repo_root, raw_path)
+    included: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    def append_file(relative_path: str, target_path: Path) -> None:
+        if relative_path in seen or generic._matches_any(
+            relative_path, selected_denies, case_sensitive=case_sensitive
+        ):
+            return
+        if not _read_allowed(relative_path, permissions):
+            return
+        seen.add(relative_path)
+        included.append(_read_review_file(relative_path, target_path, config))
+
+    for raw_path in selected_paths:
+        normalized = str(raw_path).replace("\\", "/")
+        subtree = normalized.endswith("/**")
+        root_path = normalized[:-3].rstrip("/") if subtree else normalized
+        relative_path, target_path = generic._resolve_project_path(repo_root, root_path)
         if not target_path.exists():
             included.append({"path": relative_path, "skipped": "not found"})
             continue
-        if target_path.is_dir():
+        if subtree or target_path.is_dir():
+            if target_path.is_file():
+                append_file(relative_path, target_path)
+                continue
             for child in sorted(path for path in target_path.rglob("*") if path.is_file()):
-                child_relative = child.relative_to(repo_root).as_posix()
-                if not _read_allowed(child_relative, permissions):
+                relative_child = child.relative_to(repo_root).as_posix()
+                if relative_child.split("/", 1)[0].lower() in {".git", ".task-manager"}:
                     continue
-                included.append(_read_review_file(child_relative, child, config))
+                append_file(relative_child, child)
             continue
         _ensure_read_allowed(relative_path, permissions)
+        if generic._matches_any(
+            relative_path, selected_denies, case_sensitive=case_sensitive
+        ):
+            continue
         if not target_path.is_file():
             included.append({"path": relative_path, "skipped": "not a file"})
             continue
-        included.append(_read_review_file(relative_path, target_path, config))
+        append_file(relative_path, target_path)
     return included
 
 
@@ -1171,13 +1332,31 @@ def _read_review_file(
 
 
 def _read_allowed(relative_path: str, permissions: dict[str, Any]) -> bool:
-    read_patterns = permissions.get("filesystem", {}).get("read", [])
-    return bool(read_patterns) and generic._matches_any(relative_path, read_patterns)
+    filesystem = permissions.get("filesystem", {})
+    read_patterns = filesystem.get("read", [])
+    read_denies = filesystem.get("read_deny", [])
+    case_sensitive = bool(filesystem.get("case_sensitive", True))
+    return (
+        bool(read_patterns)
+        and generic._matches_any(
+            relative_path, read_patterns, case_sensitive=case_sensitive
+        )
+        and not generic._matches_any(
+            relative_path, read_denies, case_sensitive=case_sensitive
+        )
+    )
 
 
 def _ensure_read_allowed(relative_path: str, permissions: dict[str, Any]) -> None:
-    if not permissions.get("filesystem", {}).get("read", []):
+    filesystem = permissions.get("filesystem", {})
+    if not filesystem.get("read", []):
         raise generic.PermissionError("Workflow does not allow filesystem reads")
+    if generic._matches_any(
+        relative_path,
+        filesystem.get("read_deny", []),
+        case_sensitive=bool(filesystem.get("case_sensitive", True)),
+    ):
+        raise generic.PermissionError(f"Path is denied by task review scope: {relative_path}")
     if not _read_allowed(relative_path, permissions):
         raise generic.PermissionError(
             f"Path is not allowed by workflow filesystem.read permissions: {relative_path}"
@@ -1400,9 +1579,18 @@ def _generate_patch_response(
         model=config.model,
         effort=config.effort,
     )
+    before_snapshot = generic.snapshot_worktree(repo_root)
     try:
         _ensure_backend_command_allowed(config, permissions)
         response = backend.generate_patch(prompt=prompt, repo_root=repo_root)
+        after_snapshot = generic.snapshot_worktree(repo_root)
+        if after_snapshot != before_snapshot:
+            changed_paths = sorted(set(before_snapshot.paths) ^ set(after_snapshot.paths))
+            suffix = f": {', '.join(changed_paths)}" if changed_paths else ""
+            raise generic.PermissionError(
+                "Agent backend modified the worktree directly instead of returning only a patch"
+                + suffix
+            )
     except Exception as exc:
         log_event(
             logger,
@@ -1479,6 +1667,7 @@ def _extract_unified_diff(text: str) -> str:
         has_next_header = index + 1 < len(lines) and lines[index + 1].startswith("+++ ")
         if line.startswith("--- ") and has_next_header:
             patch_text = "\n".join(lines[index:]).rstrip() + "\n"
+            patch_text = generic._normalize_unified_patch_hunk_counts(patch_text)
             generic._validate_unified_patch_syntax(patch_text)
             return patch_text
     raise ValueError("Agent response did not contain a unified diff")
@@ -1501,17 +1690,28 @@ def _extract_fenced_diff(text: str) -> str | None:
 def _ensure_allowed_patterns_are_safe(patterns: list[str]) -> None:
     for pattern in patterns:
         normalized = pattern.replace("\\", "/")
-        if not normalized or normalized.startswith("/"):
+        if not normalized or normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
             raise generic.PermissionError(f"Agent allowed path must be relative: {pattern}")
         parts = normalized.split("/")
         if ".." in parts:
             raise generic.PermissionError(f"Agent allowed path cannot contain '..': {pattern}")
-        if ".git" in parts:
-            raise generic.PermissionError(f"Agent allowed path cannot target .git: {pattern}")
+        protected = {part.lower() for part in parts} & {".git", ".task-manager"}
+        if protected:
+            name = sorted(protected)[0]
+            raise generic.PermissionError(
+                f"Agent allowed path cannot target protected path {name}: {pattern}"
+            )
 
 
-def _ensure_agent_path_allowed(relative_path: str, allowed_paths: list[str]) -> None:
-    if not generic._matches_any(relative_path, allowed_paths):
+def _ensure_agent_path_allowed(
+    relative_path: str,
+    allowed_paths: list[str],
+    *,
+    case_sensitive: bool = True,
+) -> None:
+    if not generic._matches_any(
+        relative_path, allowed_paths, case_sensitive=case_sensitive
+    ):
         raise generic.PermissionError(
             f"Patch path is not allowed by agent_implement.allowed_paths: {relative_path}"
         )

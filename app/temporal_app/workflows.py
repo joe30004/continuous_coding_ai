@@ -128,7 +128,7 @@ class TaskWorkflow:
                     )
                     result = await workflow.execute_activity(
                         "run_task_graph_for_workflow_run",
-                        args=[task_id, started["workflow_run_id"]],
+                        args=[task_id, started["workflow_run_id"], step.get("execution_scope")],
                         start_to_close_timeout=graph_activity_timeout,
                         retry_policy=GRAPH_RETRY,
                     )
@@ -165,7 +165,7 @@ class TaskWorkflow:
                             await self._heartbeat_locks(task_id, plan, "before_human_gate_resume")
                         result = await workflow.execute_activity(
                             "resume_task_graph_after_human_gate",
-                            args=[task_id, human_gate],
+                            args=[task_id, human_gate, step.get("execution_scope")],
                             start_to_close_timeout=graph_activity_timeout,
                             retry_policy=GRAPH_RETRY,
                         )
@@ -185,7 +185,7 @@ class TaskWorkflow:
 
             result = await workflow.execute_activity(
                 "run_task_graph",
-                task_id,
+                args=[task_id, plan.get("execution_scope")],
                 start_to_close_timeout=graph_activity_timeout,
                 retry_policy=GRAPH_RETRY,
             )
@@ -222,7 +222,7 @@ class TaskWorkflow:
                     await self._heartbeat_locks(task_id, plan, "before_human_gate_resume")
                 result = await workflow.execute_activity(
                     "resume_task_graph_after_human_gate",
-                    args=[task_id, human_gate],
+                    args=[task_id, human_gate, plan.get("execution_scope")],
                     start_to_close_timeout=graph_activity_timeout,
                     retry_policy=GRAPH_RETRY,
                 )

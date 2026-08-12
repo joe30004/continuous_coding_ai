@@ -9405,20 +9405,39 @@
       });
     }
 
+    function taskStartEligibility(detail) {
+      const task = detail?.task || {};
+      if (task.status !== 'CREATED' || task.workflow_id) {
+        return {
+          allowed: false,
+          reason: '只有 CREATED 且没有 workflow metadata 的任务可以启动。',
+        };
+      }
+      if (Array.isArray(detail?.work_items) && detail.work_items.length) {
+        return {
+          allowed: false,
+          reason: '该任务由 WorkItem 执行工作流管理，请从所属 WorkItem 启动或重试执行。',
+        };
+      }
+      return {
+        allowed: true,
+        reason: '该任务可以启动 Temporal workflow。',
+      };
+    }
+
     function renderDetail(detail, workflowDefinition = null) {
       const task = detail.task;
       const events = detail.events || [];
       const artifacts = detail.artifacts || [];
-      const canStart = task.status === 'CREATED' && !task.workflow_id;
+      const startEligibility = taskStartEligibility(detail);
+      const canStart = startEligibility.allowed;
       const canDelete = task.status === 'CREATED' && !task.workflow_id && !task.workflow_run_id;
       const cancellableStatuses = new Set(['QUEUED', 'RUNNING', 'WAITING_FOR_APPROVAL', 'BLOCKED_BY_RESOURCE_LOCK']);
       const canCancel = cancellableStatuses.has(task.status) && Boolean(task.workflow_id || task.workflow_run_id);
       const workerBlocked = task.status === 'QUEUED' && state.workerStatus !== 'ok';
       const helper = workerBlocked
         ? '任务已排队，但未检测到可用 worker，可能会停留在 QUEUED。'
-        : canStart
-          ? '该任务可以启动 Temporal workflow。'
-          : '只有 CREATED 且没有 workflow metadata 的任务可以启动。';
+        : startEligibility.reason;
       const deleteHelper = canDelete
         ? '未启动任务可删除，删除后不可恢复。'
         : '只有 CREATED 且没有 workflow metadata 的任务可以删除。';
@@ -10247,7 +10266,7 @@
       } catch (error) {
         showMessage(`启动失败：${error.message}`, error.status === 503 ? 'bad' : 'warn');
       } finally {
-        button.disabled = false;
+        button.disabled = !taskStartEligibility(state.selectedTaskDetail).allowed;
       }
     }
 

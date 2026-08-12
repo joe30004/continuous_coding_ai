@@ -42,11 +42,12 @@ async def run_simulated_task_graph(
     initial_artifacts: list[dict[str, Any]] | None = None,
     entrypoint: str | None = None,
     initial_status: str = "RUNNING",
+    runtime_context: dict[str, Any] | None = None,
     delay_seconds: float = 0.0,
     status: str = "SUCCEEDED",
     failed_task_ids: str | None = None,
 ) -> GraphResult:
-    del workflow
+    del workflow, runtime_context
     project_context = project or {}
     artifacts = [GraphArtifact.model_validate(artifact) for artifact in (initial_artifacts or [])]
     requested_status = _normalize_status(status)

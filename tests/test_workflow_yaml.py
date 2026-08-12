@@ -92,7 +92,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert "builtin:verification_autofix" in registry.keys()
     assert registry.get("builtin:write_files").capabilities == ("filesystem.write",)
     assert registry.get("builtin:run_command").capabilities == ("process.exec",)
-    assert registry.get("builtin:agent_implement").capabilities == ("llm.call",)
+    assert registry.get("builtin:agent_implement").capabilities == ("llm.call", "filesystem.write")
     assert registry.get("builtin:diff_summary").capabilities == ()
     assert registry.get("builtin:diff_summary").output_artifacts == ("DIFF_SUMMARY",)
     assert registry.get("builtin:diff_review_package").output_artifacts == (
@@ -103,6 +103,7 @@ def test_default_registry_includes_generic_stage_2_nodes():
     assert registry.get("builtin:agent_implement_cli").capabilities == (
         "llm.call",
         "process.exec",
+        "filesystem.write",
     )
 
 
@@ -545,6 +546,75 @@ spec:
       uses: builtin:intake
 """
         )
+
+
+def _write_workflow(*, maximum: str, allowed: str):
+    return load_workflow_yaml_text(
+        f"""
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: write-scope
+  version: 1
+  name: Write Scope
+spec:
+  entrypoint: implement
+  permissions:
+    filesystem:
+      write: ["{maximum}"]
+    llm:
+      allow: true
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_in_worktree
+      with:
+        worktree_path: .worktree
+        allowed_paths: ["{allowed}"]
+        backend:
+          type: anthropic_sdk
+"""
+    )
+
+
+def test_repository_wide_pattern_is_static_maximum_not_node_fallback():
+    validate_workflow(_write_workflow(maximum="**/*", allowed="frontend/**"), build_default_registry())
+
+    with pytest.raises(WorkflowValidationError, match="repository-wide fallback"):
+        validate_workflow(_write_workflow(maximum="**/*", allowed="**/*"), build_default_registry())
+
+
+def test_node_fallback_must_be_contained_by_static_write_maximum():
+    with pytest.raises(WorkflowValidationError, match="exceeds spec.permissions.filesystem.write"):
+        validate_workflow(_write_workflow(maximum="src/**", allowed="frontend/**"), build_default_registry())
+
+
+def test_agent_implement_preview_fallback_is_write_bounded():
+    workflow = load_workflow_yaml(DEFAULT_WORKFLOW_PATH.with_name("agent_implement_preview_v1.yaml"))
+    workflow.spec.permissions["filesystem"]["write"] = ["src/**"]
+
+    with pytest.raises(WorkflowValidationError, match="exceeds spec.permissions.filesystem.write"):
+        validate_workflow(workflow, build_default_registry())
+
+
+@pytest.mark.parametrize(
+    "maximum",
+    ["../escape.py", ".git/**", ".GIT/**", ".task-manager/**", "C:relative.py", "src/*"],
+)
+def test_static_write_maximum_rejects_unsafe_patterns(maximum):
+    with pytest.raises(WorkflowValidationError, match="filesystem.write"):
+        validate_workflow(_write_workflow(maximum=maximum, allowed="src/**"), build_default_registry())
+
+
+@pytest.mark.parametrize(
+    "read_pattern",
+    ["../escape.py", ".git/**", ".task-manager/**", "C:relative.py", "src/*"],
+)
+def test_static_read_maximum_rejects_unsafe_patterns(read_pattern):
+    workflow = _write_workflow(maximum="src/**", allowed="src/**")
+    workflow.spec.permissions["filesystem"]["read"] = [read_pattern]
+
+    with pytest.raises(WorkflowValidationError, match="filesystem.read"):
+        validate_workflow(workflow, build_default_registry())
 
 
 def test_workflow_isolation_rejects_unknown_capability():
@@ -1254,7 +1324,7 @@ def test_workflow_validation_requires_new_buildin_permissions():
         (
             "builtin:agent_implement_cli",
             {"allowed_paths": ["src/**"], "backend": {"command": ["claude"]}},
-            {"llm": {"allow": True}},
+            {"llm": {"allow": True}, "filesystem": {"write": ["src/**"]}},
             "commands.allow",
         ),
     ]

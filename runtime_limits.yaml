@@ -11,9 +11,9 @@ task_execution:
     enabled: true
     scope: materialized_work_items
 work_item_planning:
-  total_timeout_seconds: 240.0
-  complexity_judge_timeout_seconds: 90.0
-  plan_generator_timeout_seconds: 150.0
+  total_timeout_seconds: 450.0
+  complexity_judge_timeout_seconds: 360.0
+  plan_generator_timeout_seconds: 420.0
   invalid_output_repair_timeout_seconds: 45.0
   terminate_grace_seconds: 5.0
   kill_grace_seconds: 5.0

@@ -10766,12 +10766,54 @@ class TaskRepository:
                 (TASK_STATUS_CREATED, now, task_id),
             )
             connection.execute("DELETE FROM workflow_start_outbox WHERE task_id = ?", (task_id,))
+            refreshed_pipeline_steps: list[dict[str, str]] = []
+            pipeline_rows = connection.execute(
+                """
+                SELECT id, workflow_id, workflow_version, workflow_sha256
+                FROM task_pipeline_steps
+                WHERE task_id = ?
+                ORDER BY step_order ASC
+                """,
+                (task_id,),
+            ).fetchall()
+            for pipeline_row in pipeline_rows:
+                definition_row = connection.execute(
+                    """
+                    SELECT sha256, is_builtin
+                    FROM workflow_definitions
+                    WHERE id = ? AND version = ?
+                    """,
+                    (pipeline_row["workflow_id"], pipeline_row["workflow_version"]),
+                ).fetchone()
+                if definition_row is None or not bool(definition_row["is_builtin"]):
+                    continue
+                current_sha = str(definition_row["sha256"])
+                previous_sha = str(pipeline_row["workflow_sha256"])
+                if current_sha == previous_sha:
+                    continue
+                connection.execute(
+                    "UPDATE task_pipeline_steps SET workflow_sha256 = ? WHERE id = ?",
+                    (current_sha, pipeline_row["id"]),
+                )
+                refreshed_pipeline_steps.append(
+                    {
+                        "step_id": str(pipeline_row["id"]),
+                        "workflow_id": str(pipeline_row["workflow_id"]),
+                        "workflow_version": str(pipeline_row["workflow_version"]),
+                        "previous_sha256": previous_sha,
+                        "workflow_sha256": current_sha,
+                    }
+                )
             self._append_event_in_connection(
                 connection,
                 task_id,
                 "TASK_RETRY_REQUESTED",
                 "Materialized work item task retry requested",
-                {"work_item_id": work_item_id, "actor": actor},
+                {
+                    "work_item_id": work_item_id,
+                    "actor": actor,
+                    "refreshed_builtin_pipeline_steps": refreshed_pipeline_steps,
+                },
             )
             for link in [_work_item_task_link_from_row(row) for row in link_rows]:
                 self._recalculate_work_item_status_for_plan_in_connection(

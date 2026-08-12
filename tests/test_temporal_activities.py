@@ -14,6 +14,8 @@ from app.db.repository import (
     APPROVAL_STATUS_PENDING,
     APPROVAL_STATUS_REJECTED,
     BACKLOG_STATUS_BLOCKED_BY_RESOURCE_LOCK,
+    REPAIR_PACKAGE_STATUS_MATERIALIZED,
+    REPAIR_PACKAGE_STATUS_RESOLVED,
     TASK_STATUS_BLOCKED_BY_RESOURCE_LOCK,
     TASK_STATUS_CANCELLED,
     TASK_STATUS_CREATED,
@@ -30,8 +32,6 @@ from app.db.repository import (
     WORKFLOW_RUN_RUNNING,
     WORKFLOW_RUN_SUCCEEDED,
     WORKFLOW_RUN_WAITING_FOR_APPROVAL,
-    REPAIR_PACKAGE_STATUS_MATERIALIZED,
-    REPAIR_PACKAGE_STATUS_RESOLVED,
     TaskRepository,
 )
 from app.graph import task_graph
@@ -88,6 +88,56 @@ def patch_activity_repository(monkeypatch, sqlite_path: str) -> None:
         return TaskRepository(sqlite_path)
 
     monkeypatch.setattr(activities, "TaskRepository", fake_repository)
+
+
+async def test_begin_work_item_plan_execution_ignores_legacy_force_flag(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="always_skip")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Retry execution")
+    detail = repository.generate_rule_only_work_item_plan(work_item.id)
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    repository.materialize_work_item_plan(work_item.id, detail.plan.id)
+    first = repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="temporal_parent_workflow",
+        workflow_id=f"work-item-plan-exec-{work_item.id}-{detail.plan.id}",
+    )
+    repository.fail_work_item_plan_execution_run(
+        work_item.id,
+        detail.plan.id,
+        error={"reason": "retry"},
+    )
+    second = repository.start_work_item_plan_execution_run(
+        work_item_id=work_item.id,
+        plan_id=detail.plan.id,
+        mode="temporal_parent_workflow",
+        workflow_id=f"work-item-plan-exec-{work_item.id}-{detail.plan.id}-attempt-2",
+        force_new_attempt=True,
+    )
+    monkeypatch.setattr(activities, "TaskRepository", lambda _path: TaskRepository(sqlite_path))
+    payload = {
+        "work_item_id": work_item.id,
+        "plan_id": detail.plan.id,
+        "mode": "temporal_parent_workflow",
+        "workflow_id": second.workflow_id,
+        "workflow_run_id": "retry-run-id",
+        "force_new_attempt": True,
+    }
+
+    first_begin = await activities.begin_work_item_plan_execution(payload)
+    second_begin = await activities.begin_work_item_plan_execution(payload)
+
+    assert first.attempt == 1
+    assert first_begin["attempt"] == 2
+    assert second_begin["attempt"] == 2
+    current = repository.get_work_item_plan_execution_run(work_item.id, detail.plan.id)
+    assert current is not None
+    assert current.attempt == 2
+    assert current.workflow_id == second.workflow_id
 
 
 async def test_plan_task_execution_includes_default_runtime_limit(sqlite_path, monkeypatch):
@@ -345,6 +395,174 @@ spec:
     assert f"path:{task.project_id}:frontend/src/panel-a.tsx" in keys
     assert f"path:{task.project_id}:frontend/src/**" not in keys
     assert f"path:{task.project_id}:frontend/src/shared/types.ts" not in keys
+
+
+async def test_plan_task_execution_builds_dynamic_scope_for_arbitrary_directory(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Frontend package",
+        "Implement frontend game contract",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "development_implementation",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "executionPlan": {"workPackageId": "pkg-ui"},
+                        "isolationHints": {
+                            "affectedPaths": ["frontend/src/**"],
+                            "ownedPaths": [
+                                "frontend/src/game/**",
+                                "frontend/src/shared/types.mjs",
+                            ],
+                            "readOnlyPaths": ["frontend/src/shared/types.mjs"],
+                            "integrationOnlyPaths": ["frontend/src/game/integration/**"],
+                            "mustNotModify": [
+                                "frontend/src/game/contracts.mjs",
+                                "approved endpoint names",
+                            ],
+                        },
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    scope = result["execution_scope"]
+    assert scope["write_allow"] == ["frontend/src/game/**"]
+    assert scope["write_deny"] == [
+        "frontend/src/shared/types.mjs",
+        "frontend/src/game/integration/**",
+        "frontend/src/game/contracts.mjs",
+    ]
+    keys = {lock["resource_key"] for lock in result["resource_locks"]}
+    assert f"path:{task.project_id}:frontend/src/game/**" in keys
+    assert f"path:{task.project_id}:frontend/src/shared/types.mjs" not in keys
+
+
+async def test_plan_task_execution_treats_path_with_spaces_as_deny(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Docs package",
+        "Update docs",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "development_implementation",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "isolationHints": {
+                            "ownedPaths": ["docs/**"],
+                            "mustNotModify": [
+                                "docs/API Contract.md",
+                                "approved endpoint names",
+                            ],
+                        }
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["execution_scope"]["write_deny"] == ["docs/api contract.md"]
+
+
+async def test_plan_task_execution_rejects_scope_outside_static_read_maximum(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    workflow_yaml = """
+apiVersion: task-manager/v1
+kind: Workflow
+metadata:
+  id: read-narrow-workflow
+  version: 1
+  name: Read Narrow Workflow
+spec:
+  entrypoint: implement
+  permissions:
+    filesystem:
+      read:
+        - app/**
+      write:
+        - '**/*'
+    llm:
+      allow: true
+  nodes:
+    - id: implement
+      uses: builtin:agent_implement_in_worktree
+      with:
+        worktree_path: .worktree
+        allowed_paths:
+          - app/**
+        backend:
+          type: anthropic_sdk
+"""
+    repository.create_workflow_definition(workflow_yaml, is_active=True)
+    task = repository.create_task(
+        "Frontend package",
+        "Implement frontend package",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "read-narrow-workflow",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "isolationHints": {"ownedPaths": ["frontend/**"]}
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="filesystem.read maximum"):
+        await activities.plan_task_execution(task.id)
+
+
+async def test_plan_task_execution_rejects_repository_wide_materialized_scope(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Broad package",
+        "Modify everything",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "package",
+                "step_name": "Package",
+                "workflow_id": "development_implementation",
+                "workflow_version": "1",
+                "metadata": {
+                    "materializedExecutionHints": {
+                        "isolationHints": {
+                            "affectedPaths": ["**/*"],
+                            "ownedPaths": ["**/*"],
+                        }
+                    }
+                },
+            }
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    with pytest.raises(ValueError, match="repository-wide task scope"):
+        await activities.plan_task_execution(task.id)
 
 
 async def test_acquire_code_write_lock_rolls_back_acquired_locks_on_conflict(sqlite_path, monkeypatch):
@@ -1413,6 +1631,28 @@ async def test_run_task_graph_passes_project_context(sqlite_path, monkeypatch):
         "verify_timeout_seconds": 600.0,
         "human_gate_decisions": [],
     }
+
+
+async def test_run_task_graph_forwards_runtime_context_to_compatible_runner(
+    sqlite_path, monkeypatch
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run verification")
+    captured_runtime_context = None
+
+    def fake_run_langgraph_task(
+        *, task_id, title, description, project=None, callbacks=None, runtime_context=None
+    ):
+        nonlocal captured_runtime_context
+        captured_runtime_context = runtime_context
+        return GraphResult(task_id=task_id, status="SUCCEEDED", artifacts=[])
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    await activities.run_task_graph(task.id)
+
+    assert captured_runtime_context == {"execution_scope": None}
 
 
 async def test_patch_set_diff_persists_and_scoped_context_filters(sqlite_path, monkeypatch):

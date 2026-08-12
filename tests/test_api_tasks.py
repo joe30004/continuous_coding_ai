@@ -3895,6 +3895,10 @@ def test_ui_prototype_renders(sqlite_path):
     assert "/tasks/${encodeURIComponent(taskId)}/delivery-report" in ui_source
     assert "include_delivery_report_payload=false" in ui_source
     assert "renderTaskWorkItems" in ui_source
+    assert "taskStartEligibility" in ui_source
+    assert "detail?.work_items" in ui_source
+    assert "该任务由 WorkItem 执行工作流管理，请从所属 WorkItem 启动或重试执行。" in ui_source
+    assert "button.disabled = !taskStartEligibility(state.selectedTaskDetail).allowed" in ui_source
     assert "work_items" in ui_source
     assert "所属 WorkItem" in ui_source
     assert "workItemRouteHash(workItem.id, 'tasks')" in ui_source

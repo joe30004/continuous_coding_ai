@@ -1,5 +1,6 @@
 import time
 from collections import defaultdict
+from copy import deepcopy
 from typing import Any
 
 from langgraph.graph import END, StateGraph
@@ -13,6 +14,7 @@ from app.graph.task_graph import (
 )
 from app.observability.logging import get_logger, log_event
 from app.platform_nodes.registry import NodeRegistry
+from app.workflows.isolation import patterns_cover
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 from app.workflows.validator import resolve_node_config, validate_workflow
 
@@ -31,6 +33,7 @@ def compile_workflow(
     registry: NodeRegistry,
     callbacks: GraphCallbacks | None = None,
     entrypoint: str | None = None,
+    runtime_context: dict[str, Any] | None = None,
 ):
     validate_workflow(workflow, registry)
     node_ids = {node.id for node in workflow.spec.nodes}
@@ -38,7 +41,32 @@ def compile_workflow(
         raise ValueError(f"Workflow resume entrypoint not found: {entrypoint}")
 
     graph = StateGraph(TaskGraphState)
-    runtime = {"permissions": workflow.spec.permissions}
+    workflow_permissions = deepcopy(workflow.spec.permissions)
+    permissions = deepcopy(workflow.spec.permissions)
+    execution_scope = (runtime_context or {}).get("execution_scope")
+    if isinstance(execution_scope, dict) and execution_scope.get("required"):
+        filesystem = permissions.setdefault("filesystem", {})
+        filesystem["write"] = list(execution_scope.get("write_allow") or [])
+        filesystem["write_deny"] = list(execution_scope.get("write_deny") or [])
+        requested_read = list(
+            execution_scope.get("review_allow")
+            or execution_scope.get("review_paths")
+            or []
+        )
+        workflow_read_maximum = workflow_permissions.get("filesystem", {}).get("read") or workflow_permissions.get("filesystem", {}).get("write", [])
+        filesystem["read"] = [
+            pattern
+            for pattern in requested_read
+            if patterns_cover(workflow_read_maximum, pattern, case_sensitive=bool(execution_scope.get("case_sensitive", True)))
+        ]
+        filesystem["read_deny"] = list(execution_scope.get("review_deny") or [])
+        filesystem["case_sensitive"] = bool(execution_scope.get("case_sensitive", True))
+    runtime = {
+        **(runtime_context or {}),
+        "permissions": permissions,
+        "workflow_permissions": workflow_permissions,
+        "execution_scope": execution_scope,
+    }
     for node in workflow.spec.nodes:
         registration = registry.get(node.uses)
         config = registration.config_schema.model_validate(resolve_node_config(workflow, node))

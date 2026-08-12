@@ -18,3 +18,14 @@ __pycache__/
 # Environment
 .env
 .venv/
+
+
+# # START Ruler Generated Files
+# /CLAUDE.md
+# /CLAUDE.md.bak
+# # END Ruler Generated Files
+
+# # Caliber local state
+# .caliber/
+
+.claude/run-logs/

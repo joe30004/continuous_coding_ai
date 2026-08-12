@@ -166,6 +166,55 @@ def test_agent_review_emits_review_artifact_without_writing(tmp_path, monkeypatc
     assert payload["review"] == "Looks safe."
     assert payload["model"] == "claude-opus-4-8"
     assert payload["request_id"] == "req_review"
+    assert payload["include_paths"] == ["src/hello.py"]
+    assert payload["deny_paths"] == []
+    assert payload["scope_source"] == "workflow_fallback"
+
+
+def test_agent_review_expands_materialized_scope_and_filters_denies(tmp_path, monkeypatch):
+    allowed = tmp_path / "frontend" / "src" / "game" / "main.js"
+    denied = tmp_path / "frontend" / "src" / "game" / "generated" / "secret.js"
+    allowed.parent.mkdir(parents=True)
+    denied.parent.mkdir(parents=True)
+    allowed.write_text("export const ok = true;\n", encoding="utf-8")
+    denied.write_text("export const secret = true;\n", encoding="utf-8")
+    captured = []
+
+    class StubBackend:
+        def generate(self, *, prompt, repo_root):
+            captured.append(prompt)
+            return review_response("Looks safe.")
+
+    monkeypatch.setattr(agent, "build_agent_text_backend", lambda *_args, **_kwargs: StubBackend())
+    scope = {
+        "required": True,
+        "source": "materialized_work_package",
+        "write_allow": ["frontend/src/game/**"],
+        "write_deny": ["frontend/src/game/generated/**"],
+        "review_allow": ["frontend/src/game/**"],
+        "review_deny": ["frontend/src/game/generated/**"],
+    }
+
+    result = agent.agent_review(
+        make_state(tmp_path),
+        agent.AgentReviewConfig(include_paths=["src/**"], backend={"type": "anthropic_sdk"}),
+        {
+            "permissions": {
+                "filesystem": {
+                    "read": scope["review_allow"],
+                    "read_deny": scope["review_deny"],
+                }
+            },
+            "execution_scope": scope,
+        },
+    )
+
+    assert "frontend/src/game/main.js" in captured[0]
+    assert "generated/secret.js" not in captured[0]
+    payload = result["artifacts"][0]["payload"]
+    assert payload["include_paths"] == ["frontend/src/game/**"]
+    assert payload["deny_paths"] == ["frontend/src/game/generated/**"]
+    assert payload["scope_source"] == "materialized_work_package"
 
 
 def test_agent_usage_metadata_includes_token_and_cli_fields():
@@ -353,11 +402,47 @@ def test_agent_implement_retries_non_diff_response_once(tmp_path, monkeypatch):
     assert result_payload["retry_request_id"] == "req_2"
 
 
-def test_agent_implement_retries_malformed_diff_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("declared_count", "body_count"),
+    [(53, 52), (15, 16)],
+)
+def test_agent_implement_normalizes_generated_hunk_counts_without_retry(
+    tmp_path,
+    monkeypatch,
+    declared_count,
+    body_count,
+):
+    additions = "".join(f"+line {index}\n" for index in range(body_count))
+    malformed = (
+        "--- /dev/null\n"
+        "+++ b/src/generated.txt\n"
+        f"@@ -0,0 +1,{declared_count} @@\n"
+        f"{additions}"
+    )
+    prompts = stub_patch_sequence(monkeypatch, [malformed])
+
+    result = agent.agent_implement(
+        make_state(tmp_path),
+        agent.AgentImplementConfig(
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {"permissions": {"filesystem": {"write": ["src/**"]}}},
+    )
+
+    assert len(prompts) == 1
+    assert result["status"] == "SUCCEEDED"
+    assert f"@@ -0,0 +1,{body_count} @@" in result["artifacts"][0]["payload"]["diff"]
+    result_payload = result["artifacts"][1]["payload"]
+    assert result_payload["diff_extraction_retry_attempted"] is False
+    assert result_payload["diff_extraction_retry_succeeded"] is False
+
+
+def test_agent_implement_retries_irreparable_diff_once(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
     source.write_text("old\n", encoding="utf-8")
-    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1,2 @@\n-old\n+new\n"
+    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ invalid @@\n-old\n+new\n"
     valid = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
     prompts = stub_patch_sequence(monkeypatch, [malformed, valid])
 
@@ -371,7 +456,7 @@ def test_agent_implement_retries_malformed_diff_once(tmp_path, monkeypatch):
     )
 
     assert len(prompts) == 2
-    assert "Patch hunk line count mismatch" in prompts[1]
+    assert "Invalid unified diff hunk header" in prompts[1]
     assert result["status"] == "SUCCEEDED"
     assert result["artifacts"][0]["payload"]["diff"] == valid
     result_payload = result["artifacts"][1]["payload"]
@@ -379,11 +464,11 @@ def test_agent_implement_retries_malformed_diff_once(tmp_path, monkeypatch):
     assert result_payload["diff_extraction_retry_succeeded"] is True
 
 
-def test_agent_implement_fails_after_malformed_diff_retry(tmp_path, monkeypatch):
+def test_agent_implement_fails_after_irreparable_diff_retry(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()
     source.write_text("old\n", encoding="utf-8")
-    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1,2 @@\n-old\n+new\n"
+    malformed = "--- a/src/hello.py\n+++ b/src/hello.py\n@@ invalid @@\n-old\n+new\n"
     prompts = stub_patch_sequence(monkeypatch, [malformed, malformed])
 
     with pytest.raises(agent.NodeFailedWithState) as exc_info:
@@ -403,8 +488,8 @@ def test_agent_implement_fails_after_malformed_diff_retry(tmp_path, monkeypatch)
     assert artifact["stage_status"] == "FAILED"
     payload = artifact["payload"]
     assert payload["status"] == "diff_extraction_failed"
-    assert "Patch hunk line count mismatch" in payload["initial_extraction_error"]
-    assert "Patch hunk line count mismatch" in payload["retry_extraction_error"]
+    assert "Invalid unified diff hunk header" in payload["initial_extraction_error"]
+    assert "Invalid unified diff hunk header" in payload["retry_extraction_error"]
 
 
 def test_agent_implement_logs_patch_generation_without_response_body(tmp_path, monkeypatch):
@@ -664,6 +749,117 @@ def test_agent_implement_in_worktree_applies_patch_inside_worktree(tmp_path, mon
     assert source.read_text(encoding="utf-8") == "new\n"
     assert result["artifacts"][0]["payload"]["applied"] is True
     assert result["artifacts"][0]["payload"]["worktree_path"] == str(worktree.resolve())
+
+
+def test_agent_implement_in_worktree_uses_materialized_frontend_scope(tmp_path, monkeypatch):
+    worktree = tmp_path / "worktree"
+    source = worktree / "frontend" / "src" / "game" / "config.mjs"
+    source.parent.mkdir(parents=True)
+    source.write_text("old\n", encoding="utf-8")
+    diff = (
+        "--- a/frontend/src/game/config.mjs\n"
+        "+++ b/frontend/src/game/config.mjs\n"
+        "@@ -1 +1 @@\n-old\n+new\n"
+    )
+    stub_patch(monkeypatch, diff)
+    execution_scope = {
+        "required": True,
+        "source": "materialized_work_package",
+        "write_allow": ["frontend/src/game/**"],
+        "write_deny": ["frontend/src/game/generated/**"],
+        "review_paths": ["frontend/src/game/**"],
+    }
+
+    result = agent.agent_implement_in_worktree(
+        make_state(tmp_path),
+        agent.AgentImplementInWorktreeConfig(
+            worktree_path=str(worktree),
+            allowed_paths=["src/**"],
+            backend={"type": "anthropic_sdk"},
+        ),
+        {
+            "permissions": {
+                "filesystem": {
+                    "write": execution_scope["write_allow"],
+                    "write_deny": execution_scope["write_deny"],
+                }
+            },
+            "workflow_permissions": {"filesystem": {"write": ["**/*"]}},
+            "execution_scope": execution_scope,
+        },
+    )
+
+    assert result["status"] == "SUCCEEDED"
+    assert source.read_text(encoding="utf-8") == "new\n"
+    assert result["artifacts"][1]["payload"]["allowed_paths"] == ["frontend/src/game/**"]
+
+
+def test_agent_implement_in_worktree_scope_preflight_runs_before_backend(tmp_path, monkeypatch):
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    calls = []
+    monkeypatch.setattr(
+        agent,
+        "build_agent_patch_backend",
+        lambda *_args, **_kwargs: calls.append("backend"),
+    )
+
+    with pytest.raises(generic.PermissionError, match="exceeds workflow"):
+        agent.agent_implement_in_worktree(
+            make_state(tmp_path),
+            agent.AgentImplementInWorktreeConfig(
+                worktree_path=str(worktree),
+                allowed_paths=["src/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
+            {
+                "permissions": {"filesystem": {"write": ["frontend/**"]}},
+                "workflow_permissions": {"filesystem": {"write": ["src/**"]}},
+                "execution_scope": {
+                    "required": True,
+                    "source": "materialized_work_package",
+                    "write_allow": ["frontend/**"],
+                    "write_deny": [],
+                    "review_paths": ["frontend/**"],
+                },
+            },
+        )
+
+    assert calls == []
+
+
+def test_agent_implement_in_worktree_rejects_backend_direct_mutation(tmp_path, monkeypatch):
+    worktree = tmp_path / "worktree"
+    allowed = worktree / "src" / "hello.py"
+    denied = worktree / "secrets.txt"
+    allowed.parent.mkdir(parents=True)
+    allowed.write_text("old\n", encoding="utf-8")
+
+    class MutatingBackend:
+        def generate_patch(self, *, prompt, repo_root):
+            denied.write_text("leaked\n", encoding="utf-8")
+            return agent.AgentPatchResponse(
+                text="--- a/src/hello.py\n+++ b/src/hello.py\n@@ -1 +1 @@\n-old\n+new\n"
+            )
+
+    monkeypatch.setattr(
+        agent,
+        "build_agent_patch_backend",
+        lambda *_args, **_kwargs: MutatingBackend(),
+    )
+
+    with pytest.raises(generic.PermissionError, match="modified the worktree directly"):
+        agent.agent_implement_in_worktree(
+            make_state(tmp_path),
+            agent.AgentImplementInWorktreeConfig(
+                worktree_path=str(worktree),
+                allowed_paths=["src/**"],
+                backend={"type": "anthropic_sdk"},
+            ),
+            {"permissions": {"filesystem": {"write": ["src/**"]}}},
+        )
+
+    assert allowed.read_text(encoding="utf-8") == "old\n"
 
 
 def test_agent_implement_in_worktree_records_git_canonical_diff(tmp_path, monkeypatch):

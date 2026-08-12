@@ -78,7 +78,7 @@ def test_write_files_rejects_path_outside_permissions(tmp_path):
         )
 
 
-@pytest.mark.parametrize("path", ["../escape.txt", ".git/config"])
+@pytest.mark.parametrize("path", ["../escape.txt", ".git/config", ".task-manager/state.json"])
 def test_write_files_rejects_unsafe_paths(tmp_path, path):
     state = make_state(tmp_path)
     config = generic.WriteFilesConfig.model_validate(
@@ -90,6 +90,67 @@ def test_write_files_rejects_unsafe_paths(tmp_path, path):
             state,
             config,
             {"permissions": {"filesystem": {"write": ["**/*"]}}},
+        )
+
+
+def test_write_files_rejects_runtime_deny_case_insensitively(tmp_path):
+    config = generic.WriteFilesConfig.model_validate(
+        {"files": [{"path": "Src/Secret.txt", "content": "nope"}]}
+    )
+
+    with pytest.raises(generic.PermissionError, match="denied"):
+        generic.write_files(
+            make_state(tmp_path),
+            config,
+            {
+                "permissions": {
+                    "filesystem": {
+                        "write": ["src/**"],
+                        "write_deny": ["src/secret.txt"],
+                        "case_sensitive": False,
+                    }
+                }
+            },
+        )
+
+
+def test_write_files_accepts_allowed_case_variant(tmp_path):
+    config = generic.WriteFilesConfig.model_validate(
+        {"files": [{"path": "Src/Allowed.txt", "content": "ok"}]}
+    )
+
+    generic.write_files(
+        make_state(tmp_path),
+        config,
+        {
+            "permissions": {
+                "filesystem": {
+                    "write": ["src/**"],
+                    "case_sensitive": False,
+                }
+            }
+        },
+    )
+
+    assert (tmp_path / "Src" / "Allowed.txt").read_text(encoding="utf-8") == "ok"
+
+
+def test_write_files_rejects_protected_resolved_alias(tmp_path):
+    protected = tmp_path / ".task-manager"
+    protected.mkdir()
+    alias = tmp_path / "safe"
+    try:
+        alias.symlink_to(protected, target_is_directory=True)
+    except OSError:
+        pytest.skip("Directory symlinks are not available")
+
+    with pytest.raises(generic.PermissionError, match="resolved alias"):
+        generic.write_files(
+            make_state(tmp_path),
+            generic.WriteFilesConfig.model_validate(
+                {"files": [{"path": "safe/state.json", "content": "nope"}]}
+            ),
+            {"permissions": {"filesystem": {"write": ["safe/**"]}}},
         )
 
 
@@ -185,6 +246,36 @@ def test_apply_patch_rejects_new_hunk_count_mismatch(tmp_path):
         )
 
     assert not (tmp_path / "hello.txt").exists()
+
+
+def test_normalize_unified_patch_hunk_counts_preserves_hunk_details():
+    patch = (
+        "--- a/hello.txt\r\n"
+        "+++ b/hello.txt\r\n"
+        "@@ -2,9 +2,9 @@ section name\r\n"
+        " context\r\n"
+        "-old\r\n"
+        "+new\r\n"
+        "\\ No newline at end of file\r\n"
+        "@@ -8,1 +8,4 @@\r\n"
+        "-gone\r\n"
+        "+one\r\n"
+        "+two\r\n"
+    )
+
+    normalized = generic._normalize_unified_patch_hunk_counts(patch)
+
+    assert "@@ -2,2 +2,2 @@ section name\r\n" in normalized
+    assert "@@ -8,1 +8,2 @@\r\n" in normalized
+    assert "\\ No newline at end of file\r\n" in normalized
+    generic._validate_unified_patch_syntax(normalized)
+
+
+def test_normalize_unified_patch_hunk_counts_rejects_unsupported_lines():
+    patch = "--- a/hello.txt\n+++ b/hello.txt\n@@ -1 +1 @@\ninvalid\n"
+
+    with pytest.raises(ValueError, match="Unsupported patch line"):
+        generic._normalize_unified_patch_hunk_counts(patch)
 
 
 def test_apply_patch_matches_lf_patch_against_crlf_file(tmp_path):

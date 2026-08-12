@@ -4,6 +4,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from app.platform_nodes.registry import NodeRegistry
+from app.workflows.isolation import (
+    normalize_permission_patterns,
+    patterns_cover,
+)
 from app.workflows.models import WorkflowDefinition, WorkflowNodeSpec
 
 BACKEND_AWARE_NODE_KEYS = {
@@ -62,6 +66,12 @@ def validate_workflow(workflow: WorkflowDefinition, registry: NodeRegistry) -> N
             node,
             registration.capabilities,
             workflow.spec.permissions,
+            parsed_config=parsed_config,
+        )
+        _ensure_filesystem_path_permissions(
+            node,
+            workflow.spec.permissions,
+            capabilities=registration.capabilities,
             parsed_config=parsed_config,
         )
 
@@ -170,6 +180,45 @@ def _ensure_capability_permissions(
 def _resolved_backend_type(parsed_config: Any) -> str | None:
     backend = getattr(parsed_config, "backend", None)
     return getattr(backend, "type", None)
+
+
+def _ensure_filesystem_path_permissions(
+    node: WorkflowNodeSpec,
+    permissions: dict,
+    *,
+    capabilities: tuple[str, ...],
+    parsed_config: Any,
+) -> None:
+    filesystem = permissions.get("filesystem", {})
+    for permission_name in ("read", "write"):
+        try:
+            normalize_permission_patterns(filesystem.get(permission_name, []))
+        except ValueError as exc:
+            raise WorkflowValidationError(
+                f"Invalid spec.permissions.filesystem.{permission_name} path: {exc}"
+            ) from exc
+
+    allowed_paths = getattr(parsed_config, "allowed_paths", None)
+    if not isinstance(allowed_paths, list):
+        return
+    try:
+        normalized_allowed = normalize_permission_patterns(allowed_paths)
+    except ValueError as exc:
+        raise WorkflowValidationError(
+            f"Invalid config for node {node.id}: {exc}"
+        ) from exc
+    if "filesystem.write" not in capabilities:
+        return
+    maximums = normalize_permission_patterns(filesystem.get("write", []))
+    for pattern in normalized_allowed:
+        if pattern == "**/*":
+            raise WorkflowValidationError(
+                f"Node {node.id} allowed path cannot use repository-wide fallback: {pattern}"
+            )
+        if not patterns_cover(maximums, pattern):
+            raise WorkflowValidationError(
+                f"Node {node.id} allowed path exceeds spec.permissions.filesystem.write: {pattern}"
+            )
 
 
 def _ensure_acyclic(nodes: list[WorkflowNodeSpec]) -> None:

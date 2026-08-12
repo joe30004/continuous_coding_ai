@@ -263,7 +263,6 @@ from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import (
     IntegrationArbiterWorkflow,
     TaskWorkflow,
-    WorkItemPlanExecutionWorkflow,
 )
 from app.work_item_human_gate_config import (
     default_human_gate_policy_config,
@@ -3371,50 +3370,19 @@ async def retry_project_work_item_plan_execution(
         if request.failed_only
         else [task_id for task_id in execution.selected_task_ids if task_id not in succeeded_task_ids]
     )
-    next_attempt = execution.attempt + 1
-    workflow_id = f"work-item-plan-exec-{work_item_id}-{plan_id}-attempt-{next_attempt}"
-    try:
-        execution = repository.start_work_item_plan_execution_run(
-            work_item_id=work_item_id,
-            plan_id=plan_id,
-            mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
-            workflow_id=workflow_id,
-            failure_policy=request.failure_policy,
-            max_parallel=request.max_parallel,
-            force_new_attempt=True,
-            selected_task_ids=selected_task_ids,
-        )
-        handle = await temporal_client.start_workflow(
-            WorkItemPlanExecutionWorkflow.run,
-            args=[
-                project_id,
-                work_item_id,
-                plan_id,
-                {
-                    "workflow_id": workflow_id,
-                    "mode": WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
-                    "failure_policy": request.failure_policy,
-                    "max_parallel": request.max_parallel,
-                    "force_new_attempt": True,
-                    "selected_task_ids": selected_task_ids,
-                    "retry_reset_task_ids": reset_task_ids,
-                    "retry_skipped_task_ids": skipped_task_ids,
-                },
-            ],
-            id=workflow_id,
-            task_queue=settings.temporal_task_queue,
-        )
-        execution = repository.mark_work_item_plan_execution_running(
-            work_item_id,
-            plan_id,
-            workflow_id=workflow_id,
-            workflow_run_id=_workflow_run_id_from_handle(handle),
-        ) or execution
-    except WorkItemPlanConflictError as exc:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-    except Exception as exc:  # noqa: BLE001
-        repository.fail_work_item_plan_execution_run(work_item_id, plan_id, error={"reason": str(exc)})
-        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)) from exc
+    execution = await _start_work_item_plan_execution_workflow(
+        project_id=project_id,
+        work_item_id=work_item_id,
+        plan_id=plan_id,
+        repository=repository,
+        settings=settings,
+        temporal_client=temporal_client,
+        mode=WORK_ITEM_PLAN_EXECUTION_MODE_TEMPORAL_PARENT,
+        failure_policy=request.failure_policy,
+        max_parallel=request.max_parallel,
+        force_restart=True,
+        selected_task_ids=selected_task_ids,
+    )
     return to_work_item_plan_execution_response(execution)
 
 

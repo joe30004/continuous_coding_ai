@@ -2,6 +2,7 @@ from uuid import uuid4
 
 from test_api_tasks import RecordingTemporalClient, build_client
 
+from app.config import Settings
 from app.db.connection import open_connection
 from app.db.repository import (
     TASK_STATUS_CREATED,
@@ -10,6 +11,10 @@ from app.db.repository import (
     TASK_STATUS_SUCCEEDED,
     TaskRepository,
 )
+from app.services.work_item_plan_execution_starter import (
+    start_work_item_plan_execution_workflow,
+)
+from app.temporal_app import activities
 from app.temporal_app.workflows import WorkItemPlanExecutionWorkflow
 
 
@@ -101,8 +106,119 @@ def test_execution_retry_failed_only_skips_succeeded_tasks(sqlite_path):
     assert retried.workflow_id is None
     args, kwargs = temporal.calls[-1]
     assert args[0] is WorkItemPlanExecutionWorkflow.run
-    assert kwargs["args"][3]["selected_task_ids"] == [task_ids[1]]
+    options = kwargs["args"][3]
+    assert options["selected_task_ids"] == [task_ids[1]]
+    assert options.get("force_new_attempt") is not True
     assert kwargs["id"].endswith("attempt-2")
+
+
+def test_execution_retry_reserved_attempt_can_begin_select_and_prepare(
+    sqlite_path,
+    monkeypatch,
+):
+    client, temporal, project, work_item, plan_id, materialized = _materialized_execution_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    task_ids = materialized["task_ids"][:2]
+    repository.update_task_status(task_ids[0], TASK_STATUS_SUCCEEDED)
+    repository.update_task_status(task_ids[1], TASK_STATUS_FAILED)
+    repository.start_work_item_plan_execution_run(
+        work_item_id=work_item["id"],
+        plan_id=plan_id,
+        mode="temporal_parent_workflow",
+        workflow_id=f"work-item-plan-exec-{work_item['id']}-{plan_id}-attempt-1",
+        force_new_attempt=True,
+        selected_task_ids=task_ids,
+    )
+    repository.partial_fail_work_item_plan_execution_run(
+        work_item["id"],
+        plan_id,
+        error={"reason": "selected tasks partially failed"},
+    )
+    repository.update_work_item_plan_execution_snapshot(
+        work_item["id"],
+        plan_id,
+        selected_task_ids=task_ids,
+        succeeded_task_ids=[task_ids[0]],
+        failed_task_ids=[task_ids[1]],
+    )
+
+    response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/execution/retry",
+        json={"failedOnly": True},
+    )
+    assert response.status_code == 200
+    _, kwargs = temporal.calls[-1]
+    options = kwargs["args"][3]
+    monkeypatch.setattr(activities, "TaskRepository", lambda _path: TaskRepository(sqlite_path))
+    monkeypatch.setattr(
+        activities,
+        "get_settings",
+        lambda: Settings(sqlite_path=sqlite_path),
+    )
+    payload = {
+        "project_id": project["id"],
+        "work_item_id": work_item["id"],
+        "plan_id": plan_id,
+        "workflow_id": kwargs["id"],
+        "workflow_run_id": "retry-run-id",
+        **options,
+        "force_new_attempt": True,
+    }
+
+    first_begin = __import__("asyncio").run(activities.begin_work_item_plan_execution(payload))
+    second_begin = __import__("asyncio").run(activities.begin_work_item_plan_execution(payload))
+    batch = __import__("asyncio").run(activities.select_work_item_plan_ready_batch(payload))
+    prepared = __import__("asyncio").run(
+        activities.prepare_work_item_plan_child_task_start(
+            {**payload, "task_id": task_ids[1], "workflow_id": f"task-{task_ids[1]}"}
+        )
+    )
+
+    assert first_begin["attempt"] == 2
+    assert second_begin["attempt"] == 2
+    assert batch["selected_task_ids"] == [task_ids[1]]
+    assert prepared["workflow_id"] == f"task-{task_ids[1]}"
+    assert repository.get_task(task_ids[1]).status == TASK_STATUS_QUEUED
+    assert repository.get_task(task_ids[0]).status == TASK_STATUS_SUCCEEDED
+    assert repository.get_work_item_plan_execution_run(work_item["id"], plan_id).attempt == 2
+
+
+def test_execution_starter_force_restart_uses_attempt_specific_workflow_id(sqlite_path):
+    _client, temporal, project, work_item, plan_id, _materialized = _materialized_execution_client(sqlite_path)
+    repository = TaskRepository(sqlite_path)
+    first = __import__("asyncio").run(
+        start_work_item_plan_execution_workflow(
+            project_id=project["id"],
+            work_item_id=work_item["id"],
+            plan_id=plan_id,
+            repository=repository,
+            settings=Settings(sqlite_path=sqlite_path),
+            temporal_client=temporal,
+        )
+    )
+    repository.fail_work_item_plan_execution_run(
+        work_item["id"],
+        plan_id,
+        error={"reason": "retry"},
+    )
+
+    second = __import__("asyncio").run(
+        start_work_item_plan_execution_workflow(
+            project_id=project["id"],
+            work_item_id=work_item["id"],
+            plan_id=plan_id,
+            repository=repository,
+            settings=Settings(sqlite_path=sqlite_path),
+            temporal_client=temporal,
+            force_restart=True,
+        )
+    )
+
+    assert first.attempt == 1
+    assert second.attempt == 2
+    assert second.workflow_id.endswith("-attempt-2")
+    assert temporal.calls[-1][1]["id"] == second.workflow_id
+    assert temporal.calls[-1][1]["args"][3].get("force_new_attempt") is not True
 
 
 def test_execution_retry_full_selected_excludes_succeeded_tasks(sqlite_path):
