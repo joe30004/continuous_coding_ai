@@ -74,6 +74,7 @@ from app.observability.logging import get_logger, log_event, log_exception
 from app.platform_nodes.builtins import generic as patch_generic
 from app.platform_nodes.builtins.current_graph import build_default_registry
 from app.platform_nodes.runtime_limits import (
+    MAX_RUNTIME_LIMIT_SECONDS,
     allows_materialized_work_item_auto_execution,
     resolve_runtime_limits,
 )
@@ -94,7 +95,7 @@ from app.workflows.isolation import (
     resource_locks_for_isolation_plan,
 )
 from app.workflows.loader import load_workflow_yaml_text
-from app.workflows.validator import validate_workflow
+from app.workflows.validator import resolve_node_config, validate_workflow
 
 logger = get_logger(__name__)
 
@@ -711,6 +712,70 @@ def _workflow_record_is_code_modification(repository: TaskRepository, workflow_i
     return bool(_workflow_record_isolation_plan(repository, workflow_id, workflow_version)["code_modification"])
 
 
+_GRAPH_ACTIVITY_TIMEOUT_OVERHEAD_SECONDS = 90
+
+
+def _timeout_seconds_from_config(value: Any) -> int | None:
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds < 1:
+        return None
+    return seconds
+
+
+def _declared_timeout_seconds_from_node_config(config: dict[str, Any]) -> list[int]:
+    timeouts: list[int] = []
+    node_timeout = _timeout_seconds_from_config(config.get("timeout_seconds"))
+    if node_timeout is not None:
+        timeouts.append(node_timeout)
+    backend = config.get("backend")
+    if isinstance(backend, dict):
+        backend_timeout = _timeout_seconds_from_config(backend.get("timeout_seconds"))
+        if backend_timeout is not None:
+            timeouts.append(backend_timeout)
+    return timeouts
+
+
+def _workflow_record_declared_timeout_seconds(
+    repository: TaskRepository,
+    workflow_id: str,
+    workflow_version: str,
+) -> tuple[int | None, int | None]:
+    workflow_definition = repository.get_workflow_definition(workflow_id, workflow_version)
+    if workflow_definition is None:
+        raise ValueError(f"Workflow definition not found: {workflow_id}@{workflow_version}")
+    workflow = load_workflow_yaml_text(workflow_definition.yaml_text)
+    registry = build_default_registry()
+    validate_workflow(workflow, registry)
+    timeout_budget = 0
+    max_timeout: int | None = None
+    for node in workflow.spec.nodes:
+        node_timeouts = _declared_timeout_seconds_from_node_config(resolve_node_config(workflow, node))
+        if node_timeouts:
+            node_timeout = max(node_timeouts)
+            timeout_budget += node_timeout
+            max_timeout = max(max_timeout or 0, node_timeout)
+    return timeout_budget or None, max_timeout
+
+
+def _graph_timeout_with_declared_node_margin(
+    configured_graph_timeout_seconds: int,
+    declared_node_timeout_budget_seconds: int | None,
+) -> tuple[int, str]:
+    configured = max(1, min(int(configured_graph_timeout_seconds), MAX_RUNTIME_LIMIT_SECONDS))
+    if declared_node_timeout_budget_seconds is None:
+        return configured, "runtime_limit"
+    required = min(
+        MAX_RUNTIME_LIMIT_SECONDS,
+        declared_node_timeout_budget_seconds + _GRAPH_ACTIVITY_TIMEOUT_OVERHEAD_SECONDS,
+    )
+    if required > configured:
+        return required, "node_timeout_margin"
+    return configured, "runtime_limit"
+
+
 def _workflow_execution_scope(
     workflow,
     isolation: dict[str, Any],
@@ -1314,6 +1379,8 @@ async def plan_task_execution(task_id: str) -> dict:
             raise ValueError(f"Task not found: {task_id}")
         runtime_limits = resolve_runtime_limits()
         graph_timeout_seconds = runtime_limits.task_graph_activity_timeout_seconds
+        declared_node_timeout_budget_seconds: int | None = None
+        max_declared_node_timeout_seconds: int | None = None
         materialized_links = repository.list_materialized_task_links_for_task(task_id)
         materialized_hints = normalize_materialized_execution_hints(
             repository.get_materialized_task_execution_hints(task_id)
@@ -1348,6 +1415,20 @@ async def plan_task_execution(task_id: str) -> dict:
                     step_hints,
                     fallback=workflow_isolation,
                 )
+                node_timeout_budget, node_timeout_max = _workflow_record_declared_timeout_seconds(
+                    repository,
+                    step.workflow_id,
+                    step.workflow_version,
+                )
+                if node_timeout_budget is not None:
+                    declared_node_timeout_budget_seconds = (
+                        declared_node_timeout_budget_seconds or 0
+                    ) + node_timeout_budget
+                if node_timeout_max is not None:
+                    max_declared_node_timeout_seconds = max(
+                        max_declared_node_timeout_seconds or 0,
+                        node_timeout_max,
+                    )
                 step_plans.append(
                     {
                         "step_order": step.step_order,
@@ -1395,6 +1476,14 @@ async def plan_task_execution(task_id: str) -> dict:
             task = repository.ensure_task_workflow_definition(task_id)
             if not task.workflow_definition_id or not task.workflow_definition_version:
                 raise ValueError(f"Task has no workflow definition: {task_id}")
+            (
+                declared_node_timeout_budget_seconds,
+                max_declared_node_timeout_seconds,
+            ) = _workflow_record_declared_timeout_seconds(
+                repository,
+                task.workflow_definition_id,
+                task.workflow_definition_version,
+            )
             task_isolation = _workflow_record_isolation_plan(
                 repository,
                 task.workflow_definition_id,
@@ -1421,6 +1510,16 @@ async def plan_task_execution(task_id: str) -> dict:
                 "task_graph_activity_timeout_seconds": graph_timeout_seconds,
                 "execution_scope": execution_scope,
             }
+        graph_timeout_seconds, graph_timeout_source = _graph_timeout_with_declared_node_margin(
+            graph_timeout_seconds,
+            declared_node_timeout_budget_seconds,
+        )
+        result["task_graph_activity_timeout_seconds"] = graph_timeout_seconds
+        result["task_graph_activity_timeout_source"] = graph_timeout_source
+        if declared_node_timeout_budget_seconds is not None:
+            result["declared_node_timeout_budget_seconds"] = declared_node_timeout_budget_seconds
+        if max_declared_node_timeout_seconds is not None:
+            result["max_declared_node_timeout_seconds"] = max_declared_node_timeout_seconds
         lock_config = getattr(getattr(runtime_limits, "code_task_isolation", None), "locks", None)
         configured_ttl_seconds = int(getattr(lock_config, "resource_lock_ttl_seconds", 1800) or 1800)
         heartbeat_interval_seconds = int(
@@ -3750,7 +3849,57 @@ def _is_generic_temporal_failure_reason(reason: str) -> bool:
     return normalized in {
         "activity task failed",
         "task failed: activity task failed",
-    }
+        "activity task timed out",
+        "task failed: activity task timed out",
+    } or "starttoclose timeout" in normalized
+
+
+def _is_temporal_activity_timeout_reason(reason: str) -> bool:
+    normalized = " ".join(reason.strip().lower().split())
+    return normalized in {
+        "activity task timed out",
+        "task failed: activity task timed out",
+    } or "starttoclose timeout" in normalized
+
+
+def _fail_running_nodes_for_temporal_timeout(
+    repository: TaskRepository,
+    task_id: str,
+    workflow_run_id: str | None,
+    reason: str,
+) -> None:
+    if workflow_run_id is None or not _is_temporal_activity_timeout_reason(reason):
+        return
+    timed_out_nodes = repository.fail_running_workflow_node_runs(
+        workflow_run_id,
+        error={
+            "error_type": "TemporalActivityTimeout",
+            "reason": "Graph activity timed out before node completed",
+            "error": "Graph activity timed out while this workflow node was RUNNING",
+            "temporal_status": "TIMED_OUT",
+            "source": "mark_task_failed",
+        },
+    )
+    for node_run in timed_out_nodes:
+        repository.append_event(
+            task_id,
+            "GRAPH_STEP_FAILED",
+            f"Graph step failed: {node_run.node_id}",
+            {
+                "schema_version": GRAPH_SCHEMA_VERSION,
+                "stage": "Graph step",
+                "stage_status": STAGE_STATUS_FAILED,
+                "workflow_run_id": workflow_run_id,
+                "node_id": node_run.node_id,
+                "node_type": node_run.node_type,
+                "node_run_id": node_run.id,
+                "error_type": "TemporalActivityTimeout",
+                "reason": "Graph activity timed out before node completed",
+                "error": f"Graph activity timed out while node {node_run.node_id} was RUNNING",
+                "temporal_status": "TIMED_OUT",
+            },
+            idempotency_key=f"graph-timeout-node-failed:{workflow_run_id}:{node_run.node_id}",
+        )
 
 
 def _is_generic_workflow_node_failure_reason(reason: str) -> bool:
@@ -3870,6 +4019,7 @@ async def mark_task_failed(task_id: str, reason: str) -> None:
         _require_task(repository, task_id)
         workflow_run = repository.get_latest_workflow_run_for_task(task_id)
         workflow_run_id = workflow_run.id if workflow_run else None
+        _fail_running_nodes_for_temporal_timeout(repository, task_id, workflow_run_id, reason)
         effective_reason = _effective_task_failure_reason(
             repository,
             task_id,

@@ -15881,6 +15881,54 @@ class TaskRepository:
             completed_at=current_timestamp(),
         )
 
+    def fail_running_workflow_node_runs(
+        self,
+        workflow_run_id: str,
+        *,
+        error: dict[str, Any] | None = None,
+    ) -> list[WorkflowNodeRunRecord]:
+        now = current_timestamp()
+        with open_connection(self.sqlite_path) as connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM workflow_node_runs
+                WHERE workflow_run_id = ? AND status = ?
+                ORDER BY created_at ASC, attempt ASC, rowid ASC
+                """,
+                (workflow_run_id, NODE_RUN_RUNNING),
+            ).fetchall()
+            if not rows:
+                return []
+            node_run_ids = [row["id"] for row in rows]
+            placeholders = ", ".join("?" for _ in node_run_ids)
+            connection.execute(
+                f"""
+                UPDATE workflow_node_runs
+                SET status = ?,
+                    error_json = COALESCE(error_json, ?),
+                    completed_at = COALESCE(completed_at, ?),
+                    updated_at = ?
+                WHERE id IN ({placeholders}) AND status = ?
+                """,
+                (
+                    NODE_RUN_FAILED,
+                    _json_dumps(error),
+                    now,
+                    now,
+                    *node_run_ids,
+                    NODE_RUN_RUNNING,
+                ),
+            )
+            updated_rows = connection.execute(
+                f"""
+                SELECT * FROM workflow_node_runs
+                WHERE id IN ({placeholders})
+                ORDER BY created_at ASC, attempt ASC, rowid ASC
+                """,
+                tuple(node_run_ids),
+            ).fetchall()
+        return [_workflow_node_run_from_row(row) for row in updated_rows]
+
     def append_event(
         self,
         task_id: str,

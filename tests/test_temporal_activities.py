@@ -167,6 +167,76 @@ async def test_plan_task_execution_uses_runtime_limit(sqlite_path, monkeypatch):
     assert result["task_graph_activity_timeout_seconds"] == 1800
 
 
+async def test_plan_task_execution_extends_graph_timeout_for_declared_node_timeout(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Code task",
+        "Implement change",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "implementation",
+                "step_name": "Implement",
+                "workflow_id": "development_implementation",
+                "workflow_version": "1",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_runtime_limits",
+        lambda: SimpleNamespace(
+            task_graph_activity_timeout_seconds=620,
+            code_task_isolation=SimpleNamespace(locks=SimpleNamespace()),
+        ),
+    )
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["mode"] == "pipeline"
+    assert result["declared_node_timeout_budget_seconds"] == 2100
+    assert result["max_declared_node_timeout_seconds"] == 600
+    assert result["task_graph_activity_timeout_seconds"] == 2190
+    assert result["task_graph_activity_timeout_source"] == "node_timeout_margin"
+
+
+async def test_plan_task_execution_keeps_larger_runtime_graph_timeout(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    repository.ensure_builtin_workflow_definitions()
+    task = repository.create_task(
+        "Code task",
+        "Implement change",
+        pipeline_steps=[
+            {
+                "step_order": 1,
+                "step_key": "implementation",
+                "step_name": "Implement",
+                "workflow_id": "development_implementation",
+                "workflow_version": "1",
+            },
+        ],
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "resolve_runtime_limits",
+        lambda: SimpleNamespace(
+            task_graph_activity_timeout_seconds=2400,
+            code_task_isolation=SimpleNamespace(locks=SimpleNamespace()),
+        ),
+    )
+
+    result = await activities.plan_task_execution(task.id)
+
+    assert result["task_graph_activity_timeout_seconds"] == 2400
+    assert result["task_graph_activity_timeout_source"] == "runtime_limit"
+
+
 async def test_plan_task_execution_marks_code_modification_pipeline(sqlite_path, monkeypatch):
     repository = TaskRepository(sqlite_path)
     repository.ensure_builtin_workflow_definitions()
@@ -2756,6 +2826,66 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "command": "python -m pytest",
         "summary": None,
     }
+
+
+async def test_mark_task_failed_marks_running_node_failed_for_activity_timeout(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Timeout", "Agent timed out")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement_in_worktree",
+        node_type="builtin:agent_implement_in_worktree",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task timed out")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.task.status == TASK_STATUS_FAILED
+    assert detail.workflow_runs[0].status == WORKFLOW_RUN_FAILED
+    assert detail.workflow_node_runs[0].status == "FAILED"
+    assert detail.workflow_node_runs[0].error["error_type"] == "TemporalActivityTimeout"
+    graph_failed = [event for event in detail.events if event.type == "GRAPH_STEP_FAILED"]
+    assert len(graph_failed) == 1
+    assert graph_failed[0].payload["node_id"] == "implement_in_worktree"
+    task_failed = [event for event in detail.events if event.type == "TASK_FAILED"][-1]
+    assert task_failed.payload["reason"] == (
+        "Graph step failed: TemporalActivityTimeout: "
+        "Graph activity timed out while node implement_in_worktree was RUNNING"
+    )
+
+
+async def test_mark_task_failed_timeout_event_is_idempotent(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Timeout", "Agent timed out")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement_in_worktree",
+        node_type="builtin:agent_implement_in_worktree",
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task timed out")
+    await activities.mark_task_failed(task.id, "Activity task timed out")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    graph_failed = [event for event in detail.events if event.type == "GRAPH_STEP_FAILED"]
+    assert len(graph_failed) == 1
+    with open_connection(sqlite_path) as connection:
+        row = connection.execute(
+            "SELECT idempotency_key FROM task_events WHERE id = ?",
+            (graph_failed[0].id,),
+        ).fetchone()
+    assert row["idempotency_key"] == (
+        f"graph-timeout-node-failed:{workflow_run.id}:implement_in_worktree"
+    )
 
 
 async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypatch):

@@ -3389,6 +3389,74 @@ def test_task_detail_includes_workflow_node_runs(sqlite_path):
     assert detail.workflow_node_runs[1].error == failed.error
 
 
+def test_fail_running_workflow_node_runs_marks_only_running_nodes(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Node timeout", "Timeout running nodes")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement",
+        node_type="builtin:agent_implement_in_worktree",
+    )
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="verify",
+        node_type="builtin:run_verify",
+    )
+    repository.complete_workflow_node_run(
+        workflow_run.id,
+        "verify",
+        output={"summary": "ok"},
+    )
+
+    updated = repository.fail_running_workflow_node_runs(
+        workflow_run.id,
+        error={"error_type": "TemporalActivityTimeout", "error": "timed out"},
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert [(row.node_id, row.status) for row in updated] == [("implement", "FAILED")]
+    node_runs = {row.node_id: row for row in detail.workflow_node_runs}
+    assert node_runs["implement"].status == "FAILED"
+    assert node_runs["implement"].error == {
+        "error_type": "TemporalActivityTimeout",
+        "error": "timed out",
+    }
+    assert node_runs["verify"].status == NODE_RUN_SUCCEEDED
+    assert node_runs["verify"].output == {"summary": "ok"}
+
+
+def test_fail_running_workflow_node_runs_is_idempotent(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Node timeout", "Timeout running nodes")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement",
+        node_type="builtin:agent_implement_in_worktree",
+    )
+
+    first = repository.fail_running_workflow_node_runs(
+        workflow_run.id,
+        error={"error_type": "TemporalActivityTimeout", "error": "timed out"},
+    )
+    second = repository.fail_running_workflow_node_runs(
+        workflow_run.id,
+        error={"error_type": "Other", "error": "different"},
+    )
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert [row.node_id for row in first] == ["implement"]
+    assert second == []
+    assert detail.workflow_node_runs[0].error == {
+        "error_type": "TemporalActivityTimeout",
+        "error": "timed out",
+    }
+
+
 def test_init_db_backfills_legacy_tasks_to_default_project(tmp_path):
     path = tmp_path / "legacy.db"
     with open_connection(str(path)) as connection:

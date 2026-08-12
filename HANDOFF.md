@@ -18,8 +18,9 @@ Additional fixes applied in this continuation:
 
 ## Current local service restart (2026-08-12)
 
-- Restarted local services with `restart-services.ps1`, preserving `D:\work\prj_task_manager\task_manager.db` via `SQLITE_PATH`.
-- Running PIDs after restart: Temporal dev server `28204`, Temporal worker `20256`, FastAPI/Uvicorn API `28048`.
+- Restarted local services again with `restart-services.ps1`, preserving `D:\work\prj_task_manager\task_manager.db` via `SQLITE_PATH`.
+- Restart script service wrapper PIDs: Temporal dev server `22912`, Temporal worker `34200`, FastAPI/Uvicorn API `44780`.
+- Listening child processes after verification: Temporal `44296` on ports `7233`/`8233`, API Python `48016` on port `8000`.
 - Verified `GET /health` and `GET /ready`: health `ok`, readiness `ready`, SQLite/Temporal/worker all `ok`.
 - Service URLs: API `http://127.0.0.1:8000`, UI `http://127.0.0.1:8000/ui#/overview`, Temporal UI `http://localhost:8233`.
 - Logs: `.claude/run-logs/service-restart/`.
@@ -77,6 +78,22 @@ Additional fixes applied in this continuation:
 - A full-suite `python -m pytest -x -q` run reached `214 passed, 1 skipped` before exposing Windows scheduling flakiness in a 0.2-second partial-output fixture assertion. The fixture allowance was raised to 1.0 second without changing production deadlines, then its affected process suites passed five consecutive runs. A subsequent full-suite background attempt encountered another early failure before it was stopped; the complete changed-area suite above is green, but a clean full-suite completion is still outstanding.
 - UI stream refresh now queues one trailing detail refresh when SSE events overlap an in-flight fetch and listens for `WORKFLOW_START_REQUESTED` / `WORKFLOW_START_FAILED`, preventing terminal/current-run snapshots from being permanently skipped.
 
+## Latest graph-timeout correction (2026-08-12)
+
+- Investigated the follow-up failure `VERIFY failed: AgentBackendTimeoutError: Agent CLI timed out after 600 seconds`.
+- The failing latest local workflow run was `7d41d163-8b8d-48e4-9808-737b0780c158` for task `f3a7fd2c-b5f2-4c46-8328-00495d9e0d2f`.
+- `verify_in_worktree` (`builtin:run_verify`) had already completed quickly with a skipped/accepted `VERIFY_RESULT`; the timeout was actually in the following `review` node (`builtin:agent_review`) at stage `VERIFY`.
+- Root cause: the graph activity timeout budget fix only used the maximum declared node timeout (`600 + 90 = 690`), but this serial workflow has multiple timeout-declaring nodes (`create_worktree` 300, `implement_in_worktree` 600, `verify_in_worktree` 600, default-backed `review` 600). The latest run reached review after ~3 minutes, then the outer 720s graph timeout fired before the review backend's 600s timeout could finish and persist the specific failure.
+- Updated `plan_task_execution` to compute `declared_node_timeout_budget_seconds` as the sum of each serial node's effective declared timeout, while preserving `max_declared_node_timeout_seconds` as a diagnostic maximum. For `development_implementation`, this produces a 2100s declared node timeout budget and a 2190s graph timeout with the 90s overhead, capped by `MAX_RUNTIME_LIMIT_SECONDS`.
+- Existing fallback still marks RUNNING nodes failed on outer Temporal activity timeout if it somehow happens anyway.
+
+## Latest verification (2026-08-12 graph-timeout correction)
+
+- `python -m pytest tests/test_temporal_activities.py -q` — `89 passed`.
+- `python -m pytest tests/test_repository.py tests/test_worker_runtime.py tests/test_workflow_yaml.py -q` — `234 passed`.
+- `python -m ruff check app/temporal_app/activities.py app/db/repository.py tests/test_temporal_activities.py tests/test_repository.py` — passed.
+- `python -m compileall app/temporal_app/activities.py app/db/repository.py tests/test_temporal_activities.py tests/test_repository.py` — passed.
+
 ## Known failures / skipped checks
 
 - `python -m ruff check app tests requirement_planning scripts` still fails on pre-existing/unrelated import-order issues in:
@@ -91,7 +108,7 @@ Additional fixes applied in this continuation:
 
 ## Remaining risks / follow-ups
 
-- Diagnose the healthy-stack smoke task stuck in `builtin:verify`; the correction did not change the 600-second backend or 720-second graph limits.
+- Re-run the affected live task or an HTTP-driven materialized WorkItem path to confirm the longer graph timeout lets the review backend surface its own result/timeout instead of being masked by Temporal StartToClose.
 - The semantic patch failure remains real: `Patch creates existing file: frontend/tsconfig.json`. Do not silently reinterpret create-file patches as updates; any repair retry must fit within the graph activity budget.
 - Passing the exact local workflow-run ID from Temporal into `mark_task_failed()` would be more robust than latest-run discovery, but requires deliberate workflow-history/versioning design and remains deferred.
 - Sort intended commit contents carefully: the working tree still includes untracked DB WAL/SHM files, screenshots, raw stdout/stderr, `build/`, Caliber files, `.claude/worktrees/`, and new DOCS notes.
