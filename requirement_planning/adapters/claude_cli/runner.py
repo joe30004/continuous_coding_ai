@@ -1,4 +1,3 @@
-import os
 import re
 import shutil
 import threading
@@ -14,6 +13,7 @@ from process_runtime import (
     SubprocessExecutionTimeoutError,
     SubprocessStoppedError,
     SubprocessTimeoutPolicy,
+    resolve_claude_command,
     run_owned_subprocess,
 )
 from requirement_planning.agents import (
@@ -75,41 +75,6 @@ def _candidate_commands(command: tuple[str, ...]) -> list[tuple[str, ...]]:
     # Do not silently invoke the Windows batch shim. It can leave cmd.exe
     # waiting for confirmation after a timeout and hide the real CLI stderr.
     return [command]
-
-
-def _resolve_claude_command(command: tuple[str, ...]) -> tuple[str, ...]:
-    """Bypass the Windows batch shim and invoke the installed CLI entry directly."""
-    if os.name != "nt" or not command or Path(command[0]).name.lower() != "claude":
-        return command
-    entrypoint = os.environ.get("CLAUDE_CLI_ENTRYPOINT")
-    node = os.environ.get("CLAUDE_CLI_NODE") or shutil.which("node.exe") or shutil.which("node")
-    wrapper = shutil.which("claude.cmd")
-    install_roots = [Path(wrapper).parent] if wrapper else []
-    appdata = os.environ.get("APPDATA")
-    if appdata:
-        install_roots.append(Path(appdata) / "npm")
-    install_roots.extend(
-        [
-            Path.home() / ".npm-global" / "lib",
-            Path.home() / "AppData" / "Roaming" / "npm",
-        ]
-    )
-    if not entrypoint:
-        native_candidates = [
-            root / "node_modules" / "@anthropic-ai" / "claude-code" / "bin" / "claude.exe"
-            for root in install_roots
-        ]
-        native = next((path for path in native_candidates if path.is_file()), None)
-        if native is not None:
-            return (str(native), *command[1:])
-        script_candidates = [
-            root / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
-            for root in install_roots
-        ]
-        entrypoint = next((str(path) for path in script_candidates if path.is_file()), None)
-    if node and entrypoint and Path(entrypoint).is_file():
-        return (node, entrypoint, *command[1:])
-    return command
 
 
 def _bounded_summary(value: str) -> str | None:
@@ -189,7 +154,7 @@ def run_claude_cli(
     last_error: OSError | None = None
 
     for candidate_index, configured_candidate in enumerate(_candidate_commands(command), start=1):
-        candidate = _resolve_claude_command(configured_candidate)
+        candidate = resolve_claude_command(configured_candidate).command
         whole_job_remaining = None
         effective_timeout = policy.execution_timeout_seconds
         if budget is not None:

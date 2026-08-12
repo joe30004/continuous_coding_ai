@@ -11,6 +11,10 @@ class AgentBackendTimeoutError(AgentBackendError):
     """Raised when an agent backend exceeds its configured timeout."""
 
 
+class AgentBackendCleanupTimeoutError(AgentBackendTimeoutError):
+    """Raised when bounded agent process-tree cleanup does not complete."""
+
+
 class AgentBackendEmptyOutputError(AgentBackendError):
     """Raised when an agent backend returns no text output."""
 

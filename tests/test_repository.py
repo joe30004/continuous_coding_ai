@@ -4567,6 +4567,30 @@ def test_repository_creates_task_with_selected_workflow_definition(sqlite_path):
     assert task.workflow_run_id is None
 
 
+def test_repository_latest_workflow_run_uses_insertion_order_for_timestamp_ties(sqlite_path):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Run twice")
+    first = repository.create_workflow_run(task_id=task.id)
+    second = repository.create_workflow_run(task_id=task.id)
+
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE workflow_runs SET created_at = ? WHERE id IN (?, ?)",
+            ("2026-08-12T10:00:00+08:00", first.id, second.id),
+        )
+
+    latest = repository.get_latest_workflow_run_for_task(task.id)
+    assert latest is not None
+    assert latest.id == second.id
+    assert [run.id for run in repository.list_workflow_runs_for_task(task.id)] == [
+        first.id,
+        second.id,
+    ]
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert [run.id for run in detail.workflow_runs] == [first.id, second.id]
+
+
 def test_repository_records_workflow_run_and_node_run_lifecycle(sqlite_path):
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Run workflow")

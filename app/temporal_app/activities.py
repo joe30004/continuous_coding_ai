@@ -937,12 +937,13 @@ class GraphProgressRecorder:
             "sequence": event.sequence,
             "artifact_type": event.artifact_type,
         }
+        if self.workflow_run_id is not None:
+            payload["workflow_run_id"] = self.workflow_run_id
         if event.node_id:
             payload.update(
                 {
                     "node_id": event.node_id,
                     "node_type": event.node_type,
-                    "workflow_run_id": self.workflow_run_id,
                     "node_run_id": node_run_id,
                 }
             )
@@ -1026,12 +1027,13 @@ class GraphProgressRecorder:
             "artifact_type": artifact.type,
             "artifact_name": artifact.name,
         }
+        if self.workflow_run_id is not None:
+            completed_payload["workflow_run_id"] = self.workflow_run_id
         if isinstance(node_id, str):
             completed_payload.update(
                 {
                     "node_id": node_id,
                     "node_type": payload.get("node_type"),
-                    "workflow_run_id": self.workflow_run_id,
                     "node_run_id": node_run_id,
                 }
             )
@@ -1086,10 +1088,10 @@ class GraphProgressRecorder:
                 "command": payload.get("command"),
                 "summary": payload.get("summary"),
             }
+            if self.workflow_run_id is not None:
+                verify_payload["workflow_run_id"] = self.workflow_run_id
             if isinstance(node_id, str):
-                verify_payload.update(
-                    {"workflow_run_id": self.workflow_run_id, "node_run_id": node_run_id}
-                )
+                verify_payload["node_run_id"] = node_run_id
             status_label = "completed" if passed else "skipped" if accepted else "failed"
             self.repository.append_event(
                 self.task_id,
@@ -1233,12 +1235,13 @@ class GraphProgressRecorder:
             "error_type": type(exc).__name__,
             "error": str(exc),
         }
+        if self.workflow_run_id is not None:
+            failed_payload["workflow_run_id"] = self.workflow_run_id
         if event.node_id:
             failed_payload.update(
                 {
                     "node_id": event.node_id,
                     "node_type": event.node_type,
-                    "workflow_run_id": self.workflow_run_id,
                     "node_run_id": self.node_runs.get(event.node_id),
                 }
             )
@@ -3750,18 +3753,42 @@ def _is_generic_temporal_failure_reason(reason: str) -> bool:
     }
 
 
-def _specific_failure_reason_from_detail(detail) -> str | None:
+def _is_generic_workflow_node_failure_reason(reason: str) -> bool:
+    normalized = " ".join(reason.strip().lower().split())
+    return normalized == "workflow node returned failed status" or normalized.endswith(
+        ": workflow node returned failed status"
+    )
+
+
+def _specific_failure_reason_from_detail(
+    detail,
+    *,
+    workflow_run_id: str | None,
+) -> str | None:
+    allow_unscoped = len(detail.workflow_runs) <= 1
+
     for event in reversed(detail.events):
+        payload = event.payload or {}
+        event_workflow_run_id = payload.get("workflow_run_id")
+        if workflow_run_id is not None:
+            if event_workflow_run_id != workflow_run_id and not (
+                event_workflow_run_id is None and allow_unscoped
+            ):
+                continue
         reason = _graph_failure_reason_from_event(event)
-        if reason:
+        if reason and not _is_generic_workflow_node_failure_reason(reason):
             return reason
     for node_run in reversed(detail.workflow_node_runs):
+        if workflow_run_id is not None and node_run.workflow_run_id != workflow_run_id:
+            continue
         if node_run.status != NODE_RUN_FAILED:
             continue
         reason = _task_failure_reason_from_error(node_run.error)
         if reason:
             return reason
     for workflow_run in reversed(detail.workflow_runs):
+        if workflow_run_id is not None and workflow_run.id != workflow_run_id:
+            continue
         if workflow_run.status != WORKFLOW_RUN_FAILED:
             continue
         reason = _task_failure_reason_from_error(workflow_run.error)
@@ -3770,13 +3797,25 @@ def _specific_failure_reason_from_detail(detail) -> str | None:
     return None
 
 
-def _effective_task_failure_reason(repository: TaskRepository, task_id: str, reason: str) -> str:
+def _effective_task_failure_reason(
+    repository: TaskRepository,
+    task_id: str,
+    reason: str,
+    *,
+    workflow_run_id: str | None,
+) -> str:
     if not _is_generic_temporal_failure_reason(reason):
         return reason
     detail = repository.get_task_detail(task_id)
     if detail is None:
         return reason
-    return _specific_failure_reason_from_detail(detail) or reason
+    return (
+        _specific_failure_reason_from_detail(
+            detail,
+            workflow_run_id=workflow_run_id,
+        )
+        or reason
+    )
 
 
 @activity.defn
@@ -3829,18 +3868,32 @@ async def mark_task_failed(task_id: str, reason: str) -> None:
     try:
         repository = TaskRepository()
         _require_task(repository, task_id)
-        effective_reason = _effective_task_failure_reason(repository, task_id, reason)
-        repository.update_task_status(task_id, TASK_STATUS_FAILED)
         workflow_run = repository.get_latest_workflow_run_for_task(task_id)
+        workflow_run_id = workflow_run.id if workflow_run else None
+        effective_reason = _effective_task_failure_reason(
+            repository,
+            task_id,
+            reason,
+            workflow_run_id=workflow_run_id,
+        )
+        repository.update_task_status(task_id, TASK_STATUS_FAILED)
         if workflow_run and workflow_run.status != WORKFLOW_RUN_FAILED:
             repository.fail_workflow_run(workflow_run.id, {"reason": effective_reason})
         repository.fail_backlog_item_for_task(
             task_id,
             reason=effective_reason,
             error={"reason": effective_reason},
-            workflow_run_id=workflow_run.id if workflow_run else None,
+            workflow_run_id=workflow_run_id,
         )
-        repository.append_event(task_id, "TASK_FAILED", "Task workflow failed", {"reason": effective_reason})
+        failure_payload = {"reason": effective_reason}
+        if workflow_run_id is not None:
+            failure_payload["workflow_run_id"] = workflow_run_id
+        repository.append_event(
+            task_id,
+            "TASK_FAILED",
+            "Task workflow failed",
+            failure_payload,
+        )
         await _enqueue_materialized_plan_continuations_for_task(
             repository,
             task_id,

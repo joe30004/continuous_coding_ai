@@ -112,11 +112,11 @@ def test_timeout_is_bounded_cleans_tree_and_preserves_partial_output(tmp_path):
             "PROMPT",
             tmp_path,
             10,
-            timeout_policy=_short_policy(),
+            timeout_policy=_short_policy(execution=1.0),
         )
     elapsed = time.monotonic() - started
 
-    assert elapsed <= 1.8
+    assert elapsed <= 2.8
     assert isinstance(error_info.value, PlanningAgentTimeoutError)
     evidence = error_info.value.attempt_evidence[0]
     assert evidence.outcome == "timed_out"
@@ -190,10 +190,10 @@ def test_timeout_kills_descendant_holding_inherited_pipes(tmp_path):
             "PROMPT",
             tmp_path,
             10,
-            timeout_policy=_short_policy(),
+            timeout_policy=_short_policy(execution=1.0),
         )
 
-    assert time.monotonic() - started <= 1.8
+    assert time.monotonic() - started <= 2.8
     evidence = error_info.value.attempt_evidence[0]
     assert "wrapper_pid=" in (evidence.stdout_summary or "")
     assert evidence.pipe_drain_finished_at is not None

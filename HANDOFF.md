@@ -16,6 +16,25 @@ Additional fixes applied in this continuation:
 - Worktree snapshotting records symlink targets without following/reading symlink destinations, avoiding accidental reads outside the repo during direct-mutation checks.
 - Added regression tests for static read maximum enforcement and agent fallback write bounding.
 
+## Current local service restart (2026-08-12)
+
+- Restarted local services with `restart-services.ps1`, preserving `D:\work\prj_task_manager\task_manager.db` via `SQLITE_PATH`.
+- Running PIDs after restart: Temporal dev server `28204`, Temporal worker `20256`, FastAPI/Uvicorn API `28048`.
+- Verified `GET /health` and `GET /ready`: health `ok`, readiness `ready`, SQLite/Temporal/worker all `ok`.
+- Service URLs: API `http://127.0.0.1:8000`, UI `http://127.0.0.1:8000/ui#/overview`, Temporal UI `http://localhost:8233`.
+- Logs: `.claude/run-logs/service-restart/`.
+
+## Timeout/failure correction (2026-08-12)
+
+- Confirmed the displayed `AgentBackendTimeoutError` was historical evidence from the August 10 run, not the latest failure. The current August 12 run failed with `ValueError: Patch creates existing file: frontend/tsconfig.json`.
+- Scoped backend and UI failure selection to the latest local workflow run while retaining older events as audit history. Legacy unscoped records are accepted only when a task has at most one workflow run.
+- Made latest-run selection deterministic with SQLite `rowid` as the insertion-order tie-break for whole-second timestamp ties; task-detail workflow runs are returned in global creation order for frontend current-run selection.
+- Added `workflow_run_id` to graph lifecycle and task-failure events where known, and skip generic `Workflow node returned FAILED status` wrappers when a specific current-run node error exists.
+- Promoted safe Windows Claude resolution into `process_runtime`: prefer native `claude.exe`, otherwise invoke `cli.js` through Node, honor explicit entrypoint/node overrides and explicit wrapper install roots, and never intentionally launch `claude.cmd` in production.
+- Production local CLI execution continues through owned-process cleanup with the existing 600-second execution timeout. Cleanup timeout is now a distinct `AgentBackendCleanupTimeoutError` subclass, and content-free lifecycle diagnostics include process IDs, timeout/cleanup phases, exit code, byte counts, and cleanup status.
+- Removed raw failure stream content from local-backend structured diagnostics. Prompt/system prompt, stdout/stderr, credentials, and environment values are not included in lifecycle logs.
+- No startup/output-inactivity deadline and no timeout increase were added: a successful prior run took about 581 seconds, so silence is not reliable evidence of a hung agent.
+
 ## Relevant changed areas
 
 - Runtime scope and locks: `app/workflows/isolation.py`, `app/temporal_app/activities.py`
@@ -44,6 +63,20 @@ Additional fixes applied in this continuation:
 - `git diff --check`
   - Passed, with only LF-to-CRLF warnings from Git.
 
+## Timeout/failure correction verification
+
+- Focused failure/UI/repository/agent regression run: `418 passed, 1 skipped`.
+- Final changed-area regression run after all launcher/UI edits: `442 passed, 1 skipped`.
+- Focused launcher/process-runtime regressions after hardening: `24 passed`; the short Windows timeout tests also passed five consecutive stress runs (`14 passed` per run) after increasing only their fixture startup allowance.
+- Focused Ruff over changed Python files: passed.
+- `node --check app/static/ui/app.js`: passed.
+- `python -m compileall -q app tests requirement_planning process_runtime`: passed.
+- `git diff --check`: passed with only existing LF-to-CRLF warnings.
+- Live `/ui` loaded at `http://127.0.0.1:8000/ui#/overview`; `/health`, `/ready`, and task-list API requests returned 200, with no browser console errors.
+- `python scripts/smoke_check.py --expect worker` confirmed healthy readiness and created/started a Temporal task, but timed out while the task remained `RUNNING` in `builtin:verify`; the task and latest node were still readable through the API. This is a runtime-path failure requiring follow-up, not a readiness failure.
+- A full-suite `python -m pytest -x -q` run reached `214 passed, 1 skipped` before exposing Windows scheduling flakiness in a 0.2-second partial-output fixture assertion. The fixture allowance was raised to 1.0 second without changing production deadlines, then its affected process suites passed five consecutive runs. A subsequent full-suite background attempt encountered another early failure before it was stopped; the complete changed-area suite above is green, but a clean full-suite completion is still outstanding.
+- UI stream refresh now queues one trailing detail refresh when SSE events overlap an in-flight fetch and listens for `WORKFLOW_START_REQUESTED` / `WORKFLOW_START_FAILED`, preventing terminal/current-run snapshots from being permanently skipped.
+
 ## Known failures / skipped checks
 
 - `python -m ruff check app tests requirement_planning scripts` still fails on pre-existing/unrelated import-order issues in:
@@ -52,12 +85,15 @@ Additional fixes applied in this continuation:
   - `tests/test_patch_queue_service.py`
   - `tests/test_recovery_protocol.py`
 - `python scripts/smoke_check.py --expect degraded` fails because the local stack is healthy (`/ready` returned 200 with SQLite, Temporal, and worker OK), not degraded. This is an environment mismatch rather than a failed readiness check.
-- Full `python -m pytest -q` was not rerun in this continuation. Earlier handoff history reported one unrelated full-suite failure in `tests/test_work_item_observability.py::test_work_item_observability_maps_plan_steps_to_tasks_and_structure`.
-- Live browser/UI verification was not rerun in this continuation.
+- Full Ruff still reports the same four pre-existing/unrelated import-order failures listed above; focused Ruff for this correction passes.
+- Persistence after a successful live smoke refresh was not verified because the newly created smoke task remained stuck in `builtin:verify` until the smoke timeout.
+- For multi-run tasks, legacy events without `workflow_run_id` are intentionally excluded because they cannot be safely attributed to the current attempt. Their audit history remains available, but exact current-run presentation requires scoped events produced by the updated recorder.
 
 ## Remaining risks / follow-ups
 
-- Decide whether the `runtime_limits.yaml` WorkItem planning timeout increase belongs in the same commit as execution-scope/integration gating.
+- Diagnose the healthy-stack smoke task stuck in `builtin:verify`; the correction did not change the 600-second backend or 720-second graph limits.
+- The semantic patch failure remains real: `Patch creates existing file: frontend/tsconfig.json`. Do not silently reinterpret create-file patches as updates; any repair retry must fit within the graph activity budget.
+- Passing the exact local workflow-run ID from Temporal into `mark_task_failed()` would be more robust than latest-run discovery, but requires deliberate workflow-history/versioning design and remains deferred.
 - Sort intended commit contents carefully: the working tree still includes untracked DB WAL/SHM files, screenshots, raw stdout/stderr, `build/`, Caliber files, `.claude/worktrees/`, and new DOCS notes.
 - The automatic conflict/verification repair-agent loop is still not complete; see `DOCS/quizzical-frolicking-turtle.md` / `DOCS/workitem-automated-repair-followups.md`.
 - If preparing a commit, run or consciously waive full pytest and live UI/Temporal smoke according to available time and environment.

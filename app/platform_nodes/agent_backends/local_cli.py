@@ -3,9 +3,11 @@ import subprocess as _subprocess
 import time
 from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
-from app.observability.logging import bounded_text_tail, get_logger, log_event
+from app.observability.logging import get_logger, log_event
 from app.platform_nodes.agent_backends.base import (
+    AgentBackendCleanupTimeoutError,
     AgentBackendEmptyOutputError,
     AgentBackendError,
     AgentBackendTimeoutError,
@@ -17,6 +19,7 @@ from process_runtime import (
     SubprocessCleanupTimeoutError,
     SubprocessExecutionTimeoutError,
     SubprocessTimeoutPolicy,
+    resolve_claude_command,
     run_owned_subprocess,
 )
 
@@ -52,7 +55,7 @@ def _combine_system_and_user_prompt(system_prompt: str, prompt: str) -> str:
 
 
 def _is_claude_command(command: list[str]) -> bool:
-    return bool(command) and Path(command[0]).name in {"claude", "claude.cmd"}
+    return bool(command) and Path(command[0]).name.lower() in {"claude", "claude.cmd"}
 
 
 def _has_system_prompt_flag(command: list[str]) -> bool:
@@ -117,8 +120,6 @@ def _output_text(stdout: str) -> str:
 
 
 def _candidate_commands(command: list[str]) -> list[list[str]]:
-    if command and command[0] == "claude":
-        return [command, ["claude.cmd", *command[1:]]]
     return [command]
 
 
@@ -128,6 +129,7 @@ def _run_with_executable_fallback(
     input: str | None,
     cwd: str,
     timeout: int,
+    lifecycle_sink=None,
     **legacy_kwargs,
 ):
     if subprocess.run is not _STDLIB_SUBPROCESS_RUN:
@@ -149,18 +151,37 @@ def _run_with_executable_fallback(
     last_error = None
     policy = SubprocessTimeoutPolicy(execution_timeout_seconds=float(timeout))
     for candidate in _candidate_commands(command):
+        resolution = resolve_claude_command(tuple(candidate))
         try:
             return run_owned_subprocess(
-                tuple(candidate),
+                resolution.command,
                 cwd=Path(cwd),
                 stdin_text=input,
                 timeout_policy=policy,
+                lifecycle_sink=lifecycle_sink,
             )
         except FileNotFoundError as exc:
             last_error = exc
     if last_error is not None:
         raise last_error
     raise FileNotFoundError(command[0] if command else "")
+
+
+def _runtime_diagnostics(result) -> dict:
+    if result is None:
+        return {}
+    identifiers = result.identifiers
+    return {
+        "pid": identifiers.pid,
+        "process_group_id": identifiers.process_group_id,
+        "job_id": identifiers.job_id,
+        "exit_code": result.returncode,
+        "stdout_bytes": len(result.stdout.encode("utf-8")),
+        "stderr_bytes": len(result.stderr.encode("utf-8")),
+        "timeout_phase": result.timeout_phase,
+        "termination_status": result.termination_status,
+        "cleanup_complete": result.cleanup_complete,
+    }
 
 
 class LocalCliBackend:
@@ -187,13 +208,30 @@ class LocalCliBackend:
             system_prompt=self.system_prompt,
         )
         started_at = time.monotonic()
+        call_id = str(uuid4())
+        resolution = resolve_claude_command(tuple(invocation.command))
+
+        def lifecycle(name: str, details: dict | None) -> None:
+            log_event(
+                logger,
+                f"agent.local_cli.process.{name}",
+                level="warning" if name in {"timeout_fired", "pipe_drain_timed_out"} else "debug",
+                call_id=call_id,
+                **(details or {}),
+            )
+
         log_event(
             logger,
             "agent.local_cli.started",
+            call_id=call_id,
             command=self.command,
             cwd=str(repo_root),
             timeout_seconds=self.timeout_seconds,
             stdin_provided=invocation.stdin is not None,
+            requested_executable=resolution.requested_executable,
+            resolved_executable=resolution.resolved_executable,
+            resolution_mode=resolution.mode,
+            resolution_changed_command=resolution.command != tuple(invocation.command),
         )
         try:
             completed = _run_with_executable_fallback(
@@ -207,20 +245,54 @@ class LocalCliBackend:
                 timeout=self.timeout_seconds,
                 shell=False,
                 check=False,
+                lifecycle_sink=lifecycle,
             )
-        except (
-            SubprocessExecutionTimeoutError,
-            SubprocessCleanupTimeoutError,
-            subprocess.TimeoutExpired,
-        ) as exc:
+        except SubprocessCleanupTimeoutError as exc:
+            diagnostics = _runtime_diagnostics(exc.result)
             log_event(
                 logger,
-                "agent.local_cli.timeout",
+                "agent.local_cli.cleanup_timeout",
                 level="warning",
+                call_id=call_id,
                 command=self.command,
                 cwd=str(repo_root),
                 timeout_seconds=self.timeout_seconds,
                 duration_ms=_duration_ms(started_at),
+                **diagnostics,
+            )
+            raise AgentBackendCleanupTimeoutError(
+                "Agent CLI process-tree cleanup exceeded its bounded grace periods "
+                f"during {exc.result.timeout_phase or 'cleanup'}"
+            ) from exc
+        except SubprocessExecutionTimeoutError as exc:
+            diagnostics = _runtime_diagnostics(exc.result)
+            log_event(
+                logger,
+                "agent.local_cli.timeout",
+                level="warning",
+                call_id=call_id,
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=_duration_ms(started_at),
+                **diagnostics,
+            )
+            raise AgentBackendTimeoutError(
+                f"Agent CLI timed out after {self.timeout_seconds} seconds "
+                f"(cleanup_complete={exc.result.cleanup_complete}, "
+                f"termination_status={exc.result.termination_status})"
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            log_event(
+                logger,
+                "agent.local_cli.timeout",
+                level="warning",
+                call_id=call_id,
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=_duration_ms(started_at),
+                timeout_phase="execution",
             )
             raise AgentBackendTimeoutError(
                 f"Agent CLI timed out after {self.timeout_seconds} seconds"
@@ -265,8 +337,8 @@ class LocalCliBackend:
         )
 
         if completed.returncode != 0:
-            error_text = stderr.strip() or stdout.strip()
-            message = _limit_message(error_text) or f"exit {completed.returncode}"
+            failure_source = "stderr" if stderr.strip() else "stdout" if stdout.strip() else "none"
+            message = f"exit {completed.returncode}"
             log_event(
                 logger,
                 "agent.local_cli.failed",
@@ -277,7 +349,7 @@ class LocalCliBackend:
                 exit_code=completed.returncode,
                 stdout_bytes=usage.stdout_bytes,
                 stderr_bytes=usage.stderr_bytes,
-                failure_tail=bounded_text_tail(error_text, max_chars=_MAX_ERROR_CHARS),
+                failure_source=failure_source,
                 duration_ms=round(latency_seconds * 1000, 3),
             )
             raise AgentBackendError("Agent CLI failed: " + message)

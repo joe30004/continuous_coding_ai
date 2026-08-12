@@ -247,7 +247,7 @@ def test_agent_usage_metadata_includes_token_and_cli_fields():
     }
 
 
-def test_local_cli_logs_sanitized_command_and_bounded_failure_tail(tmp_path, monkeypatch):
+def test_local_cli_logs_sanitized_command_and_content_free_failure(tmp_path, monkeypatch):
     events = []
     stderr = "secret-line-" + ("x" * 5000)
 
@@ -270,8 +270,9 @@ def test_local_cli_logs_sanitized_command_and_bounded_failure_tail(tmp_path, mon
     failed = next(fields for event, fields in events if event == "agent.local_cli.failed")
     assert started["command"] == ["agent-cli", "--prompt", "{prompt}"]
     assert "PROMPT" not in repr(events)
-    assert failed["failure_tail"].startswith("... [truncated]")
-    assert len(failed["failure_tail"]) < len(stderr)
+    assert failed["failure_source"] == "stderr"
+    assert "secret-line" not in repr(events)
+    assert "failure_tail" not in failed
 
 
 def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
@@ -1902,14 +1903,12 @@ def test_local_cli_backend_uses_neutral_labels_for_non_claude_fallback(
     assert "User prompt:" not in captured["argv"][-1]
 
 
-def test_local_cli_backend_tries_claude_cmd_when_claude_is_missing(tmp_path, monkeypatch):
+def test_local_cli_backend_does_not_fallback_to_claude_cmd(tmp_path, monkeypatch):
     attempts = []
 
     def fake_run(argv, **kwargs):
         attempts.append(argv)
-        if argv[0] == "claude":
-            raise FileNotFoundError("claude")
-        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+        raise FileNotFoundError("claude")
 
     monkeypatch.setattr(local_cli.subprocess, "run", fake_run)
     backend = local_cli.LocalCliBackend(
@@ -1918,10 +1917,10 @@ def test_local_cli_backend_tries_claude_cmd_when_claude_is_missing(tmp_path, mon
         system_prompt="system",
     )
 
-    result = backend.generate(prompt="prompt", repo_root=tmp_path)
+    with pytest.raises(base.AgentBackendError, match="Agent CLI failed to start"):
+        backend.generate(prompt="prompt", repo_root=tmp_path)
 
-    assert result.text == "ok"
-    assert [attempt[0:2] for attempt in attempts] == [["claude", "-p"], ["claude.cmd", "-p"]]
+    assert [attempt[0:2] for attempt in attempts] == [["claude", "-p"]]
 
 
 def test_local_cli_backend_does_not_fallback_for_other_commands(tmp_path, monkeypatch):
@@ -2022,7 +2021,7 @@ def test_local_cli_backend_raises_on_failures(tmp_path, monkeypatch):
         "run",
         lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, stdout="", stderr="boom"),
     )
-    with pytest.raises(base.AgentBackendError, match="boom"):
+    with pytest.raises(base.AgentBackendError, match="Agent CLI failed: exit 1"):
         backend.generate_patch(prompt="prompt", repo_root=tmp_path)
 
     monkeypatch.setattr(

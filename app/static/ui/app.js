@@ -116,6 +116,7 @@
       taskExecutionStartedAt: null,
       taskExecutionLastHeartbeatAt: null,
       taskExecutionRefreshPending: false,
+      taskExecutionRefreshQueued: false,
       batchStarting: false,
       batchDeleting: false,
       selectedDeliveryReport: null,
@@ -4813,6 +4814,7 @@
       state.taskExecutionStartedAt = null;
       state.taskExecutionLastHeartbeatAt = null;
       state.taskExecutionRefreshPending = false;
+      state.taskExecutionRefreshQueued = false;
     }
 
     function isTaskExecutionActive(status) {
@@ -7386,7 +7388,11 @@
 
     async function refreshSelectedTaskDetailFromStream() {
       const taskId = state.taskExecutionStreamTaskId;
-      if (!taskId || taskId !== state.selectedTaskId || state.taskExecutionRefreshPending) return;
+      if (!taskId || taskId !== state.selectedTaskId) return;
+      if (state.taskExecutionRefreshPending) {
+        state.taskExecutionRefreshQueued = true;
+        return;
+      }
       state.taskExecutionRefreshPending = true;
       try {
         const detail = await api(`/tasks/${encodeURIComponent(taskId)}?include_delivery_report_payload=false`);
@@ -7402,6 +7408,10 @@
         showMessage(`Task 实时详情刷新失败：${error.message}`, 'warn');
       } finally {
         state.taskExecutionRefreshPending = false;
+        if (state.taskExecutionRefreshQueued) {
+          state.taskExecutionRefreshQueued = false;
+          void refreshSelectedTaskDetailFromStream();
+        }
       }
     }
 
@@ -7444,6 +7454,8 @@
         'TASK_HUMAN_GATE_AUTO_APPROVED',
         'TASK_HUMAN_GATE_ALREADY_DECIDED',
         'TASK_RETRY_REQUESTED',
+        'WORKFLOW_START_REQUESTED',
+        'WORKFLOW_START_FAILED',
         'WORKFLOW_ALREADY_STARTED',
         'WORKFLOW_RUN_RETRY_REQUESTED',
         'GRAPH_STEP_STARTED',
@@ -8365,12 +8377,21 @@
       const taskStatus = String(detail.task?.status || '').toUpperCase();
       if (['SUCCEEDED', 'CANCELLED'].includes(taskStatus)) return '';
 
+      const workflowRuns = [...(detail.workflow_runs || [])];
+      const activeWorkflowRun = latestRunFrom(workflowRuns);
+      const activeWorkflowRunId = activeWorkflowRun?.id || null;
+      const allowUnscoped = workflowRuns.length <= 1;
+      const belongsToActiveRun = (value) => (
+        !activeWorkflowRunId || value === activeWorkflowRunId || (value == null && allowUnscoped)
+      );
+
       const events = [...(detail.events || [])].reverse();
       let taskFailureFallback = '';
       let genericTaskFailureFallback = '';
       let genericGraphFailureFallback = '';
       for (const event of events) {
         const payload = event.payload || {};
+        if (!belongsToActiveRun(payload.workflow_run_id)) continue;
         if (event.type === 'VERIFY_FAILED') {
           const reason = verificationFailureReason(event);
           if (reason) return reason;
@@ -8394,16 +8415,14 @@
       }
       const failedNodeRuns = [...(detail.workflow_node_runs || [])].reverse();
       for (const run of failedNodeRuns) {
-        if (run.status !== 'FAILED') continue;
+        if (!belongsToActiveRun(run.workflow_run_id) || run.status !== 'FAILED') continue;
         const reason = errorReason(run.error);
         if (reason && !isGenericWorkflowNodeFailureReason(reason)) {
           return `${run.node_id || 'Workflow node'} failed: ${reason}`;
         }
       }
-      const failedWorkflowRuns = [...(detail.workflow_runs || [])].reverse();
-      for (const run of failedWorkflowRuns) {
-        if (run.status !== 'FAILED') continue;
-        const reason = errorReason(run.error);
+      if (activeWorkflowRun?.status === 'FAILED') {
+        const reason = errorReason(activeWorkflowRun.error);
         if (reason && !isGenericTemporalFailureReason(reason)) return `Workflow failed: ${reason}`;
       }
       return taskFailureFallback || genericGraphFailureFallback || genericTaskFailureFallback;
@@ -9042,17 +9061,8 @@
       `;
     }
 
-    function compareRunRecency(a, b) {
-      const aTime = Date.parse(a?.updated_at || a?.completed_at || a?.started_at || a?.created_at || '');
-      const bTime = Date.parse(b?.updated_at || b?.completed_at || b?.started_at || b?.created_at || '');
-      const safeATime = Number.isFinite(aTime) ? aTime : 0;
-      const safeBTime = Number.isFinite(bTime) ? bTime : 0;
-      if (safeATime !== safeBTime) return safeATime - safeBTime;
-      return String(a?.id || '').localeCompare(String(b?.id || ''));
-    }
-
     function latestRunFrom(runs) {
-      return [...(runs || [])].sort(compareRunRecency).pop() || null;
+      return [...(runs || [])].pop() || null;
     }
 
     function primaryWorkflowRun(detail) {

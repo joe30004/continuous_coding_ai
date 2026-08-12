@@ -15507,7 +15507,7 @@ class TaskRepository:
                 """
                 SELECT * FROM workflow_runs
                 WHERE task_id = ?
-                ORDER BY created_at DESC
+                ORDER BY created_at DESC, rowid DESC
                 LIMIT 1
                 """,
                 (task_id,),
@@ -15538,7 +15538,8 @@ class TaskRepository:
                 ORDER BY
                   CASE WHEN pipeline_step_order IS NULL THEN 1 ELSE 0 END,
                   pipeline_step_order ASC,
-                  created_at ASC
+                  created_at ASC,
+                  rowid ASC
                 """,
                 (task_id,),
             ).fetchall()
@@ -16056,10 +16057,7 @@ class TaskRepository:
                 """
                 SELECT * FROM workflow_runs
                 WHERE task_id = ?
-                ORDER BY
-                  CASE WHEN pipeline_step_order IS NULL THEN 1 ELSE 0 END,
-                  pipeline_step_order ASC,
-                  created_at ASC
+                ORDER BY created_at ASC, rowid ASC
                 """,
                 (task_id,),
             ).fetchall()
@@ -16070,11 +16068,11 @@ class TaskRepository:
                 JOIN workflow_runs ON workflow_runs.id = workflow_node_runs.workflow_run_id
                 WHERE workflow_runs.task_id = ?
                 ORDER BY
-                  CASE WHEN workflow_runs.pipeline_step_order IS NULL THEN 1 ELSE 0 END,
-                  workflow_runs.pipeline_step_order ASC,
                   workflow_runs.created_at ASC,
+                  workflow_runs.rowid ASC,
                   workflow_node_runs.created_at ASC,
-                  workflow_node_runs.attempt ASC
+                  workflow_node_runs.attempt ASC,
+                  workflow_node_runs.rowid ASC
                 """,
                 (task_id,),
             ).fetchall()

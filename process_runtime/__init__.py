@@ -1,3 +1,4 @@
+from .claude_cli import ClaudeCommandResolution, resolve_claude_command
 from .process_control import OwnedProcess, OwnedProcessIdentifiers, spawn_owned_process
 from .runner import (
     SubprocessCleanupTimeoutError,
@@ -9,6 +10,7 @@ from .runner import (
 )
 
 __all__ = [
+    "ClaudeCommandResolution",
     "OwnedProcess",
     "OwnedProcessIdentifiers",
     "SubprocessCleanupTimeoutError",
@@ -16,6 +18,7 @@ __all__ = [
     "SubprocessRunResult",
     "SubprocessStoppedError",
     "SubprocessTimeoutPolicy",
+    "resolve_claude_command",
     "run_owned_subprocess",
     "spawn_owned_process",
 ]

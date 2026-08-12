@@ -1,4 +1,5 @@
 from app.platform_nodes.agent_backends.base import (
+    AgentBackendCleanupTimeoutError,
     AgentBackendEmptyOutputError,
     AgentBackendError,
     AgentBackendTimeoutError,
@@ -19,6 +20,7 @@ from app.platform_nodes.agent_backends.registry import (
 )
 
 __all__ = [
+    "AgentBackendCleanupTimeoutError",
     "AgentBackendEmptyOutputError",
     "AgentBackendError",
     "AgentBackendTimeoutError",

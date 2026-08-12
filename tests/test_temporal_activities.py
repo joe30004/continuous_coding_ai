@@ -1512,6 +1512,7 @@ async def test_mark_task_failed_uses_specific_graph_failure_for_generic_temporal
             "stage": "EXPLORE",
             "error_type": "RuntimeError",
             "error": "explore failed",
+            "workflow_run_id": workflow_run.id,
         },
     )
     patch_activity_repository(monkeypatch, sqlite_path)
@@ -1522,8 +1523,54 @@ async def test_mark_task_failed_uses_specific_graph_failure_for_generic_temporal
     assert detail is not None
     expected_reason = "EXPLORE failed: RuntimeError: explore failed"
     assert detail.events[-1].type == "TASK_FAILED"
-    assert detail.events[-1].payload == {"reason": expected_reason}
+    assert detail.events[-1].payload == {
+        "reason": expected_reason,
+        "workflow_run_id": workflow_run.id,
+    }
     assert repository.get_workflow_run(workflow_run.id).error == {"reason": expected_reason}
+
+
+async def test_mark_task_failed_prefers_current_node_error_over_generic_graph_failure(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    workflow_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.start_workflow_node_run(
+        workflow_run_id=workflow_run.id,
+        node_id="implement",
+        node_type="builtin:agent_implement_in_worktree",
+    )
+    repository.fail_workflow_node_run(
+        workflow_run.id,
+        "implement",
+        error={
+            "error_type": "ValueError",
+            "error": "Patch creates existing file: frontend/tsconfig.json",
+        },
+    )
+    repository.append_event(
+        task.id,
+        "GRAPH_STEP_FAILED",
+        "Graph step failed: IMPLEMENT",
+        {
+            "stage": "IMPLEMENT",
+            "error_type": "RuntimeError",
+            "error": "Workflow node returned FAILED status",
+            "workflow_run_id": workflow_run.id,
+        },
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task failed")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    assert detail.events[-1].payload == {
+        "reason": "ValueError: Patch creates existing file: frontend/tsconfig.json",
+        "workflow_run_id": workflow_run.id,
+    }
 
 
 async def test_mark_task_failed_preserves_generic_temporal_reason_without_specific_failure(sqlite_path, monkeypatch):
@@ -1537,6 +1584,58 @@ async def test_mark_task_failed_preserves_generic_temporal_reason_without_specif
     assert detail is not None
     assert detail.events[-1].type == "TASK_FAILED"
     assert detail.events[-1].payload == {"reason": "Activity task failed"}
+
+
+async def test_mark_task_failed_ignores_specific_failure_from_older_run(
+    sqlite_path,
+    monkeypatch,
+):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail workflow")
+    old_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.append_event(
+        task.id,
+        "GRAPH_STEP_FAILED",
+        "Graph step failed: IMPLEMENT",
+        {
+            "stage": "IMPLEMENT",
+            "error_type": "AgentBackendTimeoutError",
+            "error": "Agent CLI timed out after 600 seconds",
+            "workflow_run_id": old_run.id,
+        },
+    )
+    repository.fail_workflow_run(
+        old_run.id,
+        {"reason": "IMPLEMENT failed: AgentBackendTimeoutError: Agent CLI timed out after 600 seconds"},
+    )
+    current_run = repository.create_workflow_run(task_id=task.id, status=WORKFLOW_RUN_RUNNING)
+    repository.append_event(
+        task.id,
+        "GRAPH_STEP_FAILED",
+        "Graph step failed: IMPLEMENT",
+        {
+            "stage": "IMPLEMENT",
+            "error_type": "ValueError",
+            "error": "Patch creates existing file: frontend/tsconfig.json",
+            "workflow_run_id": current_run.id,
+        },
+    )
+    patch_activity_repository(monkeypatch, sqlite_path)
+
+    await activities.mark_task_failed(task.id, "Activity task failed")
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    expected_reason = "IMPLEMENT failed: ValueError: Patch creates existing file: frontend/tsconfig.json"
+    assert detail.events[-1].payload == {
+        "reason": expected_reason,
+        "workflow_run_id": current_run.id,
+    }
+    assert repository.get_workflow_run(old_run.id).error == {
+        "reason": "IMPLEMENT failed: AgentBackendTimeoutError: Agent CLI timed out after 600 seconds"
+    }
+    assert repository.get_workflow_run(current_run.id).error == {"reason": expected_reason}
+
 
 async def test_mark_task_running_missing_task_raises_value_error(sqlite_path, monkeypatch):
     patch_activity_repository(monkeypatch, sqlite_path)
@@ -2639,6 +2738,7 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "stage_status": "STARTED",
         "sequence": 4,
         "artifact_type": "VERIFY_RESULT",
+        "workflow_run_id": detail.workflow_runs[0].id,
     }
     verify_event = detail.events[-1]
     assert verify_event.type == "VERIFY_COMPLETED"
@@ -2648,6 +2748,7 @@ async def test_run_task_graph_persists_verify_completed_event(sqlite_path, monke
         "stage_status": "COMPLETED",
         "artifact_id": detail.artifacts[0].id,
         "artifact_type": "VERIFY_RESULT",
+        "workflow_run_id": detail.workflow_runs[0].id,
         "passed": True,
         "accepted": True,
         "allowed_exit_code": False,
@@ -2718,6 +2819,7 @@ async def test_run_task_graph_persists_verify_failed_event(sqlite_path, monkeypa
         "stage_status": "FAILED",
         "artifact_id": detail.artifacts[0].id,
         "artifact_type": "VERIFY_RESULT",
+        "workflow_run_id": detail.workflow_runs[0].id,
         "passed": False,
         "accepted": False,
         "allowed_exit_code": False,
@@ -2781,6 +2883,7 @@ async def test_run_task_graph_persists_accepted_no_tests_as_verify_completed(
         "stage_status": "SKIPPED",
         "artifact_id": detail.artifacts[0].id,
         "artifact_type": "TEST_RESULT",
+        "workflow_run_id": detail.workflow_runs[0].id,
         "passed": False,
         "accepted": True,
         "allowed_exit_code": True,
@@ -2921,6 +3024,7 @@ async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatc
         "artifact_type": "EXPLORE_REPORT",
         "error_type": "RuntimeError",
         "error": "explore failed",
+        "workflow_run_id": detail.workflow_runs[0].id,
     }
 
 

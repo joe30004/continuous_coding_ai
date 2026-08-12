@@ -4262,6 +4262,22 @@ const genericOnly = failureReasonFromDetail({
 if (genericOnly !== 'Task failed: Activity task failed') {
   throw new Error(`unexpected generic reason: ${genericOnly}`);
 }
+const currentRunPatchFailure = failureReasonFromDetail({
+  task: { status: 'FAILED' },
+  events: [
+    { type: 'GRAPH_STEP_FAILED', payload: { stage: 'IMPLEMENT', error_type: 'AgentBackendTimeoutError', error: 'Agent CLI timed out after 600 seconds', workflow_run_id: 'old-run' } },
+    { type: 'GRAPH_STEP_FAILED', payload: { stage: 'IMPLEMENT', error_type: 'ValueError', error: 'Patch creates existing file: frontend/tsconfig.json', workflow_run_id: 'current-run' } },
+    { type: 'TASK_FAILED', payload: { reason: 'Activity task failed', workflow_run_id: 'current-run' } },
+  ],
+  workflow_runs: [
+    { id: 'old-run', status: 'FAILED', created_at: '2026-08-10T14:28:06+08:00', updated_at: '2026-08-10T14:43:57+08:00' },
+    { id: 'current-run', status: 'FAILED', created_at: '2026-08-12T10:00:00+08:00', updated_at: '2026-08-12T10:01:00+08:00' },
+  ],
+  workflow_node_runs: [],
+});
+if (currentRunPatchFailure !== 'IMPLEMENT failed: ValueError: Patch creates existing file: frontend/tsconfig.json') {
+  throw new Error(`unexpected current-run reason: ${currentRunPatchFailure}`);
+}
 const latestNonPipeline = primaryWorkflowRun({
   workflow_runs: [
     { id: 'old-failed', status: 'FAILED', created_at: '2026-07-29T20:05:32+08:00', updated_at: '2026-07-29T20:07:33+08:00' },

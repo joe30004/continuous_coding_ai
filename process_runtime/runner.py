@@ -67,8 +67,13 @@ class SubprocessCleanupTimeoutError(SubprocessRuntimeError):
 
 
 def _emit(sink: LifecycleSink | None, name: str, details: dict[str, Any] | None = None) -> None:
-    if sink is not None:
+    if sink is None:
+        return
+    try:
         sink(name, details)
+    except Exception:
+        # Diagnostics are observational and must not alter subprocess ownership or cleanup.
+        pass
 
 
 def _close_pipe(pipe: object | None) -> None:
