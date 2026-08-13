@@ -1051,6 +1051,41 @@ def test_project_work_item_plan_clarifications_regenerate_resolved_plan(sqlite_p
     assert recovery_response.json()["actions"]
 
 
+def test_project_work_item_plan_markdown_export(sqlite_path):
+    client = build_client(sqlite_path, planning_human_gate_mode="always_require")
+    project, work_item = create_project_work_item(client)
+
+    generate_response = client.post(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/generate"
+    )
+    assert generate_response.status_code == 200
+    detail = generate_response.json()
+    plan_id = detail["plan"]["id"]
+
+    response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/{plan_id}/export.md"
+    )
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/markdown")
+    disposition = response.headers["content-disposition"]
+    assert "attachment" in disposition
+    assert ".md" in disposition
+    assert "# WorkItem Plan:" in response.text
+    assert work_item["id"] in response.text
+    assert plan_id in response.text
+    assert "## Requirement Summary" in response.text
+    assert "## Generation Status" in response.text
+    assert "## Steps" in response.text
+    assert detail["steps"][0]["step_key"] in response.text
+
+    missing_response = client.get(
+        f"/projects/{project['id']}/work-items/{work_item['id']}/plans/missing/export.md"
+    )
+    assert missing_response.status_code == 404
+    assert missing_response.json()["detail"] == "Work item plan not found"
+
+
 def test_project_work_item_plan_api_reparallelizes_preview_and_persist(sqlite_path):
     client = build_client(sqlite_path, planning_human_gate_mode="policy_based")
     project = client.post(
@@ -4053,6 +4088,9 @@ def test_ui_prototype_renders(sqlite_path):
     assert "创建 WorkItem" in ui_source
     assert "生成拆分 Plan" in ui_source
     assert "${base}/plans/generate" in ui_source
+    assert "/export.md" in ui_source
+    assert "download" in ui_source
+    assert "导出 Markdown" in ui_source
     assert "/preview-materialization" in ui_source
     assert "/materialize" in ui_source
     assert "/human-gates/${encodeURIComponent(gateStage)}/approve" in ui_source

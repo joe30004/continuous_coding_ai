@@ -1,5 +1,31 @@
 # Handoff
 
+## WorkItem plan Markdown export (2026-08-13)
+
+- Added a pure Markdown renderer for `WorkItemPlanDetailResponse` in `app/services/work_item_plan_markdown_export.py`.
+- Added `GET /projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/export.md` in `app/api/routes_legacy.py`; it reuses the existing plan detail presenter and returns `text/markdown` with an attachment filename plus `Cache-Control: no-store`.
+- Added a `导出 Markdown` download link to the WorkItem plan detail UI in `app/static/ui/app.js`.
+- Added focused API/UI regression coverage in `tests/test_api_tasks.py`.
+
+### Markdown export verification
+
+- `python -m pytest tests/test_api_tasks.py -k "work_item_plan_markdown_export or ui_prototype_renders or ui_embedded_script_is_valid_javascript"` — `3 passed, 134 deselected`.
+- `python -m pytest tests/test_api_ui_static.py` — `5 passed`.
+- `python -m pytest tests/test_api_tasks.py -k "project_work_item_plan"` — `16 passed, 121 deselected`.
+- `python -m ruff check app/api/routes_legacy.py app/services/work_item_plan_markdown_export.py tests/test_api_tasks.py` — passed.
+- `python -m compileall app/services/work_item_plan_markdown_export.py app/api/routes_legacy.py tests/test_api_tasks.py` — passed.
+- `node --check app/static/ui/app.js` — passed.
+- `git diff --check` — passed.
+- `python -m ruff check app tests requirement_planning scripts` — still fails on pre-existing/unrelated import-order issues in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- `python scripts/smoke_check.py --expect degraded` — failed because the local stack is healthy (`/ready` returned 200 with SQLite, Temporal, and worker OK), not degraded.
+- `python scripts/smoke_check.py --expect auto` — detected Temporal-ready API and started a smoke task, but failed because the task ended `FAILED` with `Activity task failed`; this appears to be the existing live smoke/runtime issue, not specific to Markdown export.
+
+### Remaining risks / follow-ups
+
+- The export currently covers the existing plan detail payload: WorkItem/plan metadata, generation status, grouped steps, execution plan, and raw plan JSON. It does not yet include full approval history, patch queue, materialized execution-map entries, or delivery-report content.
+- Full-project Ruff remains blocked by unrelated import-order issues.
+- Live smoke completion remains unhealthy in this environment; focused API/UI tests for the export are green.
+
 ## WorkItem plan deadline fallback (2026-08-13)
 
 - Fixed WorkItem regeneration behavior for shared planning deadline expiry after rule-only inputs are available.

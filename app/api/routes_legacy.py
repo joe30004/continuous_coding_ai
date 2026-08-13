@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from inspect import isawaitable
 from pathlib import Path, PurePath
 from typing import Annotated, Any
+from urllib.parse import quote
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, status
 from fastapi.responses import HTMLResponse, StreamingResponse
@@ -258,6 +259,7 @@ from app.services.work_item_plan_execution_starter import (
     start_work_item_plan_execution_workflow,
 )
 from app.services.work_item_plan_generation import WorkItemPlanGenerationService
+from app.services.work_item_plan_markdown_export import render_work_item_plan_markdown
 from app.temporal_app.client import get_temporal_client
 from app.temporal_app.project_agent_scheduling import clamp_wakeup_seconds
 from app.temporal_app.workflows import (
@@ -2709,6 +2711,29 @@ def get_project_work_item_plan(
     if detail is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
     return to_work_item_plan_detail_response_with_status(repository, detail)
+
+
+@router.get("/projects/{project_id}/work-items/{work_item_id}/plans/{plan_id}/export.md")
+def export_project_work_item_plan_markdown(
+    project_id: str,
+    work_item_id: str,
+    plan_id: str,
+    repository: RepositoryDep,
+) -> Response:
+    ensure_project_work_item(repository, project_id, work_item_id)
+    detail = repository.get_work_item_plan_detail(work_item_id, plan_id)
+    if detail is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Work item plan not found")
+    response_detail = to_work_item_plan_detail_response_with_status(repository, detail)
+    filename = f"work-item-{work_item_id}-plan-{plan_id}.md"
+    return Response(
+        content=render_work_item_plan_markdown(response_detail),
+        media_type="text/markdown",
+        headers={
+            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.get(

@@ -5724,6 +5724,11 @@
       }
       const plan = detail.plan || {};
       const groups = detail.grouped_steps || [];
+      const base = workItemBasePath();
+      const planId = selectedWorkItemPlanId() || plan.id;
+      const exportHref = base && planId
+        ? `${base}/plans/${encodeURIComponent(planId)}/export.md`
+        : null;
       target.innerHTML = `
         <section class="work-item-module">
           <div class="work-item-module-header">
@@ -5732,7 +5737,10 @@
               <h3>Plan & Human Gates / Plan 详情与审批</h3>
               <p class="muted">Plan v${escapeHtml(plan.version)} · ${escapeHtml(plan.id)}</p>
             </div>
-            <span class="badge ${badgeClass(plan.status)}">${escapeHtml(plan.status)}</span>
+            <div class="row">
+              ${exportHref ? `<a class="button secondary" href="${escapeHtml(exportHref)}" download>导出 Markdown</a>` : ''}
+              <span class="badge ${badgeClass(plan.status)}">${escapeHtml(plan.status)}</span>
+            </div>
           </div>
           ${renderWorkItemPlanGenerationStatus(detail)}
           <div class="detail-grid">
