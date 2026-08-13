@@ -1500,6 +1500,7 @@ async def plan_task_execution(task_id: str) -> dict:
         )
         result["task_graph_activity_timeout_seconds"] = graph_timeout_seconds
         result["task_graph_activity_timeout_source"] = graph_timeout_source
+        result["task_graph_task_queue"] = get_settings().temporal_agent_task_queue
         if declared_node_timeout_budget_seconds is not None:
             result["declared_node_timeout_budget_seconds"] = declared_node_timeout_budget_seconds
         if max_declared_node_timeout_seconds is not None:

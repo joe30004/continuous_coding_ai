@@ -11,81 +11,12 @@ from app.db.repository import (
     TaskRepository,
 )
 from app.temporal_app import worker as worker_module
-from app.temporal_app.activities import (
-    acquire_code_write_lock,
-    acquire_integration_lock,
-    apply_patch_set_to_integration_target,
-    begin_work_item_plan_execution,
-    block_work_item_plan_execution,
-    cancel_integration_arbiter_run,
-    cancel_work_item_plan_execution,
-    complete_integration_arbiter_run,
-    complete_pipeline_step,
-    complete_work_item_plan_execution,
-    create_repair_work_package_for_integration_failure,
-    create_repair_work_package_for_patch,
-    deliver_integration_result_to_project_worktree,
-    detect_patch_contract_drift,
-    exhaust_repair_work_package,
-    fail_integration_arbiter_run,
-    fail_work_item_plan_execution,
-    finalize_pipeline_task,
-    finalize_task,
-    heartbeat_code_write_lock,
-    heartbeat_integration_lock,
-    load_integration_arbiter_context,
-    mark_patch_set_applied,
-    mark_patch_set_applying,
-    mark_repair_work_package_running,
-    mark_task_blocked_by_resource_lock,
-    mark_task_cancelled,
-    mark_task_failed,
-    mark_task_running,
-    materialize_repair_work_package_task,
-    plan_task_execution,
-    precheck_patch_for_integration,
-    prepare_integration_target,
-    prepare_work_item_plan_child_task_start,
-    record_integration_full_verification,
-    record_patch_apply_attempt_for_integration,
-    record_work_item_plan_child_completed,
-    record_work_item_plan_child_started,
-    release_code_write_lock,
-    release_integration_lock,
-    resolve_human_gate_decision,
-    resolve_repair_work_package_from_task,
-    resume_task_graph_after_human_gate,
-    run_full_integration_verification,
-    run_patch_targeted_verification,
-    run_task_graph,
-    run_task_graph_for_workflow_run,
-    select_work_item_plan_ready_batch,
-    start_integration_arbiter_run,
-    start_pipeline_step,
-)
-from app.temporal_app.project_agent_activities import (
-    apply_project_agent_enabled,
-    complete_project_agent_cycle,
-    create_auto_run_to_pr_task,
-    create_project_agent_backlog_proposals,
-    create_task_for_backlog_item,
-    evaluate_project_agent_shadow_autonomy,
-    expire_due_project_agent_approvals,
-    fail_project_agent_cycle,
-    load_project_agent_context,
-    observe_project,
-    record_project_child_completed,
-    select_runnable_project_backlog,
-)
 from app.temporal_app.worker import record_worker_heartbeats, run_reconciler_loop
 from app.temporal_app.workflows import (
     GRAPH_ACTIVITY_TIMEOUT,
     GRAPH_RETRY,
     SHORT_RETRY,
-    IntegrationArbiterWorkflow,
-    ProjectAgentWorkflow,
-    TaskWorkflow,
-    WorkItemPlanExecutionWorkflow,
+    _graph_activity_task_queue_from_plan,
     _graph_activity_timeout_from_plan,
 )
 
@@ -102,6 +33,19 @@ def test_graph_retry_does_not_replay_non_transactional_graph():
 
 
 @pytest.mark.parametrize(
+    ("plan", "expected"),
+    [
+        ({}, None),
+        ({"task_graph_task_queue": None}, None),
+        ({"task_graph_task_queue": "   "}, None),
+        ({"task_graph_task_queue": " task-manager-agent "}, "task-manager-agent"),
+    ],
+)
+def test_graph_activity_task_queue_from_plan(plan, expected):
+    assert _graph_activity_task_queue_from_plan(plan) == expected
+
+
+@pytest.mark.parametrize(
     "plan",
     [
         {},
@@ -114,25 +58,45 @@ def test_graph_activity_timeout_from_plan_falls_back(plan):
     assert _graph_activity_timeout_from_plan(plan) == GRAPH_ACTIVITY_TIMEOUT
 
 
+def test_worker_activity_groups_are_disjoint():
+    assert not set(worker_module.MAIN_ACTIVITIES).intersection(worker_module.GRAPH_ACTIVITIES)
+
+
 @pytest.mark.asyncio
-async def test_record_worker_heartbeats_writes_runtime_status(sqlite_path):
+@pytest.mark.parametrize(
+    ("role", "component_name", "queue_name"),
+    [
+        ("main", "temporal-worker", "task-manager"),
+        ("agent", "temporal-worker-agent", "task-manager-agent"),
+    ],
+)
+async def test_record_worker_heartbeats_writes_runtime_status(
+    sqlite_path,
+    role,
+    component_name,
+    queue_name,
+):
     settings = Settings(
         sqlite_path=sqlite_path,
         worker_heartbeat_interval_seconds=0.01,
     )
     repository = TaskRepository(sqlite_path)
 
-    heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings))
+    heartbeat_task = asyncio.create_task(record_worker_heartbeats(repository, settings, role=role))
     await asyncio.sleep(0.03)
     heartbeat_task.cancel()
     with suppress(asyncio.CancelledError):
         await heartbeat_task
 
-    component = repository.get_runtime_component(settings.worker_runtime_component_name)
+    component = repository.get_runtime_component(component_name)
 
     assert component is not None
     assert component.status == RUNTIME_COMPONENT_OK
-    assert component.detail == {"task_queue": settings.temporal_task_queue}
+    assert component.detail == {
+        "task_queue": queue_name,
+        "role": role,
+        "worker_mode": settings.temporal_worker_mode,
+    }
 
 
 @pytest.mark.asyncio
@@ -189,6 +153,8 @@ async def test_run_reconciler_loop_repeats_and_isolates_errors(sqlite_path, monk
     assert component.status == RUNTIME_COMPONENT_OK
     assert component.detail == {
         "task_queue": settings.temporal_task_queue,
+        "role": "main",
+        "worker_mode": settings.temporal_worker_mode,
         "reconciler_error": "reconciler down",
     }
 
@@ -259,121 +225,110 @@ async def test_run_reconciler_loop_continues_when_result_error_heartbeat_fails(m
     assert repository.heartbeat_attempts >= 2
 
 
-async def test_worker_main_registers_workflow_and_activities_and_records_stopped(
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("mode", "expected_roles"),
+    [
+        ("main", ["main"]),
+        ("agent", ["agent"]),
+        ("all", ["main", "agent"]),
+        ("both", ["main", "agent"]),
+    ],
+)
+async def test_worker_main_registers_role_specific_workers(
     sqlite_path,
     monkeypatch,
+    mode,
+    expected_roles,
 ):
-    settings = Settings(sqlite_path=sqlite_path, worker_heartbeat_interval_seconds=60)
-    captured = {}
+    settings = Settings(
+        sqlite_path=sqlite_path,
+        temporal_worker_mode=mode,
+        worker_heartbeat_interval_seconds=60,
+    )
     fake_client = object()
+    captured = []
+    reconciler_calls = []
 
     async def fake_get_temporal_client():
         return fake_client
 
     class FakeWorker:
         def __init__(self, client, *, task_queue, workflows, activities):
-            captured["client"] = client
-            captured["task_queue"] = task_queue
-            captured["workflows"] = workflows
-            captured["activities"] = activities
+            captured.append(
+                {
+                    "client": client,
+                    "task_queue": task_queue,
+                    "workflows": workflows,
+                    "activities": activities,
+                }
+            )
 
         async def run(self):
             return None
 
-    created_reconciler_tasks = []
-    original_create_task = worker_module.asyncio.create_task
+    def fake_run_reconciler_loop(*args):
+        reconciler_calls.append(args)
 
-    def fake_create_task(coro):
-        task = original_create_task(coro)
-        if getattr(coro, "cr_code", None) is worker_module.run_reconciler_loop.__code__:
-            created_reconciler_tasks.append(task)
-        return task
+        async def wait_forever():
+            await asyncio.Event().wait()
+
+        return wait_forever()
 
     monkeypatch.setattr(worker_module, "get_settings", lambda: settings)
     monkeypatch.setattr(worker_module, "get_temporal_client", fake_get_temporal_client)
     monkeypatch.setattr(worker_module, "Worker", FakeWorker)
-    monkeypatch.setattr(worker_module.asyncio, "create_task", fake_create_task)
+    monkeypatch.setattr(worker_module, "run_reconciler_loop", fake_run_reconciler_loop)
 
     await worker_module.main()
 
-    assert captured == {
-        "client": fake_client,
-        "task_queue": settings.temporal_task_queue,
-        "workflows": [TaskWorkflow, ProjectAgentWorkflow, WorkItemPlanExecutionWorkflow, IntegrationArbiterWorkflow],
-        "activities": [
-            mark_task_running,
-            plan_task_execution,
-            acquire_code_write_lock,
-            heartbeat_code_write_lock,
-            release_code_write_lock,
-            start_integration_arbiter_run,
-            acquire_integration_lock,
-            heartbeat_integration_lock,
-            release_integration_lock,
-            load_integration_arbiter_context,
-            prepare_integration_target,
-            precheck_patch_for_integration,
-            mark_patch_set_applying,
-            apply_patch_set_to_integration_target,
-            run_patch_targeted_verification,
-            detect_patch_contract_drift,
-            record_patch_apply_attempt_for_integration,
-            mark_patch_set_applied,
-            create_repair_work_package_for_patch,
-            create_repair_work_package_for_integration_failure,
-            materialize_repair_work_package_task,
-            mark_repair_work_package_running,
-            resolve_repair_work_package_from_task,
-            exhaust_repair_work_package,
-            run_full_integration_verification,
-            record_integration_full_verification,
-            deliver_integration_result_to_project_worktree,
-            complete_integration_arbiter_run,
-            fail_integration_arbiter_run,
-            cancel_integration_arbiter_run,
-            run_task_graph,
-            run_task_graph_for_workflow_run,
-            start_pipeline_step,
-            complete_pipeline_step,
-            finalize_pipeline_task,
-            finalize_task,
-            mark_task_blocked_by_resource_lock,
-            mark_task_cancelled,
-            mark_task_failed,
-            resolve_human_gate_decision,
-            resume_task_graph_after_human_gate,
-            begin_work_item_plan_execution,
-            select_work_item_plan_ready_batch,
-            prepare_work_item_plan_child_task_start,
-            record_work_item_plan_child_started,
-            record_work_item_plan_child_completed,
-            complete_work_item_plan_execution,
-            fail_work_item_plan_execution,
-            block_work_item_plan_execution,
-            cancel_work_item_plan_execution,
-            apply_project_agent_enabled,
-            load_project_agent_context,
-            observe_project,
-            create_project_agent_backlog_proposals,
-            evaluate_project_agent_shadow_autonomy,
-            expire_due_project_agent_approvals,
-            select_runnable_project_backlog,
-            create_auto_run_to_pr_task,
-            create_task_for_backlog_item,
-            record_project_child_completed,
-            complete_project_agent_cycle,
-            fail_project_agent_cycle,
-        ],
-    }
-    component = TaskRepository(sqlite_path).get_runtime_component(
-        settings.worker_runtime_component_name
-    )
-    assert component is not None
-    assert component.status == RUNTIME_COMPONENT_STOPPED
-    assert component.detail == {
-        "task_queue": settings.temporal_task_queue,
-        "reason": "worker stopped",
-    }
+    assert [entry["task_queue"] for entry in captured] == [
+        settings.temporal_task_queue if role == "main" else settings.temporal_agent_task_queue
+        for role in expected_roles
+    ]
+    assert [entry["workflows"] for entry in captured] == [
+        worker_module.WORKFLOWS if role == "main" else [] for role in expected_roles
+    ]
+    assert [entry["activities"] for entry in captured] == [
+        worker_module.MAIN_ACTIVITIES if role == "main" else worker_module.GRAPH_ACTIVITIES
+        for role in expected_roles
+    ]
+    assert all(entry["client"] is fake_client for entry in captured)
+    assert bool(reconciler_calls) == ("main" in expected_roles)
+
+    repository = TaskRepository(sqlite_path)
+    for role in expected_roles:
+        component = repository.get_runtime_component(
+            worker_module._runtime_component_name(settings, role)
+        )
+        assert component is not None
+        assert component.status == RUNTIME_COMPONENT_STOPPED
+        assert component.detail["task_queue"] == worker_module._role_task_queue(settings, role)
+        assert component.detail["role"] == role
+        assert component.detail["worker_mode"] == mode
+        assert "reason" in component.detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("settings_kwargs", "match"),
+    [
+        ({"temporal_worker_mode": "unknown"}, "TEMPORAL_WORKER_MODE"),
+        ({"temporal_worker_mode": "agent", "temporal_agent_task_queue": "   "}, "AGENT"),
+        ({"temporal_agent_task_queue": "task-manager"}, "must be distinct"),
+    ],
+)
+async def test_worker_main_rejects_invalid_mode_or_queue(
+    sqlite_path,
+    monkeypatch,
+    settings_kwargs,
+    match,
+):
+    settings = Settings(sqlite_path=sqlite_path, **settings_kwargs)
+    monkeypatch.setattr(worker_module, "get_settings", lambda: settings)
+
+    with pytest.raises(ValueError, match=match):
+        await worker_module.main()
 
 
 @pytest.mark.asyncio
@@ -381,7 +336,11 @@ async def test_worker_main_records_failed_status_when_worker_run_raises(
     sqlite_path,
     monkeypatch,
 ):
-    settings = Settings(sqlite_path=sqlite_path, worker_heartbeat_interval_seconds=60)
+    settings = Settings(
+        sqlite_path=sqlite_path,
+        temporal_worker_mode="main",
+        worker_heartbeat_interval_seconds=60,
+    )
 
     async def fake_get_temporal_client():
         return object()
@@ -407,13 +366,62 @@ async def test_worker_main_records_failed_status_when_worker_run_raises(
     assert component.status == RUNTIME_COMPONENT_FAILED
     assert component.detail == {
         "task_queue": settings.temporal_task_queue,
+        "role": "main",
+        "worker_mode": settings.temporal_worker_mode,
         "error": "worker crashed",
     }
 
 
 @pytest.mark.asyncio
-async def test_worker_main_records_stopped_status_when_cancelled(sqlite_path, monkeypatch):
+async def test_worker_main_cancels_peer_worker_when_one_role_fails(sqlite_path, monkeypatch):
     settings = Settings(sqlite_path=sqlite_path, worker_heartbeat_interval_seconds=60)
+    agent_cancelled = asyncio.Event()
+
+    async def fake_get_temporal_client():
+        return object()
+
+    class PartiallyFailingWorker:
+        def __init__(self, client, *, task_queue, workflows, activities):
+            del client, workflows, activities
+            self.task_queue = task_queue
+
+        async def run(self):
+            if self.task_queue == settings.temporal_task_queue:
+                raise RuntimeError("main worker crashed")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                agent_cancelled.set()
+                raise
+
+    monkeypatch.setattr(worker_module, "get_settings", lambda: settings)
+    monkeypatch.setattr(worker_module, "get_temporal_client", fake_get_temporal_client)
+    monkeypatch.setattr(worker_module, "Worker", PartiallyFailingWorker)
+
+    with pytest.raises(RuntimeError, match="main worker crashed"):
+        await worker_module.main()
+
+    assert agent_cancelled.is_set()
+    repository = TaskRepository(sqlite_path)
+    main_component = repository.get_runtime_component(settings.worker_runtime_component_name)
+    agent_component = repository.get_runtime_component(
+        f"{settings.worker_runtime_component_name}-agent"
+    )
+    assert main_component is not None
+    assert main_component.status == RUNTIME_COMPONENT_FAILED
+    assert main_component.detail["error"] == "main worker crashed"
+    assert agent_component is not None
+    assert agent_component.status == RUNTIME_COMPONENT_STOPPED
+    assert agent_component.detail["reason"] == "peer worker main failed"
+
+
+@pytest.mark.asyncio
+async def test_worker_main_records_stopped_status_when_cancelled(sqlite_path, monkeypatch):
+    settings = Settings(
+        sqlite_path=sqlite_path,
+        temporal_worker_mode="main",
+        worker_heartbeat_interval_seconds=60,
+    )
 
     async def fake_get_temporal_client():
         return object()
@@ -439,5 +447,7 @@ async def test_worker_main_records_stopped_status_when_cancelled(sqlite_path, mo
     assert component.status == RUNTIME_COMPONENT_STOPPED
     assert component.detail == {
         "task_queue": settings.temporal_task_queue,
+        "role": "main",
+        "worker_mode": settings.temporal_worker_mode,
         "reason": "cancelled",
     }

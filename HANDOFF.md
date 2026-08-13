@@ -114,6 +114,29 @@ Additional fixes applied in this continuation:
 - `python -m ruff check app/temporal_app/activities.py app/db/repository.py tests/test_temporal_activities.py tests/test_repository.py` — passed.
 - `python -m compileall app/temporal_app/activities.py app/db/repository.py tests/test_temporal_activities.py tests/test_repository.py` — passed.
 
+## P2-A agent task queue split (2026-08-13)
+
+- Completed the dedicated graph/agent Temporal task queue split. `plan_task_execution()` emits `task_graph_task_queue`, `TaskWorkflow` routes graph Activities to that queue, and `app/temporal_app/worker.py` now starts role-specific workers from `TEMPORAL_WORKER_MODE`.
+- Worker roles:
+  - `main`: polls `TEMPORAL_TASK_QUEUE`, registers workflows plus control/integration/project-agent Activities, and runs the reconciler.
+  - `agent`: polls `TEMPORAL_AGENT_TASK_QUEUE`, registers only `run_task_graph`, `run_task_graph_for_workflow_run`, and `resume_task_graph_after_human_gate`, with no workflows or reconciler.
+  - `all`/`both`: starts main then agent in one process for local/docker compatibility.
+- Startup now fails fast for invalid `TEMPORAL_WORKER_MODE`, blank selected queues, or identical main/agent queue names.
+- Runtime component heartbeats are role-specific: main writes `temporal-worker`, agent writes `temporal-worker-agent`; heartbeat details include task queue, role, and worker mode. Terminal status writes happen after background heartbeat/reconciler cancellation to avoid late OK overwrites.
+- Updated `.env.example`, `docker-compose.yml`, `README.md`, and `DOCS/environment-reference.md` with `TEMPORAL_AGENT_TASK_QUEUE` / `TEMPORAL_WORKER_MODE` defaults and split-worker deployment notes.
+
+### P2-A verification
+
+- Focused worker/activity regression: `python -m pytest -q tests/test_worker_runtime.py tests/test_temporal_activities.py` — `116 passed`.
+- API readiness regression: `python -m pytest -q tests/test_api_tasks.py` — `135 passed, 1 skipped`.
+- Focused Ruff: `python -m ruff check app/temporal_app/worker.py tests/test_worker_runtime.py tests/test_temporal_activities.py` — passed.
+- Full compileall: `python -m compileall app tests requirement_planning` — passed.
+- `git diff --check` — passed with only LF-to-CRLF warnings on edited text files.
+- Full Ruff still fails only on known pre-existing import-order issues in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- Full pytest was attempted but timed out after 10 minutes at about 52% progress; no failure was reported before timeout.
+- `python scripts/smoke_check.py --expect degraded` failed because the local stack is healthy (`/ready` returned 200), not degraded.
+- `python scripts/smoke_check.py --expect worker` reached `/ready`, task creation, and Temporal start, but the created smoke task remained `RUNNING` in `builtin:verify` until the smoke timeout; this matches the known live smoke completion issue rather than a queue-registration failure.
+
 ## Known failures / skipped checks
 
 - `python -m ruff check app tests requirement_planning scripts` still fails on pre-existing/unrelated import-order issues in:

@@ -144,11 +144,17 @@ async def test_plan_task_execution_includes_default_runtime_limit(sqlite_path, m
     repository = TaskRepository(sqlite_path)
     task = repository.create_task("Demo", "Plan workflow")
     patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(
+        activities,
+        "get_settings",
+        lambda: Settings(sqlite_path=sqlite_path, temporal_agent_task_queue="graph-agent-q"),
+    )
 
     result = await activities.plan_task_execution(task.id)
 
     assert result["mode"] == "single"
     assert result["task_graph_activity_timeout_seconds"] == 720
+    assert result["task_graph_task_queue"] == "graph-agent-q"
 
 
 async def test_plan_task_execution_uses_runtime_limit(sqlite_path, monkeypatch):

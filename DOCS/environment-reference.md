@@ -10,7 +10,9 @@ All variables are read through `app.config.Settings` from process environment an
 
 - `TEMPORAL_ADDRESS`: Temporal frontend address, default `localhost:7233`.
 - `TEMPORAL_NAMESPACE`: Temporal namespace, default `default`.
-- `TEMPORAL_TASK_QUEUE`: Worker task queue, default `task-manager`.
+- `TEMPORAL_TASK_QUEUE`: main/control worker task queue, default `task-manager`.
+- `TEMPORAL_AGENT_TASK_QUEUE`: graph/agent activity worker task queue, default `task-manager-agent`. Must be distinct from `TEMPORAL_TASK_QUEUE`.
+- `TEMPORAL_WORKER_MODE`: worker roles started by `python -m app.temporal_app.worker`: `all`/`both` starts main and agent pollers in one process, `main` starts workflow/control activities only, and `agent` starts graph activities only. Default `all` preserves local single-command startup.
 
 ## Worker runtime
 

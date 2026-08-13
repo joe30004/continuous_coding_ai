@@ -16,6 +16,15 @@ PROJECT_AGENT_MAX_CYCLES = 25
 SHORT_RETRY = RetryPolicy(maximum_attempts=5)
 # A graph activity can mutate files and invoke external agents, so replay is not retry-safe.
 GRAPH_RETRY = RetryPolicy(maximum_attempts=1)
+GRAPH_ACTIVITY_TASK_QUEUE_KEY = "task_graph_task_queue"
+
+
+def _graph_activity_task_queue_from_plan(plan: dict) -> str | None:
+    value = plan.get(GRAPH_ACTIVITY_TASK_QUEUE_KEY)
+    if value is None:
+        return None
+    task_queue = str(value).strip()
+    return task_queue or None
 
 
 def _graph_activity_timeout_from_plan(plan: dict) -> timedelta:
@@ -111,6 +120,7 @@ class TaskWorkflow:
                 )
             lock_acquired = bool(lock_result.get("acquired"))
             graph_activity_timeout = _graph_activity_timeout_from_plan(plan)
+            graph_activity_task_queue = _graph_activity_task_queue_from_plan(plan)
             if lock_acquired:
                 await self._heartbeat_locks(task_id, plan, "before_task_graph")
             if plan.get("mode") == "pipeline":
@@ -131,6 +141,7 @@ class TaskWorkflow:
                         args=[task_id, started["workflow_run_id"], step.get("execution_scope")],
                         start_to_close_timeout=graph_activity_timeout,
                         retry_policy=GRAPH_RETRY,
+                        task_queue=graph_activity_task_queue,
                     )
                     result = await workflow.execute_activity(
                         "complete_pipeline_step",
@@ -168,6 +179,7 @@ class TaskWorkflow:
                             args=[task_id, human_gate, step.get("execution_scope")],
                             start_to_close_timeout=graph_activity_timeout,
                             retry_policy=GRAPH_RETRY,
+                            task_queue=graph_activity_task_queue,
                         )
                         result = await workflow.execute_activity(
                             "complete_pipeline_step",
@@ -188,6 +200,7 @@ class TaskWorkflow:
                 args=[task_id, plan.get("execution_scope")],
                 start_to_close_timeout=graph_activity_timeout,
                 retry_policy=GRAPH_RETRY,
+                task_queue=graph_activity_task_queue,
             )
             if lock_acquired:
                 await self._heartbeat_locks(task_id, plan, "after_task_graph")
@@ -225,6 +238,7 @@ class TaskWorkflow:
                     args=[task_id, human_gate, plan.get("execution_scope")],
                     start_to_close_timeout=graph_activity_timeout,
                     retry_policy=GRAPH_RETRY,
+                    task_queue=graph_activity_task_queue,
                 )
                 result = await workflow.execute_activity(
                     "finalize_task",

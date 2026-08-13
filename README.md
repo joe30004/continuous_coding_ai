@@ -152,6 +152,8 @@ temporal server start-dev
 python -m app.temporal_app.worker
 ```
 
+默认 `TEMPORAL_WORKER_MODE=all` 会在同一进程中启动 main/control 队列和 graph/agent 队列两个 poller。生产部署也可以拆成两个进程分别设置 `TEMPORAL_WORKER_MODE=main` 与 `TEMPORAL_WORKER_MODE=agent`；`TEMPORAL_TASK_QUEUE` 与 `TEMPORAL_AGENT_TASK_QUEUE` 必须非空且不同。
+
 3. 启动 API：
 
 ```bash
@@ -236,7 +238,7 @@ python scripts/smoke_check.py --expect temporal
 - Project 创建或复用成功。
 - Project 下任务创建成功。
 - 任务启动成功，状态进入 `QUEUED`。
-- 如果 worker 未启动，任务可能保持 `QUEUED`。
+- 如果 main worker 未启动，任务可能保持 `QUEUED`；如果 agent worker 未启动，graph Activity 可能在 agent 队列中等待。默认 worker 模式 `all` 会同时轮询两个队列。
 
 ### 启动完整链路
 
