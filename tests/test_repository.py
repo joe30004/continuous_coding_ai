@@ -271,6 +271,19 @@ def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> 
         process_phases = [
             ProcessPhaseDraft(id="implementation", name="Implementation", order=1, goal="Build gameplay", delivery_phase_id="delivery-1")
         ]
+        if resolved_complexity.size == "XL":
+            delivery_phases.append(
+                DeliveryPhaseDraft(id="delivery-2", name="Gameplay completion", order=2, goal="Complete gameplay")
+            )
+            process_phases.append(
+                ProcessPhaseDraft(
+                    id="gameplay",
+                    name="Gameplay",
+                    order=1,
+                    goal="Complete movement and collisions",
+                    delivery_phase_id="delivery-2",
+                )
+            )
         strategy = "multi_delivery_phase" if resolved_complexity.size == "XL" else "delivery_then_process_phase"
         delivery_phase_id = "delivery-1"
         process_phase_id = "implementation"
@@ -298,6 +311,7 @@ def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> 
                     delivery_phase_id=delivery_phase_id,
                     process_phase_id=process_phase_id,
                     verification_strategy=["Run UI smoke test"],
+                    metadata={"ownedPaths": ["frontend/src/games/snake3d/scene.ts"]},
                 ),
                 PlanStepDraft(
                     id="movement",
@@ -310,6 +324,7 @@ def _concrete_work_item_plan(complexity: ComplexityAssessment | None = None) -> 
                     delivery_phase_id=delivery_phase_id,
                     process_phase_id=process_phase_id,
                     verification_strategy=["Run gameplay tests"],
+                    metadata={"ownedPaths": ["frontend/src/games/snake3d/game-state.ts"]},
                 ),
             ],
         ),
@@ -1406,6 +1421,51 @@ def test_repository_multi_task_materialization_creates_dependencies_and_updates_
         ).fetchone()[0] == 0
 
 
+def test_repository_persists_structured_execution_plan_compilation_error(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Invalid ownership plan")
+    complexity = _complexity("L")
+    draft = _concrete_work_item_plan(complexity)
+    invalid_steps = [
+        replace(step, metadata={} if step.id == "scene" else step.metadata)
+        for step in draft.decomposition.steps
+    ]
+    runtime = MockAgentRuntime(
+        complexity=complexity,
+        plan=replace(
+            draft,
+            decomposition=replace(draft.decomposition, steps=invalid_steps),
+        ),
+    )
+
+    detail = repository.generate_work_item_plan(work_item.id, runtime=runtime)
+
+    assert detail.plan.execution_plan_status == "failed"
+    assert "executionPlan" not in detail.plan.raw_plan
+    assert detail.plan.raw_plan["executionPlanCompilationError"] == {
+        "code": "implementation_owned_paths_empty",
+        "type": "ExecutionPlanCompilerError",
+        "stage": "execution_plan_compilation",
+        "message": "Implementation work package pkg-scene must declare at least one owned path",
+        "packageId": "pkg-scene",
+        "packageRole": "implementation",
+        "field": "metadata.ownedPaths",
+    }
+    execution_plan = repository.get_work_item_execution_plan(work_item.id, detail.plan.id)
+    assert execution_plan is not None
+    assert execution_plan.source == "legacy"
+    with open_connection(sqlite_path) as connection:
+        assert connection.execute(
+            "SELECT COUNT(*) FROM work_item_execution_packages WHERE plan_id = ?",
+            (detail.plan.id,),
+        ).fetchone()[0] == 0
+        assert connection.execute(
+            "SELECT COUNT(*) FROM work_item_execution_dependencies WHERE plan_id = ?",
+            (detail.plan.id,),
+        ).fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("size", ["S", "M", "L", "XL"])
 def test_repository_persists_execution_plan_for_non_xs_complexities(sqlite_path, size):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
@@ -1684,6 +1744,50 @@ def test_repository_execution_plan_mode_requires_execution_plan(sqlite_path):
 
 
 
+def test_repository_rejects_legacy_implementation_package_without_owned_paths_atomically(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Invalid package materialization")
+    complexity = _complexity("L")
+    detail = repository.generate_work_item_plan(
+        work_item.id,
+        runtime=MockAgentRuntime(complexity=complexity, plan=_concrete_work_item_plan(complexity)),
+    )
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(
+                work_item.id,
+                detail.plan.id,
+                record.gate_stage,
+                approver="tester",
+            )
+    refreshed = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    assert refreshed is not None
+    raw_plan = dict(refreshed.plan.raw_plan)
+    execution_plan = dict(raw_plan["executionPlan"])
+    packages = [dict(package) for package in execution_plan["packages"]]
+    invalid_package = next(package for package in packages if package.get("role") == "implementation")
+    invalid_package["metadata"] = {**dict(invalid_package.get("metadata") or {}), "ownedPaths": []}
+    execution_plan["packages"] = packages
+    raw_plan["executionPlan"] = execution_plan
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    with pytest.raises(WorkItemPlanConflictError, match="implementation_owned_paths_empty"):
+        repository.preview_work_item_plan_materialization(work_item.id, detail.plan.id, mode="execution_plan")
+    with pytest.raises(WorkItemPlanConflictError, match="implementation_owned_paths_empty"):
+        repository.materialize_work_item_plan(work_item.id, detail.plan.id, mode="execution_plan")
+
+    assert repository.list_tasks(project_id=project.id) == []
+    reloaded = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    assert reloaded is not None
+    assert reloaded.plan.status == WORK_ITEM_PLAN_STATUS_APPROVED
+
+
 def test_repository_execution_plan_materialization_creates_package_tasks_and_dependencies(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
@@ -1713,7 +1817,10 @@ def test_repository_execution_plan_materialization_creates_package_tasks_and_dep
             "dependencies": [],
             "parallelGroup": "wave-1",
             "isolationMode": "worktree",
-            "metadata": {"verificationStrategy": ["Run gameplay tests"]},
+            "metadata": {
+                "verificationStrategy": ["Run gameplay tests"],
+                "ownedPaths": ["app/game/game.py"],
+            },
         },
         {
             "id": "pkg-integration",
@@ -1892,7 +1999,7 @@ def test_repository_preview_execution_plan_serializes_same_wave_resource_conflic
             "dependencies": [],
             "parallelGroup": "wave-1",
             "isolationMode": "none",
-            "metadata": {"sourceStepOrder": 1},
+            "metadata": {"sourceStepOrder": 1, "ownedPaths": ["package-a.json"]},
         },
         {
             "id": "pkg-deps-b",
@@ -1909,7 +2016,7 @@ def test_repository_preview_execution_plan_serializes_same_wave_resource_conflic
             "dependencies": [],
             "parallelGroup": "wave-1",
             "isolationMode": "none",
-            "metadata": {"sourceStepOrder": 2},
+            "metadata": {"sourceStepOrder": 2, "ownedPaths": ["package-b.json"]},
         },
     ]
     execution_plan["waves"] = [

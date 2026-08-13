@@ -88,7 +88,37 @@ _SPEC_TERMS = ("analysis", "analyze", "design", "spec", "contract", "plan", "确
 
 
 class ExecutionPlanCompilerError(ValueError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "execution_plan_compilation_failed",
+        stage: str = "execution_plan_compilation",
+        package_id: str | None = None,
+        package_role: str | None = None,
+        field: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.stage = stage
+        self.package_id = package_id
+        self.package_role = package_role
+        self.field = field
+
+    def to_diagnostic(self) -> dict[str, Any]:
+        diagnostic: dict[str, Any] = {
+            "code": self.code,
+            "type": self.__class__.__name__,
+            "stage": self.stage,
+            "message": str(self),
+        }
+        if self.package_id is not None:
+            diagnostic["packageId"] = self.package_id
+        if self.package_role is not None:
+            diagnostic["packageRole"] = self.package_role
+        if self.field is not None:
+            diagnostic["field"] = self.field
+        return diagnostic
 
 
 class ExecutionPlanSchemaError(ValueError):
@@ -121,6 +151,27 @@ def _waves_metadata(waves: list[ExecutionWaveDraft]) -> dict[str, Any]:
         "waveCount": len(waves),
         "waveSizes": [len(wave.package_ids) for wave in waves],
     }
+
+
+def _validate_compiled_packages(packages: list[WorkPackageDraft]) -> None:
+    for package in packages:
+        if package.role != "implementation":
+            continue
+        owned_paths = package.metadata.get("ownedPaths")
+        normalized_owned_paths = (
+            [str(path).strip() for path in owned_paths if str(path).strip()]
+            if isinstance(owned_paths, list)
+            else []
+        )
+        if normalized_owned_paths:
+            continue
+        raise ExecutionPlanCompilerError(
+            f"Implementation work package {package.id} must declare at least one owned path",
+            code="implementation_owned_paths_empty",
+            package_id=package.id,
+            package_role=package.role,
+            field="metadata.ownedPaths",
+        )
 
 
 def compile_execution_plan(
@@ -173,6 +224,7 @@ def compile_execution_plan(
         dependency_edges = _dedupe_dependency_edges(dependency_edges)
         packages = _apply_package_dependencies(packages, dependency_edges)
         waves, packages = _pack_parallel_waves(packages, dependency_edges, conflict_edges, max_parallelism)
+    _validate_compiled_packages(packages)
     diagnostics = build_parallelization_diagnostics(packages, dependency_edges, conflict_edges, waves, max_parallelism)
     diagnostics.update(optimization.diagnostics)
     diagnostics["parallelizationMode"] = parallelization_mode
@@ -808,7 +860,7 @@ def _ownership_metadata_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -
         "integrationOnlyPaths": ("integrationOnlyPaths", "integration_only_paths"),
         "mustNotModify": ("mustNotModify", "must_not_modify"),
     }.items():
-        for source in (hints, isolation, metadata):
+        for source in (metadata, isolation, hints):
             for name in names:
                 value = source.get(name) if isinstance(source, dict) else None
                 if isinstance(value, list):

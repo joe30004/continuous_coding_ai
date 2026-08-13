@@ -30,8 +30,11 @@ from app.work_item_plan_integration_state import (
     legacy_work_item_plan_integration_state_key,
     work_item_plan_integration_state_key,
 )
+from app.workflows.execution_scope import build_workflow_materialized_execution_scope
 from app.workflows.isolation import (
+    ExecutionScopeError,
     materialized_hints_to_isolation_plan,
+    normalize_declared_paths,
     normalize_materialized_execution_hints,
     resource_lock_specs_conflict,
     resource_locks_for_isolation_plan,
@@ -57,6 +60,7 @@ from requirement_planning.core import (
     ACCEPTANCE_TEST_SKELETON_ARTIFACT,
     SPEC_FREEZE_ARTIFACT,
     SPEC_FREEZE_GATE_STAGE_MARKER,
+    ExecutionPlanCompilerError,
     FinalPlan,
     PlanningHumanGateMode,
     PlanStepDraft,
@@ -4635,10 +4639,17 @@ class TaskRepository:
                 execution_plan = compile_execution_plan(final_plan, plan_id=plan_id)
             except Exception as exc:  # noqa: BLE001 - compiler diagnostics must not discard the Plan.
                 execution_plan_status = "failed"
-                raw_plan["executionPlanCompilationError"] = {
-                    "type": exc.__class__.__name__,
-                    "message": str(exc)[:1000],
-                }
+                if isinstance(exc, ExecutionPlanCompilerError):
+                    diagnostic = exc.to_diagnostic()
+                    diagnostic["message"] = diagnostic["message"][:1000]
+                    raw_plan["executionPlanCompilationError"] = diagnostic
+                else:
+                    raw_plan["executionPlanCompilationError"] = {
+                        "code": "execution_plan_compilation_failed",
+                        "type": exc.__class__.__name__,
+                        "stage": "execution_plan_compilation",
+                        "message": str(exc)[:1000],
+                    }
             else:
                 execution_plan_status = "compiled"
                 raw_plan["executionPlan"] = execution_plan_to_wire(execution_plan)
@@ -8725,8 +8736,9 @@ class TaskRepository:
             if hint.get("max_parallel_tasks") is not None
         ]
         if execution_plan is not None and execution_plan.get("maxParallelism") is not None:
-            max_parallel_values.append(int(execution_plan["maxParallelism"]))
-        max_recommended_parallelism = max(max_parallel_values) if max_parallel_values else None
+            max_recommended_parallelism = int(execution_plan["maxParallelism"])
+        else:
+            max_recommended_parallelism = max(max_parallel_values) if max_parallel_values else None
         if max_recommended_parallelism is None:
             if complexity_size == "XL":
                 max_recommended_parallelism = 4
@@ -9663,13 +9675,19 @@ class TaskRepository:
             for step in source_steps
         }
         pipeline_steps: list[dict[str, Any]] = []
+        package_role = str(package.get("role") or "").strip().lower()
+        package_workflow_id = self._execution_plan_package_workflow_id(package)
         for step in sorted(source_steps, key=lambda item: item.step_order):
             dependency_needs = [
                 normalized_by_key[dependency]
                 for dependency in step.dependencies
                 if dependency in source_step_keys
             ]
-            workflow_id = self._workflow_id_for_materialized_step(step)
+            workflow_id = (
+                self._workflow_id_for_materialized_step(step)
+                if package_role == "implementation"
+                else package_workflow_id
+            )
             phase_text = f"{step.process_phase_id or ''} {step.process_phase_name or ''}".lower()
             if "verification" in phase_text or "verify" in phase_text or "test" in phase_text:
                 node_type = "verification_step"
@@ -9832,6 +9850,12 @@ class TaskRepository:
             source_plan_step_ids = [step.id for step in source_steps]
             role = str(package.get("role") or "").strip() or None
             package_metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
+            owned_paths = normalize_declared_paths(package_metadata.get("ownedPaths") or [])
+            if role == "implementation" and not owned_paths:
+                raise WorkItemPlanConflictError(
+                    "implementation_owned_paths_empty: "
+                    f"work package {package_id} must declare metadata.ownedPaths"
+                )
             isolation_hints = {
                 "executionPlan": {
                     "schemaVersion": execution_plan.get("schemaVersion"),
@@ -9871,7 +9895,7 @@ class TaskRepository:
                 affected_paths=list(package.get("affectedPaths") or []),
                 required_capabilities=[str(item) for item in package.get("requiredCapabilities") or []],
                 resource_lock_hints=list(package.get("resourceLockHints") or []),
-                owned_paths=list(package_metadata.get("ownedPaths") or []),
+                owned_paths=owned_paths,
                 read_only_paths=list(package_metadata.get("readOnlyPaths") or []),
                 integration_only_paths=list(package_metadata.get("integrationOnlyPaths") or []),
                 must_not_modify=list(package_metadata.get("mustNotModify") or []),
@@ -9948,6 +9972,65 @@ class TaskRepository:
                 else self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan)
             ),
         )
+
+    def _preflight_task_materialization_plan_in_connection(
+        self,
+        connection: sqlite3.Connection,
+        plan: TaskMaterializationPlan,
+    ) -> None:
+        lock_config = getattr(resolve_runtime_limits(self.settings).code_task_isolation, "locks", None)
+        case_sensitive = bool(getattr(lock_config, "path_case_sensitive", False))
+        for spec in plan.task_specs:
+            if spec.work_package_id is None:
+                continue
+            hints = normalize_materialized_execution_hints(
+                {
+                    "executionPlan": {
+                        "planId": plan.plan_id,
+                        "workPackageId": spec.work_package_id,
+                        "waveId": spec.execution_wave_id,
+                        "role": spec.work_package_role,
+                        "parallelGroup": spec.parallel_group,
+                    },
+                    "isolationHints": {
+                        "affectedPaths": list(spec.affected_paths or []),
+                        "requiredCapabilities": list(spec.required_capabilities or []),
+                        "resourceLockHints": list(spec.resource_lock_hints or []),
+                        "ownedPaths": list(spec.owned_paths or []),
+                        "readOnlyPaths": list(spec.read_only_paths or []),
+                        "integrationOnlyPaths": list(spec.integration_only_paths or []),
+                        "mustNotModify": list(spec.must_not_modify or []),
+                    },
+                    "humanGateRequired": bool(spec.human_gate_required),
+                    "workPackageId": spec.work_package_id,
+                    "workPackageRole": spec.work_package_role,
+                    "parallelGroup": spec.parallel_group,
+                }
+            )
+            isolation = materialized_hints_to_isolation_plan(hints, fallback={})
+            for step in spec.pipeline_steps:
+                workflow_id = str(step.get("workflow_id") or "").strip()
+                definition = step.get("workflow_definition")
+                if definition is None:
+                    definition = self._resolve_workflow_definition_in_connection(
+                        connection,
+                        workflow_id,
+                        step.get("workflow_version"),
+                    )
+                    step["workflow_definition"] = definition
+                workflow = load_workflow_yaml_text(definition.yaml_text)
+                try:
+                    build_workflow_materialized_execution_scope(
+                        workflow,
+                        isolation,
+                        materialized=True,
+                        case_sensitive=case_sensitive,
+                    )
+                except ExecutionScopeError as exc:
+                    package_id = spec.work_package_id or spec.materialization_key
+                    raise WorkItemPlanConflictError(
+                        f"materialized_execution_scope_invalid: work package {package_id}: {exc}"
+                    ) from exc
 
     def _same_wave_resource_conflict_dependencies(
         self,
@@ -10458,6 +10541,7 @@ class TaskRepository:
             actor=actor,
             created_at=now,
         )
+        self._preflight_task_materialization_plan_in_connection(connection, plan)
         if plan.execution_plan is not None:
             self._create_execution_plan_records_in_connection(
                 connection,
@@ -10695,7 +10779,7 @@ class TaskRepository:
                 raise WorkItemPlanNotFoundError(f"Work item plan not found: {plan_id}")
             if detail.plan.status != WORK_ITEM_PLAN_STATUS_MATERIALIZED:
                 self._precheck_work_item_plan_materialization(connection, detail)
-            return self._build_task_materialization_plan_in_connection(
+            plan = self._build_task_materialization_plan_in_connection(
                 connection,
                 detail,
                 mode=mode,
@@ -10704,6 +10788,8 @@ class TaskRepository:
                 actor=actor,
                 created_at=now,
             )
+            self._preflight_task_materialization_plan_in_connection(connection, plan)
+            return plan
 
     def list_task_dependencies_for_plan(self, plan_id: str) -> list[TaskDependencyRecord]:
         with open_connection(self.sqlite_path) as connection:

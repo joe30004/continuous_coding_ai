@@ -314,8 +314,8 @@ def _m_frontend_parallel_decomposition(analysis: RequirementAnalysis, messages: 
             dependencies=["step-1"],
             metadata=_frontend_metadata(
                 "verification",
-                affected_paths=["frontend/src/**/*.test.*", "frontend/tests/**", "frontend/e2e/**"],
-                owned_paths=["frontend/src/**/*.test.*", "frontend/tests/**", "frontend/e2e/**"],
+                affected_paths=["frontend/src/**", "frontend/tests/**", "frontend/e2e/**"],
+                owned_paths=["frontend/tests/**", "frontend/e2e/**"],
                 read_only_paths=["DOCS/implementation-contracts/frontend-workitem.md", "frontend/src/routes/**", "frontend/src/state/**", "frontend/src/components/**"],
             ),
         ),

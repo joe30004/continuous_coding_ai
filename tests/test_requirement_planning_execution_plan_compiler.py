@@ -56,8 +56,21 @@ def _step(
     human_gate_required: bool = False,
     ownership_metadata: dict[str, object] | None = None,
     max_parallel_tasks: int | None = 2,
+    allow_empty_ownership: bool = False,
 ) -> PlanStepDraft:
     metadata = {}
+    effective_title = (title or step_id).lower()
+    read_only_role = role in {"spec", "contract", "verification"} or (
+        role is None
+        and any(term in effective_title for term in ("analy", "design", "spec", "contract", "verify", "verification", "test"))
+    )
+    if ownership_metadata is None and not read_only_role and not allow_empty_ownership:
+        inferred_test_paths = [
+            path
+            for path in affected_paths or []
+            if not path.endswith("/**") and path.rsplit("/", 1)[-1].lower() not in {"package-lock.json", "package.json"}
+        ]
+        ownership_metadata = {"ownedPaths": inferred_test_paths or [f"src/{step_id}.py"]}
     if affected_paths is not None or capabilities is not None or resource_lock_hints is not None:
         task_split = {"recommended": True}
         if max_parallel_tasks is not None:
@@ -342,14 +355,53 @@ def test_compile_execution_plan_read_only_overlap_does_not_block():
     assert not any(edge["severity"] == "blocking" for edge in wire["conflictEdges"])
 
 
-def test_compile_execution_plan_manifest_lockfile_defaults_must_not_modify():
-    wire = execution_plan_to_wire(
-        compile_execution_plan(_plan([_step("impl", order=1, affected_paths=["package-lock.json"])]), plan_id="plan-1")
+def test_compile_execution_plan_rejects_implementation_without_owned_paths():
+    plan = _plan(
+        [
+            _step(
+                "impl",
+                order=1,
+                affected_paths=["package-lock.json"],
+                allow_empty_ownership=True,
+            )
+        ]
     )
 
-    package = next(package for package in wire["packages"] if package["id"] == "pkg-impl")
-    assert package["metadata"]["mustNotModify"] == ["package-lock.json"]
+    with pytest.raises(ExecutionPlanCompilerError) as error:
+        compile_execution_plan(plan, plan_id="plan-1")
+
+    assert error.value.to_diagnostic() == {
+        "code": "implementation_owned_paths_empty",
+        "type": "ExecutionPlanCompilerError",
+        "stage": "execution_plan_compilation",
+        "packageId": "pkg-impl",
+        "packageRole": "implementation",
+        "field": "metadata.ownedPaths",
+        "message": "Implementation work package pkg-impl must declare at least one owned path",
+    }
+
+
+def test_compile_execution_plan_allows_read_only_package_without_owned_paths():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan(
+                [
+                    _step(
+                        "verify",
+                        order=1,
+                        role="verification",
+                        affected_paths=["app/services/catalog.py"],
+                        ownership_metadata={"readOnlyPaths": ["app/services/catalog.py"]},
+                    )
+                ]
+            ),
+            plan_id="plan-1",
+        )
+    )
+
+    package = next(package for package in wire["packages"] if package["id"] == "pkg-verify")
     assert package["metadata"]["ownedPaths"] == []
+    assert package["metadata"]["readOnlyPaths"] == ["app/services/catalog.py"]
 
 
 def test_compile_execution_plan_shared_inferred_manifest_does_not_block_parallel_implementations():
@@ -1077,6 +1129,7 @@ def test_execution_plan_filters_broad_dependency_capability_from_unrelated_step(
                 affected_paths=["frontend/src/games/snake3d/**"],
                 capabilities=["dependencies"],
                 resource_lock_hints=[{"capability": "dependencies", "reason": "Work item level hint"}],
+                ownership_metadata={"ownedPaths": ["frontend/src/games/snake3d/game-state.ts"]},
             )
         ]
     )
@@ -1085,4 +1138,5 @@ def test_execution_plan_filters_broad_dependency_capability_from_unrelated_step(
     package = next(item for item in wire["packages"] if item["id"] == "pkg-game-engine")
 
     assert package["requiredCapabilities"] == []
-    assert package["resourceLockHints"] == []
+    assert not any(hint.get("capability") == "dependencies" for hint in package["resourceLockHints"])
+    assert any(hint.get("path") == "frontend/src/games/snake3d/game-state.ts" for hint in package["resourceLockHints"])

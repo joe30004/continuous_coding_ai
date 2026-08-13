@@ -148,6 +148,54 @@ def test_apply_prediction_hints_to_plan_adds_versioned_step_metadata_without_exe
     assert impact_hints["requiresHumanReview"] is True
 
 
+def test_apply_prediction_hints_assigns_matching_paths_to_implementation_ownership():
+    predictions = AutomationPredictionBundle(
+        affected_paths=[
+            AffectedPathHint(path="app/db/**", area="db"),
+            AffectedPathHint(path="app/api/**", area="api"),
+        ],
+        sources=["rule"],
+    )
+    draft = PlanDraft(
+        requirement_summary="Implement persistence",
+        complexity=_complexity("L"),
+        decomposition=PlanDecomposition(
+            strategy="delivery_then_process_phase",
+            steps=[
+                PlanStepDraft(
+                    id="step-impl",
+                    title="Implement the minimum viable version",
+                    description="Implement the approved requirement.",
+                    order=1,
+                    expected_output="The implementation is complete.",
+                    acceptance_criteria=["Reviewed"],
+                    metadata={"workPackageRole": "implementation"},
+                ),
+                PlanStepDraft(
+                    id="step-verify",
+                    title="Verify delivery",
+                    description="Verify the approved requirement.",
+                    order=2,
+                    expected_output="Verification is complete.",
+                    acceptance_criteria=["Reviewed"],
+                    metadata={"workPackageRole": "verification"},
+                ),
+            ],
+        ),
+    )
+
+    updated = apply_prediction_hints_to_plan(draft, predictions)
+    implementation_hints = updated.decomposition.steps[0].metadata[
+        AUTOMATION_IMPACT_HINTS_KEY
+    ]
+    verification_hints = updated.decomposition.steps[1].metadata[
+        AUTOMATION_IMPACT_HINTS_KEY
+    ]
+
+    assert implementation_hints["ownedPaths"] == ["app/db/**", "app/api/**"]
+    assert verification_hints["ownedPaths"] == []
+
+
 def test_apply_prediction_hints_to_plan_preserves_explicit_automation_ownership_hints():
     predictions = AutomationPredictionBundle(
         affected_areas=[AffectedAreaHint(area="frontend")],
@@ -195,6 +243,30 @@ def test_apply_prediction_hints_to_plan_preserves_explicit_automation_ownership_
     assert [item["path"] for item in hints["affectedPaths"]] == ["frontend/src/**", "frontend/src/panel.tsx"]
     assert set(hints["sources"]) == {"rule", "rule_generator"}
     assert updated.decomposition.steps[0].verification_strategy == ["ui"]
+
+
+def test_scheduler_observability_prediction_provides_scoped_service_path():
+    bundle = build_rule_prediction_bundle(
+        RequirementInput(
+            title="Implement WorkItem observability and scheduling signal",
+            description="Expose overview, progress, and scheduler signals.",
+        ),
+        PlanningContext(),
+        RequirementAnalysis(
+            normalized_goal="Implement scheduling observability",
+            in_scope=[],
+            out_of_scope=[],
+            assumptions=[],
+            unclear_points=[],
+            acceptance_criteria=[],
+            risk_signals=[],
+            suggested_context_needs=[],
+        ),
+        _complexity("L"),
+        default_planning_policy(),
+    )
+
+    assert "app/services/**" in {hint.path for hint in bundle.affected_paths}
 
 
 def test_ui_prediction_does_not_imply_api_path_without_api_terms():

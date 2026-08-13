@@ -87,8 +87,8 @@ from app.work_item_human_gate_config import (
 )
 from app.work_item_plan_integration_state import work_item_plan_integration_state_key
 from app.workflows.compiler import next_node_after
+from app.workflows.execution_scope import build_workflow_materialized_execution_scope
 from app.workflows.isolation import (
-    build_materialized_execution_scope,
     extract_path_tokens,
     materialized_hints_to_isolation_plan,
     normalize_materialized_execution_hints,
@@ -783,28 +783,12 @@ def _workflow_execution_scope(
     materialized: bool,
     case_sensitive: bool,
 ) -> dict[str, Any] | None:
-    if not materialized:
-        return None
-    registry = build_default_registry()
-    validate_workflow(workflow, registry)
-    implementation_nodes: list[str] = []
-    for node in workflow.spec.nodes:
-        registration = registry.get(node.uses)
-        if "filesystem.write" in registration.capabilities:
-            implementation_nodes.append(node.id)
-    if not implementation_nodes:
-        return None
-    filesystem_permissions = workflow.spec.permissions.get("filesystem", {})
-    write_maximum = filesystem_permissions.get("write", [])
-    read_maximum = filesystem_permissions.get("read", []) or write_maximum
-    scope = build_materialized_execution_scope(
+    return build_workflow_materialized_execution_scope(
+        workflow,
         isolation,
-        workflow_write_maximum=write_maximum,
-        workflow_read_maximum=read_maximum,
+        materialized=materialized,
         case_sensitive=case_sensitive,
     )
-    scope["implementation_nodes"] = implementation_nodes
-    return scope
 
 
 def _callable_accepts_keyword(callable_object: object, keyword: str) -> bool:

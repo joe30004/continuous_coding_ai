@@ -220,6 +220,18 @@ def test_medium_frontend_rule_only_generates_contract_first_parallel_steps():
     assert l_execution_plan["schemaVersion"] == 1
     assert l_execution_plan["packages"]
     assert l_execution_plan["waves"]
+    implementation_packages = [
+        package
+        for package in l_execution_plan["packages"]
+        if package["role"] == "implementation"
+    ]
+    assert implementation_packages
+    assert all(package["metadata"]["ownedPaths"] for package in implementation_packages)
+    assert {
+        path
+        for package in implementation_packages
+        for path in package["metadata"]["ownedPaths"]
+    } >= {"app/db/**", "app/api/**", "app/workflows/**", "app/temporal_app/**"}
 
     xl_plan = plan_requirement_rule_only(
         RequirementInput(

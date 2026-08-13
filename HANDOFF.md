@@ -1,5 +1,25 @@
 # Handoff
 
+## P1 early execution-scope validation (2026-08-13)
+
+- Added a strict execution-plan compiler invariant: every `implementation` package must have non-empty `metadata.ownedPaths`; read-only roles remain legal with empty ownership.
+- `ExecutionPlanCompilerError` now exports stable structured diagnostics, persisted in `raw_plan.executionPlanCompilationError` when compilation fails.
+- Added shared `app/workflows/execution_scope.py` scope validation and reused it from Temporal runtime plus repository materialization preflight.
+- Repository preview/materialization now rejects legacy empty-owned implementation packages and invalid effective workflow scopes before any task/state writes.
+- Rule-only prediction application now assigns scoped predicted paths to generic implementation packages, preserving explicit ownership; scheduler/observability requirements gain `app/services/**` path evidence.
+- Non-implementation execution packages now use role-appropriate workflows during materialization, preserving legal read-only verification packages.
+- Execution-plan parallelism is authoritative in the materialization policy snapshot when present.
+
+### P1 verification
+
+- Focused P1 suite: `103 passed, 190 deselected`.
+- Prediction/rule-only tests: `20 passed`; targeted downstream rerun: `25 passed, 133 deselected`.
+- Changed-file Ruff: passed.
+- `python -m compileall app tests requirement_planning`: passed.
+- Full-project Ruff still fails only on the four known pre-existing import-order issues listed below.
+- Full `python -m pytest -q`: `944 passed, 5 skipped`.
+- Healthy-worker smoke check confirmed `/ready`, `/live`, `/health`, task creation, and Temporal start, but failed its completion deadline because the smoke task remained `RUNNING` in `builtin:verify`.
+
 ## Status
 
 Continued the previous session's uncommitted WorkItem execution hardening work. The active diff is not the older process-runtime handoff; it implements two main threads:

@@ -148,6 +148,13 @@ _RULES: tuple[_Rule, ...] = (
         reason="Requirement mentions task status or lifecycle behavior.",
     ),
     _Rule(
+        keywords=("scheduler", "scheduling", "observability", "调度", "可观测"),
+        areas=("scheduler", "observability"),
+        paths=(("app/services/**", "scheduler"),),
+        verification=("unit", "api"),
+        reason="Requirement mentions scheduler, scheduling, or observability behavior.",
+    ),
+    _Rule(
         keywords=("lock", "resource", "concurrency", "并发", "锁"),
         areas=("resource_locks", "scheduler"),
         verification=("concurrency",),
@@ -712,6 +719,8 @@ _STEP_MATCH_TERMS: dict[str, tuple[str, ...]] = {
     "deployment": ("release", "deploy", "deployment", "发布", "部署"),
     "workflow": ("workflow", "pipeline", "temporal", "工作流"),
     "temporal": ("workflow", "pipeline", "temporal", "工作流"),
+    "scheduler": ("scheduler", "scheduling", "调度"),
+    "observability": ("observability", "overview", "progress", "可观测", "概览", "进度"),
 }
 
 _CAPABILITY_MATCH_TERMS: dict[str, tuple[str, ...]] = {
@@ -765,6 +774,8 @@ def _path_area(path: str) -> str | None:
         return "api"
     if "app/db" in normalized or "migration" in normalized or "schema" in normalized or "database" in normalized:
         return "db"
+    if "app/services" in normalized:
+        return "scheduler"
     if "pyproject" in normalized or "requirements" in normalized or "package.json" in normalized or "lock" in normalized:
         return "dependencies"
     if ".github/workflows" in normalized:
@@ -788,9 +799,16 @@ def _step_matches_capability(step: PlanStepDraft, hint: CapabilityLockHint) -> b
     return _matches_any(text, _CAPABILITY_MATCH_TERMS.get(hint.capability, (hint.capability,)))
 
 
+def _work_package_role(step: PlanStepDraft) -> str:
+    metadata = step.metadata or {}
+    return str(metadata.get("workPackageRole") or metadata.get("role") or "").strip().lower()
+
+
 def _prediction_hints_for_step(step: PlanStepDraft, predictions: AutomationPredictionBundle) -> AutomationPredictionBundle:
     affected_areas = [hint for hint in predictions.affected_areas if _step_matches_area(step, hint.area)]
     affected_paths = [hint for hint in predictions.affected_paths if _step_matches_path_hint(step, hint)]
+    if _work_package_role(step) == "implementation" and not affected_paths:
+        affected_paths = list(predictions.affected_paths)
     capabilities = [hint for hint in predictions.capability_lock_hints if _step_matches_capability(step, hint)]
     related_gates = [
         hint
@@ -826,6 +844,10 @@ def apply_prediction_hints_to_plan(draft: PlanDraft, predictions: AutomationPred
         verification_strategy = _dedupe_strings([hint.strategy for hint in step_predictions.verification])
         metadata = dict(step.metadata or {})
         predicted_hints = prediction_bundle_to_automation_impact_hints(step_predictions)
+        if _work_package_role(step) == "implementation":
+            predicted_hints["ownedPaths"] = [
+                hint.path for hint in step_predictions.affected_paths
+            ]
         metadata[AUTOMATION_IMPACT_HINTS_KEY] = _merge_automation_impact_hints(
             metadata.get(AUTOMATION_IMPACT_HINTS_KEY),
             predicted_hints,
