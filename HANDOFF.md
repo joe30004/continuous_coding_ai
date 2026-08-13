@@ -1,5 +1,31 @@
 # Handoff
 
+## WorkItem repository path contract (2026-08-13)
+
+- Fixed late WorkItem materialization failures caused by model-generated arbitrary globs such as `frontend/src/**/Snake3D*`.
+- Added a pure shared exact-path/terminal-`dir/**` contract in `requirement_planning/core/repository_paths.py`; runtime isolation delegates to it without broadening task permissions.
+- Execution-plan compilation now canonicalizes and validates affected, owned, read-only, integration-only, and path-like must-not-modify fields before ownership, locks, conflict detection, or wave optimization.
+- Planning prompts explicitly document accepted path syntax; agent conversion rejects invalid nested automation hints, and Claude CLI conversion failures use the existing bounded repair retry.
+- Stored malformed execution plans now fail preview/materialization as actionable `WorkItemPlanConflictError` conflicts requiring regeneration, before task/dependency/lock/outbox writes.
+- Added focused compiler, agent conversion/runtime, repository atomicity, and workflow-pattern regression tests.
+
+### Repository path verification
+
+- Focused planning tests: `82 passed, 1 skipped`.
+- Repository execution-plan/materialization selector: `17 passed, 117 deselected`.
+- Workflow YAML tests: `92 passed`.
+- Targeted new regressions: `7 passed, 210 deselected`.
+- Changed-file Ruff: passed.
+- `python -m compileall app tests requirement_planning`: passed.
+- Full-project Ruff remains blocked only by pre-existing import-order findings in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- `python scripts/smoke_check.py --expect degraded` was inapplicable because `/ready` returned healthy 200; `python scripts/smoke_check.py` passed endpoint/start checks but reported the created task did not complete within its observation window.
+- Full `python -m pytest -q`: `970 passed, 5 skipped` in 16m32s.
+
+### Remaining actions / risks
+
+- Regenerate WorkItem `a4392ace-4dfa-4407-90d3-4177a253ff72` through the normal UI/API after deploying this code; do not patch its SQLite rows manually.
+- Confirm the regenerated plan contains only exact paths or terminal `dir/**` subtrees and then preview/materialize it end to end.
+
 ## WorkItem plan Markdown export (2026-08-13)
 
 - Added a pure Markdown renderer for `WorkItemPlanDetailResponse` in `app/services/work_item_plan_markdown_export.py`.

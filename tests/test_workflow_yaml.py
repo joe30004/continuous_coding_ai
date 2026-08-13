@@ -598,7 +598,15 @@ def test_agent_implement_preview_fallback_is_write_bounded():
 
 @pytest.mark.parametrize(
     "maximum",
-    ["../escape.py", ".git/**", ".GIT/**", ".task-manager/**", "C:relative.py", "src/*"],
+    [
+        "../escape.py",
+        ".git/**",
+        ".GIT/**",
+        ".task-manager/**",
+        "C:relative.py",
+        "src/*",
+        "frontend/src/**/Snake3D*",
+    ],
 )
 def test_static_write_maximum_rejects_unsafe_patterns(maximum):
     with pytest.raises(WorkflowValidationError, match="filesystem.write"):
@@ -607,7 +615,14 @@ def test_static_write_maximum_rejects_unsafe_patterns(maximum):
 
 @pytest.mark.parametrize(
     "read_pattern",
-    ["../escape.py", ".git/**", ".task-manager/**", "C:relative.py", "src/*"],
+    [
+        "../escape.py",
+        ".git/**",
+        ".task-manager/**",
+        "C:relative.py",
+        "src/*",
+        "frontend/src/**/Snake3D*",
+    ],
 )
 def test_static_read_maximum_rejects_unsafe_patterns(read_pattern):
     workflow = _write_workflow(maximum="src/**", allowed="src/**")

@@ -336,6 +336,74 @@ def test_compile_execution_plan_blocks_same_owned_file():
     assert any(edge["type"] == "conflict_serialization" for edge in wire["dependencyEdges"])
 
 
+def test_compile_execution_plan_rejects_interior_glob_with_structured_diagnostic():
+    plan = _plan(
+        [
+            _step(
+                "impl",
+                order=1,
+                affected_paths=["frontend/src/**/Snake3D*"],
+                ownership_metadata={"ownedPaths": ["frontend/src/**/Snake3D*"]},
+            )
+        ]
+    )
+
+    with pytest.raises(ExecutionPlanCompilerError) as error:
+        compile_execution_plan(plan, plan_id="plan-1")
+
+    assert error.value.to_diagnostic() == {
+        "code": "invalid_declared_path",
+        "type": "ExecutionPlanCompilerError",
+        "stage": "execution_plan_compilation",
+        "packageId": "pkg-impl",
+        "packageRole": "implementation",
+        "field": "affectedPaths[0]",
+        "message": (
+            "Invalid declared path 'frontend/src/**/Snake3D*': expected an exact "
+            "repo-relative path or a terminal 'dir/**' subtree"
+        ),
+    }
+
+
+def test_compile_execution_plan_canonicalizes_declared_paths():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan(
+                [
+                    _step(
+                        "impl",
+                        order=1,
+                        affected_paths=[r".\frontend\src\Snake3D.tsx"],
+                        ownership_metadata={
+                            "ownedPaths": [r".\frontend\src\Snake3D.tsx"],
+                            "readOnlyPaths": [r".\frontend\src\shared\**"],
+                            "mustNotModify": ["approved endpoint names"],
+                        },
+                    )
+                ]
+            ),
+            plan_id="plan-1",
+        )
+    )
+
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-impl")
+    assert package["affectedPaths"] == ["frontend/src/Snake3D.tsx"]
+    assert package["metadata"]["ownedPaths"] == ["frontend/src/Snake3D.tsx"]
+    assert package["metadata"]["readOnlyPaths"] == ["frontend/src/shared/**"]
+    assert package["metadata"]["mustNotModify"] == ["approved endpoint names"]
+
+
+def test_execution_plan_wire_rejects_legacy_interior_glob():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(_plan([_step("impl", order=1)]), plan_id="plan-1")
+    )
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-impl")
+    package["metadata"]["ownedPaths"] = ["frontend/src/**/Snake3D*"]
+
+    with pytest.raises(ExecutionPlanSchemaError, match=r"pkg-impl.*ownedPaths\[0\].*Snake3D"):
+        validate_execution_plan_wire(wire)
+
+
 def test_compile_execution_plan_read_only_overlap_does_not_block():
     plan = _plan(
         [

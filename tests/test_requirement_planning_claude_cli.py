@@ -129,6 +129,8 @@ def test_plan_generator_prompt_requests_concrete_work_item_tasks():
     assert "materializable as a standalone Task" in prompt
     assert "tangible deliverable in expected_output" in prompt
     assert "verification strategy" in prompt
+    assert "frontend/src/**/Snake3D* is invalid" in prompt
+    assert "terminal dir/** subtree" in prompt
     assert "Simplified Chinese (zh-CN)" in prompt
     assert "Keep JSON keys, ids, dependency ids, enum values" in prompt
 
@@ -255,6 +257,27 @@ def test_parse_schema_invalid_triggers_one_repair_retry(tmp_path):
     assert [trace.attempt_evidence.physical_attempt_number for trace in traces] == [1, 2]
     assert [trace.attempt_evidence.outcome for trace in traces] == ["schema_failed", "success"]
     assert [trace.schema_validation_status for trace in traces] == ["failed", "success"]
+
+
+def test_converter_invalid_path_triggers_repair_retry(tmp_path):
+    invalid = _plan_payload()
+    invalid["decomposition"]["steps"][0]["metadata"] = {
+        "automationImpactHints": {"ownedPaths": ["frontend/src/**/Snake3D*"]}
+    }
+    command = _fake_cli_command(
+        tmp_path,
+        [(0, json.dumps(invalid), ""), (0, json.dumps(_plan_payload()), "")],
+    )
+    runtime = ClaudeCliAgentRuntime(
+        ClaudeCliAgentConfig(command=command, run_root=tmp_path / "runs", max_retries=1)
+    )
+
+    plan = runtime.propose_plan(_propose_input())
+
+    assert plan.requirement_summary
+    assert (tmp_path / "response-index").read_text() == "2"
+    traces = runtime.drain_traces()
+    assert [trace.attempt_evidence.outcome for trace in traces] == ["schema_failed", "success"]
 
 
 def test_adapter_does_not_check_anthropic_api_key(monkeypatch, tmp_path):

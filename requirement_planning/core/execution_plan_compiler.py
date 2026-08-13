@@ -14,6 +14,11 @@ from .parallelization_optimizer import (
 )
 from .planning_policy import default_planning_policy
 from .predictions import AUTOMATION_IMPACT_HINTS_KEY
+from .repository_paths import (
+    REPOSITORY_PATH_EXPECTATION,
+    is_path_like_constraint,
+    normalize_repository_path,
+)
 from .types import (
     AcceptanceTestSkeletonDraft,
     ConflictSeverity,
@@ -396,6 +401,42 @@ def execution_plan_from_wire(payload: dict[str, Any]) -> ExecutionPlanDraft:
     )
 
 
+def _validate_wire_path(
+    value: object,
+    *,
+    package_id: str,
+    field: str,
+) -> None:
+    if normalize_repository_path(value) is None:
+        raise ExecutionPlanSchemaError(
+            f"executionPlan package {package_id} has invalid {field} path {value!r}: "
+            f"{REPOSITORY_PATH_EXPECTATION}"
+        )
+
+
+def _validate_wire_path_list(
+    values: object,
+    *,
+    package_id: str,
+    field: str,
+    path_like_only: bool = False,
+) -> None:
+    if values is None:
+        return
+    if not isinstance(values, list):
+        raise ExecutionPlanSchemaError(
+            f"executionPlan package {package_id} {field} must be a list"
+        )
+    for index, value in enumerate(values):
+        if path_like_only and not is_path_like_constraint(value):
+            continue
+        _validate_wire_path(
+            value,
+            package_id=package_id,
+            field=f"{field}[{index}]",
+        )
+
+
 def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
     if not isinstance(payload, dict):
         raise ExecutionPlanSchemaError("executionPlan must be an object")
@@ -422,6 +463,28 @@ def validate_execution_plan_wire(payload: dict[str, Any]) -> None:
             raise ExecutionPlanSchemaError("executionPlan package resourceLockHints must be a list")
         if any(not isinstance(hint, dict) for hint in resource_lock_hints):
             raise ExecutionPlanSchemaError("executionPlan package resourceLockHints must contain objects")
+        _validate_wire_path_list(
+            package.get("affectedPaths", []),
+            package_id=package_id,
+            field="affectedPaths",
+        )
+        metadata = package.get("metadata", {})
+        if not isinstance(metadata, dict):
+            raise ExecutionPlanSchemaError(
+                f"executionPlan package {package_id} metadata must be an object"
+            )
+        for field in ("ownedPaths", "readOnlyPaths", "integrationOnlyPaths"):
+            _validate_wire_path_list(
+                metadata.get(field, []),
+                package_id=package_id,
+                field=f"metadata.{field}",
+            )
+        _validate_wire_path_list(
+            metadata.get("mustNotModify", []),
+            package_id=package_id,
+            field="metadata.mustNotModify",
+            path_like_only=True,
+        )
         package_ids.add(package_id)
     for wave in payload["waves"]:
         if not isinstance(wave, dict):
@@ -787,8 +850,11 @@ def _topologically_order_steps(steps: list[PlanStepDraft]) -> list[PlanStepDraft
 
 def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
     hints = _automation_hints(step)
-    affected_paths = _dedupe(_paths_from_hints(step, hints))
     role = _role_for_step(step)
+    package_id = f"pkg-{_slug(step.id)}"
+    affected_paths = _dedupe(
+        _paths_from_hints(step, hints, package_id=package_id, package_role=role)
+    )
     capabilities = _dedupe(_capabilities_from_hints(step, hints, affected_paths, role))
     resource_lock_hints = _resource_lock_hints_from_hints(step, hints, affected_paths, role)
     metadata = {
@@ -800,9 +866,16 @@ def _package_from_step(step: PlanStepDraft) -> WorkPackageDraft:
     affected_path_sources = _affected_path_sources_from_hints(step, hints)
     if affected_path_sources:
         metadata["affectedPathSources"] = affected_path_sources
-    metadata.update(_ownership_metadata_from_hints(step, hints))
+    metadata.update(
+        _ownership_metadata_from_hints(
+            step,
+            hints,
+            package_id=package_id,
+            package_role=role,
+        )
+    )
     return WorkPackageDraft(
-        id=f"pkg-{_slug(step.id)}",
+        id=package_id,
         title=step.title,
         description=step.description,
         source_step_ids=[step.id],
@@ -850,7 +923,13 @@ def _automation_hints(step: PlanStepDraft) -> dict[str, Any]:
     return {key: value for key, value in direct.items() if value is not None}
 
 
-def _ownership_metadata_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> dict[str, Any]:
+def _ownership_metadata_from_hints(
+    step: PlanStepDraft,
+    hints: dict[str, Any],
+    *,
+    package_id: str,
+    package_role: WorkPackageRole,
+) -> dict[str, Any]:
     metadata = step.metadata or {}
     isolation = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
     result: dict[str, Any] = {}
@@ -864,7 +943,22 @@ def _ownership_metadata_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -
             for name in names:
                 value = source.get(name) if isinstance(source, dict) else None
                 if isinstance(value, list):
-                    result[target] = _dedupe(str(item) for item in value if item)
+                    normalized_values: list[str] = []
+                    for index, item in enumerate(value):
+                        if not item:
+                            continue
+                        if target == "mustNotModify" and not is_path_like_constraint(item):
+                            normalized_values.append(str(item))
+                            continue
+                        normalized_values.append(
+                            _normalize_package_path(
+                                item,
+                                package_id=package_id,
+                                package_role=package_role,
+                                field=f"metadata.{target}[{index}]",
+                            )
+                        )
+                    result[target] = _dedupe(normalized_values)
                     break
             if target in result:
                 break
@@ -895,18 +989,57 @@ def _merge_hint_dicts(hints: Iterable[dict[str, Any]]) -> dict[str, Any]:
     return merged
 
 
-def _paths_from_hints(step: PlanStepDraft, hints: dict[str, Any]) -> list[str]:
+def _normalize_package_path(
+    value: object,
+    *,
+    package_id: str,
+    package_role: WorkPackageRole,
+    field: str,
+) -> str:
+    normalized = normalize_repository_path(value)
+    if normalized is None:
+        raise ExecutionPlanCompilerError(
+            f"Invalid declared path {value!r}: {REPOSITORY_PATH_EXPECTATION}",
+            code="invalid_declared_path",
+            package_id=package_id,
+            package_role=package_role,
+            field=field,
+        )
+    return normalized
+
+
+def _paths_from_hints(
+    step: PlanStepDraft,
+    hints: dict[str, Any],
+    *,
+    package_id: str,
+    package_role: WorkPackageRole,
+) -> list[str]:
     paths: list[str] = []
-    for item in hints.get("affectedPaths") or []:
+    for index, item in enumerate(hints.get("affectedPaths") or []):
         if isinstance(item, dict):
             value = item.get("path") or item.get("glob") or item.get("value") or item.get("area")
         else:
             value = item
         if value:
-            paths.append(str(value))
-    for item in step.affected_areas:
-        if any(marker in item for marker in ("/", "\\", "*", ".")):
-            paths.append(item)
+            paths.append(
+                _normalize_package_path(
+                    value,
+                    package_id=package_id,
+                    package_role=package_role,
+                    field=f"affectedPaths[{index}]",
+                )
+            )
+    for index, item in enumerate(step.affected_areas):
+        if is_path_like_constraint(item) or "*" in item:
+            paths.append(
+                _normalize_package_path(
+                    item,
+                    package_id=package_id,
+                    package_role=package_role,
+                    field=f"affectedAreas[{index}]",
+                )
+            )
     return paths
 
 
@@ -919,7 +1052,9 @@ def _affected_path_sources_from_hints(step: PlanStepDraft, hints: dict[str, Any]
         value = item.get("path") or item.get("glob") or item.get("value") or item.get("area")
         source = item.get("source")
         if value and source:
-            sources[_normalize_path(str(value))] = str(source)
+            normalized = normalize_repository_path(value)
+            if normalized is not None:
+                sources[_normalize_path(normalized)] = str(source)
     return sources
 
 
@@ -1004,7 +1139,7 @@ def _dependency_capability_applies_to_step(
     if any(term in text for term in _DEPENDENCY_TEXT_TERMS):
         return True
     isolation = hints.get("isolationHints") if isinstance(hints.get("isolationHints"), dict) else {}
-    hint_paths = _paths_from_hints(step, hints)
+    hint_paths = affected_paths
     for item in isolation.get("affectedPaths") or isolation.get("affected_paths") or []:
         if item:
             hint_paths.append(str(item))

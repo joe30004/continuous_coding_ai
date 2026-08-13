@@ -5,6 +5,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+from requirement_planning.core.repository_paths import (
+    REPOSITORY_PATH_EXTENSIONS,
+    REPOSITORY_PATH_TRIM_CHARS,
+    is_path_like_constraint,
+    normalize_repository_path,
+)
+
 RESOURCE_LOCK_EXCLUSIVE = "exclusive"
 RESOURCE_LOCK_SHARED = "shared"
 _DEFAULT_EXCLUSIVE_CAPABILITIES = {
@@ -21,30 +28,8 @@ _DEFAULT_EXCLUSIVE_CAPABILITIES = {
 }
 
 _PATH_TOKEN_RE = re.compile(r"[A-Za-z0-9_@.\\/:-]+")
-_TRIM_CHARS = " \t\r\n`'\",;:?)]}>([{<"
-_PATH_EXTENSIONS = {
-    ".cfg",
-    ".css",
-    ".env",
-    ".go",
-    ".html",
-    ".ini",
-    ".js",
-    ".json",
-    ".jsx",
-    ".lock",
-    ".md",
-    ".py",
-    ".rst",
-    ".sh",
-    ".sql",
-    ".toml",
-    ".ts",
-    ".tsx",
-    ".txt",
-    ".yaml",
-    ".yml",
-}
+_TRIM_CHARS = REPOSITORY_PATH_TRIM_CHARS
+_PATH_EXTENSIONS = REPOSITORY_PATH_EXTENSIONS
 _DOC_TEST_PREFIXES = ("docs/", "doc/", "tests/", "test/")
 _DOC_TEST_SUFFIXES = (".md", ".rst", ".txt")
 _REPOSITORY_WIDE_PATTERN = "**/*"
@@ -72,35 +57,11 @@ def normalize_repo_path(
     case_sensitive: bool = True,
     allow_subtree: bool = True,
 ) -> str | None:
-    path = str(value or "").strip().strip(_TRIM_CHARS).rstrip(".")
-    if not path:
-        return None
-    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", path):
-        return None
-    if re.match(r"^[A-Za-z]:", path):
-        return None
-    path = path.replace("\\", "/")
-    path = re.sub(r"/{2,}", "/", path)
-    while path.startswith("./"):
-        path = path[2:]
-    path = path.strip().strip(_TRIM_CHARS).rstrip(".")
-    if not path or path.startswith("/"):
-        return None
-    subtree = path.endswith("/**")
-    wildcard_source = path[:-3] if subtree else path
-    if any(char in wildcard_source for char in "*?[]"):
-        return None
-    if not allow_subtree and subtree:
-        return None
-    parts = [part for part in path.split("/") if part]
-    if not parts or any(part == ".." for part in parts):
-        return None
-    normalized = "/".join(parts)
-    if subtree and not normalized.endswith("/**"):
-        normalized = f"{normalized.removesuffix('/**')}/**"
-    if not case_sensitive:
-        normalized = normalized.lower()
-    return normalized
+    return normalize_repository_path(
+        value,
+        case_sensitive=case_sensitive,
+        allow_subtree=allow_subtree,
+    )
 
 
 def normalize_declared_path(value: object, *, case_sensitive: bool = True) -> str:
@@ -195,18 +156,7 @@ def _normalize_scope_paths(
 
 
 def _must_not_modify_path(value: object) -> bool:
-    text = str(value or "").strip().strip(_TRIM_CHARS).rstrip(".")
-    if not text:
-        return False
-    return (
-        "/" in text
-        or "\\" in text
-        or text.endswith("/**")
-        or text.startswith(".")
-        or bool(re.match(r"^[A-Za-z]:", text))
-        or any(text.lower().endswith(extension) for extension in _PATH_EXTENSIONS)
-        or text.lower() in {"dockerfile", "makefile", "license", "codeowners"}
-    )
+    return is_path_like_constraint(value)
 
 
 def build_materialized_execution_scope(

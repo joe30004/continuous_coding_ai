@@ -6,6 +6,7 @@ from requirement_planning.agents.conversion import (
     requirement_analysis_from_payload,
     review_plan_output_from_payload,
 )
+from requirement_planning.agents.runtime import PlanningAgentInvalidOutputError
 from requirement_planning.agents.schema_validation import (
     SchemaValidationError,
     validate_json_schema_instance,
@@ -173,6 +174,35 @@ def test_agent_step_automation_impact_hints_survive_conversion():
     assert hints["readOnlyPaths"] == ["frontend/src/shared/**"]
     assert hints["mustNotModify"] == ["frontend/package.json"]
     assert hints["resourceLockHints"] == []
+
+
+def test_agent_step_automation_impact_hints_reject_interior_glob():
+    payload = {
+        "requirement_summary": "Build frontend panel",
+        "decomposition": {
+            "strategy": "process_phase",
+            "steps": [
+                {
+                    "id": "step-1",
+                    "title": "Implement frontend panel",
+                    "description": "Build the panel.",
+                    "order": 1,
+                    "expected_output": "Panel implemented.",
+                    "metadata": {
+                        "automationImpactHints": {
+                            "ownedPaths": ["frontend/src/**/Snake3D*"],
+                        }
+                    },
+                }
+            ],
+        },
+    }
+
+    with pytest.raises(
+        PlanningAgentInvalidOutputError,
+        match=r"step-1.*ownedPaths\[0\].*terminal 'dir/\*\*' subtree",
+    ):
+        plan_draft_from_payload(payload, _complexity())
 
 
     payload = canonicalize_payload(

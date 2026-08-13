@@ -61,6 +61,7 @@ from requirement_planning.core import (
     SPEC_FREEZE_ARTIFACT,
     SPEC_FREEZE_GATE_STAGE_MARKER,
     ExecutionPlanCompilerError,
+    ExecutionPlanSchemaError,
     FinalPlan,
     PlanningHumanGateMode,
     PlanStepDraft,
@@ -8922,7 +8923,12 @@ class TaskRepository:
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, Any] | None]:
         if parallelization_mode not in {"conservative", "balanced", "maximize_safe"}:
             raise ValueError(f"Unsupported parallelization mode: {parallelization_mode}")
-        stored = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        try:
+            stored = self._execution_plan_from_raw_plan(detail.plan.raw_plan)
+        except (ExecutionPlanSchemaError, ValueError) as exc:
+            raise WorkItemPlanConflictError(
+                f"stored_execution_plan_invalid: {exc}. Regenerate the WorkItem plan before materialization."
+            ) from exc
         stored_mode = self._parallelization_mode_from_execution_plan(stored)
         if stored is not None and (stored_mode == parallelization_mode or (stored_mode is None and parallelization_mode == "balanced")):
             return self._execution_plan_with_artifacts(stored)
@@ -8932,7 +8938,13 @@ class TaskRepository:
             return None, None, None
         final_plan = self._final_plan_for_policy_snapshot(detail)
         policy = replace(default_planning_policy(), parallelization_mode=parallelization_mode)
-        compiled = compile_execution_plan(final_plan, plan_id=detail.plan.id, policy=policy)
+        try:
+            compiled = compile_execution_plan(final_plan, plan_id=detail.plan.id, policy=policy)
+        except ExecutionPlanCompilerError as exc:
+            raise WorkItemPlanConflictError(
+                f"execution_plan_recompilation_failed: {exc}. "
+                "Regenerate the WorkItem plan before materialization."
+            ) from exc
         execution_plan = execution_plan_to_wire(compiled)
         stored_spec_freeze = self._spec_freeze_from_raw_plan(detail.plan.raw_plan)
         stored_acceptance_test_skeleton = self._acceptance_test_skeleton_from_raw_plan(detail.plan.raw_plan)
@@ -9856,7 +9868,14 @@ class TaskRepository:
             source_plan_step_ids = [step.id for step in source_steps]
             role = str(package.get("role") or "").strip() or None
             package_metadata = package.get("metadata") if isinstance(package.get("metadata"), dict) else {}
-            owned_paths = normalize_declared_paths(package_metadata.get("ownedPaths") or [])
+            try:
+                owned_paths = normalize_declared_paths(package_metadata.get("ownedPaths") or [])
+            except ValueError as exc:
+                raise WorkItemPlanConflictError(
+                    "stored_execution_plan_invalid: "
+                    f"work package {package_id} metadata.ownedPaths: {exc}. "
+                    "Regenerate the WorkItem plan before materialization."
+                ) from exc
             if role == "implementation" and not owned_paths:
                 raise WorkItemPlanConflictError(
                     "implementation_owned_paths_empty: "

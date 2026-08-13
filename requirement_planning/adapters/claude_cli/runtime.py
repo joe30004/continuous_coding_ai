@@ -86,7 +86,7 @@ def _status_for_exception(exc: Exception) -> tuple[str, str]:
     if isinstance(exc, PlanningAgentSchemaValidationError):
         return "success", "failed"
     if isinstance(exc, PlanningAgentInvalidOutputError):
-        return "failed", "failed"
+        return "success", "failed"
     return "success", "failed"
 
 
@@ -472,7 +472,8 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
             )
             try:
                 parsed = parse_claude_cli_output(result.stdout, schema)
-            except (PlanningAgentParseError, PlanningAgentSchemaValidationError) as exc:
+                converted = converter(parsed)
+            except PlanningAgentInvalidOutputError as exc:
                 run_directory.append_trace(f"attempt={attempts} status=invalid_output error={exc}")
                 parse_status, schema_status = _status_for_exception(exc)
                 outcome = "parse_failed" if parse_status == "failed" else "schema_failed"
@@ -499,9 +500,6 @@ class ClaudeCliAgentRuntime(PlanningAgentRuntime):
                     cleanup_workspace()
                     raise
                 continue
-
-            try:
-                converted = converter(parsed)
             except Exception:
                 cleanup_workspace()
                 raise

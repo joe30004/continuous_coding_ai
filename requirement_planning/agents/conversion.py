@@ -24,6 +24,11 @@ from requirement_planning.core.predictions import (
     TaskSplitHint,
     VerificationHint,
 )
+from requirement_planning.core.repository_paths import (
+    REPOSITORY_PATH_EXPECTATION,
+    is_path_like_constraint,
+    normalize_repository_path,
+)
 from requirement_planning.core.types import (
     COMPLEXITY_DIMENSIONS,
     DECOMPOSITION_STRATEGIES,
@@ -202,6 +207,33 @@ def _process_phase_from_payload(payload: dict[str, Any]) -> ProcessPhaseDraft:
     )
 
 
+def _validated_step_metadata(payload: dict[str, Any]) -> dict[str, Any]:
+    metadata = _dict(payload, "metadata")
+    hints = metadata.get("automationImpactHints")
+    if not isinstance(hints, dict):
+        return metadata
+    step_id = str(payload.get("id") or "")
+    for field in ("affectedPaths", "ownedPaths", "readOnlyPaths", "integrationOnlyPaths", "mustNotModify"):
+        values = hints.get(field)
+        if not isinstance(values, list):
+            continue
+        for index, item in enumerate(values):
+            value = (
+                item.get("path") or item.get("glob") or item.get("value") or item.get("area")
+                if field == "affectedPaths" and isinstance(item, dict)
+                else item
+            )
+            if value is None or (field == "mustNotModify" and not is_path_like_constraint(value)):
+                continue
+            if normalize_repository_path(value) is None:
+                raise PlanningAgentInvalidOutputError(
+                    "Invalid plan path at "
+                    f"decomposition.steps.{step_id}.metadata.automationImpactHints.{field}[{index}]: "
+                    f"{value!r}; {REPOSITORY_PATH_EXPECTATION}"
+                )
+    return metadata
+
+
 def _step_from_payload(payload: dict[str, Any]) -> PlanStepDraft:
     risk_level = cast(RiskLevel, _require_enum(payload.get("risk_level", "low"), ("low", "medium", "high"), "risk_level"))
     return PlanStepDraft(
@@ -219,7 +251,7 @@ def _step_from_payload(payload: dict[str, Any]) -> PlanStepDraft:
         verification_strategy=_list(payload, "verification_strategy"),
         risk_level=risk_level,
         human_gate_required=bool(payload.get("human_gate_required", False)),
-        metadata=_dict(payload, "metadata"),
+        metadata=_validated_step_metadata(payload),
     )
 
 

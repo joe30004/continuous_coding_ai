@@ -944,7 +944,7 @@ def _normalize_path(path: str) -> str:
 
 def _broad_path(path: str) -> bool:
     normalized = str(path).replace("\\", "/").strip().strip("/").lower()
-    return normalized.endswith("/**") or normalized.endswith("/*") or any(char in normalized for char in "?[]")
+    return any(char in normalized for char in "*?[]")
 
 
 def _metadata_paths(metadata: dict[str, Any], *keys: str) -> list[str]:

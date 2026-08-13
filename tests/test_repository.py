@@ -1836,6 +1836,58 @@ def test_repository_rejects_legacy_implementation_package_without_owned_paths_at
     assert reloaded.plan.status == WORK_ITEM_PLAN_STATUS_APPROVED
 
 
+def test_repository_rejects_legacy_interior_glob_atomically(sqlite_path):
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning", "/repo/planning")
+    work_item = repository.create_work_item(project_id=project.id, title="Invalid glob materialization")
+    complexity = _complexity("L")
+    detail = repository.generate_work_item_plan(
+        work_item.id,
+        runtime=MockAgentRuntime(complexity=complexity, plan=_concrete_work_item_plan(complexity)),
+    )
+    repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+    for record in repository.list_planning_approval_records(work_item.id, detail.plan.id):
+        if record.approval_status == "PENDING":
+            repository.approve_work_item_plan_gate(
+                work_item.id,
+                detail.plan.id,
+                record.gate_stage,
+                approver="tester",
+            )
+    refreshed = repository.get_work_item_plan_detail(work_item.id, detail.plan.id)
+    raw_plan = dict(refreshed.plan.raw_plan)
+    execution_plan = dict(raw_plan["executionPlan"])
+    packages = [dict(package) for package in execution_plan["packages"]]
+    invalid_package = next(package for package in packages if package.get("role") == "implementation")
+    invalid_package["metadata"] = {
+        **dict(invalid_package.get("metadata") or {}),
+        "ownedPaths": ["frontend/src/**/Snake3D*"],
+    }
+    execution_plan["packages"] = packages
+    raw_plan["executionPlan"] = execution_plan
+    with open_connection(sqlite_path) as connection:
+        connection.execute(
+            "UPDATE work_item_plans SET raw_plan_json = ? WHERE id = ?",
+            (json.dumps(raw_plan, ensure_ascii=False), detail.plan.id),
+        )
+
+    error_pattern = r"stored_execution_plan_invalid.*Snake3D.*Regenerate"
+    with pytest.raises(WorkItemPlanConflictError, match=error_pattern):
+        repository.preview_work_item_plan_materialization(
+            work_item.id,
+            detail.plan.id,
+            mode="execution_plan",
+        )
+    with pytest.raises(WorkItemPlanConflictError, match=error_pattern):
+        repository.materialize_work_item_plan(
+            work_item.id,
+            detail.plan.id,
+            mode="execution_plan",
+        )
+
+    assert repository.list_tasks(project_id=project.id) == []
+
+
 def test_repository_execution_plan_materialization_creates_package_tasks_and_dependencies(sqlite_path):
     repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
     project = repository.create_project("Planning", "/repo/planning")
