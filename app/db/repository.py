@@ -4559,8 +4559,14 @@ class TaskRepository:
                 final_plan,
                 agent_failure=result.fallback_reason is not None,
             )
+            allow_deadline_degraded_persistence = (
+                outcome in {"degraded_fallback", "degraded_rule_only"}
+                and result.agent_generation_status == "timed_out"
+                and budget is not None
+                and budget.cancellation_reason is None
+            )
             stage = "validation"
-            if budget is not None:
+            if budget is not None and not allow_deadline_degraded_persistence:
                 budget.raise_if_stopped()
             planning_language = resolve_planning_language(requirement.metadata, planning_context.metadata)
             human_gate_mode = self._planning_human_gate_mode()
@@ -4581,7 +4587,7 @@ class TaskRepository:
             _validate_work_item_plan_steps(final_plan.decomposition.steps)
             emit_progress("validation_completed", validation_status="ok")
             stage = "persistence"
-            if budget is not None:
+            if budget is not None and not allow_deadline_degraded_persistence:
                 budget.raise_if_stopped()
             emit_progress("persistence_started")
             detail, version = self._persist_generated_work_item_plan(

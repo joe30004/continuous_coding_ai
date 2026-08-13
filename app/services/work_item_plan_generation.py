@@ -270,7 +270,8 @@ class WorkItemPlanGenerationService:
         stage: str,
         reason: str,
     ) -> None:
-        job.budget.cancel(reason)
+        if code != "total_deadline_exceeded":
+            job.budget.cancel(reason)
         worker_task = job.worker_task
         if worker_task is not None and not worker_task.done():
             done, _pending = await asyncio.wait(

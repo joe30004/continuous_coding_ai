@@ -80,6 +80,8 @@ from requirement_planning.agents import (
     AgentRunAttemptEvidence,
     AgentRunTrace,
     MockAgentRuntime,
+    PlanningAgentDeadlineExceededError,
+    PlanningExecutionBudget,
 )
 from requirement_planning.core import (
     AgentPlanMetadata,
@@ -415,6 +417,52 @@ def test_repository_persists_degraded_fallback_without_approvals(sqlite_path):
     assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED
     assert attempt.outcome == "degraded_fallback"
     assert detail.plan.raw_plan["agent"]["metadata"]["fallback_persisted"] is True
+    with pytest.raises(WorkItemPlanConflictError, match="regenerated before approval"):
+        repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
+
+
+def test_repository_persists_degraded_fallback_after_shared_deadline(sqlite_path):
+    class DeadlinePlanRuntime(MockAgentRuntime):
+        def propose_plan(self, input):
+            self.calls.append("plan_generator")
+            input.budget.deadline_monotonic = input.budget.started_monotonic
+            raise PlanningAgentDeadlineExceededError(
+                "planning job exceeded its total execution deadline"
+            )
+
+    repository = TaskRepository(sqlite_path, planning_human_gate_mode="policy_based")
+    project = repository.create_project("Planning deadline", "/repo/planning-deadline")
+    work_item = repository.create_work_item(
+        project_id=project.id,
+        title="Degraded deadline fallback",
+        description="Generate a fallback plan after the shared budget expires.",
+    )
+    runtime = DeadlinePlanRuntime(complexity=_complexity("L"))
+    budget = PlanningExecutionBudget(10)
+
+    detail = repository.generate_work_item_plan(
+        work_item.id,
+        runtime=runtime,
+        budget=budget,
+        generation_job_id="job-deadline-fallback",
+    )
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert detail.plan.status == WORK_ITEM_PLAN_STATUS_DEGRADED
+    assert detail.work_item.status == WORK_ITEM_STATUS_PLAN_DEGRADED
+    assert budget.cancellation_reason is None
+    attempt = repository.get_latest_work_item_plan_generation_attempt(work_item.id)
+    assert attempt is not None
+    assert attempt.status == WORK_ITEM_PLAN_GENERATION_ATTEMPT_SUCCEEDED
+    assert attempt.outcome == "degraded_fallback"
+    assert attempt.plan_id == detail.plan.id
+    metadata = detail.plan.raw_plan["agent"]["metadata"]
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "plan_generator"
+    assert metadata["fallback_reason_code"] == "agent_timeout"
+    assert metadata["agent_generation_status"] == "timed_out"
+    assert metadata["generation_outcome"] == "degraded_fallback"
+    assert metadata["fallback_persisted"] is True
     with pytest.raises(WorkItemPlanConflictError, match="regenerated before approval"):
         repository.approve_work_item_plan(work_item.id, detail.plan.id, approver="tester")
 

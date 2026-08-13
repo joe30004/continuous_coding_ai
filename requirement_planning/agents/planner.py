@@ -478,14 +478,15 @@ def plan_work_item_with_runtime(
             final_complexity_size=complexity.size,
             final_complexity_score=complexity.score,
         )
-    except (PlanningAgentDeadlineExceededError, PlanningAgentCancelledError):
+    except PlanningAgentCancelledError:
         raise
-    except (PlanningAgentError, ValueError, TypeError, KeyError) as exc:
+    except PlanningAgentDeadlineExceededError as exc:
+        reason_code = fallback_code_for_exception(exc)
         _emit_progress(
             progress_callback,
             "complexity_failed",
             error=str(exc),
-            fallback_reason_code=fallback_code_for_exception(exc),
+            fallback_reason_code=reason_code,
             language=language,
         )
         return _work_item_rule_fallback(
@@ -499,7 +500,30 @@ def plan_work_item_with_runtime(
             runtime=runtime,
             fallback_stage="complexity_judge",
             reason=str(exc),
-            reason_code=fallback_code_for_exception(exc),
+            reason_code=reason_code,
+            language=language,
+        )
+    except (PlanningAgentError, ValueError, TypeError, KeyError) as exc:
+        reason_code = fallback_code_for_exception(exc)
+        _emit_progress(
+            progress_callback,
+            "complexity_failed",
+            error=str(exc),
+            fallback_reason_code=reason_code,
+            language=language,
+        )
+        return _work_item_rule_fallback(
+            normalized,
+            resolved_context,
+            resolved_policy,
+            analysis,
+            rule_complexity,
+            rule_complexity=rule_complexity,
+            agent_complexity=None,
+            runtime=runtime,
+            fallback_stage="complexity_judge",
+            reason=str(exc),
+            reason_code=reason_code,
             language=language,
         )
 
@@ -553,14 +577,15 @@ def plan_work_item_with_runtime(
         final_plan = normalize_plan(draft, resolved_policy, language=language)
         if budget is not None:
             budget.raise_if_stopped()
-    except (PlanningAgentDeadlineExceededError, PlanningAgentCancelledError):
+    except PlanningAgentCancelledError:
         raise
-    except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
+    except PlanningAgentDeadlineExceededError as exc:
+        reason_code = fallback_code_for_exception(exc)
         _emit_progress(
             progress_callback,
             "plan_generation_failed",
             error=str(exc),
-            fallback_reason_code=fallback_code_for_exception(exc),
+            fallback_reason_code=reason_code,
             language=language,
         )
         return _work_item_rule_fallback(
@@ -574,7 +599,30 @@ def plan_work_item_with_runtime(
             runtime=runtime,
             fallback_stage="plan_generator",
             reason=str(exc),
-            reason_code=fallback_code_for_exception(exc),
+            reason_code=reason_code,
+            language=language,
+        )
+    except (PlanningAgentError, PlanValidationError, ValueError, TypeError, KeyError) as exc:
+        reason_code = fallback_code_for_exception(exc)
+        _emit_progress(
+            progress_callback,
+            "plan_generation_failed",
+            error=str(exc),
+            fallback_reason_code=reason_code,
+            language=language,
+        )
+        return _work_item_rule_fallback(
+            normalized,
+            resolved_context,
+            resolved_policy,
+            analysis,
+            complexity,
+            rule_complexity=rule_complexity,
+            agent_complexity=agent_complexity,
+            runtime=runtime,
+            fallback_stage="plan_generator",
+            reason=str(exc),
+            reason_code=reason_code,
             language=language,
         )
 

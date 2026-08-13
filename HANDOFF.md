@@ -1,5 +1,29 @@
 # Handoff
 
+## WorkItem plan deadline fallback (2026-08-13)
+
+- Fixed WorkItem regeneration behavior for shared planning deadline expiry after rule-only inputs are available.
+- `requirement_planning/agents/planner.py` now treats `PlanningAgentDeadlineExceededError` in the WorkItem complexity and plan-generator phases as an agent timeout fallback (`fallback_reason_code == "agent_timeout"`) while continuing to re-raise `PlanningAgentCancelledError` and pre-start deadline failures.
+- `app/services/work_item_plan_generation.py` no longer marks the shared budget as cancelled for `total_deadline_exceeded`, allowing the worker cleanup window to observe a deadline exception and return a degraded fallback result; true cancellation paths still cancel the budget.
+- `app/db/repository.py` allows only timed-out degraded fallback outcomes to pass the post-planning budget checks required for validation and persistence, preserving degraded status and fallback metadata without allowing normal success after deadline expiry.
+- Added regression coverage in `tests/test_requirement_planning_agents.py`, `tests/test_work_item_plan_generation_service.py`, and `tests/test_repository.py` for shared-deadline fallback, preserved cancellation semantics, service `plan_degraded` cleanup behavior, and degraded repository persistence.
+
+### WorkItem plan deadline fallback verification
+
+- `python -m pytest -q tests/test_requirement_planning_agents.py tests/test_work_item_plan_generation_service.py tests/test_repository.py -k "deadline or timeout or degraded or cancellation or plan_generation"` — `18 passed, 145 deselected`.
+- `python -m pytest -q tests/test_requirement_planning_agents.py tests/test_work_item_plan_generation_service.py tests/test_repository.py` — `163 passed`.
+- `python -m ruff check requirement_planning/agents/planner.py app/services/work_item_plan_generation.py app/db/repository.py tests/test_requirement_planning_agents.py tests/test_work_item_plan_generation_service.py tests/test_repository.py` — passed.
+- `python -m compileall app tests requirement_planning` — passed.
+- `python -m ruff check app tests requirement_planning scripts` — failed only on pre-existing/unrelated import-order issues in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- `python -m pytest -q` — timed out after 10 minutes at about 44% progress with no failure reported before timeout.
+- `python scripts/smoke_check.py --expect degraded` — failed because the local stack is healthy (`/ready` returned 200 with SQLite, Temporal, and worker OK), not degraded.
+
+### Remaining risks / follow-ups
+
+- A clean full-suite pytest completion is still outstanding because the 10-minute run timed out without a reported failure.
+- Full-project Ruff still needs the unrelated import-order files sorted before it can pass globally.
+- Live degraded smoke could not be demonstrated in the current environment because readiness is healthy; use the appropriate smoke expectation or degrade the stack intentionally if that path must be validated.
+
 ## P1 early execution-scope validation (2026-08-13)
 
 - Added a strict execution-plan compiler invariant: every `implementation` package must have non-empty `metadata.ownedPaths`; read-only roles remain legal with empty ownership.

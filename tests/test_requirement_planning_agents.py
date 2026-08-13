@@ -281,6 +281,57 @@ def test_work_item_path_does_not_start_roles_after_deadline():
     assert runtime.calls == []
 
 
+def test_work_item_path_falls_back_on_complexity_deadline_after_rule_analysis():
+    class DeadlineComplexityRuntime(MockAgentRuntime):
+        def assess_complexity(self, input):
+            self.calls.append("complexity_judge")
+            raise PlanningAgentDeadlineExceededError(
+                "planning job exceeded its total execution deadline"
+            )
+
+    runtime = DeadlineComplexityRuntime()
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_timeout"
+    assert result.agent_generation_status == "timed_out"
+    assert result.outcome == "degraded_fallback"
+    metadata = result.final_plan.agent.metadata
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "complexity_judge"
+    assert metadata["fallback_reason_code"] == "agent_timeout"
+    assert metadata["agent_generation_status"] == "timed_out"
+    assert metadata["generation_outcome"] == result.outcome
+
+
+def test_work_item_path_falls_back_on_plan_generator_deadline_after_complexity():
+    class DeadlinePlanRuntime(MockAgentRuntime):
+        def propose_plan(self, input):
+            self.calls.append("plan_generator")
+            raise PlanningAgentDeadlineExceededError(
+                "planning job exceeded its total execution deadline"
+            )
+
+    runtime = DeadlinePlanRuntime(complexity=_complexity("L"))
+
+    result = plan_work_item_with_runtime(_m_requirement(), runtime=runtime)
+
+    assert runtime.calls == ["complexity_judge", "plan_generator"]
+    assert result.fallback_reason is not None
+    assert result.fallback_reason_code == "agent_timeout"
+    assert result.agent_generation_status == "timed_out"
+    assert result.outcome == "degraded_fallback"
+    assert result.final_plan.complexity.size == "L"
+    metadata = result.final_plan.agent.metadata
+    assert metadata["fallback_used"] == "rule_only"
+    assert metadata["fallback_stage"] == "plan_generator"
+    assert metadata["fallback_reason_code"] == "agent_timeout"
+    assert metadata["agent_generation_status"] == "timed_out"
+    assert metadata["generation_outcome"] == result.outcome
+
+
 def test_work_item_path_preserves_concrete_agent_plan_and_reconciled_complexity():
     runtime = MockAgentRuntime(complexity=_complexity("L"), plan=_concrete_plan(complexity=_complexity("L")))
 
@@ -446,6 +497,10 @@ def test_work_item_path_preserves_timeout_fallback_code_for_plan_generator_failu
     assert metadata["fallback_used"] == "rule_only"
     assert metadata["fallback_stage"] == "plan_generator"
     assert metadata["fallback_reason_code"] == "agent_timeout"
+    assert result.agent_generation_status == "timed_out"
+    assert result.outcome == "degraded_fallback"
+    assert metadata["agent_generation_status"] == "timed_out"
+    assert metadata["generation_outcome"] == result.outcome
 
 
 def test_work_item_path_falls_back_on_invalid_agent_plan():
