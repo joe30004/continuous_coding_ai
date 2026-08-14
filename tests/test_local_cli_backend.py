@@ -87,6 +87,60 @@ def test_local_cli_backend_reports_content_free_process_lifecycle(tmp_path, monk
     assert "diagnostic stderr" not in repr(events)
 
 
+def test_local_cli_backend_missing_exit_code_reports_content_free_invariant(
+    tmp_path,
+    monkeypatch,
+):
+    completed = SubprocessRunResult(
+        argv=("agent",),
+        stdout="prompt secret output",
+        stderr="token=secret-value",
+        returncode=None,
+        identifiers=OwnedProcessIdentifiers(pid=123, process_group_id="123", job_id="job-1"),
+        outcome="success",
+        timeout_phase=None,
+        termination_status="not_required",
+        cleanup_complete=True,
+    )
+    events = []
+    monkeypatch.setattr(local_cli, "_run_with_executable_fallback", lambda *_args, **_kwargs: completed)
+    monkeypatch.setattr(
+        local_cli,
+        "log_event",
+        lambda _logger, event, **fields: events.append((event, fields)),
+    )
+    backend = LocalCliBackend(
+        command=["agent"],
+        timeout_seconds=2,
+        system_prompt="SYSTEM-SECRET",
+    )
+
+    with pytest.raises(AgentBackendError, match="missing process exit code") as caught:
+        backend.generate(prompt="PROMPT-SECRET", repo_root=tmp_path)
+
+    assert "exit None" not in str(caught.value)
+    diagnostics = caught.value.diagnostics
+    assert diagnostics["failure_kind"] == "local_cli_missing_exit_code"
+    assert diagnostics["exit_code"] is None
+    assert diagnostics["stdout_bytes"] == len("prompt secret output")
+    assert diagnostics["stderr_bytes"] == len("token=secret-value")
+    assert diagnostics["cleanup_complete"] is True
+    assert diagnostics["retryable"] is False
+    names = [event for event, _fields in events]
+    assert "agent.local_cli.runtime_invariant_failed" in names
+    assert "agent.local_cli.completed" not in names
+    assert "agent.local_cli.failed" not in names
+    for secret in (
+        "PROMPT-SECRET",
+        "SYSTEM-SECRET",
+        "prompt secret output",
+        "token=secret-value",
+    ):
+        assert secret not in str(caught.value)
+        assert secret not in repr(diagnostics)
+        assert secret not in repr(events)
+
+
 def test_local_cli_backend_nonzero_log_omits_stream_content(tmp_path, monkeypatch):
     completed = SubprocessRunResult(
         argv=("agent",),

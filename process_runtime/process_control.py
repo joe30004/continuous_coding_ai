@@ -62,7 +62,13 @@ class OwnedProcess:
 
     def tree_has_exited(self) -> bool:
         if self._job_handle is not None:
-            return _active_job_processes(self._job_handle) == 0
+            if _active_job_processes(self._job_handle) != 0:
+                return False
+            try:
+                self.process.wait(timeout=0)
+            except subprocess.TimeoutExpired:
+                return False
+            return True
         if self.process.poll() is None:
             return False
         if os.name == "nt":

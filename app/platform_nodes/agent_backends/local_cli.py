@@ -375,6 +375,32 @@ class LocalCliBackend:
         latency_seconds = time.monotonic() - started_at
         stdout = completed.stdout or ""
         stderr = completed.stderr or ""
+        if completed.returncode is None:
+            duration_ms = round(latency_seconds * 1000, 3)
+            runtime_diagnostics = _runtime_diagnostics(completed)
+            diagnostics = _failure_diagnostics(
+                command=self.command,
+                cwd=repo_root,
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                failure_kind="local_cli_missing_exit_code",
+                runtime=runtime_diagnostics,
+            )
+            log_event(
+                logger,
+                "agent.local_cli.runtime_invariant_failed",
+                level="warning",
+                call_id=call_id,
+                command=self.command,
+                cwd=str(repo_root),
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                **runtime_diagnostics,
+            )
+            raise AgentBackendError(
+                "Agent CLI runtime invariant violated: missing process exit code",
+                diagnostics=diagnostics,
+            )
         usage = AgentUsage(
             backend="local_cli",
             command=self.command,

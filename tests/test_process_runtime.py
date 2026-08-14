@@ -1,14 +1,19 @@
+import subprocess
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+import process_runtime.process_control as process_control
 from process_runtime import (
+    OwnedProcessIdentifiers,
     SubprocessExecutionTimeoutError,
     SubprocessTimeoutPolicy,
     run_owned_subprocess,
 )
+from process_runtime.process_control import OwnedProcess
 
 FIXTURE = Path(__file__).parent / "helpers" / "claude_cli_blocking_fixture.py"
 
@@ -24,6 +29,56 @@ def _policy(execution: float = 0.2) -> SubprocessTimeoutPolicy:
         kill_grace_seconds=0.5,
         pipe_drain_grace_seconds=0.5,
     )
+
+
+def _owned_process(process) -> OwnedProcess:
+    return OwnedProcess(
+        process=process,
+        identifiers=OwnedProcessIdentifiers(pid=123, process_group_id="123", job_id="456"),
+        _job_handle=456,
+    )
+
+
+def test_job_tree_exit_synchronizes_root_returncode(monkeypatch):
+    wait_calls = []
+    process = SimpleNamespace(returncode=None)
+
+    def wait(*, timeout):
+        wait_calls.append(timeout)
+        process.returncode = 23
+        return process.returncode
+
+    process.wait = wait
+    monkeypatch.setattr(process_control, "_active_job_processes", lambda _handle: 0)
+
+    assert _owned_process(process).tree_has_exited() is True
+    assert wait_calls == [0]
+    assert process.returncode == 23
+
+
+def test_job_tree_exit_waits_for_root_exit_code(monkeypatch):
+    process = SimpleNamespace(returncode=None)
+
+    def wait(*, timeout):
+        raise subprocess.TimeoutExpired("agent", timeout=timeout)
+
+    process.wait = wait
+    monkeypatch.setattr(process_control, "_active_job_processes", lambda _handle: 0)
+
+    assert _owned_process(process).tree_has_exited() is False
+    assert process.returncode is None
+
+
+def test_job_tree_exit_keeps_active_descendants_authoritative(monkeypatch):
+    process = SimpleNamespace(returncode=None)
+
+    def wait(*, timeout):
+        pytest.fail(f"wait should not be called while the job is active: {timeout}")
+
+    process.wait = wait
+    monkeypatch.setattr(process_control, "_active_job_processes", lambda _handle: 1)
+
+    assert _owned_process(process).tree_has_exited() is False
 
 
 def test_owned_subprocess_closes_stdin_and_drains_both_streams(tmp_path):

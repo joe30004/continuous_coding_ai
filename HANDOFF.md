@@ -1,5 +1,25 @@
 # Handoff
 
+## Windows local CLI exit-code race fix (2026-08-14)
+
+- Fixed `Agent CLI failed: exit None` for task `85386d2f-62db-4c44-8b70-d307e2605003`. When a Windows Job Object reports zero active processes, `OwnedProcess.tree_has_exited()` now uses nonblocking `Popen.wait(timeout=0)` to synchronize the root process exit code before declaring the tree exited; `TimeoutExpired` keeps the existing bounded polling loop running.
+- Added a defensive `LocalCliBackend` invariant for any normally returned process result that still lacks an exit code. It raises a clear `AgentBackendError`, records `local_cli_missing_exit_code` content-free diagnostics, and never emits misleading `exit None` or raw prompt/stdout/stderr content.
+- Added deterministic Job Object/root-handle race tests and backend invariant/redaction tests. No Temporal workflow logic, database schema, backend API signature, raw stream persistence, or timeout limit changed.
+
+### Exit-code race verification
+
+- `python -m pytest -q tests/test_process_runtime.py tests/test_local_cli_backend.py` — `16 passed`.
+- Focused Ruff over the four changed implementation/test files — passed.
+- Independent review found no actionable correctness, bounded-cleanup, Job Object, redaction, or test-coverage issues; `git diff --check` passed with only LF-to-CRLF warnings.
+- `python -m compileall -q app tests requirement_planning process_runtime` — passed.
+- Full `python -m pytest -q` reached about 51% with no reported failures before the 10-minute command timeout.
+- Full-project Ruff remains blocked by the same pre-existing import-order findings in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- `python scripts/smoke_check.py --expect degraded` was inapplicable because the local API/Temporal/worker stack is healthy. `--expect worker` confirmed healthy readiness and started task `e560f134-6244-478d-9588-52ca76cd700d`, but timed out while the task remained `RUNNING` in the existing `builtin:verify` path; this is the previously documented live smoke instability, not an exit-code regression.
+
+### Remaining risk
+
+- A clean full-suite pytest completion remains outstanding due the 10-minute timeout; focused affected suites are green.
+
 ## Local CLI timeout diagnostics MVP (2026-08-14)
 
 - Added structured, content-free `diagnostics` support to `AgentBackendError` and local CLI backend timeout/cleanup/empty-output failures.
