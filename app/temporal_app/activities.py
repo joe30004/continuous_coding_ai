@@ -907,6 +907,57 @@ def _record_artifact_budget_usage(
     )
 
 
+def _json_safe_diagnostic_value(value: Any) -> Any:
+    if value is None or isinstance(value, str | int | float | bool):
+        return value
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, dict):
+        return {
+            str(key): safe_value
+            for key, item in value.items()
+            if (safe_value := _json_safe_diagnostic_value(item)) is not None
+        }
+    if isinstance(value, list | tuple | set):
+        return [
+            safe_value
+            for item in value
+            if (safe_value := _json_safe_diagnostic_value(item)) is not None
+        ]
+    return str(value)
+
+
+def _exception_diagnostics(exc: BaseException) -> dict[str, Any]:
+    diagnostics = getattr(exc, "diagnostics", None)
+    if not isinstance(diagnostics, dict):
+        return {}
+    return _json_safe_diagnostic_value(diagnostics)
+
+
+def _is_agent_backend_failure(exc: BaseException, diagnostics: dict[str, Any]) -> bool:
+    return bool(diagnostics) or type(exc).__name__.startswith("AgentBackend")
+
+
+def _safe_retry_assessment(
+    *,
+    event: GraphStepEvent,
+    workflow_run_id: str | None,
+    node_run_id: str | None,
+) -> dict[str, Any]:
+    return {
+        "activity_retry_safe": False,
+        "reason": "graph activity may have invoked an agent or mutated a worktree",
+        "manual_retry_safe_if": [
+            "worktree status inspected",
+            "no unsafe direct mutations outside allowed paths",
+            "existing side effects reused by idempotency key where available",
+        ],
+        "retry_entrypoint": event.node_id,
+        "workflow_run_id": workflow_run_id,
+        "node_run_id": node_run_id,
+    }
+
+
 class GraphProgressRecorder:
     def __init__(
         self,
@@ -1255,11 +1306,22 @@ class GraphProgressRecorder:
             )
 
     def record_step_failed(self, event: GraphStepEvent, exc: BaseException) -> None:
+        node_run_id = self.node_runs.get(event.node_id) if event.node_id else None
+        diagnostics = _exception_diagnostics(exc)
+        error_payload: dict[str, Any] = {"error_type": type(exc).__name__, "error": str(exc)}
+        if diagnostics:
+            error_payload["diagnostics"] = diagnostics
+        if _is_agent_backend_failure(exc, diagnostics):
+            error_payload["safe_retry"] = _safe_retry_assessment(
+                event=event,
+                workflow_run_id=self.workflow_run_id,
+                node_run_id=node_run_id,
+            )
         if self.workflow_run_id and event.node_id:
             self.repository.fail_workflow_node_run(
                 self.workflow_run_id,
                 event.node_id,
-                error={"error_type": type(exc).__name__, "error": str(exc)},
+                error=error_payload,
             )
             log_event(
                 logger,
@@ -1269,7 +1331,7 @@ class GraphProgressRecorder:
                 workflow_run_id=self.workflow_run_id,
                 node_id=event.node_id,
                 node_type=event.node_type,
-                node_run_id=self.node_runs.get(event.node_id),
+                node_run_id=node_run_id,
                 artifact_type=event.artifact_type,
                 sequence=event.sequence,
                 error_type=type(exc).__name__,
@@ -1281,8 +1343,7 @@ class GraphProgressRecorder:
             "stage_status": STAGE_STATUS_FAILED,
             "sequence": event.sequence,
             "artifact_type": event.artifact_type,
-            "error_type": type(exc).__name__,
-            "error": str(exc),
+            **error_payload,
         }
         if self.workflow_run_id is not None:
             failed_payload["workflow_run_id"] = self.workflow_run_id
@@ -1291,7 +1352,7 @@ class GraphProgressRecorder:
                 {
                     "node_id": event.node_id,
                     "node_type": event.node_type,
-                    "node_run_id": self.node_runs.get(event.node_id),
+                    "node_run_id": node_run_id,
                 }
             )
         event_idempotency_key = (

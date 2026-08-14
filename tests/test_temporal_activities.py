@@ -37,6 +37,7 @@ from app.db.repository import (
 from app.graph import task_graph
 from app.graph.schemas import GraphArtifact, GraphResult
 from app.graph.task_graph import GraphStepEvent
+from app.platform_nodes.agent_backends import AgentBackendTimeoutError
 from app.platform_nodes.builtins import platform
 from app.services.execution_run_continuation import continue_work_item_plan_execution_run
 from app.temporal_app import activities
@@ -3162,6 +3163,65 @@ async def test_run_task_graph_persists_step_failed_event(sqlite_path, monkeypatc
         "error": "explore failed",
         "workflow_run_id": detail.workflow_runs[0].id,
     }
+
+
+async def test_run_task_graph_persists_agent_timeout_diagnostics(sqlite_path, monkeypatch):
+    repository = TaskRepository(sqlite_path)
+    task = repository.create_task("Demo", "Fail graph")
+    failure = AgentBackendTimeoutError(
+        "Agent CLI timed out after 600 seconds",
+        diagnostics={
+            "backend_type": "local_cli",
+            "failure_kind": "local_cli_timeout_no_output",
+            "timeout_seconds": 600,
+            "stdout_bytes": 0,
+            "stderr_bytes": 0,
+            "no_output": True,
+            "stalled_before_first_output": True,
+            "retryable": False,
+        },
+    )
+
+    def fake_run_langgraph_task(
+        *,
+        task_id: str,
+        title: str,
+        description: str,
+        project=None,
+        callbacks=None,
+    ):
+        event = GraphStepEvent(
+            task_id=task_id,
+            stage="IMPLEMENT",
+            stage_status="FAILED",
+            sequence=3,
+            artifact_type="IMPLEMENT_RESULT",
+            node_id="implement_in_worktree",
+            node_type="builtin:agent_implement_in_worktree",
+        )
+        callbacks.on_step_started(event)
+        callbacks.on_step_failed(event, failure)
+        raise failure
+
+    patch_activity_repository(monkeypatch, sqlite_path)
+    monkeypatch.setattr(activities, "run_langgraph_task", fake_run_langgraph_task)
+
+    with pytest.raises(AgentBackendTimeoutError):
+        await activities.run_task_graph(task.id)
+
+    detail = repository.get_task_detail(task.id)
+    assert detail is not None
+    node_run = detail.workflow_node_runs[0]
+    assert node_run.status == "FAILED"
+    assert node_run.error["error_type"] == "AgentBackendTimeoutError"
+    assert node_run.error["diagnostics"]["failure_kind"] == "local_cli_timeout_no_output"
+    assert node_run.error["diagnostics"]["stdout_bytes"] == 0
+    assert node_run.error["safe_retry"]["activity_retry_safe"] is False
+    failed_event = detail.events[-1]
+    assert failed_event.type == "GRAPH_STEP_FAILED"
+    assert failed_event.payload["node_run_id"] == node_run.id
+    assert failed_event.payload["diagnostics"]["stalled_before_first_output"] is True
+    assert failed_event.payload["safe_retry"]["retry_entrypoint"] == "implement_in_worktree"
 
 
 async def test_pipeline_activities_run_distinct_steps_in_order(sqlite_path, monkeypatch):

@@ -1,5 +1,30 @@
 # Handoff
 
+## Local CLI timeout diagnostics MVP (2026-08-14)
+
+- Added structured, content-free `diagnostics` support to `AgentBackendError` and local CLI backend timeout/cleanup/empty-output failures.
+- Local CLI timeout diagnostics now persist timeout seconds, duration, byte counts, timeout phase, cleanup status, termination status, `failure_kind`, `no_output`, `stalled_before_first_output`, and `retryable: false` without stdout/stderr or prompt content.
+- `GraphProgressRecorder.record_step_failed()` now persists backend diagnostics and explicit `safe_retry` metadata to both `workflow_node_runs.error_json` and `GRAPH_STEP_FAILED` events while preserving existing top-level `error_type`/`error` fields.
+- `agent_implement`, `agent_implement_cli`, and `agent_implement_in_worktree` now collect local-CLI-only preflight metadata before patch generation: resolved command/profile/timeout, graph activity timeout, repo root, allowed/denied paths, scope source, and existing `generic.snapshot_worktree()` digest/file count. This metadata is attached to backend failure diagnostics only; no extra Claude CLI smoke subprocess or automatic retry was added.
+- Preserved Temporal determinism and retry boundaries: no workflow-side side effects were added, and `GRAPH_RETRY` remains single-attempt.
+
+### Timeout diagnostics verification
+
+- Focused new tests: `python -m pytest tests/test_local_cli_backend.py tests/test_temporal_activities.py::test_run_task_graph_persists_agent_timeout_diagnostics tests/test_agent_nodes.py::test_agent_implement_local_cli_failure_attaches_preflight_metadata -q` — `9 passed`.
+- Focused regression files: `python -m pytest tests/test_local_cli_backend.py tests/test_temporal_activities.py tests/test_agent_nodes.py -q` — `168 passed`.
+- Changed-file Ruff: `python -m ruff check app/platform_nodes/agent_backends/base.py app/platform_nodes/agent_backends/local_cli.py app/platform_nodes/builtins/agent.py app/temporal_app/activities.py tests/test_local_cli_backend.py tests/test_temporal_activities.py tests/test_agent_nodes.py` — passed.
+- `python -m compileall app tests requirement_planning` — passed.
+- `git diff --check` — passed with only Git LF-to-CRLF warnings.
+- Full Ruff remains blocked by pre-existing/unrelated import-order findings in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- Full `python -m pytest -q` was attempted and timed out after 10 minutes at about 51% progress with no failure reported before timeout.
+- `python scripts/smoke_check.py --expect degraded` was inapplicable because `/ready` returned healthy 200; `--expect ready` is not a valid script choice; `python scripts/smoke_check.py --expect worker` first timed out with the smoke task still `RUNNING` in `builtin:verify`, then failed later because the worker heartbeat became stale. This matches the known live smoke/runtime instability and was not caused by this diagnostics-only change.
+
+### Remaining risks / follow-ups
+
+- The MVP improves persisted diagnosis and manual recovery guidance; it does not prevent every possible CLI hang and does not retry failed IMPLEMENT work automatically.
+- A clean full-suite pytest completion remains outstanding due the 10-minute timeout.
+- Live smoke completion/worker heartbeat stability remains unhealthy in this local environment and should be investigated separately from the diagnostics change.
+
 ## WorkItem repository path contract (2026-08-13)
 
 - Fixed late WorkItem materialization failures caused by model-generated arbitrary globs such as `frontend/src/**/Snake3D*`.

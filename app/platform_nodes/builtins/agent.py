@@ -11,6 +11,7 @@ from app.graph.task_graph import TaskGraphState, _append_artifact, _artifact_pay
 from app.observability.logging import get_logger, log_event
 from app.platform_nodes.agent_backends import (
     AgentBackendConfig,
+    AgentBackendError,
     AgentPatchResponse,
     AgentTextResponse,
     LocalCliBackendConfig,
@@ -22,6 +23,7 @@ from app.platform_nodes.agent_backends.profiles import (
     resolve_local_cli_backend_config,
 )
 from app.platform_nodes.builtins import generic
+from app.platform_nodes.runtime_limits import resolve_runtime_limits
 from app.workflows.compiler import NodeFailedWithState
 from app.workflows.isolation import normalize_permission_patterns, patterns_cover
 
@@ -423,6 +425,54 @@ def _effective_agent_paths(
     )
 
 
+def _worktree_snapshot_metadata(repo_root: Path) -> dict[str, Any]:
+    snapshot = generic.snapshot_worktree(repo_root)
+    return {"digest": snapshot.digest, "file_count": len(snapshot.paths)}
+
+
+def _local_cli_preflight_metadata(
+    *,
+    config: AgentImplementConfig | AgentImplementCliConfig | AgentImplementInWorktreeConfig,
+    repo_root: Path,
+    effective_paths: list[str],
+    denied_paths: list[str],
+    scope_source: str,
+) -> dict[str, Any]:
+    if config.backend.type != "local_cli":
+        return {}
+    runtime_limits = resolve_runtime_limits()
+    resolved = resolve_local_cli_backend_config(
+        config.backend,
+        default_timeout_seconds=runtime_limits.agent_backend_timeout_seconds,
+    )
+    metadata: dict[str, Any] = {
+        "backend_type": "local_cli",
+        "profile": resolved.profile,
+        "command": resolved.command,
+        "effective_timeout_seconds": resolved.timeout_seconds,
+        "graph_activity_timeout_seconds": runtime_limits.task_graph_activity_timeout_seconds,
+        "repo_root": str(repo_root),
+        "allowed_paths": list(effective_paths),
+        "denied_paths": list(denied_paths),
+        "scope_source": scope_source,
+    }
+    if not repo_root.exists() or not repo_root.is_dir():
+        raise AgentBackendError(
+            f"Local CLI repo root is not a directory: {repo_root}",
+            diagnostics={**metadata, "failure_kind": "local_cli_preflight_failed"},
+        )
+    metadata["worktree_snapshot"] = _worktree_snapshot_metadata(repo_root)
+    return metadata
+
+
+def _attach_preflight_diagnostics(exc: BaseException, metadata: dict[str, Any]) -> None:
+    if not metadata or not isinstance(exc, AgentBackendError):
+        return
+    diagnostics = dict(getattr(exc, "diagnostics", {}) or {})
+    diagnostics.setdefault("preflight", metadata)
+    exc.diagnostics = diagnostics
+
+
 def agent_implement_in_worktree(
     state: TaskGraphState,
     config: AgentImplementInWorktreeConfig,
@@ -451,9 +501,19 @@ def agent_implement_in_worktree(
         allowed_paths=effective_paths,
         denied_paths=denied_paths,
     )
+    preflight = _local_cli_preflight_metadata(
+        config=config,
+        repo_root=worktree_root,
+        effective_paths=effective_paths,
+        denied_paths=denied_paths,
+        scope_source=scope_source,
+    )
     _ensure_project_budget_available(worktree_state)
     try:
         patch_result = _generate_extractable_patch(prompt, config, worktree_root, permissions)
+    except AgentBackendError as exc:
+        _attach_preflight_diagnostics(exc, preflight)
+        raise
     except PatchExtractionFailure as exc:
         failed_state = _append_patch_extraction_failed_artifact(
             state,
@@ -619,6 +679,13 @@ def _run_agent_implement(
         allowed_paths=effective_paths,
         denied_paths=denied_paths,
     )
+    preflight = _local_cli_preflight_metadata(
+        config=config,
+        repo_root=repo_root,
+        effective_paths=effective_paths,
+        denied_paths=denied_paths,
+        scope_source=scope_source,
+    )
     _ensure_project_budget_available(state)
     started_at = time.monotonic()
     log_event(
@@ -632,6 +699,9 @@ def _run_agent_implement(
     )
     try:
         patch_result = _generate_extractable_patch(prompt, config, repo_root, permissions)
+    except AgentBackendError as exc:
+        _attach_preflight_diagnostics(exc, preflight)
+        raise
     except PatchExtractionFailure as exc:
         log_event(
             logger,

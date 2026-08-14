@@ -275,6 +275,52 @@ def test_local_cli_logs_sanitized_command_and_content_free_failure(tmp_path, mon
     assert "failure_tail" not in failed
 
 
+def test_agent_implement_local_cli_failure_attaches_preflight_metadata(tmp_path, monkeypatch):
+    source = tmp_path / "src" / "hello.py"
+    source.parent.mkdir()
+    source.write_text("print('old')\n", encoding="utf-8")
+
+    class TimeoutBackend:
+        def generate_patch(self, *, prompt, repo_root):
+            raise base.AgentBackendTimeoutError(
+                "Agent CLI timed out",
+                diagnostics={"failure_kind": "local_cli_timeout_no_output"},
+            )
+
+    monkeypatch.setattr(
+        agent,
+        "build_agent_patch_backend",
+        lambda _config, **_kwargs: TimeoutBackend(),
+    )
+
+    with pytest.raises(base.AgentBackendTimeoutError) as caught:
+        agent.agent_implement(
+            make_state(tmp_path),
+            agent.AgentImplementConfig(
+                allowed_paths=["src/**"],
+                backend={"type": "local_cli", "command": ["agent"], "timeout_seconds": 2},
+            ),
+            {
+                "permissions": {
+                    "commands": {"allow": [{"argv": ["agent"]}]},
+                    "filesystem": {"write": ["src/**"]},
+                }
+            },
+        )
+
+    preflight = caught.value.diagnostics["preflight"]
+    assert preflight["backend_type"] == "local_cli"
+    assert preflight["command"] == ["agent"]
+    assert preflight["effective_timeout_seconds"] == 2
+    assert preflight["repo_root"] == str(tmp_path.resolve())
+    assert preflight["allowed_paths"] == ["src/**"]
+    assert preflight["denied_paths"] == []
+    assert preflight["scope_source"] == "workflow_fallback"
+    assert preflight["worktree_snapshot"]["file_count"] >= 2
+    assert preflight["worktree_snapshot"]["digest"]
+    assert "print('old')" not in repr(preflight)
+
+
 def test_agent_implement_generates_patch_artifacts_without_writing(tmp_path, monkeypatch):
     source = tmp_path / "src" / "hello.py"
     source.parent.mkdir()

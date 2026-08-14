@@ -6,6 +6,10 @@ from typing import Any, Protocol
 class AgentBackendError(RuntimeError):
     """Base error for agent backend failures."""
 
+    def __init__(self, *args: object, diagnostics: dict[str, Any] | None = None) -> None:
+        super().__init__(*args)
+        self.diagnostics = dict(diagnostics or {})
+
 
 class AgentBackendTimeoutError(AgentBackendError):
     """Raised when an agent backend exceeds its configured timeout."""

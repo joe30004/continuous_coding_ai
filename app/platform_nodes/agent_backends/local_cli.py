@@ -184,6 +184,36 @@ def _runtime_diagnostics(result) -> dict:
     }
 
 
+def _failure_diagnostics(
+    *,
+    command: list[str],
+    cwd: Path,
+    timeout_seconds: int,
+    duration_ms: float,
+    failure_kind: str,
+    runtime: dict | None = None,
+) -> dict:
+    diagnostics = {
+        "backend_type": "local_cli",
+        "command": list(command),
+        "cwd": str(cwd),
+        "timeout_seconds": timeout_seconds,
+        "duration_ms": duration_ms,
+        "failure_kind": failure_kind,
+        "retryable": False,
+    }
+    diagnostics.update(runtime or {})
+    stdout_bytes = int(diagnostics.get("stdout_bytes") or 0)
+    stderr_bytes = int(diagnostics.get("stderr_bytes") or 0)
+    diagnostics["no_output"] = stdout_bytes == 0 and stderr_bytes == 0
+    diagnostics["stalled_before_first_output"] = (
+        failure_kind.startswith("local_cli_timeout") and diagnostics["no_output"]
+    )
+    if failure_kind == "local_cli_timeout" and diagnostics["no_output"]:
+        diagnostics["failure_kind"] = "local_cli_timeout_no_output"
+    return diagnostics
+
+
 class LocalCliBackend:
     def __init__(
         self,
@@ -248,7 +278,16 @@ class LocalCliBackend:
                 lifecycle_sink=lifecycle,
             )
         except SubprocessCleanupTimeoutError as exc:
-            diagnostics = _runtime_diagnostics(exc.result)
+            runtime_diagnostics = _runtime_diagnostics(exc.result)
+            duration_ms = _duration_ms(started_at)
+            diagnostics = _failure_diagnostics(
+                command=self.command,
+                cwd=repo_root,
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                failure_kind="local_cli_cleanup_timeout",
+                runtime=runtime_diagnostics,
+            )
             log_event(
                 logger,
                 "agent.local_cli.cleanup_timeout",
@@ -257,15 +296,25 @@ class LocalCliBackend:
                 command=self.command,
                 cwd=str(repo_root),
                 timeout_seconds=self.timeout_seconds,
-                duration_ms=_duration_ms(started_at),
-                **diagnostics,
+                duration_ms=duration_ms,
+                **runtime_diagnostics,
             )
             raise AgentBackendCleanupTimeoutError(
                 "Agent CLI process-tree cleanup exceeded its bounded grace periods "
-                f"during {exc.result.timeout_phase or 'cleanup'}"
+                f"during {exc.result.timeout_phase or 'cleanup'}",
+                diagnostics=diagnostics,
             ) from exc
         except SubprocessExecutionTimeoutError as exc:
-            diagnostics = _runtime_diagnostics(exc.result)
+            runtime_diagnostics = _runtime_diagnostics(exc.result)
+            duration_ms = _duration_ms(started_at)
+            diagnostics = _failure_diagnostics(
+                command=self.command,
+                cwd=repo_root,
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                failure_kind="local_cli_timeout",
+                runtime=runtime_diagnostics,
+            )
             log_event(
                 logger,
                 "agent.local_cli.timeout",
@@ -274,15 +323,26 @@ class LocalCliBackend:
                 command=self.command,
                 cwd=str(repo_root),
                 timeout_seconds=self.timeout_seconds,
-                duration_ms=_duration_ms(started_at),
-                **diagnostics,
+                duration_ms=duration_ms,
+                **runtime_diagnostics,
             )
             raise AgentBackendTimeoutError(
                 f"Agent CLI timed out after {self.timeout_seconds} seconds "
                 f"(cleanup_complete={exc.result.cleanup_complete}, "
-                f"termination_status={exc.result.termination_status})"
+                f"termination_status={exc.result.termination_status})",
+                diagnostics=diagnostics,
             ) from exc
         except subprocess.TimeoutExpired as exc:
+            duration_ms = _duration_ms(started_at)
+            runtime_diagnostics = {"timeout_phase": "execution"}
+            diagnostics = _failure_diagnostics(
+                command=self.command,
+                cwd=repo_root,
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                failure_kind="local_cli_timeout",
+                runtime=runtime_diagnostics,
+            )
             log_event(
                 logger,
                 "agent.local_cli.timeout",
@@ -291,11 +351,12 @@ class LocalCliBackend:
                 command=self.command,
                 cwd=str(repo_root),
                 timeout_seconds=self.timeout_seconds,
-                duration_ms=_duration_ms(started_at),
+                duration_ms=duration_ms,
                 timeout_phase="execution",
             )
             raise AgentBackendTimeoutError(
-                f"Agent CLI timed out after {self.timeout_seconds} seconds"
+                f"Agent CLI timed out after {self.timeout_seconds} seconds",
+                diagnostics=diagnostics,
             ) from exc
         except OSError as exc:
             message = _limit_message(str(exc))
@@ -356,6 +417,19 @@ class LocalCliBackend:
 
         text = _output_text(stdout)
         if not text:
+            duration_ms = round(latency_seconds * 1000, 3)
+            diagnostics = _failure_diagnostics(
+                command=self.command,
+                cwd=repo_root,
+                timeout_seconds=self.timeout_seconds,
+                duration_ms=duration_ms,
+                failure_kind="local_cli_empty_output",
+                runtime={
+                    "exit_code": completed.returncode,
+                    "stdout_bytes": usage.stdout_bytes,
+                    "stderr_bytes": usage.stderr_bytes,
+                },
+            )
             log_event(
                 logger,
                 "agent.local_cli.empty_output",
@@ -366,9 +440,12 @@ class LocalCliBackend:
                 exit_code=completed.returncode,
                 stdout_bytes=usage.stdout_bytes,
                 stderr_bytes=usage.stderr_bytes,
-                duration_ms=round(latency_seconds * 1000, 3),
+                duration_ms=duration_ms,
             )
-            raise AgentBackendEmptyOutputError("Agent CLI returned empty output")
+            raise AgentBackendEmptyOutputError(
+                "Agent CLI returned empty output",
+                diagnostics=diagnostics,
+            )
 
         return AgentTextResponse(text=text, usage=usage)
 
