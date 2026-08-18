@@ -18,6 +18,7 @@ from .repository_paths import (
     REPOSITORY_PATH_EXPECTATION,
     is_path_like_constraint,
     normalize_repository_path,
+    repository_path_pattern_contains,
 )
 from .types import (
     AcceptanceTestSkeletonDraft,
@@ -169,7 +170,32 @@ def _validate_compiled_packages(packages: list[WorkPackageDraft]) -> None:
             else []
         )
         if normalized_owned_paths:
-            continue
+            denies = [
+                *package.metadata.get("readOnlyPaths", []),
+                *package.metadata.get("integrationOnlyPaths", []),
+                *(
+                    value
+                    for value in package.metadata.get("mustNotModify", [])
+                    if is_path_like_constraint(value)
+                ),
+            ]
+            effective_owned_paths = [
+                owned_path
+                for owned_path in normalized_owned_paths
+                if not any(
+                    repository_path_pattern_contains(denied, owned_path)
+                    for denied in denies
+                )
+            ]
+            if effective_owned_paths:
+                continue
+            raise ExecutionPlanCompilerError(
+                f"Implementation work package {package.id} has no effective writable owned path",
+                code="implementation_effective_write_scope_empty",
+                package_id=package.id,
+                package_role=package.role,
+                field="metadata.ownedPaths",
+            )
         raise ExecutionPlanCompilerError(
             f"Implementation work package {package.id} must declare at least one owned path",
             code="implementation_owned_paths_empty",

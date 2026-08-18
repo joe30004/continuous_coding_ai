@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from typing import Any
 
+from .repository_paths import repository_subtree_strictly_contains
 from .types import (
     ExecutionPlanConflictEdge,
     ExecutionPlanDependencyEdge,
@@ -130,10 +131,37 @@ def infer_package_ownership(package: WorkPackageDraft) -> WorkPackageDraft:
     owned_paths = _metadata_paths(metadata, "ownedPaths", "owned_paths")
     explicit_owned_paths = list(owned_paths) if explicit_owned else []
 
+    if explicit_owned_paths:
+        read_only_paths = [
+            path
+            for path in read_only_paths
+            if not any(
+                repository_subtree_strictly_contains(path, owned_path)
+                for owned_path in explicit_owned_paths
+            )
+        ]
+        integration_only_paths = [
+            path
+            for path in integration_only_paths
+            if not any(
+                repository_subtree_strictly_contains(path, owned_path)
+                for owned_path in explicit_owned_paths
+            )
+        ]
+
     manifest_paths = [path for path in package.affected_paths if _dependency_manifest_path(path)]
     dependency_package = _dependency_or_config_package(package)
     if manifest_paths and not dependency_package:
-        must_not_modify = _dedupe([*must_not_modify, *manifest_paths])
+        must_not_modify = _dedupe(
+            [
+                *must_not_modify,
+                *(
+                    path
+                    for path in manifest_paths
+                    if not any(_normalize_path(path) == _normalize_path(owned) for owned in explicit_owned_paths)
+                ),
+            ]
+        )
     elif manifest_paths and dependency_package and not explicit_owned:
         owned_paths = _dedupe([*owned_paths, *manifest_paths])
 

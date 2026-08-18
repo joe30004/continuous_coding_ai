@@ -68,6 +68,62 @@ def normalize_repository_path(
     return normalized
 
 
+def repository_path_pattern_contains(
+    container: object,
+    candidate: object,
+    *,
+    case_sensitive: bool = True,
+) -> bool:
+    normalized_container = normalize_repository_path(
+        container,
+        case_sensitive=case_sensitive,
+    )
+    normalized_candidate = normalize_repository_path(
+        candidate,
+        case_sensitive=case_sensitive,
+    )
+    if normalized_container is None or normalized_candidate is None:
+        return False
+    container_subtree = normalized_container.endswith("/**")
+    candidate_subtree = normalized_candidate.endswith("/**")
+    container_prefix = normalized_container[:-3].rstrip("/") if container_subtree else normalized_container
+    candidate_prefix = normalized_candidate[:-3].rstrip("/") if candidate_subtree else normalized_candidate
+    if container_subtree:
+        return candidate_prefix == container_prefix or candidate_prefix.startswith(f"{container_prefix}/")
+    return not candidate_subtree and candidate_prefix == container_prefix
+
+
+def repository_subtree_strictly_contains(
+    container: object,
+    candidate: object,
+    *,
+    case_sensitive: bool = True,
+) -> bool:
+    normalized_container = normalize_repository_path(
+        container,
+        case_sensitive=case_sensitive,
+    )
+    normalized_candidate = normalize_repository_path(
+        candidate,
+        case_sensitive=case_sensitive,
+    )
+    if (
+        normalized_container is None
+        or normalized_candidate is None
+        or not normalized_container.endswith("/**")
+        or normalized_candidate.endswith("/**")
+    ):
+        return False
+    return (
+        normalized_container != normalized_candidate
+        and repository_path_pattern_contains(
+            normalized_container,
+            normalized_candidate,
+            case_sensitive=case_sensitive,
+        )
+    )
+
+
 def is_path_like_constraint(value: object) -> bool:
     text = str(value or "").strip().strip(REPOSITORY_PATH_TRIM_CHARS).rstrip(".")
     if not text:

@@ -322,6 +322,99 @@ def test_compile_execution_plan_uses_owned_paths_for_blocking_conflicts():
     assert not any("frontend/src/**" == hint.get("path") for package in packages.values() for hint in package["resourceLockHints"])
 
 
+def test_compile_execution_plan_prunes_broad_read_only_ancestor_for_explicit_owned_paths():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan(
+                [
+                    _step(
+                        "ui",
+                        order=1,
+                        affected_paths=["frontend/src/**"],
+                        ownership_metadata={
+                            "ownedPaths": ["frontend/src/games/snake3d/Snake3DView.tsx"],
+                            "readOnlyPaths": ["frontend/src/**", "frontend/src/games/snake3d/contracts.ts"],
+                        },
+                    )
+                ]
+            ),
+            plan_id="plan-1",
+        )
+    )
+
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-ui")
+    assert package["metadata"]["ownedPaths"] == ["frontend/src/games/snake3d/Snake3DView.tsx"]
+    assert package["metadata"]["explicitOwnedPaths"] == ["frontend/src/games/snake3d/Snake3DView.tsx"]
+    assert package["metadata"]["readOnlyPaths"] == ["frontend/src/games/snake3d/contracts.ts"]
+
+
+def test_compile_execution_plan_prunes_broad_integration_only_ancestor_for_explicit_owned_paths():
+    wire = execution_plan_to_wire(
+        compile_execution_plan(
+            _plan(
+                [
+                    _step(
+                        "ui",
+                        order=1,
+                        affected_paths=["frontend/src/**"],
+                        ownership_metadata={
+                            "ownedPaths": ["frontend/src/games/snake3d/Snake3DView.tsx"],
+                            "integrationOnlyPaths": ["frontend/src/**"],
+                        },
+                    )
+                ]
+            ),
+            plan_id="plan-1",
+        )
+    )
+
+    package = next(item for item in wire["packages"] if item["id"] == "pkg-ui")
+    assert package["metadata"]["ownedPaths"] == ["frontend/src/games/snake3d/Snake3DView.tsx"]
+    assert package["metadata"]["integrationOnlyPaths"] == []
+
+
+def test_compile_execution_plan_keeps_exact_owned_path_denied():
+    plan = _plan(
+        [
+            _step(
+                "ui",
+                order=1,
+                affected_paths=["frontend/src/games/snake3d/Snake3DView.tsx"],
+                ownership_metadata={
+                    "ownedPaths": ["frontend/src/games/snake3d/Snake3DView.tsx"],
+                    "readOnlyPaths": ["frontend/src/games/snake3d/Snake3DView.tsx"],
+                },
+            )
+        ]
+    )
+
+    with pytest.raises(ExecutionPlanCompilerError) as error:
+        compile_execution_plan(plan, plan_id="plan-1")
+
+    assert error.value.to_diagnostic()["code"] == "implementation_effective_write_scope_empty"
+
+
+def test_compile_execution_plan_keeps_must_not_modify_owned_path_denied():
+    plan = _plan(
+        [
+            _step(
+                "ui",
+                order=1,
+                affected_paths=["frontend/src/games/snake3d/Snake3DView.tsx"],
+                ownership_metadata={
+                    "ownedPaths": ["frontend/src/games/snake3d/Snake3DView.tsx"],
+                    "mustNotModify": ["frontend/src/**", "approved endpoint names"],
+                },
+            )
+        ]
+    )
+
+    with pytest.raises(ExecutionPlanCompilerError) as error:
+        compile_execution_plan(plan, plan_id="plan-1")
+
+    assert error.value.to_diagnostic()["code"] == "implementation_effective_write_scope_empty"
+
+
 def test_compile_execution_plan_blocks_same_owned_file():
     plan = _plan(
         [

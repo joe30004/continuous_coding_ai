@@ -1,5 +1,37 @@
 # Handoff
 
+## README regeneration (2026-08-15)
+
+- Regenerated the root `README.md` from the current code, canonical architecture/environment/deployment documents, UI/API surfaces, and phase-status matrix.
+- Reorganized it around the WorkItem lifecycle, capability maturity, architecture boundaries, local and Docker startup, UI/API entry points, configuration, authentication, smoke modes, test commands, deployment limits, code layout, and canonical docs.
+- Corrected misleading operational details: `/ui` is the actual product UI while `/` is Hello World; Docker Compose starts API and worker but not Temporal; `--expect worker` is conditional on external runtime rather than guaranteed to succeed; auth is disabled by default and production-trial use should enable it.
+- Preserved the distinction between implemented baselines, partial/hardening surfaces, and experimental or external-runtime-dependent capabilities.
+
+### README verification
+
+- `python -m pytest -q tests/test_api_ui_static.py` — `5 passed`.
+- `node --check app/static/ui/app.js` — passed.
+- `python -m compileall app tests requirement_planning` — passed.
+- `git diff --check -- README.md` — passed with only the repository's LF-to-CRLF conversion warning.
+- Full Ruff remains blocked by the known unrelated import-order findings in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- Runtime smoke was not rerun because this was documentation-only and the handoff already records the current live worker smoke instability.
+
+## WorkItem effective ownership scope repair (2026-08-15)
+
+- Fixed execution-plan compilation when explicit exact `ownedPaths` were shadowed by a broad ancestor in `readOnlyPaths` or `integrationOnlyPaths` (for example `frontend/src/**`). The compiler now removes only that redundant broad ancestor; exact denies, descendant carve-outs, inferred ownership, and `mustNotModify` remain authoritative.
+- Added shared pure repository path-containment helpers and final compiler validation that rejects implementation packages whose declared ownership is fully denied with `implementation_effective_write_scope_empty`.
+- Added compiler regressions for broad read-only/integration-only pruning and exact-deny failure.
+- Previewed and persisted a repaired version of WorkItem `920994fb-4982-4751-83c1-1ba3c8a367dd`: new proposed plan `c0001063-e627-42fb-a414-285093577f29` (version 3). The original approved plan remains unchanged; the new plan still requires normal review/approval before materialization.
+
+### Ownership repair verification
+
+- `python -m pytest -q tests/test_requirement_planning_execution_plan_compiler.py` — `57 passed`.
+- `python -m pytest -q tests/test_repository.py -k "materializ or reparallelize"` — `13 passed, 121 deselected`.
+- Focused Ruff over changed files — passed; `python -m compileall app tests requirement_planning` — passed.
+- Full pytest reached about 43% with no failures before the 10-minute timeout.
+- Full Ruff remains blocked by the known unrelated import-order findings in `tests/test_materialized_plan_scheduler.py`, `tests/test_patch_queue_service.py`, and `tests/test_recovery_protocol.py`.
+- `python scripts/smoke_check.py --expect degraded` was inapplicable because the local stack is healthy (`/ready` returned 200).
+
 ## Windows local CLI exit-code race fix (2026-08-14)
 
 - Fixed `Agent CLI failed: exit None` for task `85386d2f-62db-4c44-8b70-d307e2605003`. When a Windows Job Object reports zero active processes, `OwnedProcess.tree_has_exited()` now uses nonblocking `Popen.wait(timeout=0)` to synchronize the root process exit code before declaring the tree exited; `TimeoutExpired` keeps the existing bounded polling loop running.
